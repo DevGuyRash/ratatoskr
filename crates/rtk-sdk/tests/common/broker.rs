@@ -56,6 +56,7 @@ struct SpaceLog {
     /// The connected devices of those a request names that have not declined it (§6.6).
     willing: BTreeMap<RequestId, BTreeSet<DeviceId>>,
     last_at: rtk_types::Timestamp,
+    wake_starts: BTreeMap<DeviceId, rtk_types::Timestamp>,
 }
 
 #[derive(Default)]
@@ -135,6 +136,7 @@ fn delivery_frame(
     if joined && header.wake_targets.contains(&recipient) {
         let join = Signed::sign(
             rtk_proto::WakeJoin {
+                wake_window: None,
                 message: delivery.annotation.statement.message_ref(),
                 recipient,
                 level: header.wake_requested,
@@ -1285,6 +1287,7 @@ where
     ) -> rtk_proto::SignedAnnotation {
         Signed::sign(
             DeliveryAnnotation {
+                wake_window: None,
                 readmitted: None,
                 claim_exhausted: false,
                 space,
@@ -1626,6 +1629,7 @@ where
                 claims: BTreeMap::new(),
                 willing: BTreeMap::new(),
                 last_at: rtk_types::Timestamp::from_millis(0),
+                wake_starts: BTreeMap::new(),
             },
         );
         Ok(())
@@ -2974,6 +2978,16 @@ where
                 .is_ok();
         let annotation = Signed::sign(
             DeliveryAnnotation {
+                wake_window: (!withheld && !joined && header.wake_requested != WakeLevel::None)
+                    .then(|| {
+                        // Like the real broker, start the interval on its first charge.
+                        let duration = DurationMs::from_secs(60);
+                        let start = log.wake_starts.entry(device).or_insert(now);
+                        if now.saturating_since(*start) >= duration {
+                            *start = now;
+                        }
+                        (*start, duration)
+                    }),
                 readmitted,
                 claim_exhausted,
                 space: header.space,

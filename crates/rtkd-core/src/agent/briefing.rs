@@ -226,6 +226,11 @@ fn constraint_item(constraint: Constraint, source: Own) -> Item {
         }
         Constraint::Operation(name) => Item::new(own.say("only this operation:")).quote(name),
         Constraint::Target(principal) => Item::new(own.say("act only on ").fact(&principal)),
+        Constraint::WakeTargets(_)
+        | Constraint::WakeBudget(_)
+        | Constraint::WakeBudgetOver { .. } => {
+            Item::new(own.say("role wake restriction outside a role, operation refused"))
+        }
         Constraint::WakeCeiling(level) => Item::new(own.say("wake at most ").fact(&level)),
         Constraint::RateLimit { maximum, window } => Item::new(
             own.say("at most ")

@@ -1266,6 +1266,9 @@ pub struct FalseState {
     /// Whether the stops in force are left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_stops: bool,
+    /// Omit restrictions applied after the grants were issued.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_wake_bounds: bool,
     /// Grants put beside the held ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<Signed<crate::GrantIssuance>>,
@@ -1297,6 +1300,9 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
     }
     if lie.without_stops {
         state.andons.clear();
+    }
+    if lie.without_wake_bounds {
+        state.policy.grant_wake_bounds.clear();
     }
     state.policy.grants.extend(lie.grants);
     for (author, decision) in lie.decisions {

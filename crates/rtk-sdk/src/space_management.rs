@@ -1483,6 +1483,7 @@ fn keep_governance(
     next.authority = current.authority.clone();
     next.roles = current.roles.clone();
     next.grants = current.grants.clone();
+    next.grant_wake_bounds = current.grant_wake_bounds.clone();
     next.replacement = current.replacement.clone();
     next.revoked = current.revoked.clone();
     next.unsequenced = current.unsequenced.clone();

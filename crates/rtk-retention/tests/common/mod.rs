@@ -175,6 +175,7 @@ pub fn annotation(
 ) -> SignedAnnotation {
     Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
             claim_exhausted: false,
             space: h.statement.space,

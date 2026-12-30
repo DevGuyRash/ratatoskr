@@ -1656,6 +1656,7 @@ fn a_disputed_return_needs_the_sequencers_evidence_for_this_device_space_and_tim
     use rtk_types::{Generation, HeaderDigest, Seq, SpaceId, WakeLevel};
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
+        wake_window: None,
         readmitted: None,
         claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
@@ -1722,6 +1723,7 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     use rtk_types::{Generation, HeaderDigest, ProposalId, Seq, SpaceId, WakeLevel};
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
+        wake_window: None,
         readmitted: None,
         claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
@@ -1755,6 +1757,7 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     );
     let mut again = left.statement.clone();
     again.wake_granted = WakeLevel::Normal;
+    again.wake_window = Some((now(), DurationMs::from_secs(60)));
     again.generation = Generation(4);
     let mut redated = again.clone();
     redated.delivered_at = now().saturating_add(DurationMs::from_mins(1));

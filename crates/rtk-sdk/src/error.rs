@@ -31,6 +31,12 @@ pub enum SdkError {
     /// A typed refusal or uncertainty, reported exactly as the PRD names it.
     #[error("{0}")]
     Outcome(Outcome),
+    /// This member may change the sealed policy but cannot publish its projection.
+    #[error("A role editor or space administrator must publish the broker update.")]
+    PublisherNeeded,
+    /// An editor published any restrictions but could not relax a wake limit.
+    #[error("A space administrator must publish the looser wake limits.")]
+    AdministratorNeeded,
     /// Endpoint storage failed. `outcome-unknown` may have committed; the checkpoint-pending
     /// variant proves the write committed and only its WAL cleanup remains.
     #[error("endpoint storage: {0}")]
@@ -282,6 +288,7 @@ impl HasOutcome for SdkError {
             Self::HandleForward { .. } => Outcome::HandleRetired,
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
+            SdkError::PublisherNeeded | SdkError::AdministratorNeeded => Outcome::PolicyDenied,
             SdkError::Store(error) => error.outcome(),
             SdkError::Mls(error) => error.outcome(),
             SdkError::Proto(error) => error.outcome(),

@@ -568,6 +568,7 @@ impl OrderedReceipts {
                 };
                 let annotation = rtk_proto::Signed::sign(
                     rtk_proto::DeliveryAnnotation {
+                        wake_window: None,
                         readmitted: None,
                         claim_exhausted: false,
                         space,

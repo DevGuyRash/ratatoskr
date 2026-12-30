@@ -2666,6 +2666,7 @@ async fn a_secret_end_crosses_the_link_live_and_on_member_resume() {
         generation: Generation(1),
         delivered_at: bob.member.endpoint.now(),
         wake_granted: rtk_types::WakeLevel::None,
+        wake_window: None,
         header_digest: notice.digest().unwrap(),
         epoch: 1,
         franking_tag: rtk_crypto::FrankingTag([0; 32]),

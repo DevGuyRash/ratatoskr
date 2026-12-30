@@ -4207,6 +4207,98 @@ async fn a_member_that_is_behind_comes_back_with_what_the_members_hold() {
     t.close(vec![c, d]).await;
 }
 
+/// A later loosening applies to new loans only (§11.3, §12.2). Carol learns
+/// the old limit on admission and checks it herself when she comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_cannot_lift_the_limit_on_an_outstanding_wake_grant() {
+    use rtk_types::WakeLevel::Normal;
+
+    let t = team(15_431).await;
+    let both = [&t.alice, &t.bob];
+    let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, hire, &both).await;
+    let lender = |version| write("lender", version, &["wake:urgent"], &[t.alice.principal]);
+    t.role(RoleMutation::Create, lender(0), &both).await;
+    let lend = async |count| {
+        t.alice
+            .endpoint
+            .issue_grant(
+                t.space,
+                t.bob.principal,
+                t.bob.endpoint.device_key(),
+                rights(&["wake:urgent"]),
+                t.alice
+                    .endpoint
+                    .now()
+                    .saturating_add(DurationMs::from_mins(30)),
+                None,
+            )
+            .await
+            .unwrap();
+        for member in both {
+            eventually(&member.endpoint, || async {
+                member
+                    .endpoint
+                    .managed_policy(t.space)
+                    .await
+                    .unwrap()
+                    .grants
+                    .len()
+                    == count
+            })
+            .await;
+        }
+    };
+    lend(1).await;
+    let mut less = lender(1);
+    less.constraints
+        .insert(rtk_policy::Constraint::WakeCeiling(Normal));
+    t.role(RoleMutation::Edit, less, &both).await;
+    t.role(RoleMutation::Edit, lender(2), &both).await;
+    lend(2).await;
+
+    let (carol, c) = carol_of(&t, 15_433).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    let check = async || {
+        let policy = carol.endpoint.managed_policy(t.space).await.unwrap();
+        assert_eq!(policy.grants.len(), 2);
+        let first = &policy.grants[0].statement.revocation[0];
+        let second = &policy.grants[1].statement.revocation[0];
+        assert_eq!(policy.grant_wake_bounds[first].ceiling, Some(Normal));
+        assert!(!policy.grant_wake_bounds.contains_key(second));
+    };
+    check().await;
+
+    // An unread role followed by an epoch change requires readmission.
+    c.close().await;
+    let unheard = write("unheard", 0, &["send"], &[t.alice.principal]);
+    t.role(RoleMutation::Create, unheard, &both).await;
+    let missing = t.info_cursor(&t.alice).await;
+    deliver_altered(&t, &carol, &[missing], withhold).await;
+    let (dave, d) = person(&t, 15_434, &[&t.alice, &t.bob, &carol]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let c = t.connect(&carol).await;
+    t.caught_up(&[&carol]).await;
+    t.asks_to_return(&carol, &t.bob).await;
+    let lie = FalseState {
+        without_wake_bounds: true,
+        ..Default::default()
+    };
+    t.bob.endpoint.falsify_state(t.space, lie).await.unwrap();
+    let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
+    let refused = carol.endpoint.accept_welcome(welcome).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
+
+    t.caught_up(&[&t.alice]).await;
+    let welcome = returning(&t, &carol, (&t.alice, &t.a)).await;
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    check().await;
+    t.close(vec![c, d]).await;
+}
+
 /// The Welcome with which `by` lets `device` into its space again (§4.6 step 4).
 async fn returning(t: &Team, device: &Member, by: (&Member, &BrokerClient)) -> Welcome {
     let request = device.endpoint.rejoin_request(t.space, by.0.principal);
@@ -8523,6 +8615,7 @@ async fn grants_andon_part(
         generation,
     );
     let grant = rtk_sdk::GrantIssuance {
+        wake_bounds: None,
         space,
         issuer: bob.principal,
         device: signer.device,

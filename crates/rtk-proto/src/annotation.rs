@@ -33,6 +33,9 @@ pub struct DeliveryAnnotation {
     pub delivered_at: Timestamp,
     /// The wake level the broker granted; never higher than requested is the endpoint's rule.
     pub wake_granted: WakeLevel,
+    /// The sender budget interval charged for this grant (§11.3). Required for a nonzero grant. A join carries its own proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_window: Option<(Timestamp, DurationMs)>,
     /// The header this annotation belongs to, so it cannot be moved to another message.
     pub header_digest: HeaderDigest,
     /// This signed decline exhausted the coordinator's eligible pool (§6.6).
@@ -82,6 +85,8 @@ impl Statement for DeliveryAnnotation {
 /// Broker evidence that this message joined a recipient's existing wake (§11.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeJoin {
+    /// A budgeted join reserves room for a late briefing (§11.5).
+    pub wake_window: Option<(Timestamp, DurationMs)>,
     /// The exact delivery this decision concerns.
     pub message: MessageRef,
     /// The principal whose briefing covers it.

@@ -241,6 +241,15 @@ pub enum Constraint {
     NoExternalEffects,
     /// A free-form, signed restriction for a future registry operation.
     Named(String),
+    /// Role-only restriction on wake grants, independent of delivery (§11.3).
+    WakeTargets(BTreeSet<PrincipalId>),
+    /// Maximum grants per holder in one minute (§11.5).
+    WakeBudget(u32),
+    /// A signed sender limit with its own counting interval (§11.3).
+    WakeBudgetOver {
+        maximum: u32,
+        window: rtk_types::DurationMs,
+    },
 }
 
 /// Constraints accumulated over a delegation chain.
@@ -296,7 +305,10 @@ impl InheritedConstraints {
             Constraint::NoExternalEffects => effect_class == EffectClass::E1,
             // A free-form constraint has no policy handler in this crate. Unknown constraints
             // therefore deny until a named operation-specific handler is added at the boundary.
-            Constraint::Named(_) => false,
+            Constraint::Named(_)
+            | Constraint::WakeTargets(_)
+            | Constraint::WakeBudget(_)
+            | Constraint::WakeBudgetOver { .. } => false,
         })
     }
 
@@ -331,7 +343,10 @@ impl InheritedConstraints {
                 Constraint::MinimumEnforcement(_) | Constraint::MinimumControllerSeparation(_) => {
                     true
                 }
-                Constraint::Named(_) => false,
+                Constraint::Named(_)
+                | Constraint::WakeTargets(_)
+                | Constraint::WakeBudget(_)
+                | Constraint::WakeBudgetOver { .. } => false,
             })
     }
 }

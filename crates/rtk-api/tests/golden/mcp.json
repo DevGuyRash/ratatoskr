@@ -19608,6 +19608,65 @@
             },
             {
               "additionalProperties": false,
+              "description": "Role only. Each holder may wake only the listed principals.",
+              "properties": {
+                "WakeTargets": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "WakeTargets"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Role only. Maximum grants per holder in one minute.",
+              "properties": {
+                "WakeBudget": {
+                  "format": "uint32",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "WakeBudget"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeBudgetOver": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "WakeBudgetOver"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "RateLimit": {
                   "properties": {
@@ -19969,6 +20028,65 @@
             },
             {
               "additionalProperties": false,
+              "description": "Role only. Each holder may wake only the listed principals.",
+              "properties": {
+                "WakeTargets": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "WakeTargets"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Role only. Maximum grants per holder in one minute.",
+              "properties": {
+                "WakeBudget": {
+                  "format": "uint32",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "WakeBudget"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeBudgetOver": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "WakeBudgetOver"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "RateLimit": {
                   "properties": {
@@ -20325,6 +20443,65 @@
               },
               "required": [
                 "WakeCeiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Role only. Each holder may wake only the listed principals.",
+              "properties": {
+                "WakeTargets": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "WakeTargets"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Role only. Maximum grants per holder in one minute.",
+              "properties": {
+                "WakeBudget": {
+                  "format": "uint32",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "WakeBudget"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeBudgetOver": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "WakeBudgetOver"
               ],
               "type": "object"
             },

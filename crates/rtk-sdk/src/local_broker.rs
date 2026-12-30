@@ -505,9 +505,13 @@ pub(crate) fn project_rights(
     use rtk_broker::policy::{Departure, rights};
     let mut departures = BTreeMap::new();
     let mut expires = BTreeMap::new();
+    let mut wake_limits = BTreeMap::new();
     for principal in record.policy.rights.keys() {
         let expected = crate::space::expected_rights(&record.policy, *principal);
-        let ceiling = crate::authority::wake_restriction(record, *principal, ctx.now);
+        let limits = crate::authority::wake_schedule(record, *principal, ctx.now);
+        if !limits.is_empty() {
+            wake_limits.insert(*principal, limits);
+        }
         let mut departure = Departure::default();
         for name in rights::ALL.into_iter().chain(rights::TOLD) {
             // The header names the interrupt right by its wake level.
@@ -521,20 +525,19 @@ pub(crate) fn project_rights(
             };
             let mut may = false;
             for name in names {
-                may |= level <= ceiling
-                    && crate::authority::may(
-                        ctx,
-                        record,
-                        *principal,
-                        &rtk_policy::Right::new(*name)?,
-                    )?;
+                may |= crate::authority::may(
+                    ctx,
+                    record,
+                    *principal,
+                    &rtk_policy::Right::new(*name)?,
+                )?;
             }
             if may
-                && matches!(
+                && (matches!(
                     name,
                     rights::BURN | rights::ADMIN | rights::SEND | rights::ROLE_EDIT
-                )
-                && let Some(end) = record.policy.runs_out(*principal, name, ctx.now)
+                ) || level != rtk_types::WakeLevel::None)
+                && let Some(end) = record.policy.runs_out(*principal, names, ctx.now)
             {
                 expires
                     .entry(*principal)
@@ -562,6 +565,7 @@ pub(crate) fn project_rights(
     }
     let mut policy = base.with_departures(&departures);
     policy.expires = expires;
+    policy.wake_limits = wake_limits;
     Ok(policy)
 }
 
@@ -580,25 +584,39 @@ impl Endpoint {
                     .tx
                     .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
                 else {
-                    return Ok(None);
+                    return Err(Outcome::PolicyInputStale.into());
                 };
                 let mut policy = project_rights(ctx, &record, &held)?;
-                let mine = held.rights_of(ctx.principal()?);
-                if policy == held
-                    || !record.is_operational()
-                    || !(holds(&mine, rights::ADMIN) || holds(&mine, rights::ROLE_EDIT))
-                {
-                    return Ok(None);
+                if policy == held {
+                    return Ok((None, false));
+                }
+                if !record.is_operational() {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let mine = held.rights_at(ctx.principal()?, ctx.now);
+                if !(holds(&mine, rights::ADMIN) || holds(&mine, rights::ROLE_EDIT)) {
+                    return Err(SdkError::PublisherNeeded);
+                }
+                let pending =
+                    !holds(&mine, rights::ADMIN) && policy.retain_wake_limits(&held, ctx.now);
+                if policy == held {
+                    return Ok((None, pending));
                 }
                 policy.generation = held.generation.next().ok_or(Outcome::PolicyDenied)?;
-                Ok(Some(rtk_broker::wire::PolicyChange { space, policy }))
+                Ok((
+                    Some(rtk_broker::wire::PolicyChange { space, policy }),
+                    pending,
+                ))
             })
             .await?;
-        let Some(change) = change else {
-            return Ok(false);
-        };
-        let _: rtk_broker::wire::AuthorityAck =
-            client.request(&change, Duration::from_secs(10)).await?;
-        Ok(true)
+        let (change, pending) = change;
+        if let Some(change) = &change {
+            let _: rtk_broker::wire::AuthorityAck =
+                client.request(change, Duration::from_secs(10)).await?;
+        }
+        if pending {
+            return Err(SdkError::AdministratorNeeded);
+        }
+        Ok(change.is_some())
     }
 }

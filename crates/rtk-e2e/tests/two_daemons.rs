@@ -1521,6 +1521,213 @@ async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
     }
 }
 
+impl Pair {
+    async fn wake_role(
+        &self,
+        principal: PrincipalId,
+        rights: &[&str],
+        constraints: Vec<rtk_policy::Constraint>,
+    ) {
+        let role = RoleWriteRequest {
+            space: self.space,
+            role: "caller".into(),
+            if_generation: rtk_types::Generation(0),
+            rights: rights
+                .iter()
+                .map(|r| rtk_policy::Right::new(*r).unwrap())
+                .collect(),
+            constraints,
+            holders: vec![principal],
+            parents: vec![],
+            expires: None,
+            reason: "call the team".into(),
+            stop: vec![],
+        };
+        let response = self.alice.call::<ops::RoleCreate>(&role).await;
+        assert_eq!(
+            response.reply.outcome(),
+            Some(&Outcome::DurablyQueued),
+            "{response:?}"
+        );
+    }
+
+    async fn send_wake(&self, key: u8, limited: bool, wake: rtk_types::WakeLevel) -> SendResult {
+        let request = MessageSendRequest {
+            space: self.space,
+            thread: None,
+            text: format!("wake {key}"),
+            idempotency_key: RequestId::from_bytes([key; 16]),
+            automatic: None,
+            reply_to: None,
+            quote: None,
+            mentions: vec![],
+            role_mentions: vec![],
+            refs: vec![],
+            attachments: vec![],
+            retention: None,
+            derivative_policy: None,
+            wake,
+            wake_targets: vec![self.people[1].0],
+            burn: limited.then(|| BurnChoice {
+                triggers: vec![rtk_types::BurnTrigger::ViewOnce],
+                hide_until_floor: true,
+            }),
+        };
+        completed(self.alice.call::<ops::MessageSend>(&request).await)
+    }
+
+    async fn wake_bob(&self, key: u8, limited: bool) -> rtk_types::MessageRef {
+        let sent = self
+            .send_wake(key, limited, rtk_types::WakeLevel::Normal)
+            .await;
+        assert_eq!(sent.granted, rtk_types::WakeLevel::Normal);
+        let ask = ExplainRequest {
+            target: ExplainTarget::Message(sent.message),
+            diagram: false,
+        };
+        until("the recipient validated the wake", || async {
+            completed(self.alice.call::<ops::Explain>(&ask).await)
+                .receipts
+                .iter()
+                .any(|r| r.kind == "validated" && r.device == self.people[1].1)
+        })
+        .await;
+        sent.message
+    }
+}
+
+/// A hook takes a wake without opening its one view. Reading it after restarting the real
+/// daemon still leaves the other paid-for slot available to a second hook (§8.4, §11.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_payment_survives_a_daemon_restart_before_the_view() {
+    let mut pair = pair().await;
+    pair.bob_joins().await;
+    pair.wake_role(
+        pair.people[0].0,
+        &["send"],
+        vec![rtk_policy::Constraint::WakeBudget(2)],
+    )
+    .await;
+    let first = pair.wake_bob(101, true).await;
+    let hook = InboxHookRequest {
+        event: HookEvent::UserPromptSubmit,
+        stop_hook_active: false,
+    };
+    let told = completed(pair.bob.call::<ops::InboxHook>(&hook).await);
+    assert!(told.named.contains(&first), "{told:?}");
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    let view = completed(
+        pair.bob
+            .call::<ops::MessageRead>(&MessageRequest { message: first })
+            .await,
+    );
+    assert_eq!(view.text.as_deref(), Some("wake 101"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let second = pair.wake_bob(102, false).await;
+    completed(pair.bob.call::<ops::InboxHook>(&hook).await);
+    let ask = ExplainRequest {
+        target: ExplainTarget::Message(second),
+        diagram: false,
+    };
+    let trace = completed(pair.bob.call::<ops::Explain>(&ask).await);
+    assert!(
+        trace
+            .receipts
+            .iter()
+            .any(|r| r.tier == Some(rtk_types::WakeTier::B)),
+        "{trace:?}"
+    );
+}
+
+/// A lender can issue and withdraw but cannot publish the header rights. The administrator
+/// is away during both changes and returns between them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_lender_gets_the_reference_and_knows_who_publishes() {
+    let mut pair = pair().await;
+    pair.bob_joins().await;
+    let [(alice, _), (bob, _)] = pair.people;
+    pair.wake_role(bob, &["grant:issue", "wake:urgent"], vec![])
+        .await;
+    until("the lender may issue", || async {
+        pair.may(bob, "grant:issue", &pair.bob).await
+    })
+    .await;
+    drop(pair.alice.process.take());
+    let issue = GrantRequest {
+        space: pair.space,
+        principal: alice,
+        rights: vec![rtk_policy::Right::new("wake:urgent").unwrap()],
+        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(DurationMs::from_mins(20)),
+        delegable: false,
+        thread: None,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let reply = loop {
+        assert!(std::time::Instant::now() < deadline);
+        let reply = pair.bob.call::<ops::GrantIssue>(&issue).await.reply;
+        if reply.outcome() != Some(&Outcome::Fenced) {
+            break reply;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let (grant, waiting) = match reply {
+        Reply::Completed { result } => (result, false),
+        Reply::Reported {
+            result: Some(result),
+            outcome: Outcome::DurablyQueued,
+            reason: Some(reason),
+            ..
+        } => (
+            result,
+            reason.contains("editor") && reason.contains("administrator"),
+        ),
+        other => panic!("{other:?}"),
+    };
+    pair.alice.restart().await;
+    up(&pair.alice, &pair.remote).await;
+    until("the grant reached the holder", || async {
+        pair.may(alice, "wake:urgent", &pair.alice).await
+    })
+    .await;
+    // Observe publication at the server before disconnecting the only publisher.
+    let mut granted = false;
+    for key in 110..126 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let sent = pair
+            .send_wake(key, false, rtk_types::WakeLevel::Urgent)
+            .await;
+        if sent.granted == rtk_types::WakeLevel::Urgent {
+            granted = true;
+            break;
+        }
+    }
+    assert!(granted, "the administrator published the borrowed right");
+    drop(pair.alice.process.take());
+    let reply = pair
+        .bob
+        .call::<ops::GrantRevoke>(&GrantRevokeRequest {
+            space: pair.space,
+            capability_ref: grant.capability_ref,
+        })
+        .await
+        .reply;
+    let Reply::Reported {
+        reason: Some(reason),
+        ..
+    } = reply
+    else {
+        panic!("{reply:?}")
+    };
+    assert!(
+        reason.contains("editor") && reason.contains("administrator") && reason.contains("device"),
+        "{reason}"
+    );
+    assert!(waiting);
+    assert!(!pair.may(alice, "wake:urgent", &pair.bob).await);
+}
+
 /// What an independent reader finds in the image beside the exported part at `path`, as a file.
 fn scan_image(path: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;

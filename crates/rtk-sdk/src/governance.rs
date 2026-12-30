@@ -137,6 +137,9 @@ pub struct GrantIssuance {
     /// The issuer's own restrictions when it issued the grant. They stay on the grant when the
     /// issuer's are loosened later: a loosening never changes a signed delegation (§12.2).
     pub constraints: BTreeSet<Constraint>,
+    /// Only the wake rights of this signed grant are subject to these limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_bounds: Option<rtk_wake::WakeBounds>,
 }
 
 /// What members that left held by name in the space (§12.2). A role or an authority snapshot is a
@@ -366,7 +369,7 @@ impl Endpoint {
     /// (and the grantee's endpoint, which receives the capability) know it (§12.3). This is
     /// local issuance for a space without a native broker; published spaces use
     /// [crate::BrokerClient::issue_grant] so the current sequencer can fence the operation.
-    #[allow(clippy::too_many_arguments)]
+    /// For the sequencing and broker status use [`Self::issue_grant_with_publication`].
     pub async fn issue_grant(
         &self,
         space: SpaceId,
@@ -378,6 +381,7 @@ impl Endpoint {
     ) -> Result<CapabilityRef> {
         self.mint_grant(space, principal, holder, rights, expiry, thread, None)
             .await
+            .map(|(capability, _)| capability)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -390,7 +394,7 @@ impl Endpoint {
         expiry: Timestamp,
         thread: Option<rtk_types::ThreadId>,
         fence: Option<(rtk_types::Seq, Generation, u64)>,
-    ) -> Result<CapabilityRef> {
+    ) -> Result<(CapabilityRef, crate::OutboxId)> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let issuer = ctx.principal()?;
@@ -454,6 +458,7 @@ impl Endpoint {
                 space,
                 issuer,
                 device: ctx.inner.device,
+                wake_bounds: grant_bounds(&record, issuer, &rights, ctx.now),
                 grants,
                 revocation: token.revocation_ids(root)?,
                 capability: capability.clone(),
@@ -480,7 +485,7 @@ impl Endpoint {
                 ),
             )?;
             crate::outbox::note_change(ctx, space, id)?;
-            Ok(capability)
+            Ok((capability, id))
         })
         .await
     }
@@ -489,6 +494,17 @@ impl Endpoint {
     /// Every later authority check consults this endpoint-local set before accepting the token,
     /// and every member drops the sequenced grant it carried when the revocation reaches it.
     pub async fn revoke_grant(&self, space: SpaceId, capability: CapabilityRef) -> Result<()> {
+        self.queue_grant_revocation(space, capability)
+            .await
+            .map(|_| ())
+    }
+
+    /// Return the sequenced control's handle so the daemon can align header rights (§11.3).
+    pub async fn queue_grant_revocation(
+        &self,
+        space: SpaceId,
+        capability: CapabilityRef,
+    ) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())
                 .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
@@ -524,7 +540,7 @@ impl Endpoint {
                 ),
             )?;
             crate::outbox::note_change(ctx, space, id)?;
-            Ok(())
+            Ok(id)
         })
         .await
     }
@@ -809,6 +825,7 @@ pub(crate) fn apply_grant_revocation(
     } else {
         let ended = retire(&mut current.policy, named, at);
         remember_revoked(ctx, (space, seq), ended.into_iter())?;
+        crate::dispatch::realign_windows(ctx, &current)?;
     }
     if value.issuer == ctx.inner.device {
         // From here on its place in the log decides, as for everybody else's.
@@ -1045,6 +1062,10 @@ pub(crate) fn current_role(
 /// Every member compares the signed time with the sequenced one, never with its own clock.
 pub(crate) const CLOCK_SKEW: rtk_types::DurationMs = rtk_types::defaults::SIGNER_LEAD;
 
+fn valid_constraints(edit: &RoleEdit) -> bool {
+    edit.constraints.len() <= MAX_CONSTRAINTS && !edit.constraints.iter().any(|c| matches!(c, Constraint::WakeBudgetOver { window, .. } if *window == rtk_types::DurationMs::ZERO))
+}
+
 fn validate_role_fields(record: &SpaceRecord, edit: &RoleEdit, now: Timestamp) -> Result<()> {
     let parents = &edit.parents;
     let unique_parents: BTreeSet<&str> = parents.iter().map(String::as_str).collect();
@@ -1055,7 +1076,7 @@ fn validate_role_fields(record: &SpaceRecord, edit: &RoleEdit, now: Timestamp) -
             .iter()
             .any(|parent| parent.is_empty() || parent.len() > 128 || *parent == edit.role)
         || unique_parents.len() != parents.len()
-        || edit.constraints.len() > MAX_CONSTRAINTS
+        || !valid_constraints(edit)
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
@@ -1291,9 +1312,50 @@ pub(crate) fn apply_role_edit(
     }
     let role = edit.role.clone();
     crate::mention::keep_holders(ctx.tx, space, &record.policy, &role)?;
+    // An existing loan may add targets to the holder's own list. A subsequent
+    // narrowing of that list also binds outstanding loans (§12.2).
+    let mut old_targets = BTreeMap::new();
+    for signed in &record.policy.grants {
+        if let Some(holder) = signed.statement.grantee()
+            && let Some(id) = signed.statement.revocation.first()
+        {
+            old_targets
+                .entry(holder)
+                .or_insert_with(|| {
+                    (
+                        crate::authority::role_limits(&record.policy, holder, ctx.now).targets,
+                        Vec::new(),
+                    )
+                })
+                .1
+                .push(id.clone());
+        }
+    }
     record.policy.departed.roles.remove(&role);
     record.policy.roles.insert(role, signed);
+    for (holder, (old, ids)) in old_targets {
+        let Some(targets) = crate::authority::role_limits(&record.policy, holder, ctx.now).targets
+        else {
+            continue;
+        };
+        if old.is_some_and(|prior| prior.is_subset(&targets)) {
+            continue;
+        }
+        let cap = rtk_wake::WakeBounds {
+            targets: Some(targets),
+            ..Default::default()
+        };
+        for id in ids {
+            record
+                .policy
+                .grant_wake_bounds
+                .entry(id)
+                .or_default()
+                .intersect(&cap);
+        }
+    }
     prune_grants(&mut record.policy, ctx.now);
+    crate::dispatch::realign_windows(ctx, &record)?;
     space::store(ctx.tx, &record)?;
     Ok(match audit.kind() {
         rtk_policy::RoleEditKind::Tightening | rtk_policy::RoleEditKind::Noop => Effect::Bounded,
@@ -1320,6 +1382,34 @@ pub(crate) fn prune_grants(policy: &mut SpacePolicy, at: Timestamp) {
     }
     policy.grants = kept;
     retire(policy, ended, at);
+    remember_wake_bounds(policy, at);
+}
+
+/// A later role edit cannot undo an earlier tightening of an outstanding
+/// grant (§12.2). Keep only the intersection for grants that still exist.
+fn remember_wake_bounds(policy: &mut SpacePolicy, at: Timestamp) {
+    let mut retained = BTreeMap::new();
+    for signed in &policy.grants {
+        let grant = &signed.statement;
+        let Some(id) = grant.revocation.first() else {
+            continue;
+        };
+        if !grant
+            .grants
+            .iter()
+            .any(|g| g.right.as_str().starts_with("wake:") || g.right.as_str() == "interrupt")
+        {
+            continue;
+        }
+        let mut limits = crate::authority::role_limits(policy, grant.issuer, at);
+        if let Some(previous) = policy.grant_wake_bounds.get(id) {
+            limits.intersect(previous);
+        }
+        if limits != Default::default() {
+            retained.insert(id.clone(), limits);
+        }
+    }
+    policy.grant_wake_bounds = retained;
 }
 
 /// Every check a grant issuance must pass, at its issuer before it is queued and at every member
@@ -1356,12 +1446,41 @@ fn check_grant_issuance(
         return Err(Outcome::PolicyDenied.into());
     }
     let own = crate::authority::constraints_on(record, issuance.issuer, ctx.now);
+    if let Some(required) = grant_bounds(record, issuance.issuer, &rights, ctx.now)
+        && !issuance
+            .wake_bounds
+            .as_ref()
+            .is_some_and(|held| held.tightens(&required))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !policy.stands_behind(issuance, ctx.now) || !own.is_subset(&issuance.constraints) {
         return Err(Outcome::PolicyDenied.into());
     }
     require_released(ctx, record.space, issuance.issuer)?;
     let conferred = newly(record, BTreeMap::from([(grantee, rights)]), ctx.now);
     crate::authority::check_floor(ctx, record, roster, &conferred, postures)
+}
+
+fn grants_wake(rights: &BTreeSet<Right>) -> bool {
+    ["wake:normal", "wake:urgent", "wake:interrupt", "interrupt"]
+        .iter()
+        .any(|name| covers(rights, name))
+}
+
+/// A ceiling attached to a wake right must survive loosening (§12.2). Keep it
+/// on the signed grant without turning it into a restriction on unrelated sends.
+fn grant_bounds(
+    record: &SpaceRecord,
+    issuer: PrincipalId,
+    rights: &BTreeSet<Right>,
+    now: Timestamp,
+) -> Option<rtk_wake::WakeBounds> {
+    if !grants_wake(rights) {
+        return None;
+    }
+    let limits = crate::authority::role_limits(&record.policy, issuer, now);
+    (limits != Default::default()).then_some(limits)
 }
 
 /// What a grant record must be wherever it is read: one grantee, one right per grant, one target
@@ -1527,6 +1646,7 @@ pub(crate) fn apply_grant_issuance(
         return Err(Outcome::Overloaded.into());
     }
     record.policy.grants.push(signed);
+    crate::dispatch::realign_windows(ctx, &record)?;
     space::store(ctx.tx, &record)
 }
 
@@ -1578,7 +1698,7 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
             || edit.space != space
             || edit.version == Generation(0)
             || edit.rights.len() > MAX_RIGHTS
-            || edit.constraints.len() > MAX_CONSTRAINTS
+            || !valid_constraints(edit)
             || edit.holders.len() > MAX_HOLDERS
             || edit
                 .parents
@@ -1695,6 +1815,27 @@ pub(crate) fn continues(
         })
     };
     if !remembers(old) || !remembers(held) {
+        return Ok(false);
+    }
+    // A role can have loosened since it restricted a loan. Only a new
+    // capability starts without the old one's accumulated limits (§12.2).
+    let keeps_limits = |prior: &SpacePolicy| {
+        prior.grants.iter().all(|signed| {
+            let grant = &signed.statement;
+            let Some(id) = grant.revocation.first() else {
+                return true;
+            };
+            first_expiry(grant) < at
+                || prior.grant_wake_bounds.get(id).is_none_or(|bound| {
+                    ended(id)
+                        || new
+                            .grant_wake_bounds
+                            .get(id)
+                            .is_some_and(|next| next.tightens(bound))
+                })
+        })
+    };
+    if !keeps_limits(old) || !keeps_limits(held) {
         return Ok(false);
     }
     // Snapshots are the creator's alone, and were checked to be. Whoever joined since has a
@@ -2738,10 +2879,25 @@ pub(crate) fn derivative_narrowing_gate(
     Ok(())
 }
 
+/// What remains after the local grant transaction (§12.3).
+#[derive(Debug)]
+pub enum GrantPublication {
+    /// No separate header update is needed for this grant.
+    NoProjection,
+    /// The grant is in the outbox and has not been confirmed yet.
+    Queued,
+    /// The grant may have reached the sequencer. Keep its original reference.
+    Unconfirmed(Outcome),
+    /// The grant was sequenced but the broker projection is pending.
+    BrokerPending(SdkError),
+    /// The broker projection is current.
+    Published,
+}
+
 impl crate::BrokerClient {
     /// Fence issuance against the current sequencer, then recheck the issuer's
     /// rights and authority generations in the transaction that records the grant (§12.1, §18.4).
-    #[allow(clippy::too_many_arguments)]
+    /// For the sequencing and broker status use [`Self::issue_grant_with_publication`].
     pub async fn issue_grant(
         &self,
         space: SpaceId,
@@ -2751,6 +2907,22 @@ impl crate::BrokerClient {
         expiry: Timestamp,
         thread: Option<rtk_types::ThreadId>,
     ) -> Result<CapabilityRef> {
+        self.issue_grant_with_publication(space, principal, holder, rights, expiry, thread)
+            .await
+            .map(|(capability, _)| capability)
+    }
+
+    /// Return the reference even if a wake grant still awaits sequencing or its broker
+    /// projection. A pending update is no reason to mint the same grant twice.
+    pub async fn issue_grant_with_publication(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        holder: VerifyingKey,
+        rights: BTreeSet<Right>,
+        expiry: Timestamp,
+        thread: Option<rtk_types::ThreadId>,
+    ) -> Result<(CapabilityRef, GrantPublication)> {
         let (applied, policy, membership) = self
             .endpoint
             .run(move |ctx| {
@@ -2773,7 +2945,9 @@ impl crate::BrokerClient {
         if ack.seq != Some(applied) {
             return Err(Outcome::Fenced.into());
         }
-        self.endpoint
+        let align = thread.is_none() && grants_wake(&rights);
+        let (capability, queued) = self
+            .endpoint
             .mint_grant(
                 space,
                 principal,
@@ -2783,6 +2957,37 @@ impl crate::BrokerClient {
                 thread,
                 Some((applied, policy, membership)),
             )
+            .await?;
+        if !align {
+            return Ok((capability, GrantPublication::NoProjection));
+        }
+        if self
+            .wait_accepted(queued, std::time::Duration::from_secs(20))
             .await
+            .is_err()
+        {
+            match self.endpoint.outbox_status(queued).await {
+                Ok(crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_)) => {
+                    return Ok((capability, GrantPublication::Queued));
+                }
+                // An exhausted transmission may still settle or be redriven after a read.
+                Ok(crate::OutboxStatus::Failed(outcome @ Outcome::OutcomeUnknown { .. })) => {
+                    return Ok((capability, GrantPublication::Unconfirmed(outcome)));
+                }
+                Err(_) => {
+                    return Ok((
+                        capability,
+                        GrantPublication::Unconfirmed(Outcome::OutcomeUnknown { reason: None }),
+                    ));
+                }
+                Ok(crate::OutboxStatus::Failed(outcome)) => return Err(outcome.into()),
+                Ok(crate::OutboxStatus::Accepted { .. }) => {}
+            }
+        }
+        let status = match self.endpoint.align_broker_rights(self, space).await {
+            Ok(_) => GrantPublication::Published,
+            Err(error) => GrantPublication::BrokerPending(error),
+        };
+        Ok((capability, status))
     }
 }

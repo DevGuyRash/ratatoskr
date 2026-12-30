@@ -2255,9 +2255,22 @@ async fn preflight_mention(
     mentioned: Option<rtk_types::PrincipalId>,
     cached_only: bool,
 ) -> PreflightResult {
+    preview_action(
+        api,
+        PreflightAction::Send(proposed_send(space, mentioned)),
+        cached_only,
+    )
+    .await
+}
+
+async fn preview_action(
+    api: &api::Api,
+    action: PreflightAction,
+    cached_only: bool,
+) -> PreflightResult {
     let reply = api
         .call::<ops::Preflight>(&PreflightRequest {
-            action: PreflightAction::Send(proposed_send(space, mentioned)),
+            action,
             cached_only,
         })
         .await;
@@ -2896,6 +2909,10 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     use rtk_types::WakeLevel;
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    api::completed(
+        a.call::<ops::ConsentPublish>(&SpaceRequest { space: f.space })
+            .await,
+    );
     let bob = f.members[1].endpoint();
     let alice = f.members[0].principal();
     let thread = bob.space_info(f.space).await.unwrap().main_thread;
@@ -2974,7 +2991,78 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     applied(2).await;
     let shown = api::completed(b.call::<ops::RoleGet>(&read).await);
     assert_eq!(shown.constraints, capped);
+    let check_preview = async |action| {
+        let preview = preview_action(&b, action, false).await;
+        assert!(
+            preview
+                .unavailable
+                .iter()
+                .all(|u| u.condition != "operation authority"),
+            "{:?}",
+            preview.unavailable
+        );
+        assert_eq!(
+            preview
+                .recipients
+                .iter()
+                .find(|r| r.principal == alice)
+                .unwrap()
+                .wake,
+            Some(WakeLevel::Normal)
+        );
+    };
+    check_preview(PreflightAction::Send(MessageSendRequest {
+        text: "alice?".into(),
+        wake: WakeLevel::Urgent,
+        wake_targets: vec![alice],
+        ..proposed_send(f.space, None)
+    }))
+    .await;
     assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
+
+    // Check acceptance and validation at the recipient, beyond the broker receipt.
+    let request = RequestSubmitRequest {
+        independently_reproducible_evidence: false,
+        space: f.space,
+        thread,
+        request: rtk_types::RequestId::from_bytes([201; 16]),
+        operation: "send".into(),
+        args: serde_json::json!({"text": "for alice"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: bob.now().saturating_add(DurationMs::from_mins(5)),
+        wake: WakeLevel::Urgent,
+        targets: vec![alice],
+        idempotency_key: rtk_types::RequestId::from_bytes([202; 16]),
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+    check_preview(PreflightAction::Request(request.clone())).await;
+    let submitted = api::completed(b.call::<ops::RequestSubmit>(&request).await);
+    assert_eq!(submitted.wake.as_ref().unwrap().granted, WakeLevel::Normal);
+    let receiver = f.members[0].endpoint();
+    let message = bob
+        .request_snapshot(f.space, request.request)
+        .await
+        .unwrap()
+        .unwrap()
+        .message;
+    until(async || {
+        receiver
+            .request_snapshot(f.space, request.request)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        receiver.dispatch(message).await.unwrap().level,
+        WakeLevel::Normal
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+    assert_eq!(
+        api::completed(b.call::<ops::RequestSubmit>(&request).await),
+        submitted
+    );
     reported(
         a.call::<ops::RoleEdit>(&on_call(2, vec![], &["wake:urgent"]))
             .await,
@@ -3454,6 +3542,340 @@ async fn the_policy_issuer_states_what_a_member_may_not_do_and_may_disclose() {
     assert!(allowed("react").await);
     assert_eq!(view(&b, "send").await.stated, open);
     a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+/// PRD §11.3. The publisher is offline when one of two restrictions ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn role_wake_expiry_releases_only_the_temporary_limit_without_republication() {
+    use rtk_policy::Constraint;
+    use rtk_types::WakeLevel;
+    let f = Fixture::new().await;
+    let [owner, sender, recipient] = f.members.as_slice() else {
+        panic!("three members")
+    };
+    support::admit(owner, recipient, sender, f.space).await;
+    let a = api::Api::start(f.dirs[0].path(), owner.clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), sender.clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), recipient.clone()).await;
+    let target = recipient.principal();
+    api::completed(
+        c.call::<ops::ConsentPublish>(&SpaceRequest { space: f.space })
+            .await,
+    );
+    let assign = async |name: &str, expires, allowed, maximum| {
+        let write = RoleWriteRequest {
+            role: name.into(),
+            holders: vec![sender.principal()],
+            expires,
+            constraints: vec![
+                Constraint::WakeTargets(allowed),
+                Constraint::WakeBudget(maximum),
+            ],
+            ..role(f.space, 0, "wake:normal")
+        };
+        reported(
+            a.call::<ops::RoleCreate>(&write).await,
+            Outcome::DurablyQueued,
+        );
+        for api in [&b, &c] {
+            until(async || {
+                matches!(
+                    api.call::<ops::RoleGet>(&RoleRequest {
+                        space: f.space,
+                        role: name.into()
+                    })
+                    .await
+                    .reply,
+                    Reply::Completed { .. }
+                )
+            })
+            .await;
+        }
+    };
+    assign("steady", None, [target].into(), 1).await;
+    let now = || sender.endpoint().now();
+    let end = now().saturating_add(DurationMs::from_secs(15));
+    assign("temporary", Some(end), Default::default(), 0).await;
+    a.close().await;
+    owner.sequencer().await.unwrap().stop().await.unwrap();
+    let send = |id, to| MessageSendRequest {
+        idempotency_key: rtk_types::RequestId::from_bytes([id; 16]),
+        wake: WakeLevel::Normal,
+        wake_targets: vec![to],
+        ..proposed_send(f.space, None)
+    };
+    let predict = async |id| {
+        preview_action(&b, PreflightAction::Send(send(id, target)), false)
+            .await
+            .recipients
+            .into_iter()
+            .find(|r| r.principal == target)
+            .unwrap()
+            .wake
+    };
+    assert_eq!(predict(91).await, Some(WakeLevel::None));
+    let held = api::completed(b.call::<ops::MessageSend>(&send(91, target)).await);
+    assert_eq!(held.granted, WakeLevel::None);
+    assert!(now() < end);
+    until(async || now() >= end).await;
+    assert_eq!(predict(92).await, Some(WakeLevel::Normal));
+    let granted = api::completed(b.call::<ops::MessageSend>(&send(92, target)).await);
+    assert_eq!(granted.granted, WakeLevel::Normal);
+    until(async || {
+        recipient
+            .endpoint()
+            .inbox_entry(granted.message)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        recipient
+            .endpoint()
+            .dispatch(granted.message)
+            .await
+            .unwrap()
+            .level,
+        WakeLevel::Normal
+    );
+    let excluded = api::completed(
+        b.call::<ops::MessageSend>(&send(93, owner.principal()))
+            .await,
+    );
+    assert_eq!(
+        excluded.wake_outcome,
+        Some(Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::NoRight)
+        })
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let over = api::completed(b.call::<ops::MessageSend>(&send(94, target)).await);
+    assert_eq!(over.granted, WakeLevel::None);
+    assert_eq!(
+        over.wake_outcome,
+        Some(Outcome::WakeDowngraded {
+            reason: Some(rtk_types::WakeReason::RateLimit)
+        })
+    );
+    b.close().await;
+    c.close().await;
+    f.close().await;
+}
+
+/// A whole-space wake grant retains its issuer's ceiling and follows tightening (§11.3, §12.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
+    use rtk_types::WakeLevel;
+    let f = Fixture::new().await;
+    support::admit(&f.members[0], &f.members[2], &f.members[1], f.space).await;
+    // Bob dispatches Alice's first message after Carol joins (§20).
+    f.members[1]
+        .endpoint()
+        .acknowledge_membership(f.space, None)
+        .await
+        .unwrap();
+    let carol = f.members[2].principal();
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let alice = f.members[0].principal();
+    let bob = f.members[1].principal();
+    let set = async |version, constraints: Vec<rtk_policy::Constraint>| {
+        let write = RoleWriteRequest {
+            rights: vec![
+                rtk_policy::Right::new("wake:urgent").unwrap(),
+                rtk_policy::Right::new("call:join").unwrap(),
+            ],
+            holders: vec![alice],
+            constraints,
+            ..role(f.space, version, "wake:urgent")
+        };
+        let reply = if version == 0 {
+            a.call::<ops::RoleCreate>(&write).await
+        } else {
+            a.call::<ops::RoleEdit>(&write).await
+        };
+        reported(reply, Outcome::DurablyQueued);
+        for api in [&a, &b, &c] {
+            until(async || matches!(
+                api.call::<ops::RoleGet>(&RoleRequest { space: f.space, role: write.role.clone() }).await.reply,
+                Reply::Completed { result } if result.version == Generation(version + 1)
+            )).await;
+        }
+    };
+    let issue = async |mixed| {
+        let mut rights = vec![rtk_policy::Right::new("wake:urgent").unwrap()];
+        if mixed {
+            rights.push(rtk_policy::Right::new("call:join").unwrap());
+        }
+        let request = GrantRequest {
+            space: f.space,
+            principal: bob,
+            rights,
+            expiry: f.members[0]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(30)),
+            delegable: false,
+            thread: None,
+        };
+        // The role is visible before the broker's following policy notice.
+        // Retry only an explicit refusal at the fence, never a pending grant.
+        let deadline = tokio::time::Instant::now() + support::WAIT;
+        let grant = loop {
+            let reply = a.call::<ops::GrantIssue>(&request).await;
+            if !matches!(
+                reply.reply,
+                Reply::Reported {
+                    outcome: Outcome::PolicyInputStale,
+                    result: None,
+                    ..
+                }
+            ) || tokio::time::Instant::now() >= deadline
+            {
+                break api::completed(reply);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        until(async || {
+            api::completed(b.call::<ops::GrantList>(&page(f.space)).await)
+                .items
+                .iter()
+                .any(|item| item.capability_ref == grant.capability_ref)
+        })
+        .await;
+    };
+    let check = async |id, to: usize, expected| {
+        let (api, target, receiver) = if to == 1 {
+            (&a, bob, &f.members[1])
+        } else if to == 2 {
+            (&b, carol, &f.members[2])
+        } else {
+            (&b, alice, &f.members[0])
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+        let sent = api::completed(
+            api.call::<ops::MessageSend>(&MessageSendRequest {
+                wake: WakeLevel::Urgent,
+                wake_targets: vec![target],
+                idempotency_key: rtk_types::RequestId::from_bytes([id; 16]),
+                ..proposed_send(f.space, None)
+            })
+            .await,
+        );
+        assert_eq!(sent.granted, expected, "send {id}");
+        until(async || {
+            receiver
+                .endpoint()
+                .inbox_entry(sent.message)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
+        assert_eq!(
+            receiver
+                .endpoint()
+                .dispatch(sent.message)
+                .await
+                .unwrap()
+                .level,
+            expected
+        );
+    };
+    use rtk_policy::Constraint::{WakeBudget, WakeCeiling, WakeTargets};
+    set(0, vec![WakeCeiling(WakeLevel::Normal)]).await;
+    issue(false).await;
+    check(1, 1, WakeLevel::Normal).await;
+    check(2, 0, WakeLevel::Normal).await;
+    set(1, vec![]).await;
+    check(3, 0, WakeLevel::Normal).await;
+    issue(false).await;
+    check(4, 0, WakeLevel::Urgent).await;
+    set(2, vec![WakeCeiling(WakeLevel::Normal)]).await;
+    check(5, 0, WakeLevel::Normal).await;
+    set(3, vec![]).await;
+    check(6, 0, WakeLevel::Normal).await;
+    issue(false).await;
+    check(7, 0, WakeLevel::Urgent).await;
+    set(4, vec![WakeTargets([carol].into())]).await;
+    check(8, 0, WakeLevel::Normal).await;
+    check(9, 2, WakeLevel::Urgent).await;
+    set(5, vec![WakeBudget(0)]).await;
+    issue(true).await;
+    let authority = api::completed(
+        b.call::<ops::AuthorityGet>(&AuthorityRequest {
+            space: f.space,
+            principal: bob,
+            operation: Some("call:join".into()),
+            thread: None,
+        })
+        .await,
+    );
+    assert!(authority.decision.unwrap().allowed);
+    check(10, 2, WakeLevel::Normal).await;
+    set(6, vec![]).await;
+    check(11, 2, WakeLevel::Normal).await;
+    c.close().await;
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+/// A journal-first revocation stops local use even before the space hears of it (§12.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_grant_revoked_offline_is_local_until_publication() {
+    let mut f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let grant = api::completed(
+        a.call::<ops::GrantIssue>(&GrantRequest {
+            space: f.space,
+            principal: f.members[1].principal(),
+            rights: vec![rtk_policy::Right::new("wake:normal").unwrap()],
+            expiry: f.members[0]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(10)),
+            delegable: false,
+            thread: None,
+        })
+        .await,
+    );
+    let space = f.space;
+    let listed = async |api: &api::Api| {
+        !api::completed(api.call::<ops::GrantList>(&page(space)).await)
+            .items
+            .is_empty()
+    };
+    until(async || listed(&a).await && listed(&b).await).await;
+    f.members[0].shutdown().await;
+    let reply = a
+        .another_client()
+        .call::<ops::GrantRevoke>(
+            &GrantRevokeRequest {
+                space,
+                capability_ref: grant.capability_ref,
+            },
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply.reply, Reply::Reported { outcome: Outcome::DurablyQueued, reason: Some(ref reason), .. } if reason.contains("Revoked on this device") && reason.contains("Publication")),
+        "{reply:?}"
+    );
+    assert!(!listed(&a).await);
+    assert!(listed(&b).await);
+    a.close().await;
+    drop(f.members.remove(0));
+    let runtime = support::open_runtime(f.dirs[0].path()).await;
+    support::connect(&runtime, &f.address).await;
+    f.members.insert(0, std::sync::Arc::new(runtime));
+    until(async || !listed(&b).await).await;
     b.close().await;
     f.close().await;
 }

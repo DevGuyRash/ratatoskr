@@ -819,6 +819,7 @@ async fn a_grant_whose_revocation_does_not_match_its_capability_counts_nowhere()
         ],
         capability: capability.clone(),
         revocation: vec![vec![17; 32]],
+        wake_bounds: None,
         constraints: BTreeSet::new(),
     };
     let key = t

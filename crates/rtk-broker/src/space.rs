@@ -3079,7 +3079,7 @@ where
                 &header,
                 &role_rights,
                 &mut txn,
-                now,
+                accepted_at,
                 policy_decision.wake_ceiling.unwrap_or(WakeLevel::Interrupt),
             )
             .await?;
@@ -3119,6 +3119,9 @@ where
             mls: message.mls,
             accepted_at,
             epoch,
+            wake_window: pending_wakes
+                .as_ref()
+                .and_then(|pending| pending.budgets.sender_window(caller.principal)),
             grants,
             joins,
             wake,
@@ -3194,7 +3197,7 @@ where
                 &pending.budgets,
                 &pending.coalescer,
                 &pending.cycles,
-                now,
+                accepted_at,
             );
             txn.put(StateTable::Registers, wake_history_key(), encode(&history)?)
                 .await?;
@@ -4383,7 +4386,10 @@ where
             cycles: self.cycles.clone(),
             records: Vec::new(),
         };
-        let rights = wake_rights(role_rights, caller.probationary);
+        let mut rights = wake_rights(role_rights, caller.probationary);
+        if let Some(limits) = self.policy.wake_limits_at(caller.principal, now) {
+            limits.apply(&mut rights);
+        }
         let members = self.roster.principals();
         let mut grants = BTreeMap::new();
         let mut joins = BTreeMap::new();
@@ -4452,15 +4458,8 @@ where
                     now,
                 ));
             }
-            if let Some(covering) = grant.coalesced_level {
-                // The covering grant may be higher than this sender or recipient allows.
-                joins.insert(
-                    *target,
-                    covering
-                        .min(rights.authorized_level(grant.requested, *target))
-                        .min(consent_ceiling)
-                        .min(quiet),
-                );
+            if let Some(level) = grant.coalesced_level {
+                joins.insert(*target, level);
             }
             if grant.granted != WakeLevel::None {
                 grants.insert(*target, grant.granted);
@@ -7639,6 +7638,25 @@ where
             let record = LogRecord::Notice(notice);
             let item = txn.append_ciphertext(key, record.encode()?).await?;
             if item.seq == state.next_seq {
+                // Realign together with the policy notice, including the checkpoint
+                // version that makes every actor reload under the fence.
+                if let LogRecord::Notice(NoticeRecord {
+                    notice: Notice::Policy(policy) | Notice::Floor { policy, .. },
+                    accepted_at,
+                    ..
+                }) = &record
+                    && let Some(bytes) = txn.get(StateTable::Registers, wake_history_key()).await?
+                {
+                    let mut history: rtk_wake::WakeHistory = decode(&bytes)?;
+                    history.realign(*accepted_at, |sender| {
+                        policy
+                            .wake_limits_at(sender, *accepted_at)
+                            .map_or(rtk_wake::ROLE_WINDOW, |limits| limits.window())
+                    });
+                    txn.put(StateTable::Registers, wake_history_key(), encode(&history)?)
+                        .await?;
+                    state.wake_seq = Some(item.seq);
+                }
                 state.next_seq = Seq(item.seq.0 + 1);
                 self.queue_pointers(&mut txn, &record, item.seq, DeviceId::from_bytes([0; 16]))
                     .await?;
@@ -7895,7 +7913,10 @@ where
                 header_digest: m.header.digest()?,
             };
             for (&recipient, &level) in &m.joins {
-                joins.insert(recipient, signer.join(message, recipient, level)?);
+                joins.insert(
+                    recipient,
+                    signer.join(message, recipient, level, m.wake_window)?,
+                );
             }
         }
         Ok((frames, joins))

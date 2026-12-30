@@ -459,10 +459,10 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(domain)?
             };
-            let capability = endpoint
+            let (capability, pending) = endpoint
                 .sequencer()
                 .await?
-                .issue_grant(
+                .issue_grant_with_publication(
                     input.space,
                     input.principal,
                     holder,
@@ -472,16 +472,32 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(domain)?;
-            crate::api::completed(
-                operation,
-                rtk_api::dto::GrantView {
-                    principal: input.principal,
-                    rights: input.rights,
-                    expiry: input.expiry,
-                    capability_ref: rtk_api::dto::Rce::new(&capability)
-                        .map_err(|_| Error::malformed("capability reference"))?,
-                },
-            )
+            let result = rtk_api::dto::GrantView {
+                principal: input.principal,
+                rights: input.rights,
+                expiry: input.expiry,
+                capability_ref: rtk_api::dto::Rce::new(&capability)
+                    .map_err(|_| Error::malformed("capability reference"))?,
+            };
+            match pending {
+                rtk_sdk::GrantPublication::Unconfirmed(outcome) => crate::api::reported_result(
+                    operation,
+                    outcome,
+                    result,
+                    "Space acceptance is unknown. Keep the reference and do not issue the grant again.",
+                ),
+                rtk_sdk::GrantPublication::Queued => crate::api::done_but(
+                    operation,
+                    result,
+                    "Grant queued. Space acceptance is pending. Keep the reference and do not issue it again.",
+                ),
+                rtk_sdk::GrantPublication::BrokerPending(error) => {
+                    crate::api::done_but(operation, result, &publication_pending(&error))
+                }
+                rtk_sdk::GrantPublication::Published | rtk_sdk::GrantPublication::NoProjection => {
+                    crate::api::completed(operation, result)
+                }
+            }
         }
         (OperationId::ConsentList, Request::ConsentList(input)) => {
             let principal = input.principal.unwrap_or(endpoint.principal());
@@ -619,12 +635,12 @@ pub(super) async fn dispatch(
                 .capability_ref
                 .decode()
                 .map_err(|_| Error::malformed("capability reference"))?;
-            endpoint
+            let queued = endpoint
                 .endpoint()
-                .revoke_grant(input.space, capability)
+                .queue_grant_revocation(input.space, capability)
                 .await
                 .map_err(domain)?;
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            change_answer(operation, &endpoint, input.space, queued).await
         }
         (OperationId::ConsentNarrow, Request::ConsentNarrow(input)) => {
             let manifest = narrow_manifest(&endpoint, &input).await?;
@@ -903,6 +919,17 @@ fn stated(
     }
 }
 
+fn publication_pending(error: &rtk_sdk::SdkError) -> String {
+    let next = match error {
+        rtk_sdk::SdkError::PublisherNeeded =>
+            "A role editor’s or administrator’s device will update the broker when it next synchronizes.".to_owned(),
+        rtk_sdk::SdkError::AdministratorNeeded =>
+            "An administrator’s device must publish the looser wake limits.".to_owned(),
+        _ => format!("Broker update unconfirmed ({}). An authorized device will retry on synchronization.", error.outcome()),
+    };
+    format!("The space accepted the change. Devices apply it as they receive it. {next}")
+}
+
 /// Wait for `queued`, a change of `space`'s authority, to be sequenced, and bring the rights the
 /// sequencer enforces in line with it (PRD §11.3). Offline, or where this member may not align
 /// them, the next maintenance round of a member that may does.
@@ -915,7 +942,14 @@ pub(super) async fn change_answer(
     space: rtk_types::SpaceId,
     queued: rtk_sdk::OutboxId,
 ) -> Result<Value> {
+    // Unlike a role edit, a revocation takes effect here in the transaction
+    // that queues publication, even when the broker never accepts it.
+    let revoked = operation == OperationId::GrantRevoke;
+    const LOCAL: &str = "Revoked on this device. Publication to the space is unconfirmed.";
     let Ok(client) = endpoint.sequencer().await else {
+        if revoked {
+            return waiting(operation, LOCAL);
+        }
         return waiting(
             operation,
             "Not sent yet: there is no connection to the broker. It goes out when there is one, and nothing has changed until then.",
@@ -926,15 +960,31 @@ pub(super) async fn change_answer(
     let stands = endpoint.endpoint().outbox_status(queued).await;
     match (sent, stands.map_err(domain)?) {
         (_, rtk_sdk::OutboxStatus::Accepted { seq }) => {
-            let _ = endpoint
+            if let Err(error) = endpoint
                 .endpoint()
                 .align_broker_rights(&client, space)
-                .await;
+                .await
+            {
+                return waiting(operation, &publication_pending(&error));
+            }
             waiting(
                 operation,
                 &format!("In effect since position {} of the space.", seq.0),
             )
         }
+        (_, rtk_sdk::OutboxStatus::Failed(outcome)) if revoked => {
+            let reason = if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+                LOCAL
+            } else {
+                "Revoked on this device. Publication to the space failed."
+            };
+            crate::api::reported(operation, outcome, None, Some(reason))
+        }
+        (_, rtk_sdk::OutboxStatus::Held(outcome)) if revoked => waiting(
+            operation,
+            &format!("Revoked on this device. Publication to the space is waiting for {outcome}."),
+        ),
+        (_, rtk_sdk::OutboxStatus::Queued) if revoked => waiting(operation, LOCAL),
         (_, rtk_sdk::OutboxStatus::Failed(outcome @ Outcome::OutcomeUnknown { .. })) => {
             crate::api::reported(operation, outcome, None, Some(UNCONFIRMED))
         }

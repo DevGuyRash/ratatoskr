@@ -74,6 +74,7 @@ fn item(p: &Signed<SpendProposal>, broker: &SigningKey, seq: u64) -> Item {
     let header = Signed::sign(header, &SigningKey::generate(&mut OsRng, KeyClass::Device)).unwrap();
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
             claim_exhausted: false,
             space,
@@ -253,6 +254,7 @@ fn a_broker_notice_holds_its_position_and_cannot_hide_a_state_write() {
     input.extend_from_slice(&encoded);
     let notice = Signed::sign(
         rtk_proto::DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
             claim_exhausted: false,
             space,

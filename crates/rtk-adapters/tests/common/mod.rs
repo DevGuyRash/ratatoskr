@@ -90,6 +90,7 @@ pub fn dispatch_trusted(
     let aad = signed.aad().unwrap();
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
             claim_exhausted: false,
             space,

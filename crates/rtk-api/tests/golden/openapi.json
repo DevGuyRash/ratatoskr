@@ -4990,6 +4990,65 @@
           },
           {
             "additionalProperties": false,
+            "description": "Role only. Each holder may wake only the listed principals.",
+            "properties": {
+              "WakeTargets": {
+                "items": {
+                  "$ref": "#/components/schemas/PrincipalId"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "WakeTargets"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Role only. Maximum grants per holder in one minute.",
+            "properties": {
+              "WakeBudget": {
+                "format": "uint32",
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "WakeBudget"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "WakeBudgetOver": {
+                "properties": {
+                  "maximum": {
+                    "format": "uint32",
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "window": {
+                    "$ref": "#/components/schemas/DurationMs"
+                  }
+                },
+                "required": [
+                  "maximum",
+                  "window"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "WakeBudgetOver"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "properties": {
               "RateLimit": {
                 "properties": {
@@ -36860,7 +36919,7 @@
               }
             ],
             "default": null,
-            "description": "For the caller's own message, why less was granted than it asked for (PRD §11.2). With\nseveral targets this and `granted` are the lowest of them."
+            "description": "For the caller's own message, the reason for a lower wake. A reduction on any device\nis reported even if another device admitted the wake (§11.2)."
           },
           "requested": {
             "$ref": "#/components/schemas/WakeLevel"
@@ -56500,6 +56559,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",

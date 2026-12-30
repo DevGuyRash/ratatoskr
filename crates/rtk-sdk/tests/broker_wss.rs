@@ -497,7 +497,8 @@ async fn duplicate_live_devices_stop_both_clients_and_remain_held_offline() {
 struct SharedView {
     _dir: tempfile::TempDir,
     broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
-    _alice: Member,
+    alice: Member,
+    id: rtk_sdk::OutboxId,
     bob: Member,
     phone: Member,
     clients: [rtk_sdk::BrokerClient; 3],
@@ -599,6 +600,8 @@ async fn shared_view(trigger: rtk_types::BurnTrigger) -> SharedView {
             supersedes: None,
         }),
     );
+    compose.wake = rtk_types::WakeLevel::Normal;
+    compose.wake_targets = [bob.principal].into();
     compose.burn = Some(rtk_proto::HeaderBurnClass {
         triggers: BurnClass::new([trigger]),
         hide_until_floor: false,
@@ -616,7 +619,8 @@ async fn shared_view(trigger: rtk_types::BurnTrigger) -> SharedView {
     SharedView {
         _dir: dir,
         broker,
-        _alice: alice,
+        alice,
+        id,
         bob,
         phone,
         clients: [a, b, c],
@@ -682,6 +686,78 @@ async fn a_view_on_another_device_leaves_this_one_the_rest() {
     shared.clients[1].claim_view(message).await.unwrap();
     shared.bob.endpoint.dispatch(message).await.unwrap();
     assert!(shared.bob.endpoint.dispatch(message).await.is_err());
+    for client in shared.clients {
+        client.close().await;
+    }
+    shared.broker.shutdown().await;
+}
+
+/// The check before a shared claim rehearses the gates inside a rolled back savepoint.
+/// Only the real dispatch consumes this wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_shared_view_rehearsal_is_not_a_payment() {
+    let shared = shared_view(rtk_types::BurnTrigger::ViewOnce).await;
+    shared.clients[1].claim_view(shared.message).await.unwrap();
+    let shown = shared.bob.endpoint.dispatch(shared.message).await.unwrap();
+    assert_eq!(shown.level, rtk_types::WakeLevel::Normal);
+    for client in shared.clients {
+        client.close().await;
+    }
+    shared.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_a_second_device_cannot_hide_a_wake() {
+    use rtk_types::WakeLevel;
+    let shared = shared_view(rtk_types::BurnTrigger::ViewOnce).await;
+    let sender = &shared.alice.endpoint;
+    // Adding the phone pauses automation on the first device until it has
+    // acknowledged the change, independently of the wake decision.
+    let space = shared.message.space;
+    let bob = &shared.bob.endpoint;
+    if bob
+        .membership_changes(space)
+        .await
+        .unwrap()
+        .proposal
+        .is_some()
+    {
+        common::confirm_growth(&shared.bob, space).await;
+    } else {
+        bob.acknowledge_membership(space, None).await.unwrap();
+    }
+    shared.phone.endpoint.set_wake_ceiling(WakeLevel::None);
+    assert!(
+        shared
+            .phone
+            .endpoint
+            .take_wakes(1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    common::eventually(sender, || async {
+        sender
+            .receipts(shared.message)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.reduced_wake() == Some(WakeLevel::None))
+    })
+    .await;
+    let wakes = bob.take_wakes(1).await.unwrap();
+    assert_eq!(wakes.len(), 1);
+    shared.clients[1].flush();
+    common::eventually(sender, || async {
+        sender.wake_granted(shared.id).await.unwrap() == WakeLevel::Normal
+    })
+    .await;
+    assert_eq!(
+        sender.wake_outcome(shared.id).await.unwrap(),
+        Some(Outcome::WakeDowngraded {
+            reason: Some(rtk_types::WakeReason::RecipientPolicy)
+        })
+    );
     for client in shared.clients {
         client.close().await;
     }

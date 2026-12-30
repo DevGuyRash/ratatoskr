@@ -347,20 +347,157 @@ fn rules_of(
     record.policy.rules(principal)
 }
 
-/// The highest wake level the constraints on `principal` leave it (§11.2, §12.2).
-pub(crate) fn wake_restriction(
+/// Role restrictions apply to activation, never to ordinary delivery. Intersect
+/// every live role, including inherited roles, before projecting to the broker (§11.3).
+pub(crate) fn role_limits(
+    policy: &crate::space::SpacePolicy,
+    principal: PrincipalId,
+    now: Timestamp,
+) -> rtk_wake::WakeBounds {
+    let rules = policy.rules(principal);
+    let inherited = rules.iter().flat_map(|rules| rules.inherited.as_set());
+    let roles = policy
+        .roles_of(principal, Some(now))
+        .flat_map(|role| &role.constraints);
+    bounds(inherited.chain(roles))
+}
+
+fn bounds<'a>(constraints: impl Iterator<Item = &'a Constraint>) -> rtk_wake::WakeBounds {
+    let mut result = rtk_wake::WakeBounds::default();
+    for constraint in constraints {
+        let mut limit = rtk_wake::WakeBounds::default();
+        match constraint {
+            Constraint::WakeCeiling(level) => limit.ceiling = Some(*level),
+            Constraint::WakeTargets(allowed) => limit.targets = Some(allowed.clone()),
+            Constraint::WakeBudget(maximum) => limit.maximum = Some(*maximum),
+            Constraint::WakeBudgetOver { maximum, window } => {
+                limit.maximum = Some(*maximum);
+                limit.window = Some(*window);
+            }
+            _ => continue,
+        }
+        result.intersect(&limit);
+    }
+    result
+}
+
+/// A borrowed level can be justified by any one grant. Each is bounded by its
+/// signed terms, subsequent tightening and the issuer's current restrictions.
+pub(crate) fn wake_limits(
+    policy: &crate::space::SpacePolicy,
+    principal: PrincipalId,
+    now: Timestamp,
+) -> rtk_broker::policy::WakeLimits {
+    use rtk_types::WakeLevel;
+    let mut limits = rtk_broker::policy::WakeLimits {
+        direct: role_limits(policy, principal, now),
+        ..Default::default()
+    };
+    if policy.grants.is_empty() {
+        return limits;
+    }
+    let rules = policy.rules(principal);
+    let inherited = rtk_wake::WakeBounds {
+        targets: bounds(rules.iter().flat_map(|rules| rules.inherited.as_set())).targets,
+        ..Default::default()
+    };
+    for (level, names) in [
+        (WakeLevel::Normal, &["wake:normal", "wake:urgent"][..]),
+        (WakeLevel::Urgent, &["wake:urgent"]),
+        (WakeLevel::Interrupt, &["interrupt", "wake:interrupt"]),
+    ] {
+        let direct = names
+            .iter()
+            .any(|name| policy.exercises(principal, name, now));
+        if direct && limits.direct.targets.is_none() {
+            continue;
+        }
+        for issuance in policy.live_issuances(principal, now) {
+            let Some(id) = issuance.revocation.first() else {
+                continue;
+            };
+            for grant in &issuance.grants {
+                if !matches!(grant.target, rtk_policy::GrantTarget::Space(_))
+                    || grant.issued_at > now
+                    || now > grant.expiry
+                    || !names.iter().any(|name| {
+                        policy.permitted(principal, name)
+                            && Right::new(*name).is_ok_and(|right| grant.right.covers(&right))
+                    })
+                {
+                    continue;
+                }
+                let mut bounds = role_limits(policy, issuance.issuer, now);
+                bounds.intersect(&inherited);
+                if let Some(issued) = &issuance.wake_bounds {
+                    bounds.intersect(issued);
+                }
+                if let Some(kept) = policy.grant_wake_bounds.get(id) {
+                    bounds.intersect(kept);
+                }
+                // Name the signed right, not its index, current bounds or fallback level.
+                let key = [id.as_slice(), grant.right.as_str().as_bytes()].concat();
+                let sources = limits.borrowed.entry(level).or_default();
+                sources.direct = direct;
+                sources.loans.push(rtk_wake::WakeLoan {
+                    id: rtk_wake::WakeLoanId(rtk_crypto::sha256(&key)),
+                    bounds,
+                    expiry: grant.expiry,
+                });
+            }
+        }
+    }
+    limits
+}
+
+/// Project only changes in effective limits. Re-evaluate at each live role's end
+/// so that expiry of a child also releases any limits it alone inherited.
+pub(crate) fn wake_schedule(
     record: &SpaceRecord,
     principal: PrincipalId,
     now: Timestamp,
-) -> rtk_types::WakeLevel {
-    constraints_on(record, principal, now)
-        .into_iter()
-        .filter_map(|constraint| match constraint {
-            rtk_policy::Constraint::WakeCeiling(level) => Some(level),
-            _ => None,
-        })
-        .min()
-        .unwrap_or(rtk_types::WakeLevel::Interrupt)
+) -> BTreeMap<Timestamp, rtk_broker::policy::WakeLimits> {
+    let initial = wake_limits(&record.policy, principal, now);
+    if initial == rtk_broker::policy::WakeLimits::default() && record.policy.grants.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut steps = BTreeMap::from([(Timestamp::from_millis(0), initial)]);
+    let mut ends: BTreeSet<_> = record
+        .policy
+        .roles_of(principal, Some(now))
+        .filter_map(|role| role.expires)
+        .collect();
+    for issuance in record.policy.live_issuances(principal, now) {
+        ends.extend(
+            issuance
+                .grants
+                .iter()
+                .map(|g| {
+                    g.expiry
+                        .saturating_add(rtk_types::DurationMs::from_millis(1))
+                })
+                .filter(|end| *end > now),
+        );
+        ends.extend(
+            record
+                .policy
+                .roles_of(issuance.issuer, Some(now))
+                .filter_map(|role| role.expires),
+        );
+    }
+    for end in ends {
+        let limits = wake_limits(&record.policy, principal, end);
+        if steps
+            .last_key_value()
+            .is_none_or(|(_, prior)| *prior != limits)
+        {
+            steps.insert(end, limits);
+        }
+    }
+    if steps.len() == 1 && steps.values().all(|v| v == &Default::default()) {
+        steps.clear();
+    }
+    steps
 }
 
 /// Every restriction `principal` acts under in the space whatever it does: those it inherited and
@@ -377,7 +514,19 @@ pub(crate) fn constraints_on(
             record
                 .policy
                 .roles_of(principal, Some(now))
-                .flat_map(|role| role.constraints.iter().cloned()),
+                .flat_map(|role| &role.constraints)
+                // A role caps the grant (§11.2), never delivery. Independently
+                // inherited ceilings above still constrain operation authority.
+                .filter(|c| {
+                    !matches!(
+                        c,
+                        Constraint::WakeCeiling(_)
+                            | Constraint::WakeTargets(_)
+                            | Constraint::WakeBudget(_)
+                            | Constraint::WakeBudgetOver { .. }
+                    )
+                })
+                .cloned(),
         )
         .collect()
 }

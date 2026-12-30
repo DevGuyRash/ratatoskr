@@ -169,6 +169,9 @@ pub struct SpacePolicy {
     /// for everyone, and becomes readable with the card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_card: bool,
+    /// Effective restrictions, without the sealed role names (§11.3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wake_limits: BTreeMap<PrincipalId, BTreeMap<Timestamp, WakeLimits>>,
     /// First instant at which a published right no longer counts (§8.4, §12.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expires: BTreeMap<PrincipalId, BTreeMap<Right, Timestamp>>,
@@ -242,6 +245,7 @@ impl SpacePolicy {
             webhooks: true,
             awaiting_card: false,
             expires: BTreeMap::new(),
+            wake_limits: BTreeMap::new(),
         }
     }
 
@@ -272,6 +276,15 @@ impl SpacePolicy {
         let mut held = self.rights_of(principal);
         held.retain(|right| self.end(principal, right).is_none_or(|end| at < end));
         held
+    }
+
+    /// Each change point includes the limits in force from that instant (§11.3).
+    pub fn wake_limits_at(&self, principal: PrincipalId, at: Timestamp) -> Option<&WakeLimits> {
+        self.wake_limits
+            .get(&principal)?
+            .range(..=at)
+            .next_back()
+            .map(|(_, limits)| limits)
     }
 
     fn end(&self, principal: PrincipalId, right: &Right) -> Option<Timestamp> {
@@ -322,6 +335,7 @@ impl SpacePolicy {
     pub fn assigned(&self) -> Self {
         let mut policy = self.clone();
         policy.expires.clear();
+        policy.wake_limits.clear();
         policy.assignments = self
             .assignments
             .iter()
@@ -366,9 +380,104 @@ impl SpacePolicy {
         policy
     }
 
+    /// Keep only the part of an editor's projection that does not relax a live limit.
+    /// Return true if the rest needs an administrator (§11.3). Check both schedules
+    /// so moving an expiry cannot arrange a future relaxation.
+    pub fn retain_wake_limits(&mut self, current: &SpacePolicy, at: Timestamp) -> bool {
+        let mut pending = false;
+        for (&principal, before) in &current.wake_limits {
+            let proposed = self.wake_limits.get(&principal);
+            let times: BTreeSet<_> = std::iter::once(at)
+                .chain(before.keys().copied())
+                .chain(proposed.into_iter().flat_map(|steps| steps.keys().copied()))
+                .filter(|time| *time >= at)
+                .collect();
+            let mut steps = BTreeMap::new();
+            let mut changed = false;
+            for time in times {
+                let mut limits = self
+                    .wake_limits_at(principal, time)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(old) = current.wake_limits_at(principal, time) {
+                    if !limits.direct.tightens(&old.direct) {
+                        limits.direct.intersect(&old.direct);
+                        changed = true;
+                    }
+                    let rights = wake_rights(&self.rights_at(principal, time), false);
+                    for (&level, sources) in &old.borrowed {
+                        let available = match level {
+                            WakeLevel::Interrupt => rights.interrupt,
+                            _ => rights.ceiling >= level,
+                        };
+                        if !available {
+                            continue;
+                        }
+                        let Some(new) = limits.borrowed.get_mut(&level) else {
+                            // The holder can keep exercising its own right after a loan ends.
+                            if !sources.direct {
+                                limits.borrowed.insert(level, sources.clone());
+                                changed = true;
+                            }
+                            continue;
+                        };
+                        if new.direct && !sources.direct {
+                            new.direct = false;
+                            changed = true;
+                        }
+                        // A replacement ID must not reset a live cap. A withdrawal simply
+                        // removes that source, even when another loan covers the same level.
+                        new.loans.retain_mut(|loan| {
+                            if let Some(prior) = sources.loans.iter().find(|p| p.id == loan.id) {
+                                if !loan.bounds.tightens(&prior.bounds)
+                                    || loan.expiry > prior.expiry
+                                {
+                                    loan.bounds.intersect(&prior.bounds);
+                                    loan.expiry = loan.expiry.min(prior.expiry);
+                                    changed = true;
+                                }
+                                return true;
+                            }
+                            let covered = sources.loans.iter().any(|prior| {
+                                prior.bounds.maximum.is_none()
+                                    && loan.bounds.tightens(&prior.bounds)
+                            });
+                            changed |= !covered;
+                            covered
+                        });
+                    }
+                }
+                if steps
+                    .last_key_value()
+                    .is_none_or(|(_, last)| *last != limits)
+                {
+                    steps.insert(
+                        if time == at {
+                            Timestamp::from_millis(0)
+                        } else {
+                            time
+                        },
+                        limits,
+                    );
+                }
+            }
+            if changed {
+                pending = true;
+                self.wake_limits.insert(principal, steps);
+            }
+        }
+        pending
+    }
+
     /// Editors may confer only rights they hold for at least as long, withdraw
     /// earlier departures and tighten wake ceilings (§11.3, §12.2).
-    fn realigns(&self, current: &SpacePolicy, editor: PrincipalId, held: &BTreeSet<Right>) -> bool {
+    fn realigns(
+        &self,
+        current: &SpacePolicy,
+        editor: PrincipalId,
+        held: &BTreeSet<Right>,
+        at: Timestamp,
+    ) -> bool {
         let may_confer = |recipient: PrincipalId, added: &Right| {
             held.iter().any(|right| {
                 right.covers(added)
@@ -382,6 +491,7 @@ impl SpacePolicy {
         unchanged.generation = self.generation;
         // Extending a deadline confers authority just as adding the right does.
         self.assigned() == unchanged
+            && !self.clone().retain_wake_limits(current, at)
             && current.expires.iter().all(|(principal, ends)| {
                 ends.iter().all(|(right, end)| {
                     self.expires
@@ -396,6 +506,10 @@ impl SpacePolicy {
                 ends.iter().all(|(right, end)| {
                     current.expires.get(principal).and_then(|e| e.get(right)) == Some(end)
                         || !holds(&assigned.rights_of(*principal), right.as_str())
+                        // An editor may already withdraw an assigned wake. Adding
+                        // an end only shortens it. Extensions are checked above,
+                        // and restoring a withheld right is an addition below.
+                        || matches!(right.as_str(), rights::WAKE_NORMAL | rights::WAKE_URGENT | rights::WAKE_INTERRUPT)
                 })
             })
             && self
@@ -528,7 +642,8 @@ impl SpacePolicy {
         }
         // An editor of named roles may bring the rights enforced here in line with them, and
         // change nothing else.
-        let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, principal, &held);
+        let realigns =
+            holds(&held, rights::ROLE_EDIT) && self.realigns(current, principal, &held, at);
         let lists = holds(&held, rights::LIST) && self.only_lists(current);
         if !holds(&held, rights::ADMIN) && !realigns && !lists {
             // Request/yield may update only the separately authenticated floor state,
@@ -612,6 +727,33 @@ pub fn authorize(
     }
 }
 
+/// The intersection of a member's live role restrictions (§11.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeLimits {
+    pub direct: rtk_wake::WakeBounds,
+    pub borrowed: BTreeMap<WakeLevel, rtk_wake::WakeSources>,
+}
+
+impl WakeLimits {
+    /// Only the direct role sets the interval in the delivery annotation.
+    pub fn window(&self) -> rtk_types::DurationMs {
+        self.direct.window.unwrap_or(rtk_wake::ROLE_WINDOW)
+    }
+
+    pub fn apply(&self, rights: &mut WakeRights) {
+        if let Some(ceiling) = self.direct.ceiling {
+            rights.ceiling = rights.ceiling.min(ceiling);
+            rights.interrupt &= ceiling == WakeLevel::Interrupt;
+        }
+        if let Some(allowed) = &self.direct.targets {
+            rights.targets = WakeTargetScope::AllowList(allowed.clone());
+        }
+        rights.sender_limit = self.direct.maximum;
+        rights.sender_duration = self.direct.window;
+        rights.borrowed.clone_from(&self.borrowed);
+    }
+}
+
 /// The wake rights a principal's roles give it (§11.3): `wake:normal` and `wake:urgent` set the
 /// ordinary ceiling, `wake:interrupt` is its own right, `wake:multicast` wakes a whole role, and
 /// a probationary identity never multicasts (§13.3).
@@ -628,6 +770,9 @@ pub fn wake_rights(role_rights: &BTreeSet<Right>, probationary: bool) -> WakeRig
         interrupt: holds(role_rights, rights::WAKE_INTERRUPT),
         multicast: !probationary && holds(role_rights, rights::WAKE_MULTICAST),
         targets: WakeTargetScope::Any,
+        sender_limit: None,
+        sender_duration: None,
+        borrowed: Default::default(),
         valid_from: None,
         valid_until: None,
     }

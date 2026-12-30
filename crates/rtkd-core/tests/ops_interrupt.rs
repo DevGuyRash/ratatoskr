@@ -34,6 +34,8 @@ async fn only_the_running_target_can_report_its_safe_point_or_inability() {
         .unwrap()
         .rights;
     rights.insert(rtk_policy::Right::new("interrupt").unwrap());
+    // Quiet hours below permit an ordinary urgent wake, which needs its own right.
+    rights.insert(rtk_policy::Right::new("wake:urgent").unwrap());
     let id = sdk
         .publish_authority(
             space,
@@ -47,6 +49,27 @@ async fn only_the_running_target_can_report_its_safe_point_or_inability() {
         .unwrap();
     client.wait_accepted(id, WAIT).await.unwrap();
     until(async || sdk.align_broker_rights(&client, space).await.is_ok()).await;
+    // The permanent "interrupt" spelling survives an unrelated role ending.
+    let end = sdk.now().saturating_add(DurationMs::from_secs(8));
+    let temporary = rtk_sdk::RoleWrite {
+        role: "temporary".into(),
+        expected: rtk_types::Generation(0),
+        rights: [rtk_policy::Right::new("send").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [sender.principal()].into(),
+        parents: vec![],
+        expires: Some(end),
+        reason: "temporary posting duty".into(),
+        stop: Default::default(),
+    };
+    let id = sdk
+        .write_role(space, temporary, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    sdk.align_broker_rights(&client, space).await.unwrap();
+    assert!(sdk.now() < end);
+    until(async || sdk.now() >= end).await;
     worker.endpoint().set_wake_ceiling(WakeLevel::Interrupt);
     other.endpoint().set_wake_ceiling(WakeLevel::Interrupt);
 

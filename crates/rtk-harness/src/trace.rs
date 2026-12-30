@@ -699,6 +699,9 @@ impl Machines {
                     interrupt: i.interrupt,
                     multicast: false,
                     targets: rtk_wake::WakeTargetScope::AllowList(i.right_targets.clone()),
+                    sender_limit: None,
+                    sender_duration: None,
+                    borrowed: Default::default(),
                     valid_from: i.valid_from,
                     valid_until: i.valid_until,
                 };

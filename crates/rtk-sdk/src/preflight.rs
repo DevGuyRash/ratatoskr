@@ -672,9 +672,9 @@ fn evaluate_in(
             })
             .collect::<Result<_>>()?,
         wake: WakeSnapshot {
-            budgets: wake.budgets.clone(),
+            budgets: crate::dispatch::budgets(ctx.tx, wake.limits)?,
             coalescer: rtk_wake::WakeCoalescer::new(rtk_types::DurationMs::from_secs(5)),
-            cycles: wake.cycles.get(&space).cloned().unwrap_or_default(),
+            cycles: crate::dispatch::device_cycles(ctx, space, me)?,
             rights: crate::dispatch::wake_rights(ctx, &record, me),
             group: Some(space),
             role: None,

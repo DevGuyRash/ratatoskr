@@ -80,6 +80,7 @@ impl Message {
         let header = Signed::sign(h, &sender)?;
         let annotation = Signed::sign(
             DeliveryAnnotation {
+                wake_window: None,
                 readmitted: None,
                 claim_exhausted: false,
                 space: space(),
@@ -754,6 +755,7 @@ fn tier_c(f: &Message, results: &mut Results, rng: &mut SeededRng) -> Result<(),
     let header = Signed::sign(h, &f.sender)?;
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             header_digest: header.digest()?,
             ..f.annotation.statement.clone()
         },
@@ -827,6 +829,7 @@ pub(super) fn export_source(
     let header = Signed::sign(header, sender)?;
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             header_digest: header.digest()?,
             ..f.annotation.statement
         },

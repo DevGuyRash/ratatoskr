@@ -419,6 +419,7 @@ async fn a_contradicted_space_keeps_a_deposit_until_its_link_ends() {
     })
     .await;
     let annotation = rtk_proto::DeliveryAnnotation {
+        wake_window: None,
         readmitted: None,
         claim_exhausted: false,
         space,

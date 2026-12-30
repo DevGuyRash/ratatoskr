@@ -261,6 +261,8 @@ pub struct SpacePolicy {
     pub roles: BTreeMap<String, Signed<crate::governance::RoleEdit>>,
     /// Sequenced scoped grants (§12.3) that could still count when they were last applied.
     pub grants: Vec<Signed<crate::governance::GrantIssuance>>,
+    /// Tightenings since each signed wake grant, indexed by its first revocation ID (§12.2).
+    pub grant_wake_bounds: BTreeMap<Vec<u8>, rtk_wake::WakeBounds>,
     /// The replacement authority in force (§12.2), once an emergency loosening issued one.
     pub replacement: Option<crate::governance::Replacement>,
     /// Identifiers of sequenced grants that ended early (§4.10, §12.3), each kept until the grant
@@ -348,6 +350,8 @@ struct SpacePolicyFieldsV2 {
     roles: BTreeMap<String, Signed<crate::governance::RoleEdit>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     grants: Vec<Signed<crate::governance::GrantIssuance>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    grant_wake_bounds: BTreeMap<Vec<u8>, rtk_wake::WakeBounds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement: Option<crate::governance::Replacement>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -450,6 +454,7 @@ impl SpacePolicy {
         self.authority.clear();
         self.roles.clear();
         self.grants.clear();
+        self.grant_wake_bounds.clear();
         self.replacement = None;
         self.revoked.clear();
         self.unsequenced.clear();
@@ -630,12 +635,12 @@ impl SpacePolicy {
             .any(|right| self.holds_at(principal, right, now))
     }
 
-    /// When `principal` stops holding `right`, which it holds at `now`, if nothing changes: the
+    /// When the last effective spelling of a right held at `now` expires: the
     /// role or grant that confers it runs out and none that lasts longer does.
     pub(crate) fn runs_out(
         &self,
         principal: PrincipalId,
-        right: &str,
+        names: &[&str],
         now: Timestamp,
     ) -> Option<Timestamp> {
         let roles = self
@@ -650,8 +655,11 @@ impl SpacePolicy {
             .collect();
         ends.sort_unstable();
         ends.dedup();
-        ends.into_iter()
-            .find(|end| !self.holds_at(principal, right, *end))
+        ends.into_iter().find(|end| {
+            !names
+                .iter()
+                .any(|name| self.holds_at(principal, name, *end))
+        })
     }
 
     pub(crate) fn permitted(&self, principal: PrincipalId, right: &str) -> bool {
@@ -2872,6 +2880,7 @@ fn initial_policy(
         roles: BTreeMap::new(),
         register_writers: BTreeMap::new(),
         grants: Vec::new(),
+        grant_wake_bounds: BTreeMap::new(),
         replacement: None,
         revoked: BTreeMap::new(),
         unsequenced: BTreeMap::new(),

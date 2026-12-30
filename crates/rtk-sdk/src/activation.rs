@@ -223,6 +223,19 @@ pub(crate) fn arrived(
             annotation,
         )
     {
+        if let Some(mut entry) = dispatch::inbox_entry(ctx.tx, annotation.message_ref())?
+            && entry.state == InboxState::Pending
+        {
+            let record = space::load(ctx.tx, annotation.space)?;
+            dispatch::register_window(
+                ctx,
+                &record,
+                &mut entry,
+                annotation.delivered_at,
+                join.statement.wake_window,
+            )?;
+            dispatch::store_entry(ctx.tx, &entry)?;
+        }
         ctx.tx
             .put(JOINED, &key, &(join, taken(ctx.tx, annotation.space)?))?;
     }
@@ -366,6 +379,10 @@ fn newer_receipt_key(
         rtk_proto::Issuer::Device(device) => key.extend_from_slice(device.as_bytes()),
         rtk_proto::Issuer::Broker(broker) => key.extend_from_slice(broker.as_bytes()),
     }
+    // A delayed validation must not overwrite its dispatch update, even at equal times.
+    if receipt.wake_decision().is_some() {
+        key.push(0xff);
+    }
     key.push(
         ReceiptKind::ALL
             .iter()
@@ -380,6 +397,27 @@ fn newer_receipt_key(
     Ok(held
         .is_none_or(|held| held.statement.observed_at() < receipt.observed_at())
         .then_some(key))
+}
+
+/// A principal wakes if any of its devices admits the wake. Across principals
+/// retain the lowest level and independently report every reduction (§11.2).
+pub(crate) fn wake_summary(tx: &Tx<'_>, message: MessageRef) -> Result<(Option<WakeLevel>, bool)> {
+    let mut targets = BTreeMap::<PrincipalId, WakeLevel>::new();
+    let mut reduced = false;
+    for (_, receipt) in
+        tx.scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))?
+    {
+        if *receipt.statement.subject() == ReceiptSubject::Message(message)
+            && let Some((target, granted, admitted)) = receipt.statement.wake_decision()
+        {
+            reduced |= admitted < granted;
+            targets
+                .entry(target)
+                .and_modify(|level| *level = (*level).max(admitted))
+                .or_insert(admitted);
+        }
+    }
+    Ok((targets.into_values().min(), reduced))
 }
 
 /// Keep a locally issued receipt for `explain`.
@@ -433,6 +471,22 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
             Entry::Vacant(open) => open.insert(space::roster(ctx, message.space)?),
         };
         let member = roster.iter().find(|member| member.device == device);
+        if let Some((named, granted, _)) = receipt.statement.wake_decision() {
+            let Some(target) = member
+                .map(|m| m.principal)
+                .or(crate::facts::principal_of(ctx.tx, device)?)
+            else {
+                continue;
+            };
+            if target != named
+                || !receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
+                    granted <= held.header.statement.wake_requested
+                        && held.header.statement.wake_targets.contains(&target)
+                })
+            {
+                continue;
+            }
+        }
         if issued_by_member(ctx, *message, device, member, &receipt)? {
             ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
             if matches!(

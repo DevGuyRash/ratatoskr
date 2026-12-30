@@ -93,6 +93,7 @@ impl<T: FrameTransport> FrameTransport for InjectTransport<T> {
 fn notice(pki: &common::Pki, space: SpaceId, seq: u64, notice: Notice) -> Frame {
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
             claim_exhausted: false,
             space,

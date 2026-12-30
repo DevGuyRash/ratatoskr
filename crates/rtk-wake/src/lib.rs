@@ -230,6 +230,73 @@ impl WakeTargetScope {
     }
 }
 
+/// The interval signed by the short form of a role's wake budget (§11.3).
+pub const ROLE_WINDOW: DurationMs = DurationMs::from_secs(60);
+
+/// Bounds on a single source of wake authority (§11.3, §12.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeBounds {
+    pub ceiling: Option<WakeLevel>,
+    pub targets: Option<BTreeSet<PrincipalId>>,
+    pub maximum: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<DurationMs>,
+}
+
+impl WakeBounds {
+    pub fn intersect(&mut self, other: &Self) {
+        if let Some(level) = other.ceiling {
+            self.ceiling = Some(self.ceiling.map_or(level, |old| old.min(level)));
+        }
+        if let Some(maximum) = other.maximum {
+            let mut window = other.window.unwrap_or(ROLE_WINDOW);
+            if self.maximum.is_some() {
+                window = window.max(self.window.unwrap_or(ROLE_WINDOW));
+            }
+            self.window = (window != ROLE_WINDOW).then_some(window);
+            self.maximum = Some(self.maximum.map_or(maximum, |old| old.min(maximum)));
+        }
+        if let Some(allowed) = &other.targets {
+            match &mut self.targets {
+                None => self.targets = Some(allowed.clone()),
+                Some(current) => current.retain(|p| allowed.contains(p)),
+            }
+        }
+    }
+
+    pub fn tightens(&self, prior: &Self) -> bool {
+        self.ceiling.unwrap_or(WakeLevel::Interrupt)
+            <= prior.ceiling.unwrap_or(WakeLevel::Interrupt)
+            && prior.maximum.is_none_or(|old| {
+                self.maximum.is_some_and(|new| new <= old)
+                    && self.window.unwrap_or(ROLE_WINDOW) >= prior.window.unwrap_or(ROLE_WINDOW)
+            })
+            && prior
+                .targets
+                .as_ref()
+                .is_none_or(|old| self.targets.as_ref().is_some_and(|new| new.is_subset(old)))
+    }
+}
+
+/// Stable across policy projections, without sending a capability to the broker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WakeLoanId(pub [u8; 32]);
+
+/// One right in a space-wide grant. Its fallback levels share the same ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeLoan {
+    pub id: WakeLoanId,
+    pub bounds: WakeBounds,
+    pub expiry: Timestamp,
+}
+
+/// Alternatives for one level, in the order the space sequenced them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeSources {
+    pub direct: bool,
+    pub loans: Vec<WakeLoan>,
+}
+
 /// Effective role-derived wake rights. The caller computes this from roles and passes it to
 /// both the broker and endpoint; this crate never interprets role or capability tokens. Validity
 /// intervals must come from the caller's authenticated, sequenced role history, including every
@@ -244,6 +311,15 @@ pub struct WakeRights {
     pub multicast: bool,
     /// The principals this proof covers.
     pub targets: WakeTargetScope,
+    /// Per-holder cap in the existing sender window (§11.3). Never increases the operator budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_limit: Option<u32>,
+    /// Counting interval from the signed roles. Operator buckets are independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_duration: Option<DurationMs>,
+    /// Levels for which a whole-space grant can add authority.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub borrowed: BTreeMap<WakeLevel, WakeSources>,
     /// First sequence at which this proof is valid, inclusive.
     pub valid_from: Option<Seq>,
     /// Last sequence at which this proof is valid, inclusive.
@@ -251,6 +327,11 @@ pub struct WakeRights {
 }
 
 impl WakeRights {
+    /// Every admission counts here, independently of any loan.
+    pub fn role_window(&self) -> DurationMs {
+        self.sender_duration.unwrap_or(ROLE_WINDOW)
+    }
+
     /// No wake rights.
     pub fn none() -> Self {
         Self {
@@ -258,6 +339,9 @@ impl WakeRights {
             interrupt: false,
             multicast: false,
             targets: WakeTargetScope::default(),
+            sender_limit: None,
+            sender_duration: None,
+            borrowed: Default::default(),
             valid_from: None,
             valid_until: None,
         }
@@ -276,16 +360,80 @@ impl WakeRights {
 
     /// The maximum level this proof authorizes for `requested` and `target`.
     pub fn authorized_level(&self, requested: WakeLevel, target: PrincipalId) -> WakeLevel {
-        if requested == WakeLevel::None || !self.targets.allows(target) {
-            return WakeLevel::None;
+        self.choose(requested, target, None).level
+    }
+
+    /// Both grant and dispatch prefer the direct right at each level. Only
+    /// descend a level after exhausting all eligible sources at this one.
+    fn choose(
+        &self,
+        requested: WakeLevel,
+        target: PrincipalId,
+        budget: Option<(&WakeBudgetLedger, Timestamp)>,
+    ) -> WakeChoice {
+        for level in [WakeLevel::Interrupt, WakeLevel::Urgent, WakeLevel::Normal] {
+            let held = if level == WakeLevel::Interrupt {
+                self.interrupt
+            } else {
+                level <= self.ceiling
+            };
+            if level > requested || !held {
+                continue;
+            }
+            let sources = self.borrowed.get(&level);
+            if self.targets.allows(target) && sources.is_none_or(|s| s.direct) {
+                return WakeChoice { level, loan: None };
+            }
+            for loan in sources.into_iter().flat_map(|s| &s.loans) {
+                let bound = &loan.bounds;
+                if bound.ceiling.is_some_and(|max| level > max)
+                    || bound
+                        .targets
+                        .as_ref()
+                        .is_some_and(|allowed| !allowed.contains(&target))
+                {
+                    continue;
+                }
+                let Some((ledger, now)) = budget else {
+                    return WakeChoice { level, loan: None };
+                };
+                if now > loan.expiry {
+                    continue;
+                }
+                let duration = bound.window.unwrap_or(ROLE_WINDOW);
+                let window =
+                    DispatchWindow::current(ledger.loan_charges.get(&loan.id), now, duration);
+                if duration != DurationMs::ZERO && bound.maximum.is_none_or(|max| window.used < max)
+                {
+                    let mut charge = window.charged();
+                    charge.end = charge
+                        .end
+                        .min(loan.expiry.saturating_add(DurationMs::from_millis(1)));
+                    return WakeChoice {
+                        level,
+                        loan: Some((loan.id, charge)),
+                    };
+                }
+            }
         }
-        let ordinary_ceiling = self.ceiling.min(WakeLevel::Urgent);
-        let ceiling = if requested == WakeLevel::Interrupt && self.interrupt {
-            WakeLevel::Interrupt
-        } else {
-            ordinary_ceiling
-        };
-        requested.min(ceiling)
+        WakeChoice {
+            level: WakeLevel::None,
+            loan: None,
+        }
+    }
+}
+
+/// A proposed admission. Commit its loan charge only once the other gates pass.
+pub struct WakeChoice {
+    pub level: WakeLevel,
+    loan: Option<(WakeLoanId, DispatchWindow)>,
+}
+
+impl WakeChoice {
+    pub fn pay(self, ledger: &mut WakeBudgetLedger) {
+        if let Some((id, window)) = self.loan {
+            ledger.loan_charges.insert(id, window);
+        }
     }
 }
 
@@ -302,7 +450,7 @@ pub struct WakeGrant {
     /// Whether this message joined an existing coalesced wake window. Its own grant is `none`,
     /// so it cannot launch a second run; its inbox entry joins the covering wake's briefing.
     pub coalesced: bool,
-    /// The wake already covering a coalesced message, when there is one.
+    /// The covering wake reduced to the level allowed for this join.
     pub coalesced_level: Option<WakeLevel>,
 }
 
@@ -365,13 +513,14 @@ impl WakeBudget {
         }
     }
 
+    fn active_start(&self, now: Timestamp) -> Option<Timestamp> {
+        // A clock correction must not pin a full bucket in the future.
+        self.window_started
+            .filter(|&start| start <= now && now.saturating_since(start) < self.window)
+    }
+
     fn reset_if_expired(&mut self, now: Timestamp) {
-        let Some(started) = self.window_started else {
-            return;
-        };
-        if self.window.as_millis() > 0
-            && now.saturating_since(started).as_millis() >= self.window.as_millis()
-        {
+        if self.active_start(now).is_none() {
             self.used = 0;
             self.window_started = None;
         }
@@ -414,6 +563,100 @@ enum BudgetKey {
     Role(RoleId),
 }
 
+/// One recipient's charges against a sequencer sender window (§11.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchWindow {
+    start: Timestamp,
+    end: Timestamp,
+    used: u32,
+}
+
+impl DispatchWindow {
+    /// A counting interval is closed on either side of its clock range.
+    pub fn contains(self, now: Timestamp) -> bool {
+        self.start <= now && now < self.end
+    }
+
+    fn current(prior: Option<&Self>, now: Timestamp, duration: DurationMs) -> Self {
+        if let Some(mut window) = prior.copied() {
+            window.realign(now, duration);
+            if window.contains(now) {
+                return window;
+            }
+        }
+        Self {
+            start: now,
+            end: now.saturating_add(duration),
+            used: 0,
+        }
+    }
+
+    /// Reconcile an incoming interval with the saved one. Overlap preserves
+    /// the local origin and charges, and can only extend the end.
+    pub fn select(
+        at: Timestamp,
+        start: Timestamp,
+        duration: DurationMs,
+        next: Option<Self>,
+    ) -> Option<Self> {
+        let end = start.saturating_add(duration);
+        if at < start || at >= end {
+            return None;
+        }
+        match next {
+            Some(prior) if prior.start < end && start < prior.end => Some(Self {
+                end: prior.end.max(end),
+                ..prior
+            }),
+            _ => Some(Self {
+                start,
+                end,
+                used: 0,
+            }),
+        }
+    }
+
+    /// The fixed origin survives changes to the signed length of a live interval.
+    pub fn start(self) -> Timestamp {
+        self.start
+    }
+
+    /// A signed edit changes the end of a live window, keeping its origin
+    /// and usage. An interval that already closed cannot be revived.
+    pub fn realign(&mut self, now: Timestamp, duration: DurationMs) {
+        if self.contains(now) {
+            self.end = self.start.saturating_add(duration);
+        }
+    }
+
+    /// The exclusive upper bound of the interval.
+    pub fn end(self) -> Timestamp {
+        self.end
+    }
+
+    /// Persist only after the operator's independent dispatch budget admits the wake.
+    pub fn charged(mut self) -> Self {
+        self.used = self.used.saturating_add(1);
+        self
+    }
+
+    /// A retry can reuse payment but must still obey a new zero cap.
+    pub fn limit_dispatch(window: Option<Self>, rights: &mut WakeRights, reuse: bool) {
+        let used = if reuse {
+            0
+        } else {
+            window.map_or(0, |w| w.used)
+        };
+        if rights.sender_limit.is_some_and(|limit| used >= limit) {
+            rights.ceiling = WakeLevel::None;
+            rights.interrupt = false;
+        }
+        for sources in rights.borrowed.values_mut() {
+            sources.loans.retain(|loan| loan.bounds.maximum != Some(0));
+        }
+    }
+}
+
 /// Hierarchical wake budgets. Sender and recipient buckets are mandatory: unseen principals get
 /// the configured defaults rather than an unlimited path. Group and role buckets stay optional.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -421,6 +664,10 @@ pub struct WakeBudgetLedger {
     default_sender: WakeBudget,
     default_recipient: WakeBudget,
     buckets: BTreeMap<BudgetKey, WakeBudget>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    role_charges: BTreeMap<PrincipalId, DispatchWindow>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    loan_charges: BTreeMap<WakeLoanId, DispatchWindow>,
 }
 
 impl Default for WakeBudgetLedger {
@@ -439,7 +686,20 @@ impl WakeBudgetLedger {
             default_sender,
             default_recipient,
             buckets: BTreeMap::new(),
+            role_charges: BTreeMap::new(),
+            loan_charges: BTreeMap::new(),
         }
+    }
+
+    /// Select the right that can fund the actual level after consent and policy.
+    pub fn choose_wake(
+        &self,
+        rights: &WakeRights,
+        offered: WakeLevel,
+        target: PrincipalId,
+        now: Timestamp,
+    ) -> WakeChoice {
+        rights.choose(offered, target, Some((self, now)))
     }
 
     /// Sets a sender bucket.
@@ -460,6 +720,12 @@ impl WakeBudgetLedger {
     /// Sets a role-address bucket.
     pub fn set_role(&mut self, role: RoleId, budget: WakeBudget) {
         self.buckets.insert(BudgetKey::Role(role), budget);
+    }
+
+    /// The signed role interval, independent of any operator configuration.
+    pub fn sender_window(&self, sender: PrincipalId) -> Option<(Timestamp, DurationMs)> {
+        let window = self.role_charges.get(&sender)?;
+        Some((window.start, window.end.saturating_since(window.start)))
     }
 
     /// Atomically consumes one token from each configured applicable bucket.
@@ -640,16 +906,22 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
         });
     }
 
-    let mut granted = authorized;
-    let mut reason = (granted < requested).then_some(WakeReason::NoRight);
-    if consent_ceiling < granted {
-        granted = consent_ceiling;
-        reason = Some(WakeReason::RecipientPolicy);
-    }
-    if quiet_hours_ceiling < granted {
-        granted = quiet_hours_ceiling;
-        reason = Some(WakeReason::RecipientPolicy);
-    }
+    let duration = rights.role_window();
+    let window = DispatchWindow::current(budgets.role_charges.get(&sender), now, duration);
+    let used = window.used;
+    // Consent can turn an interrupt into ordinary work. Recheck the level
+    // actually offered, since an interrupt alone never authorizes urgent work.
+    let offered = authorized.min(consent_ceiling).min(quiet_hours_ceiling);
+    let permitted = rights.authorized_level(offered, recipient);
+    let choice = budgets.choose_wake(rights, permitted, recipient, now);
+    let granted = choice.level;
+    let reason = if offered < authorized {
+        Some(WakeReason::RecipientPolicy)
+    } else if granted < permitted {
+        Some(WakeReason::RateLimit)
+    } else {
+        (granted < requested).then_some(WakeReason::NoRight)
+    };
     if granted == WakeLevel::None {
         return Ok(WakeGrant {
             requested,
@@ -662,24 +934,38 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
 
     // Each safe-point request has its own deadline and report. It cannot borrow a
     // previous grant, even when two requests arrive within one briefing window.
-    if requested != WakeLevel::Interrupt
-        && let Some(covering_level) = coalescer.covering_level(now, recipient, granted)
+    let covering = if requested == WakeLevel::Interrupt {
+        None
+    } else {
+        coalescer.covering_level(now, recipient, granted)
+    };
+    // A join arriving after the covering briefing can start another run.
+    // Reserve that possibility under the same role cap, across recipients.
+    let charge = covering.is_none() || rights.sender_limit.is_some() || choice.loan.is_some();
+    if charge
+        && (duration == DurationMs::ZERO
+            || rights.sender_limit.is_some_and(|limit| used >= limit)
+            || !budgets.try_consume(now, sender, recipient, group, role))
     {
-        return Ok(WakeGrant {
-            requested,
-            granted: WakeLevel::None,
-            reason: reason.or(Some(WakeReason::RateLimit)),
-            coalesced: true,
-            coalesced_level: Some(covering_level),
-        });
-    }
-    if !budgets.try_consume(now, sender, recipient, group, role) {
         return Ok(WakeGrant {
             requested,
             granted: WakeLevel::None,
             reason: Some(WakeReason::RateLimit),
             coalesced: false,
             coalesced_level: None,
+        });
+    }
+    if charge {
+        budgets.role_charges.insert(sender, window.charged());
+        choice.pay(budgets);
+    }
+    if let Some(covering_level) = covering {
+        return Ok(WakeGrant {
+            requested,
+            granted: WakeLevel::None,
+            reason: reason.or(Some(WakeReason::RateLimit)),
+            coalesced: true,
+            coalesced_level: Some(covering_level.min(granted)),
         });
     }
     coalescer.entries.insert(recipient, (now, granted));
@@ -746,17 +1032,11 @@ pub fn minimum_dispatch_level(
     if broker_granted.is_none() || !role_rights.is_effective_for(message_seq) {
         return WakeLevel::None;
     }
-    let role_level = role_rights.authorized_level(requested, target);
-    [
-        requested,
-        broker_granted.unwrap_or(WakeLevel::None),
-        consent_ceiling,
-        local_policy_ceiling,
-        role_level,
-    ]
-    .into_iter()
-    .min()
-    .unwrap_or(WakeLevel::None)
+    let offered = requested
+        .min(broker_granted.unwrap_or(WakeLevel::None))
+        .min(consent_ceiling)
+        .min(local_policy_ceiling);
+    role_rights.authorized_level(offered, target)
 }
 
 /// Validation facts that must be established before wake computation. Signature and MLS
@@ -895,6 +1175,19 @@ pub fn dispatch_wake(
     state: &mut EndpointWakeState,
     input: DispatchInput<'_>,
 ) -> Result<DispatchDecision, WakeError> {
+    decide_dispatch(Some(state), &input)
+}
+
+/// Apply the same gates where replay protection belongs to a durable, sequenced
+/// inbox. Its driver records the decision and charge in one transaction (§11.4).
+pub fn dispatch_inbox(input: &DispatchInput<'_>) -> Result<DispatchDecision, WakeError> {
+    decide_dispatch(None, input)
+}
+
+fn decide_dispatch(
+    mut state: Option<&mut EndpointWakeState>,
+    input: &DispatchInput<'_>,
+) -> Result<DispatchDecision, WakeError> {
     if !input.validation.signature_valid {
         return Err(WakeError::Unvalidated);
     }
@@ -906,7 +1199,9 @@ pub fn dispatch_wake(
     }
     match input.gate {
         DispatchGate::Burned => {
-            state.seen.remove(&input.message_id);
+            if let Some(state) = state {
+                state.seen.remove(&input.message_id);
+            }
             return Ok(DispatchDecision::Discarded {
                 outcome: Outcome::BurnedBeforeDelivery,
             });
@@ -917,13 +1212,18 @@ pub fn dispatch_wake(
         DispatchGate::Ready => {}
     }
 
-    state.seen.retain(|_, expires_at| input.now < *expires_at);
+    if let Some(state) = &mut state {
+        state.seen.retain(|_, expires_at| input.now < *expires_at);
+    }
     if input.now >= input.expires_at {
         return Ok(DispatchDecision::Discarded {
             outcome: Outcome::ExpiredUndelivered,
         });
     }
-    if state.seen.contains_key(&input.message_id) {
+    if state
+        .as_ref()
+        .is_some_and(|state| state.seen.contains_key(&input.message_id))
+    {
         return Ok(DispatchDecision::Duplicate);
     }
     if input.cycles.is_quarantined(input.sender) || input.cycles.is_quarantined(input.target) {
@@ -945,10 +1245,12 @@ pub fn dispatch_wake(
     if level == WakeLevel::Interrupt && input.interrupt_deadline <= input.now {
         return Err(WakeError::InvalidHeader);
     }
-    if state.seen.len() >= state.capacity {
-        return Err(WakeError::Overloaded);
+    if let Some(state) = state {
+        if state.seen.len() >= state.capacity {
+            return Err(WakeError::Overloaded);
+        }
+        state.seen.insert(input.message_id, input.expires_at);
     }
-    state.seen.insert(input.message_id, input.expires_at);
     Ok(match level {
         WakeLevel::None => DispatchDecision::InboxOnly { flags: input.flags },
         WakeLevel::Normal | WakeLevel::Urgent => DispatchDecision::Wake {
@@ -1127,7 +1429,7 @@ pub fn validate_hop_count(
 }
 
 /// Cycle detection over authenticated wakes, scoped to one space. Drivers record each non-duplicate granted wake once. Self-wakes are ignored; a cycle must repeat every edge at least `min_traversals` times without an inactivity gap of `window` on that edge. State exhaustion fails closed with `overloaded`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeCycleDetector {
     edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
     quarantined: BTreeSet<PrincipalId>,
@@ -1211,6 +1513,36 @@ impl WakeCycleDetector {
 
     pub fn is_quarantined(&self, principal: PrincipalId) -> bool {
         self.quarantined.contains(&principal)
+    }
+
+    /// A device sees only edges to and from its own principal. A pair stays
+    /// stopped until both directions have been quiet for the detection window.
+    /// Broker graphs can have longer paths and use their own release policy.
+    pub fn release_quiet_peers(&mut self, now: Timestamp, me: PrincipalId) -> Vec<PrincipalId> {
+        let mut released = Vec::new();
+        self.quarantined.retain(|&peer| {
+            let recent = |from, to| {
+                self.edges
+                    .get(&from)
+                    .and_then(|edges| edges.get(&to))
+                    .is_some_and(|&(at, _)| at <= now && now.saturating_since(at) < self.window)
+            };
+            if peer == me || recent(me, peer) || recent(peer, me) {
+                return true;
+            }
+            released.push(peer);
+            false
+        });
+        if self.quarantined.len() == 1 {
+            self.quarantined.remove(&me);
+        }
+        for peer in &released {
+            self.edges.remove(peer);
+            if let Some(outgoing) = self.edges.get_mut(&me) {
+                outgoing.remove(peer);
+            }
+        }
+        released
     }
 
     /// An operator can release a participant after handling the loop; incident edges are cleared
@@ -1547,12 +1879,25 @@ pub fn resolve_mention(
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct WakeHistory {
     charges: Vec<(PrincipalId, bool, Timestamp, u32)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    role_charges: BTreeMap<PrincipalId, DispatchWindow>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    loan_charges: BTreeMap<WakeLoanId, DispatchWindow>,
     covering: BTreeMap<PrincipalId, (Timestamp, WakeLevel)>,
     edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
     quarantined: BTreeSet<PrincipalId>,
 }
 
 impl WakeHistory {
+    /// Apply changes at publication even when nobody asks for another
+    /// wake before the old deadline (§11.3).
+    pub fn realign(&mut self, at: Timestamp, duration: impl Fn(PrincipalId) -> DurationMs) {
+        self.role_charges.retain(|sender, window| {
+            window.realign(at, duration(*sender));
+            window.contains(at)
+        });
+    }
+
     pub fn capture(
         budgets: &WakeBudgetLedger,
         coalescer: &WakeCoalescer,
@@ -1568,17 +1913,23 @@ impl WakeHistory {
                     BudgetKey::Recipient(p) => (*p, false),
                     _ => return None,
                 };
-                let start = budget.window_started?;
-                (now.saturating_since(start) < budget.window).then_some((
-                    principal,
-                    sender,
-                    start,
-                    budget.used,
-                ))
+                Some((principal, sender, budget.active_start(now)?, budget.used))
             })
             .collect();
         Self {
             charges,
+            role_charges: budgets
+                .role_charges
+                .iter()
+                .filter(|(_, w)| w.contains(now))
+                .map(|(p, w)| (*p, *w))
+                .collect(),
+            loan_charges: budgets
+                .loan_charges
+                .iter()
+                .filter(|(_, w)| w.contains(now))
+                .map(|(id, w)| (*id, *w))
+                .collect(),
             covering: coalescer.entries.clone(),
             edges: cycles.edges.clone(),
             quarantined: cycles.quarantined.clone(),
@@ -1592,6 +1943,8 @@ impl WakeHistory {
         window: DurationMs,
     ) -> (WakeBudgetLedger, WakeCoalescer, WakeCycleDetector) {
         let mut ledger = WakeBudgetLedger::new(sender, recipient);
+        ledger.role_charges = self.role_charges;
+        ledger.loan_charges = self.loan_charges;
         for (principal, sending, started, used) in self.charges {
             let (key, mut bucket) = if sending {
                 (BudgetKey::Sender(principal), ledger.default_sender.clone())

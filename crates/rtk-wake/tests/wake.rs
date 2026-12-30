@@ -28,6 +28,9 @@ fn rights(level: WakeLevel) -> WakeRights {
         interrupt: level == WakeLevel::Interrupt,
         multicast: false,
         targets: WakeTargetScope::Any,
+        sender_limit: None,
+        sender_duration: None,
+        borrowed: Default::default(),
         valid_from: None,
         valid_until: None,
     }
@@ -787,4 +790,138 @@ fn quiet_hours_follow_the_recipients_clock_and_pass_midnight() {
         assert!(!tightens(Some(&night), new), "{new:?}");
     }
     assert!(!tightens(Some(&stricter), Some(&longer)));
+}
+
+#[test]
+fn a_role_cap_counts_prior_grants_across_edits_and_checkpoint_restore() {
+    let mut ledger = WakeBudgetLedger::new(budget(3), budget(3));
+    let mut coalescer = WakeCoalescer::new(DurationMs::ZERO);
+    let mut proof = rights(WakeLevel::Normal);
+    let request = WakeRequest::new(WakeLevel::Normal, [principal(2)]).unwrap();
+    let grant =
+        |ledger: &mut WakeBudgetLedger, coalescer: &mut WakeCoalescer, proof: &WakeRights, at| {
+            let mut input = grant_input(&request, proof, ledger, coalescer);
+            input.now = time(at);
+            grant_wake(input).unwrap()
+        };
+    assert_eq!(
+        grant(&mut ledger, &mut coalescer, &proof, 1).granted,
+        WakeLevel::Normal
+    );
+    let history = WakeHistory::capture(&ledger, &coalescer, &NO_CYCLES, time(2));
+    let (mut ledger, mut coalescer, _) = history.restore(budget(3), budget(3), DurationMs::ZERO);
+    proof.sender_limit = Some(1);
+    assert_eq!(
+        grant(&mut ledger, &mut coalescer, &proof, 3).reason,
+        Some(WakeReason::RateLimit)
+    );
+    proof.sender_limit = Some(2);
+    assert_eq!(
+        grant(&mut ledger, &mut coalescer, &proof, 4).granted,
+        WakeLevel::Normal
+    );
+    proof.sender_limit = Some(1);
+    assert_eq!(
+        grant(&mut ledger, &mut coalescer, &proof, 60_001).granted,
+        WakeLevel::Normal
+    );
+}
+
+#[test]
+fn role_limits_at_dispatch_are_local_to_a_space_and_cannot_raise_operator_limits() {
+    let mut ledger = WakeBudgetLedger::new(budget(2), budget(4));
+    let mut windows = std::collections::BTreeMap::new();
+    let mut dispatch = |space, limit| {
+        let window = DispatchWindow::select(
+            time(10),
+            time(0),
+            DurationMs::from_secs(30),
+            windows.get(&space).copied(),
+        )
+        .unwrap();
+        let mut role = rights(WakeLevel::Normal);
+        role.sender_limit = limit;
+        DispatchWindow::limit_dispatch(Some(window), &mut role, false);
+        if role.ceiling == WakeLevel::None
+            || !ledger.try_consume(time(10), principal(1), principal(2), None, None)
+        {
+            return false;
+        }
+        windows.insert(space, window.charged());
+        true
+    };
+    assert!(dispatch(1, None));
+    assert!(!dispatch(1, Some(1)));
+    assert!(dispatch(2, Some(1)));
+    assert!(!dispatch(2, Some(10)));
+}
+
+#[test]
+fn independent_interrupt_does_not_raise_a_budget_limited_urgent_join() {
+    let mut budgets = WakeBudgetLedger::new(budget(5), budget(5));
+    let mut coalescer = WakeCoalescer::new(DurationMs::from_secs(2));
+    let urgent = WakeRequest::new(WakeLevel::Urgent, [principal(2)]).unwrap();
+    let mut role = rights(WakeLevel::Interrupt);
+    let mut first = grant_input(&urgent, &role, &mut budgets, &mut coalescer);
+    first.sender = principal(3);
+    assert_eq!(grant_wake(first).unwrap().granted, WakeLevel::Urgent);
+    role.borrowed.insert(
+        WakeLevel::Urgent,
+        WakeSources {
+            direct: false,
+            loans: vec![WakeLoan {
+                id: WakeLoanId([1; 32]),
+                bounds: WakeBounds {
+                    maximum: Some(0),
+                    ..Default::default()
+                },
+                expiry: time(100_000),
+            }],
+        },
+    );
+    let joined = grant_wake(grant_input(&urgent, &role, &mut budgets, &mut coalescer)).unwrap();
+    assert_eq!(joined.coalesced_level, Some(WakeLevel::Normal));
+    let interrupt = WakeRequest::new(WakeLevel::Interrupt, [principal(2)]).unwrap();
+    let mut input = grant_input(&interrupt, &role, &mut budgets, &mut coalescer);
+    input.consent_ceiling = WakeLevel::Urgent;
+    let grant = grant_wake(input).unwrap();
+    assert_eq!(grant.granted, WakeLevel::Normal);
+    assert_eq!(grant.reason, Some(WakeReason::RecipientPolicy));
+    DispatchWindow::limit_dispatch(None, &mut role, false);
+    for (request, consent) in [
+        (&urgent, WakeLevel::Interrupt),
+        (&interrupt, WakeLevel::Urgent),
+    ] {
+        let mut endpoint = EndpointWakeState::new(budget(1), 1024);
+        let mut input = dispatch_input(request, &role);
+        input.consent_ceiling = consent;
+        assert!(matches!(
+            dispatch_wake(&mut endpoint, input),
+            Ok(DispatchDecision::Wake {
+                level: WakeLevel::Normal,
+                ..
+            })
+        ));
+    }
+    let mut endpoint = EndpointWakeState::new(budget(1), 1024);
+    assert!(matches!(
+        dispatch_wake(&mut endpoint, dispatch_input(&interrupt, &role)),
+        Ok(DispatchDecision::Interrupt { .. })
+    ));
+}
+
+#[test]
+fn role_charges_follow_nonoverlapping_grant_windows_even_out_of_order() {
+    let interval = |at, start, next| {
+        DispatchWindow::select(time(at), time(start), DurationMs::from_secs(30), next)
+    };
+    let later = interval(30_001, 30_000, None).unwrap().charged();
+    let earlier = interval(1, 0, Some(later)).unwrap();
+    assert_eq!(earlier.end(), time(30_000));
+    assert_eq!(interval(34_000, 30_000, Some(later)), Some(later));
+    let extended = interval(34_000, 31_000, Some(later)).unwrap();
+    assert_eq!(extended.start(), later.start());
+    assert_eq!(extended.end(), time(61_000));
+    assert_eq!(interval(35_000, 30_000, Some(extended)), Some(extended));
+    assert!(interval(34_000, 0, None).is_none());
 }

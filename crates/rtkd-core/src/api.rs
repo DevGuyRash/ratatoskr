@@ -2262,7 +2262,17 @@ pub(crate) fn done_but<T: serde::Serialize>(
     result: T,
     reason: &str,
 ) -> Result<Value> {
-    let mut value = reported(operation, Outcome::DurablyQueued, None, Some(reason))?;
+    reported_result(operation, Outcome::DurablyQueued, result, reason)
+}
+
+/// Keep an issued reference with the exact outcome, even when acceptance is uncertain.
+pub(crate) fn reported_result<T: serde::Serialize>(
+    operation: OperationId,
+    outcome: Outcome,
+    result: T,
+    reason: &str,
+) -> Result<Value> {
+    let mut value = reported(operation, outcome, None, Some(reason))?;
     value["reply"]["result"] =
         serde_json::to_value(result).map_err(|_| Error::malformed("API result serialization"))?;
     validate(operation, &value)?;

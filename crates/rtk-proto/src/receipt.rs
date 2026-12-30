@@ -5,7 +5,7 @@
 use rtk_crypto::StatementClass;
 use rtk_types::{
     AttemptId, DeviceId, EffectId, LinkId, MessageRef, Outcome, PrincipalId, SecretHandleId,
-    Timestamp, WakeTier,
+    Timestamp, WakeLevel, WakeTier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -187,6 +187,8 @@ pub struct Receipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<WakeTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    wake_decision: Option<(PrincipalId, WakeLevel, WakeLevel)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     queue_device: Option<DeviceId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     expiry: Vec<(PrincipalId, Outcome)>,
@@ -220,6 +222,7 @@ impl Receipt {
             issuer,
             observed_at,
             tier: None,
+            wake_decision: None,
             queue_device: None,
             expiry: Vec::new(),
         })
@@ -266,6 +269,36 @@ impl Receipt {
     /// Unmet delivery or acknowledgment at the ceiling, by recipient principal.
     pub fn expiry(&self) -> &[(PrincipalId, Outcome)] {
         &self.expiry
+    }
+
+    /// The target device's admission decision, independent of reading or injection
+    /// (§11.2, §12.9). Only the grant and resulting level are disclosed.
+    pub fn with_wake_decision(
+        mut self,
+        target: PrincipalId,
+        granted: WakeLevel,
+        admitted: WakeLevel,
+    ) -> Result<Self, ProtoError> {
+        if self.kind != ReceiptKind::Validated
+            || !matches!(self.subject, ReceiptSubject::Message(_))
+            || granted == WakeLevel::None
+            || admitted > granted
+        {
+            return Err(ProtoError::WrongIssuer);
+        }
+        self.wake_decision = Some((target, granted, admitted));
+        Ok(self)
+    }
+
+    /// The recipient, the grant (including a joined wake) and the level admitted.
+    pub fn wake_decision(&self) -> Option<(PrincipalId, WakeLevel, WakeLevel)> {
+        self.wake_decision
+    }
+
+    /// The lower level observed by this device, without the private rule.
+    pub fn reduced_wake(&self) -> Option<WakeLevel> {
+        let (_, granted, admitted) = self.wake_decision?;
+        (admitted < granted).then_some(admitted)
     }
 
     /// Name the wake tier that delivered the message (§17.1: "Receipts report which tier
@@ -333,6 +366,8 @@ impl<'de> Deserialize<'de> for Receipt {
             #[serde(default)]
             tier: crate::compat::Newer<Option<WakeTier>>,
             #[serde(default)]
+            wake_decision: crate::compat::Newer<Option<(PrincipalId, WakeLevel, WakeLevel)>>,
+            #[serde(default)]
             queue_device: crate::compat::Newer<Option<DeviceId>>,
             #[serde(default)]
             expiry: crate::compat::Newer<Vec<(PrincipalId, Outcome)>>,
@@ -344,6 +379,12 @@ impl<'de> Deserialize<'de> for Receipt {
             fields.issuer,
             fields.observed_at,
         )
+        .and_then(|receipt| match fields.wake_decision.0 {
+            Some((target, granted, admitted)) => {
+                receipt.with_wake_decision(target, granted, admitted)
+            }
+            None => Ok(receipt),
+        })
         .and_then(|receipt| match fields.queue_device.0 {
             Some(device) => receipt.for_queue(device),
             None => Ok(receipt),

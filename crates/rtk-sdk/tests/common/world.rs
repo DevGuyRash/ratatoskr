@@ -162,8 +162,23 @@ pub async fn with_primary<P: PrimaryStore + JournalApplier + Clone + 'static>(
     primary: P,
     clock: Arc<dyn rtk_env::Clock>,
 ) -> World<P> {
+    with_limits(pki, alice, dir, primary, clock, Default::default()).await
+}
+
+pub async fn with_limits<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: crate::common::Pki,
+    alice: Member,
+    dir: tempfile::TempDir,
+    primary: P,
+    clock: Arc<dyn rtk_env::Clock>,
+    limits: rtk_broker::config::Limits,
+) -> World<P> {
     let ca = TestCa::new();
-    let broker = start(&pki, &dir, primary.clone(), &ca, clock).await;
+    let broker = builder(&pki, &dir, primary.clone(), &ca, clock)
+        .limits(limits)
+        .start()
+        .await
+        .unwrap();
     attach(pki, alice, dir, primary, ca, broker).await
 }
 

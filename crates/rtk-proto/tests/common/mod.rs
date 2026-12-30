@@ -414,6 +414,7 @@ pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &
     let signed = Signed::sign(header, &keys.device).unwrap();
     let digest = signed.digest().unwrap();
     let annotation = DeliveryAnnotation {
+        wake_window: None,
         readmitted: None,
         claim_exhausted: false,
         space: space(),

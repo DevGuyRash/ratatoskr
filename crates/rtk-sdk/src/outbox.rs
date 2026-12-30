@@ -306,7 +306,7 @@ impl OutboxEntry {
 }
 
 /// What the broker reported of an entry's wake, by outbox ID.
-const WAKE_OUTCOME: &str = "outbox-wake-outcome";
+pub(crate) const WAKE_OUTCOME: &str = "outbox-wake-outcome";
 /// Keep the broker's word on the wake of an entry it accepted (§11.2: nothing is reduced silently).
 pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> Result<()> {
     match outcome {
@@ -317,7 +317,28 @@ pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> 
 
 /// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
 pub(crate) fn wake_outcome(tx: &Tx<'_>, id: OutboxId) -> Result<Option<Outcome>> {
+    if let Some(entry) = load(tx, id)?
+        && let EntryState::Accepted { annotation, .. } = entry.state
+        && crate::activation::wake_summary(tx, annotation.statement.message_ref())?.1
+    {
+        return Ok(Some(Outcome::WakeDowngraded {
+            reason: Some(rtk_types::WakeReason::RecipientPolicy),
+        }));
+    }
     tx.get(WAKE_OUTCOME, &id.0)
+}
+
+pub(crate) fn effective_wake(
+    tx: &Tx<'_>,
+    annotation: &rtk_proto::DeliveryAnnotation,
+) -> Result<WakeLevel> {
+    Ok(
+        crate::activation::wake_summary(tx, annotation.message_ref())?
+            .0
+            .map_or(annotation.wake_granted, |level| {
+                level.min(annotation.wake_granted)
+            }),
+    )
 }
 
 pub(crate) fn entry_key(space: SpaceId, order: u64) -> Vec<u8> {
@@ -1251,15 +1272,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if compose.wake != WakeLevel::None {
         // This device's own wakes are edges of any wake cycle it is part of (§11.5).
         let me = ctx.principal()?;
-        let mut wake = ctx
-            .inner
-            .wake
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cycles = wake.cycles.entry(compose.space).or_default();
+        let mut cycles = crate::dispatch::device_cycles(ctx, compose.space, me)?;
         for target in &compose.wake_targets {
-            let _ = cycles.record_edge(ctx.now, me, *target);
+            let _ = crate::dispatch::observe_wake(&mut cycles, ctx, compose.space, me, *target);
         }
+        ctx.tx
+            .put(crate::dispatch::CYCLES, compose.space.as_bytes(), &cycles)?;
     }
     let id = OutboxId(ctx.random());
     if compose.retention.is_some() {
@@ -1678,7 +1696,7 @@ pub(crate) fn commit_rests_on(
     until: Option<Timestamp>,
 ) -> Result<()> {
     let me = ctx.principal()?;
-    let runs_out = right.and_then(|right| record.policy.runs_out(me, right, ctx.now));
+    let runs_out = right.and_then(|right| record.policy.runs_out(me, &[right], ctx.now));
     let basis = rtk_broker::wire::CommitBasis {
         after: record.cursor,
         until: runs_out.into_iter().chain(until).min(),
@@ -3325,7 +3343,9 @@ impl Endpoint {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             Ok(match entry.state {
-                EntryState::Accepted { annotation, .. } => annotation.statement.wake_granted,
+                EntryState::Accepted { annotation, .. } => {
+                    effective_wake(ctx.tx, &annotation.statement)?
+                }
                 _ => WakeLevel::None,
             })
         })

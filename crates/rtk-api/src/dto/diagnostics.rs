@@ -90,8 +90,8 @@ pub struct WakeTrace {
     pub requested: WakeLevel,
     #[schemars(with = "Via<WakeLevel>")]
     pub granted: WakeLevel,
-    /// For the caller's own message, why less was granted than it asked for (PRD §11.2). With
-    /// several targets this and `granted` are the lowest of them.
+    /// For the caller's own message, the reason for a lower wake. A reduction on any device
+    /// is reported even if another device admitted the wake (§11.2).
     #[serde(default)]
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,

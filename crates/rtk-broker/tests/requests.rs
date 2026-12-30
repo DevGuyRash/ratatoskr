@@ -536,6 +536,57 @@ async fn realigned_rights(env: Env) {
     let mut cleared = muted.with_departures(&Default::default());
     cleared.generation = initial.generation;
     assert_eq!(cleared, initial);
+
+    // The editor may restore a withheld wake only up to its own deadline.
+    // Even a valid extension cannot erase a future limit (§11.3, §12.2).
+    let deadline = now().saturating_add(DurationMs::from_mins(10));
+    let mut limited = quiet.clone();
+    limited.generation = muted.generation.next().unwrap();
+    limited.expires.insert(
+        editor_id.principal,
+        [(right("wake:normal"), deadline)].into(),
+    );
+    let mut cap = rtk_broker::policy::WakeLimits::default();
+    cap.direct.maximum = Some(1);
+    limited.wake_limits.insert(
+        subject_id.principal,
+        [(now().saturating_add(DurationMs::from_mins(1)), cap)].into(),
+    );
+    open_or_refusal::<AuthorityAck>(&owner.call(&change(&limited)).await).unwrap();
+    let mut restored = next(&limited, Departure::default());
+    restored.expires = limited.expires;
+    restored.wake_limits = limited.wake_limits;
+    assert_eq!(
+        refused(&editor.call(&change(&restored)).await),
+        Outcome::PolicyDenied
+    );
+    restored.expires.insert(
+        subject_id.principal,
+        [(
+            right("wake:normal"),
+            now().saturating_add(DurationMs::from_mins(5)),
+        )]
+        .into(),
+    );
+    open_or_refusal::<AuthorityAck>(&editor.call(&change(&restored)).await).unwrap();
+    restored.generation = restored.generation.next().unwrap();
+    let mut permanent = restored.clone();
+    permanent.expires.remove(&subject_id.principal);
+    assert_eq!(
+        refused(&editor.call(&change(&permanent)).await),
+        Outcome::PolicyDenied
+    );
+    restored.expires.insert(
+        subject_id.principal,
+        [(right("wake:normal"), deadline)].into(),
+    );
+    let mut uncapped = restored.clone();
+    uncapped.wake_limits.clear();
+    assert_eq!(
+        refused(&editor.call(&change(&uncapped)).await),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<AuthorityAck>(&editor.call(&change(&restored)).await).unwrap();
     for client in [owner, editor, subject] {
         client.close().await;
     }
@@ -839,6 +890,48 @@ async fn lapsed_claims(env: Env) {
 
 fn wake_of(item: &Item) -> WakeLevel {
     item.annotation().statement.wake_granted
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_does_not_open_a_second_wake_window() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let start = Start {
+        clock: Some(Arc::new(rtk_env::ManualClock::new(now()))),
+        ..Start::default()
+    };
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let broker = env.start(start.clone()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
+    let first: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &wake, b"first").await).unwrap();
+    assert_eq!(first.wake, None);
+    member.close().await;
+    owner.close().await;
+    broker.stop().await;
+    let broker = env.start(start).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let next = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
+    let second: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &next, b"second").await).unwrap();
+    owner.close().await;
+    broker.stop().await;
+    assert!(second.annotation.statement.seq > first.annotation.statement.seq);
+    assert!(
+        second
+            .annotation
+            .statement
+            .delivered_at
+            .saturating_since(first.annotation.statement.delivered_at)
+            < rtk_proto::WAKE_WINDOW
+    );
+    assert_eq!(
+        second.wake.as_ref().map(ToString::to_string).as_deref(),
+        Some("wake-downgraded: rate-limit")
+    );
 }
 
 /// Wake grants (§11.2): the broker signs `wake_granted` in the annotation, apart from the
