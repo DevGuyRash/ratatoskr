@@ -182,7 +182,12 @@ fn serialize_category<S: serde::Serializer>(
     v: &rtk_proto::AuthorityCategory,
     s: S,
 ) -> Result<S::Ok, S::Error> {
-    s.serialize_str(match v {
+    s.serialize_str(authority_category(*v))
+}
+
+/// Public, content-free name for the journal category (§19).
+pub fn authority_category(v: rtk_proto::AuthorityCategory) -> &'static str {
+    match v {
         rtk_proto::AuthorityCategory::Revocation => "revocation",
         rtk_proto::AuthorityCategory::RoleDowngrade => "role-downgrade",
         rtk_proto::AuthorityCategory::ControllerSet => "controller-set",
@@ -197,7 +202,7 @@ fn serialize_category<S: serde::Serializer>(
         rtk_proto::AuthorityCategory::RegistrationRemoval => "registration-removal",
         rtk_proto::AuthorityCategory::ConsentFilter => "consent-filter",
         rtk_proto::AuthorityCategory::RequestForceClose => "request-force-close",
-    })
+    }
 }
 impl AuthorityTrace {
     pub fn from_event(

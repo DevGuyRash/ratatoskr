@@ -2669,6 +2669,10 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
                         .iter()
                         .any(|item| item.contains("role version"))
                 );
+                assert_eq!(
+                    detail["authority_events"].as_array().unwrap().len(),
+                    explanation.authority.len()
+                );
                 assert!(!explanation.authority.is_empty());
                 assert!(
                     explanation
@@ -3357,6 +3361,35 @@ async fn webhook_removal_checks_owner_and_kind_and_returns_the_durable_head() {
         .unwrap();
     assert_eq!(head[0].head.generation, committed.generation);
     assert_eq!(head[0].head.position, committed.seq.0);
+    let id = team
+        .alice
+        .endpoint
+        .send_text(team.space, team.thread, "after removal".into())
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let message = team.alice.endpoint.sent_ref(id).await.unwrap();
+    for target in [
+        ExplainTarget::Message(message),
+        ExplainTarget::Wake(message),
+    ] {
+        let result = completed(
+            a.call::<ops::Explain>(&ExplainRequest {
+                target,
+                diagram: true,
+            })
+            .await,
+        );
+        let index = result
+            .authority
+            .iter()
+            .position(|item| item.decode().unwrap() == head[0].head)
+            .unwrap();
+        assert_eq!(
+            result.detail.unwrap()["authority_events"][index],
+            serde_json::json!({"position":committed.seq.0,"generation":committed.generation,"category":"registration-removal"})
+        );
+    }
     assert_eq!(
         completed(a.call::<ops::WebhookRemove>(&lookup).await),
         committed

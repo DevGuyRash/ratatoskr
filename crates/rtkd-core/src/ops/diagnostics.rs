@@ -286,22 +286,11 @@ async fn explain(
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     let target = input.target.clone();
-    let mut missing = Vec::new();
-    let evidence = match &target {
-        rtk_api::dto::ExplainTarget::Request(_) | rtk_api::dto::ExplainTarget::Message(_) => {
-            match runtime.sequencer().await {
-                Ok(client) => Some(client),
-                Err(error) if offline(&error) => None,
-                Err(error) => return Err(error),
-            }
-        }
-        _ => None,
-    };
     let mut value = match &target {
         rtk_api::dto::ExplainTarget::Key(id) => {
             match external_key_metadata(operation, *id, input.diagram, context).await? {
                 Some(value) => value,
-                None => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
+                None => explain_endpoint(operation, input.clone(), endpoint, &runtime).await?,
             }
         }
 
@@ -376,6 +365,7 @@ async fn explain(
                 serde_json::to_value(report.detail())
                     .map_err(|_| Error::malformed("revocation detail"))?,
             );
+            result.generation = Some(head.generation);
             result.authority = vec![
                 rtk_api::dto::Rce::new(&head)
                     .map_err(|_| Error::malformed("revocation position"))?,
@@ -630,9 +620,9 @@ async fn explain(
         }
         rtk_api::dto::ExplainTarget::Bound(rtk_types::Param::VQuorum) => {
             let observed = diagnostic_endpoint(context, endpoint).await;
-            explain_endpoint(operation, input.clone(), &observed, evidence).await?
+            explain_endpoint(operation, input.clone(), &observed, &runtime).await?
         }
-        _ => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
+        _ => explain_endpoint(operation, input.clone(), endpoint, &runtime).await?,
     };
     if matches!(
         target,
@@ -688,50 +678,6 @@ async fn explain(
             }
         }
     }
-    let space = match target {
-        rtk_api::dto::ExplainTarget::Message(message)
-        | rtk_api::dto::ExplainTarget::Wake(message) => Some(message.space),
-        rtk_api::dto::ExplainTarget::Request(request) => Some(
-            endpoint
-                .request_trace_message(request)
-                .await
-                .map_err(domain)?
-                .space,
-        ),
-        _ => None,
-    };
-    if let Some(space) = space {
-        let entries = async {
-            let client = runtime.sequencer().await?;
-            authority_pages(&client, rtk_proto::Scope::Space(space)).await
-        }
-        .await;
-        let result = &mut value["reply"]["result"];
-        match entries {
-            Ok(entries) => {
-                let generation: Option<rtk_types::Generation> =
-                    serde_json::from_value(result["generation"].clone())
-                        .map_err(|_| Error::malformed("authority generation"))?;
-                let heads = entries
-                    .iter()
-                    .filter(|(head, _)| Some(head.generation) == generation)
-                    .map(|(head, _)| {
-                        rtk_api::dto::Rce::new(head).map_err(|_| Error::malformed("authority head"))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                result["authority"] =
-                    serde_json::to_value(heads).map_err(|_| Error::malformed("authority heads"))?;
-            }
-            Err(error) if offline(&error) => missing.push("authority journal positions".into()),
-            Err(error) => return Err(error),
-        }
-        // The answer leaves an empty list out, and indexing a missing field would add a null.
-        if !missing.is_empty() {
-            let mut unknown = result["unknown"].as_array().cloned().unwrap_or_default();
-            unknown.extend(missing.into_iter().map(Value::String));
-            result["unknown"] = Value::Array(unknown);
-        }
-    }
     if input.diagram && value["reply"]["result"].is_object() {
         value["reply"]["result"]["mermaid"] = Value::Null;
         let diagram =
@@ -739,6 +685,20 @@ async fn explain(
         value["reply"]["result"]["mermaid"] = Value::String(diagram);
     }
     Ok(value)
+}
+
+/// Keep positions paired even when the broker withholds an event. Never
+/// serialize a document, token, revocation target or other statement body.
+fn authority_summary(
+    head: &rtk_proto::JournalHead,
+    event: Option<&rtk_proto::AuthorityEvent>,
+) -> Value {
+    let category = match event {
+        Some(rtk_proto::AuthorityEvent::RegistrationDeclared { .. }) => "registration-declared",
+        Some(event) => rtk_explain::explain::authority_category(event.category()),
+        None => "withheld",
+    };
+    serde_json::json!({"position":head.position,"generation":head.generation,"category":category})
 }
 
 fn offline(error: &Error) -> bool {
@@ -928,7 +888,7 @@ async fn explain_endpoint(
     operation: OperationId,
     input: rtk_api::dto::ExplainRequest,
     endpoint: &rtk_sdk::Endpoint,
-    evidence: Option<Arc<rtk_sdk::BrokerClient>>,
+    runtime: &EndpointRuntime,
 ) -> Result<Value> {
     if operation != OperationId::Explain {
         return Err(Error::malformed("explain operation"));
@@ -1156,11 +1116,14 @@ async fn explain_endpoint(
         });
     }
     let wake = matches!(input.target, rtk_api::dto::ExplainTarget::Wake(_));
-    let mut cached = matches!(
-        input.target,
-        rtk_api::dto::ExplainTarget::Message(_) | rtk_api::dto::ExplainTarget::Request(_)
-    ) && evidence.is_none();
-    let live = endpoint.diagnose_message(message, wake, request_target, evidence.as_deref());
+    let client = match runtime.sequencer().await {
+        Ok(client) => Some(client),
+        Err(error) if offline(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let evidence = client.as_deref().filter(|_| !wake);
+    let mut cached = !wake && evidence.is_none();
+    let live = endpoint.diagnose_message(message, wake, request_target, evidence);
     let answer = if evidence.is_some() {
         tokio::time::timeout(std::time::Duration::from_secs(30), live)
             .await
@@ -1279,11 +1242,33 @@ async fn explain_endpoint(
                 .map_err(|_| Error::malformed("outcome record"))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut missing = Vec::new();
+    let mut authority = Vec::new();
+    let mut events = Vec::new();
+    if let Some(client) = client {
+        match authority_pages(&client, rtk_proto::Scope::Space(message.space)).await {
+            Ok(entries) => {
+                for (head, event) in entries {
+                    if head.generation != trace.generation {
+                        continue;
+                    }
+                    authority.push(
+                        rtk_api::dto::Rce::new(&head)
+                            .map_err(|_| Error::malformed("authority head"))?,
+                    );
+                    events.push(authority_summary(&head, event.as_ref()));
+                }
+            }
+            Err(error) if offline(&error) => missing.push("authority journal positions".into()),
+            Err(error) => return Err(error),
+        }
+    } else {
+        missing.push("authority journal positions".into());
+    }
     crate::api::completed(
         operation,
         rtk_api::dto::ExplainResult {
             unknown: {
-                let mut missing = Vec::new();
                 if trace.roles.is_none() {
                     missing.push("role version at sequencing".into());
                 }
@@ -1310,6 +1295,7 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                detail["authority_events"] = Value::Array(events);
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
@@ -1347,7 +1333,7 @@ async fn explain_endpoint(
                 .collect(),
             attempts,
             outcomes,
-            authority: Vec::new(),
+            authority,
             burns: endpoint
                 .message_tombstones(message)
                 .await

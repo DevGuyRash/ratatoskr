@@ -638,3 +638,5 @@ Message and request explanations check live evidence in a transaction that rolls
 A recipient refusal stays uniform. Use `rtk explain consent` to inspect a separately published rule for current contact. It cannot establish why a recipient declined an earlier action.
 
 In message, wake and request traces, acceptance and validation can share a timestamp with sequencing. Each device receipt describes only its own observation. Check the issuer and time before drawing conclusions about another device.
+
+Match `detail.authority_events` to `authority` in array order. Each entry gives the generation, position and category in that journal. A category of `withheld` means the broker supplied a position alone. A revocation in the same generation does not establish that it caused a refusal. The trace omits the statement body and the target of an unrelated revocation.

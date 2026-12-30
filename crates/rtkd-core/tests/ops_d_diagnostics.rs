@@ -700,6 +700,7 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     );
     assert_eq!(result.authority.len(), 1);
     let head = result.authority[0].decode().unwrap();
+    assert_eq!(result.generation, Some(head.generation));
     assert_eq!(head.scope, rtk_proto::Scope::Principal(runtime.principal()));
     assert!(head.position > 0);
     let trace = result.revocation.unwrap();
