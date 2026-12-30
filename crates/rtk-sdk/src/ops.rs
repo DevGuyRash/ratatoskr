@@ -629,8 +629,8 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::missed::COPY_CONTROL if !own => {
-                if let Err(error) = crate::missed::given(ctx, record.space, bytes) {
+            crate::missed::COPY_CONTROL => {
+                if let Err(error) = crate::missed::given(ctx, message, bytes, own) {
                     return Ok(Some(void(error)?));
                 }
             }
