@@ -642,7 +642,7 @@ where
                 history.wake_denied = record.wake_denied();
                 history.sign_burn(header.sender_device, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
-                let slot = self.notice_slot(now);
+                let slot = self.burn_slot(now);
                 // Another authorization may have come first.
                 let acknowledgments = fired.acknowledgments.filter(|_| {
                     matches!(
@@ -659,14 +659,14 @@ where
                         crate::journal::AuthorityData {
                             delivery: Some(history),
                             burn_proof: Some(Box::new((tombstone, annotation))),
-                            notice: Some(slot),
+                            notice: slot,
                             acknowledgments,
                             ..Default::default()
                         },
                         move |tx| inputs.validate(tx),
                     )
                     .await?;
-                if matches!(outcome, rtk_store::AppendOutcome::Committed(_)) {
+                if slot.is_some() && matches!(outcome, rtk_store::AppendOutcome::Committed(_)) {
                     self.unpublished += 1;
                     // Taking the lease may have cleared it since the scan began.
                     self.notices_pending = true;

@@ -1780,9 +1780,8 @@ async fn fresh_journey(env: Env, loss: Loss) {
     }
     succession::send_after_growth(&a, &ka, alice.device, name, "agreed stretch").await;
     receives(&b, "agreed stretch").await;
-    let marker = dropbox::search(&b, space, "agreed stretch").await[0]
-        .message
-        .seq;
+    let agreed = dropbox::search(&b, space, "agreed stretch").await[0].message;
+    let marker = agreed.seq;
     if let Some(member) = &mut absent {
         receives(member, "agreed stretch").await;
         drop(member.process.take());
@@ -2693,6 +2692,16 @@ async fn fresh_journey(env: Env, loss: Loss) {
             "completed"
         );
     }
+    // Replay an archive burn into a primary from before it. Take this
+    // snapshot after the first burn retired the file inventory entry.
+    let replay = if !team && env.backend == Backend::Sqlite {
+        let backup = common::snapshot_primary(&env, "before_archive_burn").await;
+        let burn = json!({"message":agreed}).to_string();
+        done(&a, &["burn", "--args", &burn]).await;
+        Some(backup)
+    } else {
+        None
+    };
     if let Some(writer) = writer {
         let saved = recovery_step(&b, json!({"step":"decision","space":name})).await;
         let text = saved["result"]["handovers"][0]["text"].as_str().unwrap();
@@ -2772,6 +2781,30 @@ async fn fresh_journey(env: Env, loss: Loss) {
                 .unwrap(),
         );
         fresh_landing(&env, addr, broker, &member, checkpoint, last).await;
+    }
+    if let Some(backup) = replay {
+        use rtk_store::{PrimaryStore, SqlitePrimaryStore};
+        drop(b.process.take());
+        drop(_serving);
+        let mut restored = rtk_broker::BrokerConfig::load(std::path::Path::new(config)).unwrap();
+        let path = env.path(&backup.primary);
+        let rtk_broker::config::StoreConfig::Sqlite { path: primary, .. } = &mut restored.store
+        else {
+            unreachable!()
+        };
+        *primary = path.clone();
+        let restarted = rtk_broker::launch(&restored, false).await.unwrap();
+        restarted.shutdown().await;
+        let primary = SqlitePrimaryStore::open(path).unwrap();
+        let rows = primary.read_space_from(space, marker, 4096).await.unwrap();
+        assert!(
+            !rows.is_empty(),
+            "the excluded end remains in the original store"
+        );
+        assert!(
+            rows.iter().all(|row| row.seq > marker && row.seq.0 <= end),
+            "replay must erase the message without appending an archive notice"
+        );
     }
 }
 

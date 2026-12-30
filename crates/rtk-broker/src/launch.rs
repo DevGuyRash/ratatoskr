@@ -472,6 +472,7 @@ fn succession_progress(config: &BrokerConfig) -> BrokerResult<Option<place::Pers
     if config.state.progress_dir.is_some()
         || dir.join("progress-owner").try_exists().map_err(unusable)?
     {
+        place::check_embedded_machine(dir)?;
         if !crate::keys::has_seed(dir) {
             return Err(BrokerError::Config("Restore the original personal broker.seed to check its progress before succession.".into()));
         }

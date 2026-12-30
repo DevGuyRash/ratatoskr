@@ -570,7 +570,7 @@ async fn run<P, J>(
                 other => other,
             };
             let allowed = match inner {
-                Command::Burn { request, .. } => request.statement.target.seq <= archive.through,
+                Command::Burn { target, .. } => target.seq <= archive.through,
                 Command::ReadClaim { message, .. } => message.seq <= archive.through,
                 Command::Rights { .. }
                 | Command::Observe { .. }
@@ -6522,7 +6522,7 @@ where
         }
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
-        let slot = self.notice_slot(now);
+        let slot = self.burn_slot(now);
         rtk_env::failpoint!("broker.before_explicit_burn")
             .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
         let outcome = shared
@@ -6534,7 +6534,7 @@ where
                 crate::journal::AuthorityData {
                     delivery: Some(history),
                     burn_proof,
-                    notice: Some(slot),
+                    notice: slot,
                     ..Default::default()
                 },
                 move |tx| inputs.validate(tx),
@@ -6542,7 +6542,7 @@ where
             .await?;
         if matches!(&outcome, rtk_store::AppendOutcome::Committed(_)) {
             self.state.stamp(now);
-            self.unpublished += 1;
+            self.unpublished += u64::from(slot.is_some());
         }
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
@@ -7680,6 +7680,15 @@ where
             seq: Seq(self.state.next_seq.0.saturating_add(self.unpublished)),
             at: self.state.time(now),
         }
+    }
+
+    // Archive burns advance the signed feed only. Recording a log slot
+    // would let restore publish a notice in a permanently retired space.
+    fn burn_slot(&self, now: Timestamp) -> Option<crate::journal::NoticeSlot> {
+        self.shared
+            .archive_for(self.space)
+            .is_none()
+            .then(|| self.notice_slot(now))
     }
 
     /// Publish outstanding authority notices in journal order, including
