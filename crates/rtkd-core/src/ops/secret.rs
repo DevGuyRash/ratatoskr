@@ -1946,7 +1946,8 @@ fn bound_clause(
                 rtk_env::log::note!(
                     Refused,
                     rtk_env::log::Step::Custodian,
-                    "the secret's destination names another protocol than its use speaks"
+                    "the secret's destination names another protocol than its use speaks",
+                    port = target.port()
                 );
                 return Err(Error::malformed(
                     "a secret origin of its use's protocol: smtps or imaps for mail, ssh, postgresql, https otherwise",

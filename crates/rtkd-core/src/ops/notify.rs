@@ -473,9 +473,7 @@ pub(crate) mod enabled {
             match registration.remove(&journal).await {
                 Ok(_) => {}
                 // The broker never heard of it, so this space was never told.
-                Err(error)
-                    if record.unfinished && error.outcome() == Outcome::NotFound =>
-                {
+                Err(error) if record.unfinished && error.outcome() == Outcome::NotFound => {
                     continue;
                 }
                 Err(error) => return Err(domain(error)),
@@ -685,12 +683,7 @@ pub(crate) mod enabled {
                 },
                 &milestones()?,
                 store(context, space)?,
-                &rtk_bridges::registration::NotifyJournal::new(
-                    endpoint,
-                    client,
-                    space,
-                    id,
-                ),
+                &rtk_bridges::registration::NotifyJournal::new(endpoint, client, space, id),
                 rtk_env::SystemClock.now(),
             )
             .await

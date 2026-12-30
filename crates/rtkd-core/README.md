@@ -524,6 +524,10 @@ Each verdict on a shared secret is recorded in the secret's space. Anyone who kn
 
 `rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS, voice and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs; it fetches the files of mirrored messages from the same listener, under `<url>/media/`. Email, Slack, Discord, Matrix and Telegram take no such section.
 
+The space's list of recipients names the bridge's `workspace`. Add `workspace_name` to show the name people know beside that ID. A GitHub bridge needs `private_repository = true`, and it asks GitHub before it posts: while the repository is public nothing goes there, and what waited follows once it is private again.
+
+Email uses one credential with two bound uses of `bridge-platform`: `send` (and `notify`) to the submission server, as `smtps://mail.example.org` or `smtp://mail.example.org:587`, and `receive` from the mailbox, as `imaps://mail.example.org`. Both need TLS. The server must offer `AUTH PLAIN`. The bridge takes mail that arrived after its attachment was adopted.
+
 Slack takes two tokens and refuses each where the other belongs, so its bridge has two credentials. Name their handles under `[credentials]` with `rtk --service bridge-slack config set`:
 
 | Entry | Token | Rights at Slack | Uses in its policy | `gateway` |
