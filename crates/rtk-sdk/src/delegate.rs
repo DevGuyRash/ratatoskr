@@ -661,13 +661,13 @@ pub(crate) fn record(
     let Some(delegate) = ctx.delegate.clone() else {
         return Ok(None);
     };
+    let record = crate::space::load(ctx.tx, compose.space)?;
+    let root = crate::capability::issuer(ctx, &record, &delegate.token)?.root;
     let capability = if delegate.bearer {
         // Public headers must never contain the HTTPS bearer credential. Biscuit sealing
         // removes its private proof without changing authority. The sealed transport form
         // has a different registry hash, so recipients cannot use it as HTTPS identity.
         // Authority decisions here and at receipt remain owned by rtk-policy.
-        let record = crate::space::load(ctx.tx, compose.space)?;
-        let root = crate::capability::issuer(ctx, &record, &delegate.token)?.root;
         let sealed = delegate
             .token
             .sealed_bytes(root)
@@ -675,6 +675,12 @@ pub(crate) fn record(
         CapabilityRef(sealed)
     } else {
         delegate.capability()
+    };
+    let capability = if matches!(compose.payload, Payload::Text(_)) {
+        let proof: rtk_broker::wire::ProxySend = (root, delegate.holder.to_bytes(), capability);
+        CapabilityRef(rtk_codec::to_vec(&proof)?)
+    } else {
+        capability
     };
     let attribution = DelegateAttribution {
         principal: delegate.principal,
@@ -845,6 +851,27 @@ pub(crate) fn receive(
     }
     ctx.tx.put(ATTRIBUTION, &key, &signed)
 }
+/// A proxy's public proof must agree with the sealed attribution and the issuer
+/// the space certified. Verify the enclosed token at each boundary as usual.
+fn presented(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    kind: &rtk_types::Kind,
+    capability: &CapabilityRef,
+    holder: VerifyingKey,
+) -> Result<CapabilityRef> {
+    if *kind != rtk_types::Kind::Text {
+        return Ok(capability.clone());
+    }
+    let (root, key, enclosed): rtk_broker::wire::ProxySend =
+        rtk_codec::from_slice(&capability.0).map_err(|_| Outcome::PolicyDenied)?;
+    let token = CapabilityToken::from_bytes(enclosed.0.clone())?;
+    if key != holder.to_bytes() || crate::capability::issuer(ctx, record, &token)?.root != root {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(enclosed)
+}
+
 /// Step 4 for a message a gateway delegated: `attribution` is what the gateway recorded for it,
 /// read by the caller (none for an ordinary message). An error of this endpoint's own storage
 /// is returned as such, not as a verdict about the message.
@@ -857,6 +884,9 @@ pub(crate) fn check_received(
     attribution: Option<DelegateAttribution>,
 ) -> Result<()> {
     let Some(a) = attribution else {
+        if header.kind == rtk_types::Kind::Text && header.capability_ref.is_some() {
+            return Err(Outcome::PolicyDenied.into());
+        }
         return Ok(());
     };
     let token = header
@@ -869,6 +899,7 @@ pub(crate) fn check_received(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    let token = presented(ctx, record, &header.kind, token, a.holder)?;
     let op = match payload {
         Payload::Text(_) => "send",
         Payload::Request(request) => &request.op,
@@ -915,7 +946,7 @@ pub(crate) fn check_received(
             record,
             sender,
             &root,
-            token,
+            &token,
             a.holder,
             Boundary::Dispatch,
             true,
@@ -926,7 +957,7 @@ pub(crate) fn check_received(
         record,
         sender,
         &operation,
-        token,
+        &token,
         a.holder,
         Boundary::Dispatch,
         true,
@@ -968,11 +999,17 @@ pub(crate) fn recheck_queued(
         // The entry was queued with the capability its attribution was recorded for: a record
         // that has the one and not the other was damaged in storage, and is not a refusal of the
         // entry's authority.
-        entry
-            .meta
-            .capability_ref
-            .as_ref()
-            .ok_or_else(|| crate::store::corrupt("queued delegate entry"))?,
+        &presented(
+            ctx,
+            record,
+            &entry.meta.kind,
+            entry
+                .meta
+                .capability_ref
+                .as_ref()
+                .ok_or_else(|| crate::store::corrupt("queued delegate entry"))?,
+            a.holder,
+        )?,
         a.holder,
         Boundary::ToolCall,
         true,

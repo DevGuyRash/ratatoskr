@@ -1081,9 +1081,24 @@ async fn a_roles_restrictions_bind_its_holders_and_what_they_issue() {
     let before = token(&t).await;
     let (request, _) = charge(&t, before.clone()).await;
     tool(&t, request).await.unwrap();
+    // Dispatch and applying the edit serialize at the endpoint. Both requests were
+    // accepted under the same authority, but only the first crosses the gate before it.
+    let (queued, _) = charge(&t, before.clone()).await;
+    t.bob.endpoint.dispatch(request).await.unwrap();
     let mut trainee = write("trainee", 0, &["call:join"], &[t.alice.principal]);
     trainee.constraints = BTreeSet::from([rtk_policy::Constraint::NoExternalEffects]);
     t.role(RoleMutation::Create, trainee.clone()).await;
+    let denied = t
+        .bob
+        .endpoint
+        .dispatch(queued)
+        .await
+        .expect_err("role tightened");
+    assert_eq!(denied.outcome(), Outcome::PolicyDenied);
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.denial(queued).await.unwrap() == Some(Outcome::PolicyDenied)
+    })
+    .await;
     let held = t
         .bob
         .endpoint
@@ -1468,4 +1483,173 @@ async fn a_role_from_another_org_reaches_no_further_than_its_issuers_rights() {
         let held = hands_on("readers", "read").await.unwrap();
         t.b.wait_accepted(held, WAIT).await.unwrap();
     }
+}
+
+#[path = "common/world.rs"]
+mod world;
+
+/// The authority journal alone must carry the sealed downgrade, even before publication of a
+/// derived broker policy. A policy generation or a hash of the role cannot restore the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_tightening_is_journaled_before_its_acceptance() {
+    use rtk_store::{JournalStore, PrimaryStore, SqliteJournalStore};
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let (bob, client) = world::second_member(&world, space, 9842).await;
+    let alice = &world.alice.endpoint;
+    world::give_role(&world, space, &bob, &["burn"]).await;
+    eventually(alice, || async {
+        alice.role_record(space, "helpers".into()).await.is_ok()
+    })
+    .await;
+    let journal = SqliteJournalStore::open(world._dir.path().join("authority.db")).unwrap();
+    let scope = rtk_proto::Scope::Space(space);
+    let before = journal.head(scope).await.unwrap().position;
+    let id = alice
+        .write_role(
+            space,
+            write("helpers", 1, &["burn"], &[]),
+            RoleMutation::Edit,
+        )
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(id, WAIT).await.unwrap();
+    let log = world.primary.read_space_from(space, seq, 1).await.unwrap();
+    let sealed = &log[0].ciphertext;
+    let entries = journal.read_from(scope, before + 1, 64).await.unwrap();
+    assert!(
+        entries.iter().any(|entry| entry
+            .body()
+            .windows(sealed.len())
+            .any(|window| window == sealed.as_slice())),
+        "missing sealed edit at {seq:?}"
+    );
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .role_record(space, "helpers".into())
+            .await
+            .is_ok_and(|role| role.version == Generation(2) && role.holders.is_empty())
+    })
+    .await;
+    client.close().await;
+    world::shutdown(world).await;
+}
+
+/// A delegate has no MLS leaf. Its member proxy submits the encrypted reply, and the other member
+/// sees who wrote it. The public capability is verifiable by the sequencer too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nonmember_can_send_through_a_proxy_without_joining() {
+    use rtk_store::PrimaryStore;
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let (bob, client) = world::second_member(&world, space, 9843).await;
+    let alice = &world.alice.endpoint;
+    let thread = alice.space_info(space).await.unwrap().main_thread;
+    let principal = common::local_delegate(alice, space, thread, alice.now()).await;
+    let delegate = alice
+        .as_local_delegate(principal, RequestId::from_bytes([41; 16]))
+        .await
+        .unwrap();
+    let id = delegate
+        .send_text(space, thread, "in scope".into())
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(id, WAIT).await.unwrap();
+    let sent = alice.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(sent).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&principal)
+    );
+    let attribution = bob
+        .endpoint
+        .delegate_attribution(sent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attribution.principal, principal);
+    bob.endpoint.dispatch(sent).await.unwrap();
+    let log = world.primary.read_space_from(space, seq, 1).await.unwrap();
+    let rtk_broker::wire::LogRecord::Message(message) =
+        rtk_broker::wire::LogRecord::decode(&log[0].ciphertext).unwrap()
+    else {
+        panic!("expected a message")
+    };
+    let proof = message.header.statement.capability_ref.unwrap();
+    let (root, holder, token): (rtk_policy::CapabilityRoot, [u8; 32], CapabilityRef) =
+        rtk_codec::from_slice(&proof.0).unwrap();
+    assert_eq!(holder, attribution.holder.to_bytes());
+    let claims = rtk_policy::CapabilityToken::from_bytes(token.0)
+        .unwrap()
+        .claims(root)
+        .unwrap();
+    assert!(claims.scopes.contains(&format!("thread:{thread}")));
+    client.close().await;
+    world::shutdown(world).await;
+}
+
+/// §4.10 T-CAP-8. Reconnecting changes only the holder session. Its original
+/// request is still verifiable by the recipient, but it cannot authorize new work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_online_request_capability_stops_at_the_session_that_minted_it() {
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let (bob, client) = world::second_member(&world, space, 9844).await;
+    let alice = &world.alice.endpoint;
+    let thread = alice.space_info(space).await.unwrap().main_thread;
+    let lifetime = DurationMs::from_mins(5);
+    let cap = alice
+        .request_capability(space, "send".into(), lifetime)
+        .await
+        .unwrap();
+    let submit = async |capability| {
+        let (id, _) = alice
+            .request(RequestSpec {
+                space,
+                thread,
+                capability,
+                op: "send".into(),
+                args: Vec::new(),
+                deadline: alice.now().saturating_add(lifetime),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::None,
+                wake_targets: Default::default(),
+            })
+            .await
+            .unwrap();
+        world.client.wait_accepted(id, WAIT).await?;
+        alice.sent_ref(id).await
+    };
+    let accepted = submit(cap.clone()).await.unwrap();
+    let mut status = world.client.status();
+    let previous = *match &*status.borrow() {
+        rtk_sdk::ClientStatus::Connected { session } => session,
+        _ => panic!("expected a live session"),
+    };
+    world.client.reconnect();
+    tokio::time::timeout(WAIT, status.wait_for(|state| matches!(state, rtk_sdk::ClientStatus::Connected {session} if *session != previous))).await.unwrap().unwrap();
+    assert_eq!(
+        submit(cap).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(accepted).await.unwrap().is_some()
+    })
+    .await;
+    bob.endpoint.dispatch(accepted).await.unwrap();
+    let fresh = alice
+        .request_capability(space, "send".into(), lifetime)
+        .await
+        .unwrap();
+    submit(fresh).await.unwrap();
+    client.close().await;
+    world::shutdown(world).await;
 }

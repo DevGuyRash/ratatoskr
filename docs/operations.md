@@ -417,6 +417,20 @@ Edits keep their original target in history. When two corrections name the same 
 
 With `rtk reaction send`, only your latest token counts. Reactions inherit the target’s burn rules and remaining retention time. Burning the latest reaction removes your token on that endpoint. The broker allows 30 reaction updates per principal per minute across spaces by default. Organization and probation limits also apply. New updates above the limit return `overloaded`.
 
+### Give an agent permission to post in one thread
+
+Run the program as a delegate on a member's machine. Replace the two IDs and the program name below. The program receives permission to send in that thread for 15 minutes. Add `--allow read` only if it also needs to read there.
+
+```sh
+rtk delegate run --space space:… --thread thread:… --allow send --expires 15m -- my-program
+```
+
+The member encrypts the post. The broker checks the thread and expiry when the post arrives, so a post still waiting after the deadline is refused. Other members can see which delegate wrote it. Check the reported class before trusting a program with private work. A D2 delegate can reach its parent's state. Use `rtk delegate list` to see which grants are still live and `rtk delegate revoke principal:…` to end one.
+
+For a member, `rtk grant issue` binds the capability to one device. Another computer signed in as the same person needs its own capability. An online request that the endpoint authorizes for itself uses its current session key. After reconnecting, check the original request's status before starting new work. A new session can recover a previous acceptance but cannot use that session's proof for a new request.
+
+A role tightening applies at the next check of queued work. The broker journals the sealed change before confirming its position. A queued or unconfirmed edit may still be waiting. Check the role version with `rtk role get` before relying on the change.
+
 ### Somebody who lost their computer
 
 They come back as themselves with the recovery code they wrote down, on another computer of their own where no agent runs. They run `rtk connect` there as before, and then:

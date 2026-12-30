@@ -4630,3 +4630,103 @@ async fn lost_sink_answers() {
     drop(context);
     r.close().await;
 }
+
+/// PRD §4.7, §17.3. Both registrations belong to the same principal. Losing the phone ends
+/// only its registration, including the retry the broker has already written to disk.
+/// The post-restart inventory requires permanent removal on revocation (g-outgoing, 13-10).
+/// Suppressing the delivery alone would leave the registration listed.
+#[test]
+fn a_revoked_devices_pending_ping_stays_removed_after_broker_restart() {
+    world::on_large_stack(revoked_ping);
+}
+
+async fn revoked_ping() {
+    use rtk_broker::wire::{
+        AuthorityAck, OwnPings, OwnPingsResult, PingHook, PingHookAction, PingHookStatus,
+        RevokeSubmit,
+    };
+    let _serial = SERIAL.lock().await;
+    let mut r = Running::start("", None).await;
+    let space = r.base.space;
+    let phone = r.base.alice.link_device(&r.base.world.pki, 72194).await;
+    r.base.world.register(&phone).await;
+    let mobile = r.base.admits(&r.base.alice, space, &phone, &[]).await;
+    for member in [&r.base.alice, &r.base.bob, &phone] {
+        world::acknowledge_pending(member, space).await;
+    }
+    r.grant(&["webhook:register:ping"]).await;
+    let daemon = Daemon::start_for(&r.base, &phone, mobile.clone()).await;
+    let request = r.request(WebhookKind::Ping);
+    let lost = completed(daemon.call::<ops::WebhookRegister>(&request).await.reply);
+    let kept = completed(r.alice.call::<ops::WebhookRegister>(&request).await.reply);
+    r.says("waiting for delivery", |_| {}).await;
+    let challenge = lost.challenge.as_ref().unwrap();
+    let path = challenge
+        .url
+        .strip_prefix(r.url.strip_suffix("/hook").unwrap())
+        .unwrap();
+    r.sink
+        .install_challenge(path.to_owned(), challenge.token.clone());
+    r.sink.queue_reply(Answer::Fail(500));
+    completed(
+        daemon
+            .call::<ops::WebhookVerify>(&RegistrationRequest {
+                registration: lost.registration,
+            })
+            .await
+            .reply,
+    );
+    let first = r.sink.wait_for(1, PATIENCE).await;
+    assert_eq!(signed_by(&first[0], &lost.signing_keys), 1);
+    let inspect = PingHook {
+        space,
+        action: PingHookAction::Inspect(lost.registration),
+    };
+    awaited("the phone's ping to be waiting for retry", || async {
+        mobile
+            .request::<_, PingHookStatus>(&inspect, sdk::WAIT)
+            .await
+            .is_ok_and(|s| s.retrying > 0)
+    })
+    .await;
+    let revoke = RevokeSubmit {
+        id: rtk_proto::RevocationId::from_bytes([87; 16]),
+        target: rtk_proto::RevocationTarget::Device {
+            principal: phone.principal,
+            device: phone.device,
+        },
+        compromised_since: None,
+        requested_at: r.base.alice.endpoint.now(),
+    };
+    r.base
+        .a
+        .request::<_, AuthorityAck>(&revoke, sdk::WAIT)
+        .await
+        .unwrap();
+    daemon.close().await;
+    mobile.stop().await.ok();
+    r.base.world.restart().await;
+    r.base.a.connected(sdk::WAIT).await.unwrap();
+    r.base.b.connected(sdk::WAIT).await.unwrap();
+    r.prove(&kept).await;
+    let before = r.sink.deliveries().len();
+    r.says("after the restart", |_| {}).await;
+    let seen = r.sink.wait_for(before + 1, PATIENCE).await;
+    assert_eq!(signed_by(seen.last().unwrap(), &kept.signing_keys), 1);
+    tokio::time::sleep(ROUND).await;
+    let active: OwnPingsResult = r
+        .base
+        .a
+        .request(&OwnPings { space }, sdk::WAIT)
+        .await
+        .unwrap();
+    assert_eq!(active.registrations, vec![kept.registration]);
+    assert!(
+        r.sink
+            .deliveries()
+            .iter()
+            .skip(1)
+            .all(|delivery| signed_by(delivery, &lost.signing_keys) == 0)
+    );
+    r.close().await;
+}

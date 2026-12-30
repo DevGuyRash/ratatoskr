@@ -235,6 +235,9 @@ pub enum StateChange {
     /// Close the space (§8.4 `on-space-close`). The signed header that carries it is the signed
     /// close statement: the sequencer acts on it without reading the sealed body.
     CloseSpace,
+    /// A sealed role revision, authority snapshot or grant withdrawal. Its sequence and
+    /// ciphertext commit together in the authority journal (§12.2, §19).
+    AuthorityChange,
     /// Protect existing messages from the policy control onward, before the
     /// new retention envelope reaches the authority journal (§8.3).
     RaiseRetentionFloor(DurationMs),
@@ -317,6 +320,70 @@ pub struct BudgetClaim {
 /// The `capability_ref` field: the serialized capability token (Biscuit, §4.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityRef(#[serde(with = "serde_bytes")] pub Vec<u8>);
+
+/// A live request's Biscuit names the presenting session key (§4.9–4.10). The
+/// device signs its public header and the session signs this presentation, so
+/// the executor can verify possession even after the connection has ended.
+#[derive(Serialize, Deserialize)]
+struct Presentation {
+    device: DeviceId,
+    key: rtk_crypto::VerifyingKey,
+    token: CapabilityRef,
+}
+
+impl Statement for Presentation {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.request.presentation/1",
+            rtk_crypto::KeyClass::Session,
+        )
+    }
+}
+
+impl CapabilityRef {
+    // Zero cannot start a Biscuit protobuf field. Keep raw grants and offline
+    // device credentials distinct from an explicitly session-bound presentation.
+    const PRESENTATION: &[u8] = b"\0session/1";
+
+    pub fn present(
+        self,
+        device: DeviceId,
+        key: &rtk_crypto::SigningKey,
+    ) -> Result<Self, ProtoError> {
+        let proof = Signed::sign(
+            Presentation {
+                device,
+                key: key.verifying_key(),
+                token: self,
+            },
+            key,
+        )?;
+        let mut bytes = Self::PRESENTATION.to_vec();
+        bytes.extend(rtk_codec::to_vec(&proof)?);
+        Ok(Self(bytes))
+    }
+
+    /// The authenticated holder and token. A malformed proof never falls back to
+    /// the device key. The broker also compares the key with its actual session.
+    pub fn presentation(
+        &self,
+        device: DeviceId,
+    ) -> Result<Option<(rtk_crypto::VerifyingKey, Self)>, ProtoError> {
+        let Some(bytes) = self.0.strip_prefix(Self::PRESENTATION) else {
+            return Ok(None);
+        };
+        let proof: Signed<Presentation> = rtk_codec::from_slice(bytes)?;
+        proof.verify(&proof.statement.key)?;
+        if proof.statement.device != device {
+            return Err(ProtoError::EvidenceMismatch);
+        }
+        Ok(Some((proof.statement.key, proof.statement.token)))
+    }
+
+    pub fn has_presentation(&self) -> bool {
+        self.0.starts_with(Self::PRESENTATION)
+    }
+}
 
 /// The send idempotency key (§10.1). Deduplicates the send only, never the effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

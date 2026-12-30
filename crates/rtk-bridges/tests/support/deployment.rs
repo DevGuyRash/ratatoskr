@@ -146,21 +146,18 @@ impl Deployment {
     /// As [`Self::start`], with every endpoint, the broker and the test PKI reading `clock`.
     pub async fn start_on(clock: Arc<dyn rtk_env::Clock>) -> Self {
         let mut pki = sdk::Pki::new(clock);
-        let seed = SEED;
-        let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
         // The members pin exactly the broker that serves them.
-        pki.broker = broker_signer(&seed);
-        assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
+        pki.broker = broker_signer(&SEED);
         let dir = tempfile::tempdir().unwrap();
         let ca = TestCa::new();
         let hook_port = rtk_testkit::free_port();
         let broker = Self::launch(
             &pki,
-            keys,
             dir.path(),
             &dir.path().join("primary.db"),
             &ca,
             hook_port,
+            0,
         )
         .await;
         let port = broker.local_addr().port();
@@ -176,12 +173,14 @@ impl Deployment {
     }
     async fn launch(
         pki: &sdk::Pki,
-        keys: BrokerKeys,
         dir: &std::path::Path,
         primary: &std::path::Path,
         ca: &TestCa,
         hook_port: u16,
+        port: u16,
     ) -> rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore> {
+        let keys = BrokerKeys::from_seed(&SEED, "bridges-test").unwrap();
+        assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
         let leases = Leases::single(keys.broker_id());
         BrokerBuilder::new(
             SqlitePrimaryStore::open(primary).unwrap(),
@@ -191,7 +190,7 @@ impl Deployment {
             leases,
             pki.clock.clone(),
             Arc::new(ca.issue_localhost().server_config()),
-            "127.0.0.1:0".parse().unwrap(),
+            format!("127.0.0.1:{port}").parse().unwrap(),
             rtk_broker::operator_statement(&rtk_broker::config::OperatorConfig {
                 independence: Default::default(),
                 gateway_configs: Vec::new(),
@@ -231,16 +230,26 @@ impl Deployment {
         .unwrap()
     }
 
+    /// Reopen the same stores at the address the clients already know.
+    pub async fn restart(&mut self) {
+        self.reopen(&self.dir.path().join("primary.db"), self.port)
+            .await;
+    }
+
     /// Restart on the earlier primary with the original journals (§19).
     pub async fn restart_on(&mut self, primary: &std::path::Path) {
+        self.reopen(primary, 0).await;
+    }
+
+    async fn reopen(&mut self, primary: &std::path::Path, port: u16) {
         self.broker.shutdown().await;
         self.broker = Self::launch(
             &self.pki,
-            BrokerKeys::from_seed(&SEED, "bridges-test").unwrap(),
             self.dir.path(),
             primary,
             &self.ca,
             self.hook_port,
+            port,
         )
         .await;
         self.port = self.broker.local_addr().port();

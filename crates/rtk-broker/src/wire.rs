@@ -45,6 +45,15 @@ use crate::policy::SpacePolicy;
 
 pub use rtk_proto::compat;
 
+/// §12.3. On a proxied text or reply, the member signs these three values in
+/// `capability_ref`. They can only narrow that member's own send authority. The
+/// receiving endpoint also authenticates the issuer and sealed attribution.
+pub type ProxySend = (
+    rtk_policy::CapabilityRoot,
+    [u8; 32],
+    rtk_proto::CapabilityRef,
+);
+
 /// The broker's operation names.
 pub mod ops {
     /// [`SpaceCreate`](super::SpaceCreate).

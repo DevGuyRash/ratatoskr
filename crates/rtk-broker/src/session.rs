@@ -2851,6 +2851,36 @@ async fn sequence<T>(
     response.await.map_err(|_| unanswered())?
 }
 
+/// The home broker authenticates the presenting session, including before a
+/// forward. A peer's internal session stands for that home, not the end device.
+async fn presenting_session<P, J>(
+    shared: &Shared<P, J>,
+    session: &Session,
+    header: &rtk_proto::PublicHeader,
+) -> BrokerResult<()> {
+    if session.origin.is_some() || header.kind != rtk_types::Kind::Request {
+        return Ok(());
+    }
+    let Some(reference) = header
+        .capability_ref
+        .as_ref()
+        .filter(|r| r.has_presentation())
+    else {
+        return Ok(());
+    };
+    let reference = reference.clone();
+    let device = header.sender_device;
+    let key = session.session_key;
+    run_compute(shared, move || {
+        if matches!(reference.presentation(device), Ok(Some((holder, _))) if holder == key) {
+            Ok(())
+        } else {
+            Err(BrokerError::refused(Outcome::PolicyDenied))
+        }
+    })
+    .await
+}
+
 /// A guest must never block its space actor. Other subscriptions may
 /// need that actor to authorize an earlier frame in the same delivery page.
 async fn send_message<P, J>(
@@ -2869,6 +2899,19 @@ where
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let header = &message.header.statement;
     let space = handle(shared, header.space);
+    if let Err(error) = presenting_session(shared, session, header).await {
+        // A reply can have been lost before reconnecting. A fresh session may
+        // recover an identical acceptance, but the preview never commits a send.
+        return sequence(session, retry, space, |reply| Command::Send {
+            caller,
+            message,
+            parent,
+            decision: None,
+            reply,
+        })
+        .await?
+        .ok_or(error);
+    }
     let _evaluation;
     let decision = if let Some(policy) = shared.metadata.as_ref().filter(|p| p.covers(header.space))
     {
@@ -4523,6 +4566,16 @@ where
         .federation
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
+    if frame.is::<SendMessage>() {
+        let message = frame.open::<SendMessage>()?;
+        presenting_session(shared, session, &message.header.statement).await?;
+    } else if frame.is::<wire::ChildSend>() {
+        let child = frame.open::<wire::ChildSend>()?;
+        presenting_session(shared, session, &child.message.header.statement).await?;
+    } else if frame.is::<wire::RelayedSend>() {
+        let relayed = frame.open::<wire::RelayedSend>()?;
+        presenting_session(shared, session, &relayed.message.statement.header.statement).await?;
+    }
     let _place = session.peer_slots.take(peer, &shared.limits)?;
     let authorities = crate::org_root::trust(shared, session.caller.org)
         .await?

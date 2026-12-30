@@ -2861,7 +2861,12 @@ where
                         principals.extend(header.wake_targets.intersection(&members).copied());
                     }
                     if let Some(change) = header.claimed_state_change
-                        && !matches!(change, StateChange::CloseSpace | StateChange::RoleChange)
+                        && !matches!(
+                            change,
+                            StateChange::CloseSpace
+                                | StateChange::RoleChange
+                                | StateChange::AuthorityChange
+                        )
                     {
                         let request = header.subject_request();
                         let record: ClaimRecord = tx
@@ -3101,14 +3106,19 @@ where
             )
             .map_err(|error| BrokerError::from_outcome(&error))?;
         }
-        if header.claimed_state_change == Some(StateChange::RoleChange)
-            && (header.kind != Kind::Control
-                || header.op_class != OpClass::Control
-                || header.audience != Audience::ThreadSubscribers)
+        let closing = header.claimed_state_change == Some(StateChange::CloseSpace);
+        let authority_change = matches!(
+            header.claimed_state_change,
+            Some(StateChange::RoleChange | StateChange::AuthorityChange)
+        );
+        if authority_change
+            && (header.op_class != OpClass::Control
+                || header.wake_requested != WakeLevel::None
+                || !header.wake_targets.is_empty()
+                || header.retention_class.ceiling().is_some())
         {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
-        let closing = header.claimed_state_change == Some(StateChange::CloseSpace);
         if header.kind != Kind::Reaction
             && !closing
             && self
@@ -3118,9 +3128,8 @@ where
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        // Every member has to learn that the space closed, so the statement goes to all of them and
-        // carries no trigger of its own.
-        if closing
+        // Every member must receive the durable control and it carries no trigger of its own.
+        if (closing || authority_change)
             && (header.kind != Kind::Control
                 || header.audience != rtk_proto::Audience::ThreadSubscribers
                 || header.budget_claim.is_some()
@@ -3171,6 +3180,44 @@ where
                 now,
             )?;
         }
+        // A proxy is a member with send in its own right. Its signed endorsement of
+        // the delegate's Biscuit restricts that right, even on a delayed or relayed send.
+        // Do this after dedup, at the same fenced time as the other acceptance checks.
+        if header.kind == Kind::Text
+            && let Some(proof) = header.capability_ref.clone()
+        {
+            let operation = rtk_policy::OperationRequest {
+                space: Some(self.space),
+                thread: Some(header.thread),
+                wake_requested: header.wake_requested,
+                ..rtk_policy::OperationRequest::new("send", Vec::new())
+            };
+            let audience = format!("space:{}", self.space.to_bare_string());
+            run_compute(&shared, move || {
+                let denied = || BrokerError::refused(Outcome::PolicyDenied);
+                let (root, holder, capability): crate::wire::ProxySend =
+                    rtk_codec::from_slice(&proof.0).map_err(|_| denied())?;
+                let token =
+                    rtk_policy::CapabilityToken::from_bytes(capability.0).map_err(|_| denied())?;
+                let verified = rtk_policy::verify_capability(
+                    &crate::policy::registry(),
+                    &token,
+                    root,
+                    now,
+                    &operation,
+                    &audience,
+                    holder,
+                    &[],
+                    now,
+                )
+                .map_err(|_| denied())?;
+                if verified.issued_at > now || verified.expires <= now {
+                    return Err(denied());
+                }
+                Ok(())
+            })
+            .await?;
+        }
         if let Some(claim) = &header.budget_claim {
             authorize(
                 registry,
@@ -3211,6 +3258,7 @@ where
                 StateChange::RoleChange
                     | StateChange::RaiseRetentionFloor(_)
                     | StateChange::FollowBurn { .. }
+                    | StateChange::AuthorityChange
             ) {
             self.apply_claim(&mut txn, &caller, &header, change, now, &enrollment)
                 .await?
@@ -3415,13 +3463,13 @@ where
         machine.commit(request, &sequencer_decision)?;
         rtk_env::failpoint!("broker.before_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
-        if let Some(closed) = closure {
-            // The staged append fixes the sequence and applies the usual queue limits. Only
-            // the journal may commit it, together with the decision to stop accepting work.
+        if closing || authority_change {
+            // Staging fixes the sequence and applies queue limits. Only the journal may
+            // commit this control, before the sender or any member hears of it.
             let event = crate::closure::prepare(
                 &mut txn,
                 crate::closure::Prepared {
-                    closed,
+                    closed: closure,
                     item,
                     recipients,
                     acknowledgement: encode(&acceptance)?,
@@ -4328,6 +4376,7 @@ where
             | StateChange::ResolveDispute
             | StateChange::RoleChange
             | StateChange::RaiseRetentionFloor(_)
+            | StateChange::AuthorityChange
             | StateChange::CloseSpace => {
                 return Ok(ClaimChange::default());
             }

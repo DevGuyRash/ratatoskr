@@ -610,6 +610,18 @@ where
                         at = stamp;
                         (K::Recovery, S::Principal(principal))
                     }
+                    rtk_proto::AuthorityEvent::SealedAuthority { space, ref record } => {
+                        // The message (or its burn proof) supplies the role event
+                        // with its actor and position. Do not count it twice.
+                        let (_, said) = crate::closure::statement(record)?;
+                        if let crate::wire::LogRecord::Message(sent) = said
+                            && sent.header.statement.claimed_state_change
+                                == Some(rtk_proto::StateChange::RoleChange)
+                        {
+                            continue;
+                        }
+                        (K::PolicyChanged, S::Space(space))
+                    }
                     rtk_proto::AuthorityEvent::RoleDowngrade { space, .. } => {
                         (K::RoleChanged, S::Space(space))
                     }

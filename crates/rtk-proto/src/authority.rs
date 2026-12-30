@@ -199,6 +199,13 @@ pub enum AuthorityEvent {
         #[serde(with = "serde_bytes")]
         record: Vec<u8>,
     },
+    /// A member-visible change of authority (§12.2, §19). Only the sealed control
+    /// and the data needed to replay its acceptance are visible to the host.
+    SealedAuthority {
+        space: SpaceId,
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+    },
     /// A device removal.
     DeviceRemoval {
         /// The principal.
@@ -322,7 +329,9 @@ impl AuthorityEvent {
         match self {
             AuthorityEvent::RequestForceClose { .. } => AuthorityCategory::RequestForceClose,
             AuthorityEvent::Revocation { .. } => AuthorityCategory::Revocation,
-            AuthorityEvent::RoleDowngrade { .. } => AuthorityCategory::RoleDowngrade,
+            AuthorityEvent::RoleDowngrade { .. } | AuthorityEvent::SealedAuthority { .. } => {
+                AuthorityCategory::RoleDowngrade
+            }
             AuthorityEvent::ControllerSetChange(_)
             | AuthorityEvent::ControllerVeto(_)
             | AuthorityEvent::IdentityRecord { .. } => AuthorityCategory::ControllerSet,
@@ -353,6 +362,7 @@ impl AuthorityEvent {
         match self {
             AuthorityEvent::DeletionClaim { space, .. }
             | AuthorityEvent::ViewConsumed { space, .. }
+            | AuthorityEvent::SealedAuthority { space, .. }
             | AuthorityEvent::SpaceClosed { space, .. }
             | AuthorityEvent::RequestForceClose { space, .. } => Scope::Space(*space),
             AuthorityEvent::Revocation { target, .. } => match target {

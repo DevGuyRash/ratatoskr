@@ -71,6 +71,22 @@ fn own(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Own>> {
     ctx.tx.get(OWN, space.as_bytes())
 }
 
+/// Open a request credential at every boundary, including passive projection.
+/// Only a signed session presentation can replace the authenticated device key.
+pub(crate) fn request_token(
+    capability: &rtk_proto::CapabilityRef,
+    device: DeviceId,
+) -> Result<(Option<VerifyingKey>, CapabilityToken)> {
+    let (holder, bytes) = match capability
+        .presentation(device)
+        .map_err(|_| Outcome::PolicyDenied)?
+    {
+        Some((key, token)) => (Some(key), token.0),
+        None => (None, capability.0.clone()),
+    };
+    Ok((holder, CapabilityToken::from_bytes(bytes)?))
+}
+
 /// Which key the space's members know `token` verifies under: the space's root or a key a member
 /// device certified in the sequence. A token no known issuer signed is refused.
 pub(crate) fn certified(record: &SpaceRecord, token: &CapabilityToken) -> Result<Issuer> {

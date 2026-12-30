@@ -2468,7 +2468,16 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = load(ctx.tx, space)?;
             let rights = ctx.inner.registry.resolve(&operation).required_rights;
-            own_capability(ctx, &record, rights, lifetime)
+            let session = ctx.inner.live_key();
+            let holder = session.as_ref().map_or_else(
+                || ctx.inner.keys().verifying_key(),
+                |key| key.verifying_key(),
+            );
+            let token = own_capability_for(ctx, &record, holder, rights, lifetime)?;
+            match session {
+                Some(key) => Ok(token.present(ctx.inner.device, &key)?),
+                None => Ok(token),
+            }
         })
         .await
     }
@@ -2481,13 +2490,28 @@ pub(crate) fn own_capability(
     rights: BTreeSet<Right>,
     lifetime: DurationMs,
 ) -> Result<rtk_proto::CapabilityRef> {
+    own_capability_for(
+        ctx,
+        record,
+        ctx.inner.keys().verifying_key(),
+        rights,
+        lifetime,
+    )
+}
+
+fn own_capability_for(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    holder: rtk_crypto::VerifyingKey,
+    rights: BTreeSet<Right>,
+    lifetime: DurationMs,
+) -> Result<rtk_proto::CapabilityRef> {
     let principal = ctx.principal()?;
     for right in &rights {
         if !crate::authority::may(ctx, record, principal, right)? {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
     }
-    let holder = ctx.inner.keys().verifying_key();
     mint_capability(ctx, record, holder, rights, lifetime)
 }
 

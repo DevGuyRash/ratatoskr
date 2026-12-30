@@ -558,7 +558,10 @@ fn evaluate_in(
         .as_ref()
         .map(|value| rtk_crypto::sha256(&value.0));
     let token = if let Some(capability) = capability {
-        let token = rtk_policy::CapabilityToken::from_bytes(capability.0)?;
+        let (session, token) = crate::capability::request_token(&capability, ctx.inner.device)?;
+        if session.is_some() && session != ctx.inner.live_key().map(|key| key.verifying_key()) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         Some(rtk_policy::verify_capability(
             &ctx.inner.registry,
             &token,
@@ -566,7 +569,9 @@ fn evaluate_in(
             ctx.now,
             &operation,
             &format!("space:{}", space.to_bare_string()),
-            ctx.inner.keys().signing().verifying_key().to_bytes(),
+            session
+                .unwrap_or_else(|| ctx.inner.keys().verifying_key())
+                .to_bytes(),
             &marks.revoked.iter().cloned().collect::<Vec<_>>(),
             marks
                 .revocation
