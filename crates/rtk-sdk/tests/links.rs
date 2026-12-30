@@ -5210,3 +5210,64 @@ async fn a_reissued_principal_waits_even_under_an_open_admission_rule() {
     client.close().await;
     shutdown(world).await;
 }
+
+/// §13.9. Exercise the generators together. A counter can be unique yet still
+/// predict the next name, so check variation across both halves of every kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identifiers_are_distinct_and_not_counters_across_kinds() {
+    use rtk_crypto::Rng;
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut previous = None;
+    let recipient = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng);
+    for _ in 0..8 {
+        let space = bare_space(&world).await;
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let locator = endpoint.create_space_locator(space).await.unwrap();
+        let key = rtk_sdk::parse_locator(&locator).unwrap().key_id;
+        let link = endpoint
+            .prepare_link(
+                drop_input(space, LinkLevel::L1, 1, &world),
+                world.origin(),
+                None,
+            )
+            .await
+            .unwrap()
+            .link;
+        let principal = endpoint
+            .issue_enrollment_ticket(
+                recipient.public_key(),
+                PrincipalKind::Agent,
+                rtk_types::KeyCustody::PrincipalHeld,
+                None,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .principal
+            .unwrap();
+        let mut nonce = [0; 32];
+        rtk_crypto::OsRng.fill_bytes(&mut nonce);
+        let secret = rtk_proto::secret_handle_id(world.alice.principal, &nonce).unwrap();
+        let ids = [
+            *space.as_bytes(),
+            *thread.as_bytes(),
+            key.0,
+            *link.as_bytes(),
+            *principal.as_bytes(),
+            *secret.as_bytes(),
+        ];
+        for id in ids {
+            assert_ne!(id, [0; 16]);
+            assert!(seen.insert(id));
+        }
+        if let Some(last) = previous.replace(ids) {
+            for (a, b) in last.into_iter().zip(ids) {
+                assert_ne!(a[..8], b[..8]);
+                assert_ne!(a[8..], b[8..]);
+            }
+        }
+    }
+    shutdown(world).await;
+}
