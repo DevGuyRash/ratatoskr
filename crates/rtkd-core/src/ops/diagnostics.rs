@@ -75,7 +75,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let value = rtk_sdk::encode_json(&input.write.value).map_err(domain)?;
-            endpoint
+            let id = endpoint
                 .endpoint()
                 .write_register(
                     input.space,
@@ -89,7 +89,23 @@ pub(super) async fn dispatch(
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            crate::api::done_but(
+                operation,
+                rtk_api::dto::StateWriteReceipt {
+                    space: input.space,
+                    entry: rtk_api::dto::OutboxId(id.0),
+                },
+                "Pass reply.result to rtk state result --args on this endpoint. Poll while durably-queued.",
+            )
+        }
+        (OperationId::StateResult, Request::StateResult(receipt)) => {
+            let (generation, seq) = context
+                .endpoint()?
+                .endpoint()
+                .register_write_result(receipt.space, rtk_sdk::OutboxId(receipt.entry.0))
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, rtk_api::dto::Committed { generation, seq })
         }
         (OperationId::StateWriters, Request::StateWriters(input)) => {
             let endpoint = context.endpoint()?;

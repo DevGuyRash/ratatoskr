@@ -1133,6 +1133,13 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         if let Some(retry_after) = reply.get("retry_after").filter(|value| !value.is_null()) {
             rendered.push_str(&format!(" retry_after={retry_after}"));
         }
+        if value["operation"] == OperationId::StateWrite.as_str()
+            && let Ok(receipt) =
+                serde_json::from_value::<rtk_api::dto::StateWriteReceipt>(reply["result"].clone())
+            && let Ok(args) = serde_json::to_string(&receipt)
+        {
+            rendered.push_str(&format!("\nrtk state result --args '{args}'"));
+        }
         if value["operation"] == OperationId::Enroll.as_str()
             && let Some(claim) = reply["result"]["claim"].as_str()
             && let Some(next) = reply["result"]["next"].as_str()

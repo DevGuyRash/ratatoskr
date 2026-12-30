@@ -2426,11 +2426,16 @@ fn prepare(
             return Err(Outcome::Overloaded.into());
         }
         let body = crate::store::stored_body(&bytes)?;
-        // Only what people say is copied, and a summary of it. The kinds that stay sealed in every
-        // space (§6.2) hold secrets, and the space's state and keys.
+        // Copy eligibility is independent of transparent framing. A register
+        // write stays sealed even when copied. Only the summary control is prose.
         let summary = matches!(&body.payload, Payload::Control(ControlPayload::Domain { name, .. })
             if name == rtk_delivery::SUMMARY_CONTROL);
-        if !summary && !rtk_proto::travels_clear(&held.header.statement.kind) {
+        if !summary
+            && matches!(
+                held.header.statement.kind,
+                rtk_types::Kind::Control | rtk_types::Kind::Checkpoint | rtk_types::Kind::Secret
+            )
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         // Blob adapters re-key attachments before composition; never copy their space keys.

@@ -225,7 +225,7 @@ impl OperationSpec {
         format!("/v1/operations/{}", self.id.as_str())
     }
     pub fn read_only(&self) -> bool {
-        matches!(self.profile, Profile::Read)
+        (matches!(self.profile, Profile::Read) || self.id == OperationId::StateResult)
             && !self.allows(&Outcome::ViewConsumedUnconfirmed)
             && self.id != OperationId::Rehearse
     }
@@ -328,6 +328,7 @@ impl OperationSpec {
             Ack | LocatorRotate
                 | ThreadCreate
                 | StateWrite
+                | StateResult
                 | Andon
                 | Interrupt
                 | RoleCreate
@@ -425,7 +426,7 @@ impl OperationSpec {
         ) {
             result.push(F::BrokerRecordRegressed);
         }
-        if self.id == StateWrite {
+        if matches!(self.id, StateWrite | StateResult) {
             result.push(F::EpochStale);
         }
         if matches!(
@@ -1014,7 +1015,8 @@ catalogue! {
     LocatorResolve: "locator.resolve", 10, LocatorResolveRequest => LocatorView, Read, false, "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.";
     StateList: "state.list", 1, PageRequest => Page<FollowedRegisterRef>, Read, false, "List followed registers in briefing order. Pass each space and register to state.read.";
     StateRead: "state.read", 3, StateReadRequest => StateValue, Read, false, "Read a current register value.";
-    StateWrite: "state.write", 3, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
+    StateWrite: "state.write", 3, StateWriteRequest => StateWriteReceipt, State, false, "Queue a register write. Save reply.result and pass it to state.result.";
+    StateResult: "state.result", 1, StateWriteReceipt => Committed, State, false, "Check a local register write. Poll on durably-queued. A lost conditional write reports cas-conflict.";
     StateWriters: "state.writers", 1, SpaceRequest => std::collections::BTreeMap<String, RegisterWriters>, Read, false, "Read which registers only some members may write, and who.";
     StateHistory: "state.history", 3, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
     StateWatch: "state.watch", 3, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";

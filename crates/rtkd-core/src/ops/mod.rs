@@ -809,8 +809,8 @@ async fn dispatch_scoped(
             apart(move || transfer::dispatch(operation, request, context))
         }
         SecurityAnswer => apart(move || security::dispatch(operation, request, context)),
-        StateList | StateRead | StateWrite | StateWriters | StateHistory | StateWatch
-        | Evidence | Explain | Preflight | Rehearse | Pair => {
+        StateList | StateRead | StateWrite | StateResult | StateWriters | StateHistory
+        | StateWatch | Evidence | Explain | Preflight | Rehearse | Pair => {
             apart(move || diagnostics::dispatch(operation, request, context))
         }
     };

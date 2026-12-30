@@ -196,6 +196,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::Locate(args) => unary::<ops::Locate>(client, args),
         Request::LocatorResolve(args) => unary::<ops::LocatorResolve>(client, args),
         Request::StateRead(args) => unary::<ops::StateRead>(client, args),
+        Request::StateResult(args) => unary::<ops::StateResult>(client, args),
         Request::StateWrite(args) => unary::<ops::StateWrite>(client, args),
         Request::StateHistory(args) => unary::<ops::StateHistory>(client, args),
         Request::StateWatch(args) => stream::<ops::StateWatch>(client, args),

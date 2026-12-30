@@ -25600,7 +25600,7 @@
   },
   {
     "name": "state_write",
-    "description": "Write a register with compare-and-set semantics.",
+    "description": "Queue a register write. Save reply.result and pass it to state.result.",
     "inputSchema": {
       "$defs": {
         "RegisterInput": {
@@ -25675,6 +25675,60 @@
     },
     "annotations": {
       "readOnlyHint": false
+    }
+  },
+  {
+    "name": "state_result",
+    "description": "Check a local register write. Poll on durably-queued. A lost conditional write reports cas-conflict.",
+    "inputSchema": {
+      "$defs": {
+        "OutboxId": {
+          "description": "Lowercase hexadecimal text for the 16-byte ID of an entry in the endpoint's outbox, which is\nalso the idempotency key its send carries on the wire.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "StateWriteReceipt": {
+          "additionalProperties": false,
+          "description": "Pass this receipt to state.result on the writing endpoint.",
+          "properties": {
+            "entry": {
+              "$ref": "#/$defs/OutboxId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "entry"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.state.result/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Pass this receipt to state.result on the writing endpoint.",
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/OutboxId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "entry"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
     }
   },
   {

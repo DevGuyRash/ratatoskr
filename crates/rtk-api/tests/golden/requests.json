@@ -1325,6 +1325,10 @@
     "register": "",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "state.result": {
+    "entry": "00000000000000000000000000000000",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "state.write": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "write": {

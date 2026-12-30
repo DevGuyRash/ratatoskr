@@ -537,6 +537,73 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     key
 }
 
+// §6.13. A newcomer can check a predecessor without receiving its payload or
+// inserting it in local history. Each live fallback matters if a newer write burns.
+// The space-scoped digest allows matching a later name without listing old names.
+pub(crate) type RegisterSnapshot = std::collections::BTreeMap<[u8; 32], BTreeSet<Seq>>;
+const INHERITED: &str = "register-inherited";
+
+fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<RegisterSnapshot> {
+    Ok(tx.get(INHERITED, space.as_bytes())?.unwrap_or_default())
+}
+
+pub(crate) fn register_snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<RegisterSnapshot> {
+    let mut snapshot = inherited(tx, space)?;
+    for name in register_names(tx, space)? {
+        let key = register_key(space, &name);
+        let tag = rtk_crypto::sha256(&key);
+        for (seq, _, burned) in register_log(tx, &key)?.writes {
+            if !burned {
+                snapshot.entry(tag).or_default().insert(seq);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
+pub(crate) fn inherit_registers(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    mut snapshot: RegisterSnapshot,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for versions in snapshot.values() {
+        for &seq in versions {
+            if seq.0 == 0 || seq >= commit || !seen.insert(seq) {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+        }
+    }
+    // On readmission keep the values we already hold. Never turn a locally
+    // erased version back into a readable write.
+    for name in register_names(tx, space)? {
+        let key = register_key(space, &name);
+        if let Some(versions) = snapshot.get_mut(&rtk_crypto::sha256(&key)) {
+            for (seq, _, _) in register_log(tx, &key)?.writes {
+                versions.remove(&seq);
+            }
+        }
+    }
+    snapshot.retain(|_, versions| !versions.is_empty());
+    tx.put(INHERITED, space.as_bytes(), &snapshot)
+}
+
+pub(crate) fn forget_inherited(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    let mut snapshot = inherited(tx, space)?;
+    if snapshot.values_mut().any(|versions| versions.remove(&seq)) {
+        snapshot.retain(|_, versions| !versions.is_empty());
+        tx.put(INHERITED, space.as_bytes(), &snapshot)?;
+    }
+    Ok(())
+}
+
+fn inherited_head(tx: &Tx<'_>, space: SpaceId, key: &[u8]) -> Result<Option<Seq>> {
+    Ok(inherited(tx, space)?
+        .get(&rtk_crypto::sha256(key))
+        .and_then(|versions| versions.last().copied()))
+}
+
 // A fallback can be replaced repeatedly (§6.13). Keep the earliest known deadline
 // in the existing row format. Older rows may still name an acknowledgment directly.
 pub(crate) fn replacement_deadline(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Timestamp>> {
@@ -605,6 +672,9 @@ pub(crate) fn current_register(
         let Some(current) = current else {
             return Ok(Ok(None));
         };
+        if inherited_head(ctx.tx, space, &key)?.is_some_and(|seq| seq > current.seq) {
+            return Ok(Ok(None));
+        }
         let decision = match receive::message(ctx.tx, space, current.seq)? {
             Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?,
             None => Ok(()),
@@ -1237,6 +1307,15 @@ pub(crate) fn apply_sequenced(
             let key = register_key(record.space, &write.register);
             let mut log = register_log(ctx.tx, &key)?;
             let mut register = register_state(&log, &write.register);
+            if let Some(seq) = inherited_head(ctx.tx, record.space, &key)?
+                && register.current().is_none_or(|current| seq > current.seq)
+            {
+                // A comparison base only. Never persist or expose a synthetic value.
+                register = Register::new(&write.register);
+                register
+                    .write(seq, Vec::new(), None)
+                    .map_err(|err| err.outcome())?;
+            }
             let entitled = record
                 .policy
                 .may_write_register(&write.register, sender, at);
@@ -1250,35 +1329,34 @@ pub(crate) fn apply_sequenced(
                     Err(Outcome::PolicyDenied)
                 },
             );
-            if result.is_ok() {
-                log.writes.push((message.seq, write.clone(), false));
-                let mode: rtk_delivery::RegisterHistory = ctx
-                    .tx
-                    .get(
-                        "register-history-mode",
-                        &rtk_codec::to_vec(&(record.space, &write.register))?,
-                    )?
-                    .unwrap_or(rtk_delivery::RegisterHistory::All);
-                if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) =
-                    (mode, prior)
-                {
-                    // Each acknowledgment waits independently. Only verified evidence
-                    // supplies a deadline, even if this replacement itself burns first.
-                    match trigger {
-                        BurnTrigger::AfterAck => ctx.tx.put(
-                            crate::acknowledgment::REPLACED,
-                            &seq_key(record.space, message.seq),
-                            &seq,
-                        )?,
-                        BurnTrigger::AtTime { at } => retire_by(ctx, seq, message, at)?,
-                        BurnTrigger::AfterDuration { after } => retire_by(
-                            ctx,
-                            seq,
-                            message,
-                            annotation.statement.delivered_at.saturating_add(after),
-                        )?,
-                        _ => return Err(Outcome::PolicyDenied.into()),
-                    }
+            if let Err(error) = result {
+                return Ok(own.then(|| error.outcome()));
+            }
+            log.writes.push((message.seq, write.clone(), false));
+            let mode: rtk_delivery::RegisterHistory = ctx
+                .tx
+                .get(
+                    "register-history-mode",
+                    &rtk_codec::to_vec(&(record.space, &write.register))?,
+                )?
+                .unwrap_or(rtk_delivery::RegisterHistory::All);
+            if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) = (mode, prior) {
+                // Each acknowledgment waits independently. Only verified evidence
+                // supplies a deadline, even if this replacement itself burns first.
+                match trigger {
+                    BurnTrigger::AfterAck => ctx.tx.put(
+                        crate::acknowledgment::REPLACED,
+                        &seq_key(record.space, message.seq),
+                        &seq,
+                    )?,
+                    BurnTrigger::AtTime { at } => retire_by(ctx, seq, message, at)?,
+                    BurnTrigger::AfterDuration { after } => retire_by(
+                        ctx,
+                        seq,
+                        message,
+                        annotation.statement.delivered_at.saturating_add(after),
+                    )?,
+                    _ => return Err(Outcome::PolicyDenied.into()),
                 }
             }
             ctx.tx.put(kind::REGISTER, &key, &log)?;
@@ -1287,9 +1365,6 @@ pub(crate) fn apply_sequenced(
                 &seq_key(record.space, message.seq),
                 &write.register,
             )?;
-            if let Err(error) = result {
-                return Ok(own.then(|| error.outcome()));
-            }
         }
         Payload::Text(TextPayload {
             supersedes: Some(target),

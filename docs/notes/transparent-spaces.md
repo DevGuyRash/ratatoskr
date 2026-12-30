@@ -8,6 +8,8 @@ A transparent space is one its host can read. Everything else a member relies on
 
 A transparent space is an MLS group like any other. Admission, join-consent, removal, epochs, key rotation, the newcomer handoff and the order of commits are the same code with the same checks. The group also encrypts what the host has no business reading: messages of kind `control` and `checkpoint`, which carry the space's state and keys (the locator key among them), and `secret`, which carries an envelope and its policy.
 
+Register writes (`state`) also stay sealed, even in a listed forum. The broker sees the kind and sequence, but cannot read the register name, value or condition or include them in a public feed. The specific confidentiality rule in §6.13 applies in every room.
+
 Every other kind travels in the clear. The kind is in the signed public header, so the sender, the broker and every member decide the form alike (`rtk_proto::travels_clear`).
 
 ## Which kind of space this is

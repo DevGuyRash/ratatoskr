@@ -151,7 +151,10 @@ fn what_must_stay_sealed_never_opens_as_a_clear_message() {
         );
         let message = ClearMessage::sign(&header, 1, plaintext, &keys.device).unwrap();
         let opened = message.open(&header, &keys.device.verifying_key());
-        let sealed = matches!(kind, Kind::Control | Kind::Checkpoint | Kind::Secret);
+        let sealed = matches!(
+            kind,
+            Kind::Control | Kind::Checkpoint | Kind::Secret | Kind::State
+        );
         assert_eq!(opened.is_err(), sealed, "{name}");
         assert_eq!(travels_clear(&kind), !sealed, "{name}");
     }

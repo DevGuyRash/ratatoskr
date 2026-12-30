@@ -295,3 +295,7 @@ An appointment publishes only a salted commitment bound to the space, request an
 ## Standing notices (§14.7)
 
 The sealed welcome carries active standalone notices beside the signed handoff. The handoff binds their digest. Unlike sequenced policy, the readable set can differ with time and burns, so it does not enter the epoch comparison. The admitting device attests that the notices were in force. The receiving device checks the sequencer annotation, author signature and body opening and stores each as history only, under its original position and retention rules. The saved handoff evidence contains only the digest of this set.
+
+## Conditional register writes (§6.13)
+
+With history set to none, a newcomer cannot read a previous register value. It can still check the next write's `if_seq`. The signed, sealed handoff carries the sequence numbers of valid, unburned versions grouped by a space-specific digest of the name. The digest lets a member match a known or guessed name. It carries no value and creates no history entry. Earlier positions allow fallback after a global burn. A returning member keeps values it already holds. These positions count towards the Welcome size limit. They depend on local erasure and are vouched for by the admitting device, outside the comparison of authority documents.

@@ -201,6 +201,10 @@ struct Handoff {
     commit: Seq,
     newcomer: DeviceId,
     state: State,
+    /// Retained positions depend on local erasure, so they travel under the
+    /// committer's signature but do not decide the authority-state digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    registers: crate::ops::RegisterSnapshot,
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
@@ -606,6 +610,7 @@ fn mandatory(
     let roots = crate::trust::rotations(ctx, roster)?;
     Ok((
         Handoff {
+            registers: crate::ops::register_snapshot(ctx.tx, space)?,
             notice_digest: rtk_proto::tagged_digest("ratatoskr.sdk.standing-notices", &notices)?,
             space,
             commit,
@@ -821,6 +826,7 @@ pub(crate) fn accept(
         &handoff.missed,
     )?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
+    crate::ops::inherit_registers(ctx.tx, space, commit, handoff.registers.clone())?;
     crate::request_close::install(ctx.tx, space, &state.requests)?;
     install(ctx, space, &state)?;
     crate::ops::install_notices(ctx, space, commit, &notices)?;

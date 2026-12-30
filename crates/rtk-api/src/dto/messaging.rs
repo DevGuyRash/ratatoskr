@@ -1239,6 +1239,15 @@ pub struct StateWriteRequest {
     pub write: RegisterInput,
 }
 
+/// Pass this receipt to state.result on the writing endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StateWriteReceipt {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub entry: OutboxId,
+}
+
 /// Current or historical register version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StateValue {

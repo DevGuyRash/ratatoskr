@@ -775,7 +775,7 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
     let space = daemon.up().await.solo.space;
     let name = "sealed register identifier";
     let marker = "sealed register payload";
-    support::outcome(
+    assert!(matches!(
         daemon
             .call::<ops::StateWrite>(&StateWriteRequest {
                 space,
@@ -785,9 +785,14 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
                     if_seq: None,
                 },
             })
-            .await,
-        rtk_types::Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::DurablyQueued,
+            result: Some(_),
+            ..
+        }
+    ));
     let read = StateReadRequest {
         space,
         register: name.into(),

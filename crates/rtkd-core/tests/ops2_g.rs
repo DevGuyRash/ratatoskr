@@ -126,9 +126,9 @@ async fn register_and_governance_reads_cross_the_local_api() {
         queued.reply,
         Reply::Reported {
             outcome: Outcome::DurablyQueued,
-            result: None,
+            result: Some(StateWriteReceipt { space: queued_space, .. }),
             ..
-        }
+        } if queued_space == space
     ));
 
     let read = client

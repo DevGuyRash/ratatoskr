@@ -153,7 +153,83 @@ async fn racing_conditional_register_writes_resolve_alike_and_the_loser_learns_c
             .unwrap()
             .unwrap();
         assert_eq!(current.value, value);
+        let history = member
+            .endpoint
+            .register_history_refs(space, name(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            history.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            [base, winner]
+        );
     }
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn newcomer_checks_conditional_register_writes_without_reading_the_old_value() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 3, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let write = async |value: &str, expected| {
+        let id = alice
+            .endpoint
+            .write_register(
+                space,
+                thread,
+                "plan".into(),
+                value.as_bytes().to_vec(),
+                expected,
+            )
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap()
+    };
+    let old = write("old", None).await;
+    let base = write("private", Some(old)).await;
+    common::join(&pki, &alice, &a, &bob, space).await;
+    assert!(
+        bob.endpoint
+            .register(space, "plan".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let stale = bob
+        .endpoint
+        .write_register(space, thread, "plan".into(), vec![1], Some(old))
+        .await
+        .unwrap();
+    assert!(matches!(
+        b.wait_accepted(stale, WAIT).await,
+        Err(SdkError::Outcome(Outcome::CasConflict))
+    ));
+    let first = write("shared", Some(base)).await;
+    let last = write("later", Some(first)).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .register(space, "plan".into())
+            .await
+            .unwrap()
+            .is_some_and(|v| v.seq == last && v.value == b"later")
+    })
+    .await;
     a.close().await;
     b.close().await;
 }

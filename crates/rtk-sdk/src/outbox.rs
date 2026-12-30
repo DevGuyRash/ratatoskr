@@ -3420,6 +3420,32 @@ impl Endpoint {
         self.run(move |ctx| status(ctx, id)).await
     }
 
+    /// The original verdict of this endpoint's register write (§6.13), even
+    /// after a later write replaces it. Pending sends report durably-queued.
+    pub async fn register_write_result(
+        &self,
+        space: SpaceId,
+        id: OutboxId,
+    ) -> Result<(Generation, Seq)> {
+        self.run(move |ctx| {
+            let entry = load(ctx.tx, id)?
+                .filter(|entry| entry.space == space && entry.meta.kind == Kind::State)
+                .ok_or(Outcome::NotFound)?;
+            if let EntryState::Accepted {
+                annotation, seq, ..
+            } = entry.state
+            {
+                return Ok((annotation.statement.generation, seq));
+            }
+            match status(ctx, id)? {
+                OutboxStatus::Queued => Err(Outcome::DurablyQueued.into()),
+                OutboxStatus::Held(outcome) | OutboxStatus::Failed(outcome) => Err(outcome.into()),
+                OutboxStatus::Accepted { .. } => Err(crate::store::corrupt("register acceptance")),
+            }
+        })
+        .await
+    }
+
     /// Where an outbox entry stands, or `None` where its source burned and the log can still show
     /// what became of it.
     pub(crate) async fn known_status(&self, id: OutboxId) -> Result<Option<OutboxStatus>> {

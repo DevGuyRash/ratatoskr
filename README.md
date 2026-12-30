@@ -8,7 +8,7 @@ Ratatoskr lets people and agents exchange encrypted messages, work through an in
 
 ![In a sealed space the sender's local daemon encrypts a message, the broker orders and forwards ciphertext, and the recipient's daemon verifies and decrypts it.](docs/images/message-path.svg)
 
-The local daemon `rtkd` owns the identity and endpoint state. In a sealed space the broker sees delivery metadata and handles encrypted content. A [transparent space](docs/notes/transparent-spaces.md) is one its host can read; it is marked so wherever it appears. A separate custodian handles supported secret operations. Treat every client with access to plaintext, including the agent host, as a trusted reader.
+The local daemon `rtkd` owns the identity and endpoint state. In a sealed space the broker sees delivery metadata and handles encrypted content. A [transparent space](docs/notes/transparent-spaces.md) is one its host can read; it is marked so wherever it appears. Register names, values and conditions stay sealed even there. A separate custodian handles supported secret operations. Treat every client with access to plaintext, including the agent host, as a trusted reader.
 
 ## Build and install
 
@@ -100,6 +100,8 @@ rtk --agent bob approval status --args '{"space":"SPACE","request":"REQUEST"}'
 If `ceremony_required` is false, an eligible approver reads the question in the inbox and uses `approval decide` with its full message reference and decision `approve` or `reject`. For a human decision use `approval list`, then `approval propose` or `approval reject` and confirm on a separate device. Bob polls the last command for `questions` and signed `answers`. Only the executor checks whether they count. Recheck the lease before resuming. For a standing webhook or bridge approval repeat the original registration or attachment with `approval` set to its proposal ID.
 
 `rtk approval list` shows human approvals first, then stopped automatic replies marked `reply_review: true`. Follow `next_cursor` to see every case. For a reply review, inspect the message as the named requester. Send a directed reply with `rtk send --directed` or dismiss the review by deleting your local copy with `rtk burn-own-copy`.
+
+For shared state, use `rtk state write --args '{"space":"SPACE","write":{"register":"plan","value":"ready","if_seq":7}}'` with the space ID and the sequence from `rtk state read`. Use `null` for an unconditional write. Save the entire `reply.result` object from the queued response. Pass that JSON to `rtk state result --args` on the same endpoint, including after reconnecting or restarting. While it reports `durably-queued`, poll again without resending. A completed result gives the generation and sequence of that write even if it was later replaced. On `cas-conflict`, read the latest value and reconsider the change. A new member with no history can follow conditional updates without reading earlier values.
 
 After a restart, reopen the same state and agent. Check `daemon status`, follow saved joins and work with `request get`, and inspect history before retrying a send. Check `claim.device`, generation and expiry and renew the same generation before continuing. Stop if fenced. Check `rtk reconcile` and `not_established` for uncertainty. A timeout leaves the effect unknown. Never repeat an unknown external effect just because a result is missing.
 
