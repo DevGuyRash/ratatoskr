@@ -133,6 +133,8 @@ const MAX_RESTRICTED_REGISTERS: usize = 256;
 /// Whether a space can be what `policy` and `group` say, for whoever makes, changes or is asked to
 /// join it.
 pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+    // PC-13 also applies before a fork can request approval or a policy can be queued.
+    group.profile.ciphersuite()?;
     if !group.required_proven.is_empty() {
         crate::withdrawal::require_usable(ctx.tx, &group.required_proven)?;
     }

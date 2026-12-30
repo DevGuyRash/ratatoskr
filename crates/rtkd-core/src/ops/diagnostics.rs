@@ -2146,14 +2146,6 @@ async fn preflight_other(
     if let PreflightAction::Space(create)
     | PreflightAction::Template(TemplateApplyRequest { create }) = &input.action
     {
-        if create.profile == CryptoProfile::LongTermConfidential {
-            return crate::api::reported(
-                operation,
-                Outcome::CapabilityAbsent,
-                None,
-                Some("hybrid HPKE unavailable in this build (PRD §7.2)"),
-            );
-        }
         let (document, kind, options) =
             super::space::creation_plan(&runtime, create.clone()).await?;
         let (preview, label) = endpoint

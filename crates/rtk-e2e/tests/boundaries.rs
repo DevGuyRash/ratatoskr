@@ -138,6 +138,10 @@ async fn run_secret(backend: common::Backend) {
     let mut fixture = secret::Fixture::new(backend, &canary).await;
     let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
     secret::scan_endpoint(&scanner, endpoint_pid);
+    let ceremony = fixture
+        .daemon
+        .evidence_case("ceremony", &["secret.s2.contained"])
+        .await;
     let origin = fixture.api.origin();
     let address = origin.strip_prefix("https://").unwrap();
     let display = "pinned e2e credential";
@@ -211,6 +215,7 @@ async fn run_secret(backend: common::Backend) {
             Some("activation already completed".into())
         )
     );
+    ceremony.passed();
     // §17.5, §7.11: S2 is never delivered to an unconfined local-API caller (SC-3, X0), even
     // for this activated, in-policy secret and its own use; nothing reaches the API.
     let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();

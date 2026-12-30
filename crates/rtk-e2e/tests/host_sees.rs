@@ -27,6 +27,7 @@ use rtk_types::{DurationMs, Generation, MessageRef, PrincipalId, WakeLevel};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
 
 /// SDK submissions before transport, including retries.
 #[derive(Default)]
@@ -118,21 +119,48 @@ impl ExternalSystem for Billing {
 
 /// One value per sealed field, and what each stands for.
 #[derive(Default)]
-struct Planted(Vec<(&'static str, Vec<u8>)>);
+struct Planted(Vec<(&'static str, Zeroizing<Vec<u8>>)>);
 
 impl Planted {
     fn text(&mut self, field: &'static str) -> String {
         let canary = Canary::generate(&mut rand_core::OsRng);
-        self.0.push((field, canary.value().to_vec()));
+        self.0
+            .push((field, Zeroizing::new(canary.value().to_vec())));
         String::from_utf8(canary.value().to_vec()).unwrap()
     }
     fn scanner(&self) -> CanaryScanner {
         let values = self.0.iter();
-        CanaryScanner::new(values.map(|(_, value)| Canary::new(value.clone()).unwrap())).unwrap()
+        CanaryScanner::new(values.map(|(_, value)| Canary::new(value.to_vec()).unwrap())).unwrap()
     }
     fn fields(&self, found: Vec<rtk_testkit::canary::Leak>) -> BTreeSet<&'static str> {
         found.iter().map(|leak| self.0[leak.canary.0].0).collect()
     }
+}
+
+/// AT-A1. OpenMLS discards the intermediate epoch secret. Inspect the
+/// member fixture's actual retained epoch derivatives, including the exporter.
+/// Keep this storage-format hook entirely outside the shipped programs.
+fn epoch(member: &sdk::Member, space: rtk_types::SpaceId, field: &str) -> Zeroizing<Vec<u8>> {
+    let db = rusqlite::Connection::open_with_flags(
+        &member.db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let path = format!("$.{field}.secret.value.vec");
+    let group = serde_json::to_string(space.as_bytes()).unwrap();
+    let bytes: String = db
+        .query_row(
+            "SELECT json_extract(CAST(v AS TEXT), ?1) FROM mls_kv
+         WHERE json_extract(CAST(k AS TEXT), '$[2]') = 'epoch'
+         AND json_extract(CAST(k AS TEXT), '$[3].value.vec') = ?2",
+            [path, group],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let encoded = Zeroizing::new(bytes);
+    let key = Zeroizing::new(serde_json::from_str::<Vec<u8>>(&encoded).unwrap());
+    assert_eq!(key.len(), 32);
+    key
 }
 
 /// Call `look` for every file below `path`; sockets hold nothing.
@@ -164,12 +192,14 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
 
     // A rule of Alice's consent manifest names a contact whose requests need approval.
     let contact = PrincipalId::from_bytes(common::random16());
-    planted
-        .0
-        .push(("a consent rule", contact.to_string().into_bytes()));
-    planted
-        .0
-        .push(("binary contact", contact.as_bytes().to_vec()));
+    planted.0.push((
+        "a consent rule",
+        Zeroizing::new(contact.to_string().into_bytes()),
+    ));
+    planted.0.push((
+        "binary contact",
+        Zeroizing::new(contact.as_bytes().to_vec()),
+    ));
     let rule = ConsentRule::new(
         ConsentSubject::Principal(contact),
         ConsentAction::Contact,
@@ -184,12 +214,18 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     .unwrap();
     let alice = sdk::Member::enroll_with_rule(&pki, 9301, PrincipalKind::Human, rule).await;
     let bob = sdk::Member::enroll(&pki, 9302, PrincipalKind::Human).await;
+    let carol = sdk::Member::enroll(&pki, 9303, PrincipalKind::Human).await;
     sdk::introduce(&alice, &bob).await;
+    sdk::introduce(&alice, &carol).await;
+    sdk::introduce(&bob, &carol).await;
 
     let state = env.path("broker");
     std::fs::create_dir_all(&state).unwrap();
     support::private(&state.join("broker.seed"), &env.seed);
-    for (index, facts) in [&alice.facts, &bob.facts].into_iter().enumerate() {
+    for (index, facts) in [&alice.facts, &bob.facts, &carol.facts]
+        .into_iter()
+        .enumerate()
+    {
         let entry = rtk_kt::KtEntry {
             principal: facts.credential.statement.principal_id,
             devices: vec![facts.chain[0].certificate.statement.clone()],
@@ -213,8 +249,8 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
             Recorded(pki::connector(network.clone(), address), received.clone()),
         )
     };
-    for member in [&alice, &bob] {
-        member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    for member in [&alice, &bob, &carol] {
+        member.endpoint.apply_feeds(pki.feeds(3)).await.unwrap();
     }
     let (a, b) = (connect(&alice), connect(&bob));
     a.connected(WAIT).await.unwrap();
@@ -491,6 +527,47 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     let id = alice.endpoint.send(post).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
     let post = alice.endpoint.sent_ref(id).await.unwrap();
+    let c = connect(&carol);
+    c.connected(WAIT).await.unwrap();
+    c.flush();
+    let previous = epoch(&alice, space, "exporter_secret");
+    sdk::join(&pki, &alice, &a, &carol, space).await;
+    sdk::confirm_growth(&alice, space).await;
+    let body = planted.text("three-member message");
+    let message = Compose::new(
+        space,
+        main,
+        Payload::Text(TextPayload {
+            text: body.clone(),
+            supersedes: None,
+        }),
+    );
+    let id = alice.endpoint.send(message).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let sent = alice.endpoint.sent_ref(id).await.unwrap();
+    for member in [&bob, &carol] {
+        arrived(member, sent).await;
+        let seen = member.endpoint.visible_message(sent).await.unwrap();
+        assert!(matches!(seen.payload, Payload::Text(text) if text.text == body));
+    }
+    for field in [
+        "exporter_secret",
+        "init_secret",
+        "external_secret",
+        "resumption_psk",
+        "epoch_authenticator",
+    ] {
+        let key = epoch(&alice, space, field);
+        assert!(key == epoch(&bob, space, field) && key == epoch(&carol, space, field));
+        assert!(key != previous);
+        planted.0.push((
+            field,
+            Zeroizing::new(serde_json::to_vec(key.as_slice()).unwrap()),
+        ));
+        planted.0.push((field, key));
+    }
+    planted.0.push(("previous exporter", previous));
+    c.close().await;
     a.close().await;
     b.close().await;
 

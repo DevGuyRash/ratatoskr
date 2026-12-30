@@ -138,5 +138,21 @@ pub(crate) fn report(
     )?;
     #[cfg(feature = "calls")]
     let facts = crate::calls::label_facts(ctx, record.space, facts)?;
-    Ok(rtk_labels::combinations::validate(&facts))
+    let mut report = rtk_labels::combinations::validate(&facts);
+    scope_to_space(&mut report);
+    Ok(report)
+}
+
+/// Only these predicates have all their inputs in the current space projection.
+/// The owning operations check the others when submitted. A default false value
+/// in this snapshot says nothing about the outcome of those checks.
+pub(crate) fn scope_to_space(report: &mut rtk_labels::CombinationReport) {
+    report.not_evaluated = rtk_labels::combinations::PROHIBITED
+        .iter()
+        .filter(|rule| {
+            !report.prohibited.iter().any(|v| v.id.as_str() == rule.id)
+                && !matches!(rule.id, "PC-01" | "PC-02" | "PC-03" | "PC-04" | "PC-08")
+        })
+        .map(|rule| rule.id.to_owned())
+        .collect();
 }

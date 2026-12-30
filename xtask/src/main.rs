@@ -39,6 +39,7 @@ commands:
            incl. yanked crates, sources); reports what the tests left unproven
            in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
   ci parts        the parts of ci for machines that run side by side, as JSON
+  ci release      run the whole check and require the provider and capability evidence runs
   ci <part>       run one of them; its results go to xtask-results in the target directory
   ci verdict <results-dir>
            judge the results of all of them, one directory for each
@@ -61,6 +62,12 @@ fn main() -> ExitCode {
     let result = match (args.next().as_deref(), args.next()) {
         (Some("ci"), None) => run_ci(),
         (Some("ci"), Some(what)) => match (what.as_str(), args.next(), args.next()) {
+            ("release", None, None) => run_ci().and_then(|()| {
+                evidence::require_release_runs(
+                    &workspace::target_dir(&workspace::root()).join("xtask-results"),
+                    std::env::consts::OS,
+                )
+            }),
             ("parts", None, None) => list_parts(),
             ("verdict", Some(from), None) => verdict(from.as_ref()),
             (name, None, None) => run_part(name),

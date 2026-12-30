@@ -293,7 +293,7 @@ fn release_packages_are_built_only_when_requested_and_without_any_key() {
             })
             .unwrap_or_else(|| panic!("no step runs {command}"))
     };
-    let gates = position("cargo xtask ci");
+    let gates = position("cargo xtask ci release");
     let compared = position("cargo xtask reproduce target/xtask-auditable/release");
     let packaged = position("cargo xtask package target/xtask-auditable/release");
     let kept = steps.last().unwrap()["with"]["path"].as_str().unwrap();

@@ -413,7 +413,6 @@ impl Endpoint {
             if rights.is_empty()
                 || rights.len() > MAX_RIGHTS
                 || expiry <= ctx.now
-                || expiry.saturating_since(ctx.now) > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
                 || !record.policy.rights.contains_key(&principal)
             {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -431,6 +430,11 @@ impl Endpoint {
                     expiry,
                     authority_generation,
                 )?);
+            }
+            // PC-09. Report a violated security bound from ScopedGrant first.
+            // The local issuer still declines grants beyond its one-hour policy.
+            if expiry.saturating_since(ctx.now) > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME {
+                return Err(Outcome::PolicyDenied.into());
             }
             let constraints = crate::authority::constraints_on(&record, issuer, ctx.now);
             let roster = space::roster(ctx, space)?;

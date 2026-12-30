@@ -2,7 +2,9 @@
 //! pairs. Ordinary test success never grants runtime-fault, interoperability or review status.
 pub mod reach;
 use rtk_crypto::{KeyClass, SigningKey, StatementClass};
-use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, ResultRecord, RunOutcome};
+use rtk_labels::evidence::{
+    EvidenceKind, EvidenceManifest, ResultRecord, ResultTarget, RunOutcome,
+};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -437,6 +439,17 @@ fn write_test_result(
     std::fs::write(scope.join(format!("{result_hash}.rce")), bytes).map_err(|e| e.to_string())
 }
 
+fn case_target(target: &str) -> Result<ResultTarget, String> {
+    if rtk_labels::evidence::NAMED_GROUPS.contains(&target) {
+        Ok(ResultTarget::Group(target.into()))
+    } else {
+        target
+            .parse()
+            .map(ResultTarget::Capability)
+            .map_err(|e: rtk_types::ParseError| e.to_string())
+    }
+}
+
 fn test_result(
     hash: [u8; 32],
     configuration: &str,
@@ -455,15 +468,7 @@ fn test_result(
         completed_at: rtk_types::Timestamp::from_millis(
             u64::try_from(completed_at).map_err(|e| e.to_string())?,
         ),
-        target: if rtk_labels::evidence::NAMED_GROUPS.contains(&target) {
-            rtk_labels::evidence::ResultTarget::Group(target.into())
-        } else {
-            rtk_labels::evidence::ResultTarget::Capability(
-                target
-                    .parse()
-                    .map_err(|e: rtk_types::ParseError| e.to_string())?,
-            )
-        },
+        target: case_target(target)?,
         kind: EvidenceKind::Implementation,
         outcome,
     };
@@ -513,4 +518,83 @@ fn write_w5(results: &Path) -> Result<(), String> {
         serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())
+}
+
+/// §22.2. Require a fresh full run on *every* release, including replacements
+/// inside a provider that leave the package name and version unchanged. Called
+/// only after the complete CI verdict on the freshly emptied results directory.
+pub fn require_release_runs(results: &Path, os: &str) -> Result<(), String> {
+    // The whole controller suite has cfg(unix). Its absence on Windows
+    // earns no group coverage and cannot satisfy a claim requiring NG-18.
+    let mut excluded = std::collections::BTreeSet::new();
+    let gaps = crate::results::unproven(results)?;
+    if !gaps.is_empty() {
+        return Err(gaps.join("\n"));
+    }
+    let log_passed = |program: &str, case: &str| {
+        let path = results.join("programs").join(format!("{program}.log"));
+        let log = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let expected = format!("test {case} ... ok");
+        if !log.lines().any(|line| line == expected) {
+            return Err(format!("{program}: missing passing release case {case}"));
+        }
+        Ok(())
+    };
+    for (program, case) in [
+        (
+            "rtk-mls.test.lifecycle",
+            "three_members_aad_removal_exporters_and_epoch_stale",
+        ),
+        (
+            "rtk-store.test.apply_state",
+            "sqlite_domain_tables_and_burn_commit_with_journal_progress",
+        ),
+        (
+            "rtk-wasm.test.runtime.all-features",
+            "differential_numeric_results_and_traps",
+        ),
+        (
+            "rtk-wasm.test.runtime.all-features",
+            "differential_structural_and_resource_corpus",
+        ),
+    ] {
+        log_passed(program, case)?;
+    }
+    let mut pending = std::collections::BTreeSet::new();
+    for &(package, suite, case, target) in CASES {
+        let key = (case.to_owned(), case_target(target)?);
+        if suite == "ops_identity_controller" && os == "windows" {
+            excluded.insert(key);
+            continue;
+        }
+        log_passed(&format!("{package}.test.{suite}"), case)?;
+        pending.insert(key);
+    }
+    for entry in std::fs::read_dir(results.join("capability-runs")).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        for record in read_records(&path, false)? {
+            let run = record.run();
+            let key = (run.case.clone(), run.target.clone());
+            if run.outcome == RunOutcome::Failed
+                || (run.outcome == RunOutcome::Skipped && !excluded.contains(&key))
+            {
+                return Err(format!("release case {} did not pass", run.case));
+            }
+            if run.outcome == RunOutcome::Passed
+                && run.kind == EvidenceKind::Implementation
+                && run.configuration.starts_with("default-features;")
+                && run
+                    .configuration
+                    .split(';')
+                    .any(|part| part == "test-executable")
+                && run.configuration.ends_with(&format!("-{os}"))
+            {
+                pending.remove(&key);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(format!("missing release evidence: {pending:?}"));
+    }
+    Ok(())
 }
