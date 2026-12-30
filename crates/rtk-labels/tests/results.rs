@@ -462,3 +462,76 @@ fn adapters_and_franking_have_independent_review_and_pair_obligations() {
     );
     manifest.validate().unwrap();
 }
+
+#[test]
+fn claims_require_their_own_measurement_drill_and_reflection_review() {
+    use rtk_labels::guarantees::{Bounds, evaluate};
+    let mut records = Vec::new();
+    let key = SigningKey::generate(&mut SeededRng::from_u64(520), KeyClass::ReleaseSigner);
+    for id in [
+        "core.verification-states",
+        "store.postgres.fenced",
+        "secret.adapter.jwt",
+    ] {
+        let target = ResultTarget::Capability(id.parse().unwrap());
+        for (index, kind) in [
+            EvidenceKind::RuntimeFaultInjectionAndTrace,
+            EvidenceKind::Rehearsal,
+            EvidenceKind::IndependentReview {
+                reviewer: "external".into(),
+                scope: "ordinary review".into(),
+                usability_record: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            records.push(artifact(
+                "test",
+                &format!("{id}-{index}"),
+                target.clone(),
+                kind,
+                RunOutcome::Passed,
+            ));
+        }
+    }
+    for measured in [false, true] {
+        if measured {
+            records.push(artifact(
+                "test",
+                "detection-latency-ms=40",
+                ResultTarget::Capability("core.verification-states".parse().unwrap()),
+                EvidenceKind::RuntimeFaultInjectionAndTrace,
+                RunOutcome::Passed,
+            ));
+            records.push(artifact(
+                "test",
+                "promotion",
+                ResultTarget::Capability("store.postgres.fenced".parse().unwrap()),
+                EvidenceKind::OperationalDrill,
+                RunOutcome::Passed,
+            ));
+        }
+        let mut manifest =
+            EvidenceManifest::from_results([1; 32], "test", records.clone()).unwrap();
+        sign(&mut manifest, &key);
+        let verified = manifest
+            .verify(&key.verifying_key(), &[1; 32], "test")
+            .unwrap();
+        let view = evaluate(
+            "completeness",
+            &Bounds::ok(),
+            &BTreeSet::new(),
+            Some(&verified),
+        )
+        .unwrap();
+        assert_eq!(view.assurance.is_some(), measured);
+        let storage: rtk_types::CapabilityId = "store.postgres.fenced".parse().unwrap();
+        assert_eq!(
+            manifest.capabilities[&storage].meets_requirement(),
+            measured
+        );
+        let adapter: rtk_types::CapabilityId = "secret.adapter.jwt".parse().unwrap();
+        assert!(!manifest.capabilities[&adapter].meets_requirement());
+    }
+}

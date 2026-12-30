@@ -43,7 +43,7 @@ impl EvidenceKind {
             Self::OperationalDrill => EvidenceStatus::OperationallyTested,
         }
     }
-    fn complete(&self, capability: &CapabilityId) -> bool {
+    fn complete(&self, capability: &CapabilityId, case: &str) -> bool {
         match self {
             Self::IndependentReview {
                 reviewer,
@@ -52,6 +52,10 @@ impl EvidenceKind {
             } => {
                 valid_reference(reviewer)
                     && valid_reference(scope)
+                    && (!capability.as_str().starts_with("secret.adapter.")
+                        || scope
+                            .strip_prefix("adapter-and-reflection:")
+                            .is_some_and(valid_reference))
                     && (!matches!(
                         capability.as_str(),
                         "ceremony.cli" | "ceremony.frontend" | "identity.device-code"
@@ -59,6 +63,9 @@ impl EvidenceKind {
                         .as_ref()
                         .is_some_and(|r| valid_reference(r)))
             }
+            Self::Rehearsal if capability.as_str().starts_with("secret.adapter.") => case
+                .strip_prefix("reflecting-fake:")
+                .is_some_and(valid_reference),
             Self::Interoperability {
                 implementations,
                 required_implementations,
@@ -200,7 +207,8 @@ impl EvidenceManifest {
                     }
                     *statuses
                         .entry((id.clone(), record.run.kind.status()))
-                        .or_insert(true) &= passed && record.run.kind.complete(id);
+                        .or_insert(true) &=
+                        passed && record.run.kind.complete(id, &record.run.case);
                 }
                 ResultTarget::Pair {
                     first,

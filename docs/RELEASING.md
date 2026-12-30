@@ -302,3 +302,5 @@ Use the executable SHA-256 printed by `rtk --version`, `rtk-mcp --version` or `r
 ### PostgreSQL release evidence
 
 Before packaging, the Linux x86-64 release pool must have each supported PostgreSQL toolchain in `/usr/lib/postgresql/MAJOR/bin`. The release workflow requires the entire suite with skips disabled for each supported major. Inventory checks the running server against the requested major. Retain each `evidence-postgresql-MAJOR` artifact with the release. Update the matrix and its workflow test when the [community support list](https://www.postgresql.org/support/versioning/) changes, starting at 17 (§25 C3).
+
+For completeness claims the runtime trace must include a passing case named `detection-latency-ms=N` with the measured delay in whole milliseconds. Storage guarantees require an operational drill as well as the security evidence. For adapter opacity use a review scope of `adapter-and-reflection:REFERENCE` covering the grammar and reflection declaration and a rehearsal case of `reflecting-fake:REFERENCE` naming the exercise. Retain the referenced reports for the signer.

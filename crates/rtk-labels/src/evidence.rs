@@ -46,6 +46,14 @@ impl CapabilityEvidence {
         !self.statuses.is_empty()
             && !self.records(EvidenceStatus::Unimplemented)
             && !self.records(EvidenceStatus::Unreviewed)
+            && (!matches!(
+                self.capability.as_str(),
+                "store.e1"
+                    | "store.postgres.fenced"
+                    | "journal.authority.first"
+                    | "journal.evidence"
+                    | "identity.recovery"
+            ) || self.records(EvidenceStatus::OperationallyTested))
             && (!review_gated(&self.capability) || self.records(EvidenceStatus::Reviewed))
             && self
                 .required_statuses()
@@ -448,7 +456,15 @@ impl VerifiedManifest {
             .map_or((EvidenceStatus::Unimplemented, false), |e| {
                 let mut e = e.clone();
                 e.requirement = requirement;
-                (e.best_status(), e.meets_requirement())
+                let measured = requirement != EvidenceRequirement::VerifiedClaim
+                    || self.0.results.iter().any(|record| {
+                        let run = record.run();
+                        matches!(&run.target, ResultTarget::Capability(target) if target == &e.capability)
+                            && run.kind == EvidenceKind::RuntimeFaultInjectionAndTrace
+                            && run.outcome == RunOutcome::Passed
+                            && run.case.strip_prefix("detection-latency-ms=").is_some_and(|value| value.parse::<u64>().is_ok())
+                    });
+                (e.best_status(), measured && e.meets_requirement())
             })
     }
 }
@@ -460,10 +476,15 @@ impl EvidenceManifest {
             let id = def.capability_id();
             let mut evidence = CapabilityEvidence::new(
                 id.clone(),
-                if id.as_str() == "ceremony.frontend" {
-                    EvidenceRequirement::Ceremony
-                } else {
-                    EvidenceRequirement::SecurityGuarantee
+                match id.as_str() {
+                    "ceremony.frontend" | "ceremony.cli" => EvidenceRequirement::Ceremony,
+                    "store.restore" | "store.succession" | "tls.renewal" | "identity.recovery" => {
+                        EvidenceRequirement::StorageRecovery
+                    }
+                    name if name.starts_with("secret.adapter.") => {
+                        EvidenceRequirement::BoundUseOpacity
+                    }
+                    _ => EvidenceRequirement::SecurityGuarantee,
                 },
                 configuration.clone(),
             );
