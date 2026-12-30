@@ -161,7 +161,9 @@ pub(crate) enum Operation {
         active_until: Option<rtk_types::Timestamp>,
         declaration: Option<(rtk_types::RegistrationId, rtk_types::PrincipalId)>,
     },
-    Cursor(Vec<MessageRef>),
+    /// What a delivery is about to carry, and whether it carries the content of each: a message for
+    /// others comes as its header alone.
+    Cursor(Vec<(MessageRef, bool)>),
     /// A ping registration's state, indexed while it is live.
     Ping {
         id: rtk_types::RegistrationId,
@@ -372,7 +374,7 @@ impl Operation {
                 Ok(rtk_types::Seq(0))
             }
             Self::Cursor(targets) => {
-                for target in targets {
+                for (target, whole) in targets {
                     let stored = tx
                         .ciphertext(target.seq)
                         .await?
@@ -381,8 +383,9 @@ impl Operation {
                     if record.digest()? != target.header_digest {
                         return Err(denied());
                     }
-                    // Only ordinary messages have a per-device burn history.
-                    if matches!(record, wire::LogRecord::Message(_)) {
+                    // Only ordinary messages have a per-device burn history, and a device has a part
+                    // in it only for what it gets whole.
+                    if whole && matches!(record, wire::LogRecord::Message(_)) {
                         let bytes = tx
                             .get(
                                 StateTable::Registers,
@@ -853,8 +856,10 @@ where
                 }
                 let Some(frame) = frames.next() else { break };
 
+                let mut whole = true;
                 let annotation = if frame.is::<rtk_proto::Deliver>() {
                     let message: rtk_proto::Deliver = frame.open()?;
+                    whole = !message.mls.is_empty();
                     let annotation = message.annotation.statement;
                     messages.push((message.header.statement, annotation.delivered_at));
                     annotation
@@ -869,13 +874,13 @@ where
                     return Err(denied());
                 }
                 size = size.saturating_add(encoded);
-                targets.push(annotation.message_ref());
+                targets.push((annotation.message_ref(), whole));
                 page.push(frame);
             }
-            let Some(last) = targets.iter().map(|t| t.seq).max() else {
+            let Some(last) = targets.iter().map(|(t, _)| t.seq).max() else {
                 continue;
             };
-            let Some(first) = targets.iter().map(|t| t.seq).min() else {
+            let Some(first) = targets.iter().map(|(t, _)| t.seq).min() else {
                 continue;
             };
             batch += 1;
