@@ -89,6 +89,8 @@ pub struct EndpointRuntime {
     pub(crate) identity_authority: Arc<Mutex<AuthorityInUse>>,
     /// Held while a device is removed from this principal.
     pub(crate) removals: Arc<Mutex<()>>,
+    /// Serialize choosing and recording a direct proposal, never waiting for an answer.
+    pub(crate) direct_opens: Arc<Mutex<()>>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -938,6 +940,7 @@ impl EndpointRuntime {
             kt_reader: Default::default(),
             identity_authority: Default::default(),
             removals: Default::default(),
+            direct_opens: Default::default(),
         })
     }
 

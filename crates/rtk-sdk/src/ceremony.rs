@@ -560,7 +560,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 ));
             } else {
                 text.push_str(&format!("Who asks: {}.\n", airlock.inviter));
-                text.push_str(&if airlock.direct {
+                text.push_str(&if let crate::SpaceKind::Direct { peer } = &airlock.policy.kind
+                    && airlock.inviter.principal == proposal.principal
+                {
+                    let peer = if *peer == proposal.principal { airlock.policy.creator } else { *peer };
+                    format!("Another device of yours asks this device to join your direct space {} with {peer}.\n", airlock.space)
+                } else if airlock.direct {
                     format!(
                         "They ask to open a direct space {} with you, locked to you and them.\n",
                         airlock.space

@@ -1137,6 +1137,9 @@ pub(crate) fn check_policy(
 /// consent manifest is evaluated against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invitation {
+    /// An ordinary direct open can yield to a crossing proposal (§6.11).
+    /// Explicit new topics and invitations to existing spaces cannot.
+    pub reuse_direct: bool,
     /// The inviter already shares the space with another organization (§18.7).
     pub shared_with_partner: bool,
     /// Legacy invitation-time inputs. New invitations hand them over only with the Welcome.
@@ -1181,6 +1184,8 @@ pub struct Invitation {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Invitation")]
 struct InvitationFieldsV2 {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reuse_direct: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shared_with_partner: bool,
     label_snapshot: crate::LabelStateSnapshot,
@@ -1845,7 +1850,7 @@ impl Endpoint {
             return Ok(DirectSpace::Existing(space));
         }
         let (space, invitation) = self
-            .run_changed(move |ctx| propose_direct(ctx, template, peer, note))
+            .run_changed(move |ctx| propose_direct(ctx, template, peer, note, !new))
             .await?;
         Ok(DirectSpace::Proposed {
             space,
@@ -3396,6 +3401,7 @@ fn invite_by(
         .get(LEGACY_LABELS, space.as_bytes())?
         .unwrap_or(label_snapshot);
     let invitation = Invitation {
+        reuse_direct: false,
         shared_with_partner: !crate::partner::orgs_in(ctx, space)?.is_empty(),
         label_snapshot,
         space,
@@ -3428,12 +3434,13 @@ fn propose_direct(
     template: TemplateDocument,
     peer: PrincipalId,
     note: Option<String>,
+    reuse_direct: bool,
 ) -> Result<(SpaceId, Signed<Invitation>)> {
     // It invites the peer, whom this device could not admit either (§4.6): said now, and not once
     // the peer has answered.
     crate::identity_journal::require_high_risk(ctx)?;
     let planned = plan_space(ctx, template, SpaceKind::Direct { peer }, None)?;
-    let invitation = invite_planned(ctx, &planned, peer, note)?;
+    let invitation = invite_planned(ctx, &planned, peer, note, reuse_direct)?;
     ctx.tx
         .put(kind::DIRECT_PROPOSAL, planned.space.as_bytes(), &planned)?;
     Ok((planned.space, invitation))
@@ -3445,6 +3452,7 @@ pub(crate) fn invite_planned(
     planned: &ProposedSpace,
     invitee: PrincipalId,
     note: Option<String>,
+    reuse_direct: bool,
 ) -> Result<Signed<Invitation>> {
     check_note(note.as_deref())?;
     let mut policy = planned.policy.clone();
@@ -3453,6 +3461,7 @@ pub(crate) fn invite_planned(
         .entry(invitee)
         .or_insert_with(|| expected_rights(&planned.policy, invitee));
     let invitation = Invitation {
+        reuse_direct,
         shared_with_partner: false,
         label_snapshot: Default::default(),
         space: planned.space,
@@ -3610,7 +3619,9 @@ fn admission_world(
         via_bridge: bridged,
         ..Default::default()
     };
-    let action = if direct || bridged {
+    // A device joining its own principal's existing direct space answers
+    // an admission request. Opening contact with the other principal is separate.
+    let action = if (direct && inviter != ctx.principal()?) || bridged {
         ConsentAction::Contact
     } else {
         ConsentAction::Admission
@@ -3719,6 +3730,32 @@ pub(crate) fn consent_withdrawn(
         || linked_refusal(ctx, &record.policy, &held, &world, ctx.now)?)
 }
 
+/// Rights can outlive the last MLS leaf. Only an authenticated current roster
+/// of an operational space establishes that the principals still share it (§6.11).
+pub(crate) fn shared_space(
+    ctx: &mut Ctx<'_>,
+    peer: PrincipalId,
+    eligible: impl Fn(SpaceId) -> Result<bool>,
+) -> Result<Option<SpaceId>> {
+    let me = ctx.principal()?;
+    for record in all(ctx.tx)?.into_iter().filter(SpaceRecord::is_operational) {
+        if eligible(record.space)?
+            && crate::endpoint::with_mls_read(ctx, |p, v| {
+                let snapshot = Group::from_space(record.space).info(p, v)?;
+                Ok(snapshot.active
+                    && snapshot
+                        .members
+                        .iter()
+                        .any(|member| member.principal == peer)
+                    && snapshot.members.iter().any(|member| member.principal == me))
+            })?
+        {
+            return Ok(Some(record.space));
+        }
+    }
+    Ok(None)
+}
+
 /// The invitee's consent to an invitation, and whether it is an introduction. Opening a direct
 /// space is `contact` (§6.11): with a principal sharing a space, the manifest's `allow`, `ask`
 /// or `deny` decides it; with one sharing none it is an introduction, which lands in the
@@ -3763,26 +3800,8 @@ fn admission_consent_at(
     {
         return Ok((rtk_proto::ConsentDecision::Allow, false));
     }
-    // Rights can outlive the last MLS leaf. Only an authenticated current roster of an
-    // operational space establishes that both principals still share a space (§6.11).
-    let mut shares_a_space = false;
-    for record in all(ctx.tx)?.into_iter().filter(SpaceRecord::is_operational) {
-        shares_a_space = crate::endpoint::with_mls_read(ctx, |p, v| {
-            let snapshot = Group::from_space(record.space).info(p, v)?;
-            Ok(snapshot.active
-                && snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.principal == invitation.inviter)
-                && snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.principal == identity.certificate.statement.principal))
-        })?;
-        if shares_a_space {
-            break;
-        }
-    }
+    let shares_a_space = invitation.inviter == ctx.principal()?
+        || shared_space(ctx, invitation.inviter, |_| Ok(true))?.is_some();
     let direct = matches!(invitation.group.membership, MembershipLock::Pair(..));
     let (action, mut world) = admission_world(
         ctx,

@@ -1260,6 +1260,12 @@ pub struct IntroductionCards {
 pub enum IntroductionStep {
     /// The sender's invitation.
     Introduce(serde_bytes::ByteBuf),
+    /// Retry with an existing shared roster the recipient's broker can check (§12.9).
+    /// The proposed space stays sealed.
+    FromMember {
+        shared_space: SpaceId,
+        sealed: serde_bytes::ByteBuf,
+    },
     /// The recipient's answer. A later answer replaces it until the sender admits one.
     Answer(serde_bytes::ByteBuf),
     /// The recipient's refusal of the Welcome it was sent: it takes no part in the join, and asks
