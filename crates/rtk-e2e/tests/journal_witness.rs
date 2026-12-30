@@ -1762,7 +1762,7 @@ async fn journal_return(env: Env, large: bool) {
     if !large {
         for step in [
             "prepared",
-            "begun",
+            "fenced",
             "generation",
             "evidence",
             "authority",

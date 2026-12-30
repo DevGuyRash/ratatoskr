@@ -185,11 +185,17 @@ async fn partner_marks(env: Env) {
     // Both the imported head and a later checkpoint see the same short journal.
     let mut later = head;
     later.generation = head.generation.next().unwrap();
+    // The helper reuses signing keys but issues new declarations. Keep
+    // the original pins for both sets of signatures.
+    let checkpoint = rtk_broker::WitnessedHeads {
+        policy: heads.policy.clone(),
+        ..witnessed_pair(&[], &[later], &log_key(7))
+    };
     let failed = start_recovery(
         &env,
         Stores::main(&env),
         Start {
-            witnessed: Some(witnessed_pair(&[], &[later], &log_key(7))),
+            witnessed: Some(checkpoint),
             ..Start::default()
         },
     )
