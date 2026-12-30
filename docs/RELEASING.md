@@ -282,3 +282,7 @@ Until each of these is tried, the release notes say that it was only shown again
 14. **A real browser and passkey, and an ACME certificate** for a server at a public address.
 15. **A reference machine** for the speed targets (PRD §15.3): 8 vCPUs, 16 GiB of memory, NVMe storage, and nothing else running.
 16. **Hardware keys,** once recovery with them is built: an OpenPGP card, a PKCS#11 token with `CKM_EDDSA` and a roaming FIDO2 key.
+
+### Separate ceremony frontends
+
+On each endpoint open, call `Endpoint::verify_client_release` with the installed release update and installer trust. Set `ReleaseTrust::ceremony` to the running configuration obtained independently and the signed evidence manifest for the frontend artifact. Its `ceremony.frontend` review must include a recorded usability evaluation of the wording and flows. A CLI evaluation covers only the CLI. The SDK checks the artifact digest, configuration, result records and signature under a pinned release signer. Release verification alone can succeed while `confirm_proposal` still returns `ceremony-required` with the original proposal ID. Rechecking without matching evidence removes permission to sign.

@@ -52,10 +52,12 @@ impl EvidenceKind {
             } => {
                 valid_reference(reviewer)
                     && valid_reference(scope)
-                    && (!matches!(capability.as_str(), "ceremony.cli" | "identity.device-code")
-                        || usability_record
-                            .as_ref()
-                            .is_some_and(|r| valid_reference(r)))
+                    && (!matches!(
+                        capability.as_str(),
+                        "ceremony.cli" | "ceremony.frontend" | "identity.device-code"
+                    ) || usability_record
+                        .as_ref()
+                        .is_some_and(|r| valid_reference(r)))
             }
             Self::Interoperability {
                 implementations,

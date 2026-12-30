@@ -58,6 +58,7 @@ pub fn trust() -> ReleaseTrust {
             2,
         )
         .unwrap(),
+        ceremony: None,
         origin: ORIGIN.into(),
         log_key: log_key().public_key(),
         witnesses: WitnessPolicy::new(
@@ -115,4 +116,40 @@ pub fn update(version: u64, now: Timestamp, witnesses: &[u8]) -> ReleaseUpdate {
         consistency_proof: Vec::new(),
         downgrade: None,
     }
+}
+
+pub fn reviewed(version: u8) -> ReleaseTrust {
+    use rtk_sdk::build_evidence::{
+        EvidenceKind, EvidenceManifest, EvidenceRun, ResultRecord, ResultTarget, RunOutcome,
+    };
+    let run = EvidenceRun {
+        build_hash: [version; 32],
+        configuration: "frontend".into(),
+        case: "confirmation".into(),
+        completed_at: Timestamp::UNIX_EPOCH,
+        target: ResultTarget::Capability("ceremony.frontend".parse().unwrap()),
+        kind: EvidenceKind::IndependentReview {
+            reviewer: "external".into(),
+            scope: "frontend".into(),
+            usability_record: Some("wording-and-flows".into()),
+        },
+        outcome: RunOutcome::Passed,
+    };
+    let record = ResultRecord::from_artifact("review", &rtk_codec::to_vec(&run).unwrap()).unwrap();
+    let mut manifest =
+        EvidenceManifest::from_results(run.build_hash, run.configuration, vec![record]).unwrap();
+    manifest.signature = Some(
+        signer(80, KeyClass::ReleaseSigner)
+            .sign(
+                rtk_crypto::StatementClass::new(
+                    "ratatoskr.evidence-manifest",
+                    KeyClass::ReleaseSigner,
+                ),
+                &manifest,
+            )
+            .unwrap(),
+    );
+    let mut pinned = trust();
+    pinned.ceremony = Some(("frontend".into(), manifest));
+    pinned
 }

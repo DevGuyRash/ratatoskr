@@ -174,6 +174,7 @@ pub const REVIEW_GATED: &[&str] = &[
     "secret.s2.contained",
     "bridge.email.relay-sealed.hp",
     "ceremony.cli",
+    "ceremony.frontend",
     "identity.device-code",
     "consent.manifest",
     "consent.bridge-opt-in",
@@ -359,6 +360,7 @@ const OPTIONAL_SECURITY_RELEVANT: &[&str] = &[
     "consent.manifest",
     "consent.bridge-opt-in",
     "ceremony.cli",
+    "ceremony.frontend",
     "identity.device-code",
     "call.sframe",
     "store.postgres.fenced",
@@ -452,7 +454,11 @@ impl EvidenceManifest {
             let id = def.capability_id();
             let mut evidence = CapabilityEvidence::new(
                 id.clone(),
-                EvidenceRequirement::SecurityGuarantee,
+                if id.as_str() == "ceremony.frontend" {
+                    EvidenceRequirement::Ceremony
+                } else {
+                    EvidenceRequirement::SecurityGuarantee
+                },
                 configuration.clone(),
             );
             evidence.statuses.insert(EvidenceStatus::Unimplemented);
