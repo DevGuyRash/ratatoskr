@@ -21,7 +21,7 @@ use common::{Backend, Env, Stores};
 use data_encoding::{BASE64, HEXLOWER};
 use rtk_bridges::{Platform, inbound::Inbound, outbound::operation_descriptors, principal};
 use rtk_broker::succession::Offer;
-use rtk_proto::{BrokerId, CeremonyChannel, CeremonyDecision, Signed};
+use rtk_proto::{BrokerId, CeremonyChannel, Signed};
 use rtk_sdk::{BrokerClient, Endpoint, pair_service::PairService};
 use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId};
 use serde_json::{Value, json};
@@ -172,16 +172,7 @@ async fn ballot(s: &Scenario, person: &sdk::Member, space: SpaceId, report: &str
     .await;
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
     let id = asked["proposal_id"].as_str().unwrap().parse().unwrap();
-    let rendered = person.endpoint.proposal(id).await.unwrap();
-    let yes = person
-        .endpoint
-        .confirm_proposal(
-            rendered.proposal,
-            CeremonyDecision::Confirm,
-            CeremonyChannel::SeparateDevice,
-        )
-        .await
-        .unwrap();
+    let yes = sdk::confirmed(person, id).await;
     let confirmation = serde_json::to_string(&rtk_api::dto::ConfirmRequest {
         proposal: id,
         confirmation: Some(rtk_api::dto::Rce::new(&yes).unwrap()),
