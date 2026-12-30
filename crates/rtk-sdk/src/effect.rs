@@ -1371,15 +1371,20 @@ impl EffectRunner {
         }
         // A replacement needs both the independent journal and the
         // primary's restore decision before acting on a recovered outcome.
-        let synchronized =
-            log.claim_generation == Generation(1) || client.evidence_is_whole(space, request).await;
+        // Keep the replay through covered: the next replay clears its proof.
+        let first_holder = log.claim_generation == Generation(1);
+        let replay = if first_holder {
+            None
+        } else {
+            client.whole_evidence(space, request).await
+        };
         let marked = self.marked(space, request).await?;
         if marked && classification.class() != EffectClass::E2 {
             return Ok(EffectOutcome::unknown(true));
         }
         // A signed gap permits only the lookup path, even on the first
         // holder with its own copy of an outcome or an unsent attempt.
-        let synchronized = synchronized && !marked;
+        let synchronized = (first_holder || replay.is_some()) && !marked;
         if !synchronized {
             log.evidence_gap = true;
         }
@@ -1391,6 +1396,7 @@ impl EffectRunner {
                     move |ctx| covered(ctx, &log)
                 })
                 .await?;
+        drop(replay);
         if complete {
             log.evidence_gap = false;
             let mut records = self.attempt_copies(log.effect, true).await?;
