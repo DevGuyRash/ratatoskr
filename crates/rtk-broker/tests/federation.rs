@@ -34,6 +34,7 @@ on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
     handles_resolve_through_the_hosting_peers_kt_by_exact_match => handle_resolution;
     an_ambiguous_handle_route_is_not_an_unknown_name => ambiguous_handle;
+    journal_reads_charge_the_home_that_signed_the_admission => journal_share;
     two_pinned_homes_answer_questions_but_only_one_gets_the_introduction => two_homes;
     an_introduction_reaches_its_recipient_at_the_peer_that_homes_it => introduction_across;
     an_endpoint_asks_each_sequencer_about_its_own_spaces => endpoint_questions;
@@ -2446,11 +2447,22 @@ async fn overlap(env: Env) {
     r.stop().await;
 }
 
-async fn two_homes(env: Env) {
-    use rtk_broker::wire::{
-        AcrossRequest, IntroductionAcross, IntroductionCards, IntroductionStep, IntroductionSubmit,
-    };
-    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
+/// Both peers are pinned for the organization. Only the second validated the addition.
+async fn admitted_at_second(
+    env: &Env,
+) -> (
+    TestBroker,
+    Org,
+    FakePeer,
+    FakePeer,
+    Client,
+    Identity,
+    SpaceId,
+) {
+    let (r, org, mut h, mut q, ..) = two_neighbors(env, true).await;
+    if h.id > q.id {
+        std::mem::swap(&mut h, &mut q);
+    }
     let alice_id = env.org.identity();
     let mut alice = Client::connect(r.addr, &env.ca, &alice_id).await;
     let bob = org.identity();
@@ -2475,6 +2487,69 @@ async fn two_homes(env: Env) {
     q.send(&proof).await;
     open_or_refusal::<SendAccepted>(&alice.response(sent[0]).await.unwrap()).unwrap();
 
+    (r, org, h, q, alice, bob, space)
+}
+
+async fn journal_share(env: Env) {
+    for full_home in [false, true] {
+        let (r, org, mut first, mut home, mut reader, member, space) =
+            admitted_at_second(&env).await;
+        let seen = tokio::sync::watch::Sender::new(0);
+        let page = IdentityLog {
+            entries: Vec::new(),
+            through: 0,
+            progress: None,
+        };
+        let story = async {
+            occupy(&mut reader, 64).await;
+            reaches(&seen, 64).await;
+            let reply = reader.call(&through(&member, space, Some(org.id))).await;
+            if full_home {
+                assert!(reply.is::<Overloaded>());
+            } else {
+                assert_eq!(open_or_refusal::<IdentityLog>(&reply), Ok(page.clone()));
+            }
+        };
+        let serve = async |peer: &mut FakePeer, validated: bool| {
+            loop {
+                match peer.recv(WAIT).await.expect("partner link stays open") {
+                    PeerMessage::Locate { id, .. } => {
+                        let relays = (validated == full_home).then_some(0);
+                        peer.send(&PeerMessage::Located { id, relays }).await;
+                    }
+                    PeerMessage::Request { .. } => {
+                        assert_eq!(validated, full_home);
+                        seen.send_modify(|count| *count += 1);
+                    }
+                    PeerMessage::AdmittedJournalRead { id, .. } => {
+                        assert!(validated && !full_home);
+                        peer.send(&PeerMessage::Journal {
+                            id,
+                            page: Some(Box::new(page.clone())),
+                            refused: None,
+                        })
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        tokio::select! {
+            () = story => {}
+            () = serve(&mut first, false) => unreachable!(),
+            () = serve(&mut home, true) => unreachable!(),
+        }
+        reader.close().await;
+        drop((first, home));
+        r.stop().await;
+    }
+}
+
+async fn two_homes(env: Env) {
+    use rtk_broker::wire::{
+        AcrossRequest, IntroductionAcross, IntroductionCards, IntroductionStep, IntroductionSubmit,
+    };
+    let (r, org, mut h, mut q, mut alice, bob, _) = admitted_at_second(&env).await;
     let introduction = IntroductionAcross {
         org: org.id,
         request: AcrossRequest::Submit(IntroductionSubmit {
