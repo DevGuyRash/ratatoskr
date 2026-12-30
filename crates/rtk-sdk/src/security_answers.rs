@@ -258,6 +258,9 @@ impl Endpoint {
             answer.limits.push(
                 "A burn cannot recall these copies if made. Other exposures may be unknown.".into(),
             );
+            if held.header.statement.file_commitment.is_some() {
+                answer.limits.push(rtk_retention::limits::FILES_REMAIN.into());
+            }
             let limits = rtk_retention::limits::applicable(
                 &held.header.statement.kind,
                 crate::burn::quoted(ctx.tx, message)?,

@@ -494,3 +494,75 @@ async fn message_send_expires_one_attachment_at_the_broker_and_in_the_local_cach
     drop(runtime);
     server.shutdown().await;
 }
+
+/// PRD §8.1, §9.2: the server never claims to have deleted bytes that it may still keep. Whoever burns
+/// a message with a file reads that in the answer, and later in the explanation of its receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_says_that_the_bytes_of_files_may_remain() {
+    let (state, runtime, server, space, _) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let says = |lines: &[String]| {
+        lines
+            .iter()
+            .any(|line| line.contains("deletion claim leaves out their bytes"))
+    };
+    for (key, text, with_file) in [(61, "a map to burn", true), (62, "only words", false)] {
+        let file = AttachmentInput {
+            expires_after: None,
+            expires_at: None,
+            name: "map.txt".into(),
+            media_type: "text/plain".into(),
+            source: AttachmentSource::Inline {
+                data: b"map".to_vec(),
+            },
+        };
+        let files = if with_file { vec![file] } else { Vec::new() };
+        queued(
+            api.call::<ops::MessageSend>(&send(space, key, text, files))
+                .await,
+        );
+        let message = delivered(&api, space, text).await.message;
+        for question in [
+            SecurityQuestion::Burn { message },
+            SecurityQuestion::Disclosures { message },
+        ] {
+            let answer = completed(api.call::<ops::SecurityAnswer>(&question).await);
+            let answer = serde_json::to_string(&answer).unwrap();
+            assert_eq!(says(&[answer]), with_file, "{text}: {question:?}");
+        }
+        let burn = BurnRequest {
+            message,
+            preserve_for_report: Some(false),
+        };
+        let burned = completed(api.call::<ops::Burn>(&burn).await);
+        assert_eq!(says(&burned.disclosures.unwrap().limits), with_file);
+        for target in [
+            ExplainTarget::Message(message),
+            ExplainTarget::Wake(message),
+        ] {
+            let request = ExplainRequest {
+                target,
+                diagram: false,
+            };
+            let explained = async || {
+                let answer = completed(api.call::<ops::Explain>(&request).await);
+                answer.detail.unwrap().get("files_after_deletion").cloned()
+            };
+            if !with_file {
+                assert_eq!(explained().await, None);
+                continue;
+            }
+            // The server's signed claim follows the answer to the burn.
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while explained().await.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the claim leaves out the file");
+        }
+    }
+    api.close().await;
+    drop(runtime);
+    server.shutdown().await;
+}

@@ -23,6 +23,8 @@ impl BurnProvision {
 }
 pub const CHAIN_LIMIT: &str = "A valid chain shows consistent headers and authorized tombstones. It does not show deletion, agreement on rendered content, or application of a burn.";
 pub const WITHHOLDING_LIMIT: &str = "Withholding a message until its time trigger fires is indistinguishable from ordinary delay except by monitoring delivery latency.";
+/// §8.1, §9.2. What a server's deletion claim leaves out for a message with files.
+pub const FILES_REMAIN: &str = "A burn ends access to the files through this message. The server's deletion claim leaves out their bytes. They may stay for another use or a retention duty, or until the server removes them.";
 pub const BURN_LIMITS: [&str; 12] = [
     "Model providers that already received the content in a context window.",
     "Copies, screenshots, logs, or swap space an endpoint wrote outside Ratatoskr.",

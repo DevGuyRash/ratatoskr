@@ -1237,7 +1237,8 @@ async fn explain_endpoint(
     let mut device_receipts = Vec::new();
     for receipt in &receipts {
         // §9.2. The SDK verified the broker's deletion claim. Its tombstone is
-        // in burns below, and its expiry outcomes belong alongside other denials.
+        // in burns below, its expiry outcomes belong alongside other denials, and
+        // the detail says that it leaves out the bytes of files.
         if matches!(receipt.issuer(), rtk_proto::Issuer::Broker(_))
             && receipt.kind() == rtk_proto::ReceiptKind::Burned
         {
@@ -1373,6 +1374,10 @@ async fn explain_endpoint(
                 if !queue_claims.is_empty() {
                     detail["queue_deletions"] = serde_json::to_value(queue_claims)
                         .map_err(|_| Error::malformed("queue deletions"))?;
+                }
+                if receipts.iter().any(rtk_proto::Receipt::files_remain) {
+                    detail["files_after_deletion"] =
+                        Value::String(rtk_retention::limits::FILES_REMAIN.into());
                 }
                 if let Some(proof) = endpoint.view_tombstone(message).await.map_err(domain)? {
                     detail["view_tombstone"] = serde_json::to_value(proof)
