@@ -1296,6 +1296,7 @@ async fn explain_endpoint(
         device_receipts.push(receipt_trace(receipt)?);
         let stage = match receipt.kind() {
             rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
+            rtk_proto::ReceiptKind::Validated => rtk_api::dto::TraceStage::Validated,
             rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
             rtk_proto::ReceiptKind::InjectedIntoContext => rtk_api::dto::TraceStage::Injected,
             rtk_proto::ReceiptKind::AcknowledgedByAgent => rtk_api::dto::TraceStage::Acknowledged,
