@@ -1352,9 +1352,24 @@ where
     let space = decision.space;
     let scope = Scope::Space(space);
     let primary = &journals.primary;
+    // Restarting the same writer advances the lease even if no appointment
+    // began. Lock its current generation, but never certify a decision from
+    // before or at the last installed appointment, or one from the future.
+    let generation = journals.authority.head(scope).await?.generation;
     let mut read = primary
         .begin_apply(JournalKind::Authority, scope, None)
         .await?;
+    if decision.generation.0 == 0
+        || decision.generation > generation.next().ok_or_else(fenced)?
+        || read
+            .get(current_key())
+            .await?
+            .map(|bytes| decode::<Appointment>(&bytes))
+            .transpose()?
+            .is_some_and(|installed| installed.statement.generation >= decision.generation)
+    {
+        return Err(fenced());
+    }
     let source = source(&mut read).await?;
     drop(read);
     let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
@@ -1380,7 +1395,6 @@ where
     {
         return Err(denied());
     }
-    let previous = Generation(decision.generation.0.checked_sub(1).ok_or_else(fenced)?);
     let marker = retirement_key(decision)?;
     let decision = journals
         .compute()
@@ -1392,7 +1406,7 @@ where
     // The same predecessor lease and row lock guard transfer_space. A
     // transfer changes that lease in its commit, excluding a late receipt.
     let mut tx = primary
-        .sequenced(space, SequencerLease::new(previous, source.previous))
+        .sequenced(space, SequencerLease::new(generation, source.previous))
         .await?;
     tx.require_e1().await?;
     if tx

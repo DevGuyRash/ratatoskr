@@ -1412,6 +1412,7 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     assert_eq!(again["through"], complete["through"]);
     receives(&a, "after the vote").await;
     let request = recovery_step(&a, json!({"step":"retire-vote","space":space})).await;
+    assert_eq!(request["status"], "completed", "{request}");
     let path = env.path("retire.json");
     fs::write(&path, json!({"reply":request}).to_string()).unwrap();
     let (_, receipt) = a
@@ -1427,6 +1428,7 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
             None,
         )
         .await;
+    assert!(receipt["retirement"].is_string(), "{receipt}");
     let recorded = recovery_step(
         &a,
         json!({"step":"record-retirement","receipt":receipt["retirement"]}),
