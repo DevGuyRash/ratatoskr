@@ -2351,3 +2351,31 @@ fn monitoring_audit_reads_the_requested_range_without_initializing_a_database() 
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     assert!(!output.status.success());
 }
+
+#[test]
+fn monitoring_witness_key_is_the_key_used_in_the_signed_declaration() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let party = Machine::new();
+    party.receive(&server.directory.join("connection.toml"), "connection.toml");
+    let name = "north";
+    let output = party
+        .command(rtkd())
+        .args(["witness-key", "--state-dir"])
+        .arg(party.disk.path().join("witness"))
+        .args(["--name", name])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let public: rtk_kt::TransparencyPublicKey = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(public.name(), name);
+    let ca = rtk_testkit::TestCa::new();
+    let configured = journal_witness::configure(
+        party.command(rtkd()),
+        party.disk.path(),
+        name,
+        &ca.issue_localhost(),
+    );
+    let record: rtk_kt::WitnessRecord = serde_json::from_slice(&configured).unwrap();
+    record.verify_declaration().unwrap();
+    assert_eq!(record.public_key, public);
+}
