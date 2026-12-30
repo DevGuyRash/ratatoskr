@@ -233,7 +233,7 @@ impl OperationSpec {
         let mut result = self.profile.outcomes();
         use OperationId::*;
         match self.id {
-            Join => result.push(F::TargetMismatch),
+            Join | RequestSubmit => result.push(F::TargetMismatch),
             ThreadCreate | SpaceCreate | TemplateApply => {
                 result.push(F::BurnConflictsRetentionFloor)
             }
@@ -394,12 +394,17 @@ impl OperationSpec {
         }
         if matches!(
             self.id,
-            SpaceFork | MessageCrossPost | MessageReshare | MessageDerived | Summarize
+            SpaceFork
+                | MessageCrossPost
+                | MessageReshare
+                | MessageDerived
+                | Summarize
+                | BudgetApply
         ) {
             // The same source read/burn guards run before preparing any managed copy (§6.6, §8.8).
             result.extend([F::TargetBurned, F::NotVisible, F::TargetMismatch]);
         }
-        if matches!(self.id, BudgetApply | SpaceRecover) {
+        if self.id == SpaceRecover {
             result.push(F::TargetBurned);
         }
         if matches!(self.id, ReportRead | ReportPreserve) {

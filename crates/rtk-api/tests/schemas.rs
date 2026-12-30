@@ -40,10 +40,11 @@ fn managed_derivatives_and_reservations_keep_source_refusals_typed() {
         "summarize",
         "message.lineage",
         "budget.apply",
+        "request.submit",
     ] {
         let spec = rtk_api::operation(id).unwrap();
-        let outcomes = if id == "budget.apply" {
-            vec![Outcome::TargetBurned]
+        let outcomes = if id == "request.submit" {
+            vec![Outcome::TargetMismatch]
         } else {
             vec![
                 Outcome::TargetBurned,
