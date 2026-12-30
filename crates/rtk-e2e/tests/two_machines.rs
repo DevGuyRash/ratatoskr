@@ -614,7 +614,12 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         resolve(&bob, "carolyn@example.org")["result"]["principal"],
         carol
     );
-    // Asked by somebody who did not look it up before: a lookup stays good for a while.
+    // The new name proves the cached binding has been retired too.
+    assert_eq!(
+        resolve(&bob, "carol@example.org")["outcome"],
+        "handle-retired"
+    );
+    // Also asked by somebody who did not look it up before.
     assert_eq!(
         resolve(&ada, "carol@example.org")["outcome"],
         "handle-retired"
