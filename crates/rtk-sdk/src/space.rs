@@ -5991,7 +5991,9 @@ pub(crate) fn commit_accepted(
             &removes,
         )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
-            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
+            let room = crate::identity_card::MAX_WELCOME
+                .saturating_sub(rtk_codec::to_vec(&welcome)?.len());
+            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, room)?;
             if rtk_codec::to_vec(&welcome)?.len() > crate::identity_card::MAX_WELCOME {
                 return Err(crate::identity_card::TOO_LARGE.into());
             }

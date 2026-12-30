@@ -219,6 +219,8 @@ struct Handoff {
     /// The first of them that may have been a stop, or have taken a right from somebody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hole: Option<Seq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restrictions: Option<missed::Page>,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -495,6 +497,9 @@ pub(crate) fn epoch_started(
         removes.iter().map(|removed| removed.device),
     )?;
     missed::epoch_started(ctx.tx, space)?;
+    if !adds.is_empty() && own.is_none() {
+        missed::Page::snapshot(ctx.tx, space)?.reference(ctx.tx, space)?;
+    }
     let group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
     crate::let_in::members_changed(
         ctx.tx,
@@ -619,6 +624,7 @@ fn mandatory(
             departed,
             labels,
             roots,
+            restrictions: None,
             missed: missed::stated(ctx.tx, space, u64::MAX)?,
             hole: missed::hole(ctx.tx, space)?,
         },
@@ -686,7 +692,7 @@ pub(crate) fn projected_size(
             labels.declarations.push((commit, d.clone()));
         }
     }
-    Ok(rtk_codec::to_vec(&(handoff, notices))?.len() + SEAL_OVERHEAD)
+    Ok(rtk_codec::to_vec(&(handoff, notices))?.len() + SEAL_OVERHEAD + 128)
 }
 
 /// The committer of the Add at `commit`, once it is applied in full: the state sealed for
@@ -696,6 +702,7 @@ pub(crate) fn handoff(
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
+    room: usize,
 ) -> Result<Vec<u8>> {
     let state = capture(ctx, space)?;
     #[cfg(feature = "test-support")]
@@ -713,6 +720,17 @@ pub(crate) fn handoff(
         },
         _ => handoff,
     };
+    let mut handoff = handoff;
+    let page = missed::Page::snapshot(ctx.tx, space)?;
+    if page != missed::Page::default() {
+        let size =
+            rtk_codec::to_vec(&(&handoff, &notices))?.len() + rtk_codec::to_vec(&page)?.len();
+        handoff.restrictions = Some(if size + SEAL_OVERHEAD + 128 <= room {
+            page
+        } else {
+            page.reference(ctx.tx, space)?
+        });
+    }
     let signed = Signed::sign(handoff, ctx.inner.keys().signing())?;
     // The key is used once: it is bound to this epoch, commit and newcomer.
     let (key, aad) = handoff_key(ctx, space, commit, newcomer)?;
@@ -852,7 +870,13 @@ pub(crate) fn accept(
         ctx.tx.delete(of, space.as_bytes())?;
     }
     let handed = (&handoff.missed, handoff.hole);
-    missed::replace(ctx, space, commit, handed, held.is_some())?;
+    missed::replace(ctx, space, commit, committer.0, handed, held.is_some())?;
+    handoff.restrictions.clone().unwrap_or_default().take(
+        ctx.tx,
+        space,
+        commit,
+        space.as_bytes(),
+    )?;
     crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
     // What is held now is exactly what was handed over, so the digest to compare is its.

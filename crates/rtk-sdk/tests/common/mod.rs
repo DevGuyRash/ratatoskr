@@ -1495,13 +1495,17 @@ async fn join_by(
 /// The member's human confirms on a separate device that the space's audience grew (§4.3), after
 /// which what it writes reaches the newcomers. Nothing to do while no confirmation is asked for.
 pub async fn confirm_growth(member: &Member, space: SpaceId) {
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    confirm_growth_with_key(member, space, &key).await;
+}
+
+pub async fn confirm_growth_with_key(member: &Member, space: SpaceId, key: &SigningKey) {
     let changes = member.endpoint.membership_changes(space).await.unwrap();
     let Some(proposal) = changes.proposal else {
         return;
     };
-    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
-        .unwrap()
-        .unwrap();
     let confirmation = Signed::sign(
         rtk_proto::CeremonyConfirmation {
             proposal: proposal.id,
@@ -1512,7 +1516,7 @@ pub async fn confirm_growth(member: &Member, space: SpaceId) {
             device: member.device,
             confirmed_at: member.endpoint.now(),
         },
-        &key,
+        key,
     )
     .unwrap();
     member

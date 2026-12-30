@@ -907,7 +907,13 @@ pub(crate) fn apply_sequenced(
                 }
             }
             crate::missed::COPY_CONTROL => {
-                if let Err(error) = crate::missed::given(ctx, message, bytes, own) {
+                if let Err(error) = crate::missed::given(
+                    ctx,
+                    message,
+                    own,
+                    (sender, header.statement.sender_device),
+                    bytes,
+                ) {
                     return Ok(Some(void(error)?));
                 }
             }
@@ -1090,12 +1096,26 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::governance::NARROWING_CONTROL if !history_only => {
+            crate::governance::NARROWING_CONTROL => {
+                if !crate::state_control::is_for_all(
+                    &header.statement.audience,
+                    &crate::space::roster(ctx, record.space)?,
+                ) {
+                    return Ok(Some(Outcome::PolicyDenied));
+                }
                 let device = header.statement.sender_device;
-                if let Err(error) =
-                    crate::governance::apply_narrowing(ctx, message, sender, device, bytes)
-                {
-                    return Ok(Some(void(error)?));
+                match crate::governance::apply_narrowing(
+                    ctx,
+                    message,
+                    sender,
+                    &header.statement,
+                    bytes,
+                ) {
+                    Err(error) => return Ok(Some(void(error)?)),
+                    // A late earlier position can change which four count. Keep
+                    // the valid publication for replay even if it has no effect.
+                    Ok(false) => return Ok(own.then_some(Outcome::Overloaded)),
+                    Ok(true) => {}
                 }
                 let said = crate::governance::Said::Narrowing;
                 crate::governance::consent_said(ctx.tx, message, sender, device, said)?;

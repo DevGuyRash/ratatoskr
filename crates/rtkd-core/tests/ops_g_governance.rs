@@ -572,7 +572,11 @@ async fn consent_narrow_and_withdraw_sequence_only_derivative_rules() {
     .manifest
     .decode()
     .unwrap();
-    assert_eq!(projection.statement.rules.len(), 2); // The initial global derivative allowance and its space restriction.
+    assert_eq!(projection.statement.rules.len(), 1);
+    assert_eq!(
+        projection.statement.rules[0].decision(),
+        rtk_proto::ConsentDecision::Deny
+    );
     assert!(
         projection
             .statement

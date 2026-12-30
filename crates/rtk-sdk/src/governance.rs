@@ -2649,6 +2649,7 @@ fn derivative_rules(manifest: &ConsentManifest, space: SpaceId) -> Vec<rtk_proto
         .iter()
         .filter(|rule| {
             rule.action() == rtk_proto::ConsentAction::Derivatives
+                && rule.decision() != rtk_proto::ConsentDecision::Allow
                 && match rule.scope() {
                     rtk_proto::ConsentScope::Global => true,
                     rtk_proto::ConsentScope::Space(s) | rtk_proto::ConsentScope::Thread(s, _) => {
@@ -2659,6 +2660,16 @@ fn derivative_rules(manifest: &ConsentManifest, space: SpaceId) -> Vec<rtk_proto
         .cloned()
         .collect()
 }
+// The space-wide refusal is a complete projection even when a thread list no
+// longer fits. It refuses every copy the individual rules could refuse.
+fn closes_space(rule: &rtk_proto::ConsentRule) -> bool {
+    rule.decision() == rtk_proto::ConsentDecision::Deny
+        && *rule.subject() == rtk_proto::ConsentSubject::Anyone
+        && !matches!(rule.scope(), rtk_proto::ConsentScope::Thread(..))
+        && rule.bridge().is_none()
+        && rule.expiry().is_none()
+}
+
 pub(crate) fn publish_narrowing(
     ctx: &mut Ctx<'_>,
     old: Option<&ConsentManifest>,
@@ -2666,12 +2677,25 @@ pub(crate) fn publish_narrowing(
 ) -> Result<()> {
     use crate::space::SpaceState::{Contradicted, Leaving, Removed};
     for record in crate::space::all(ctx.tx)? {
-        let rules = derivative_rules(manifest, record.space);
+        let mut rules = derivative_rules(manifest, record.space);
         let unchanged =
             old.map_or_else(Vec::new, |old| derivative_rules(old, record.space)) == rules;
         // A space this device sends nothing to any more holds up no narrowing elsewhere.
         if unchanged || matches!(record.state, Contradicted | Leaving | Removed) {
             continue;
+        }
+        // A controller can change the private base. A device statement cannot
+        // lift an earlier refusal, so sign those again with the new restriction.
+        let prefix = branch(record.space, manifest.principal, ctx.inner.device);
+        for held in narrowings(ctx.tx, record.space, &prefix)? {
+            for rule in held.signed.statement.rules {
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                }
+            }
+        }
+        if let Some(all) = rules.iter().find(|rule| closes_space(rule)) {
+            rules = vec![all.clone()];
         }
         let projection = rtk_proto::Signed::sign(
             ConsentManifest {
@@ -2680,11 +2704,10 @@ pub(crate) fn publish_narrowing(
             },
             ctx.inner.keys().signing(),
         )?;
-        ctx.tx.put(
-            NARROWING_PROJECTION,
-            &rtk_codec::to_vec(&(record.space, manifest.principal))?,
-            &projection,
-        )?;
+        let body = rtk_codec::to_vec(&projection)?;
+        if body.len() > MAX_NARROWING {
+            return Err(SdkError::CopyRestrictionTooLarge);
+        }
         crate::outbox::queue(
             ctx,
             crate::Compose::new(
@@ -2692,7 +2715,7 @@ pub(crate) fn publish_narrowing(
                 record.main_thread,
                 rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                     name: NARROWING_CONTROL.into(),
-                    body: rtk_codec::to_vec(&projection)?,
+                    body,
                 }),
             ),
         )?;
@@ -2709,78 +2732,385 @@ pub(crate) fn highest_narrowing(ctx: &Ctx<'_>, principal: PrincipalId) -> Result
     let versions = own.filter(|manifest| manifest.principal == principal);
     Ok(versions.map(|manifest| manifest.version).max().unwrap_or(0))
 }
+/// An independently signed branch of an author's consent (§12.9). Keep the key with it:
+/// a new member may never meet a departed author, and their entire identity history has
+/// no bound suitable for a Welcome. The signed handoff vouches for the old leaf in that case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Narrowing {
+    pub(crate) seq: Seq,
+    pub(crate) device: DeviceId,
+    key: VerifyingKey,
+    // KT introductions may still end at the key that signed this rotation.
+    rotation: Option<rtk_identity::DeviceKeyRotation>,
+    signed: Signed<ConsentManifest>,
+}
+
+// The bound applies to the sealed control at its position, independent of other authors,
+// drafts, membership changes and missing controls. It also bounds the cost of rule pairing.
+const MAX_NARROWING: usize = 16 * 1024;
+const MAX_BRANCHES: usize = 4;
+
+// Positions for one signer, including statements that could be void at the
+// four-branch limit. A recovered earlier position can change that decision.
+const POSITIONS: &str = "copy-restriction-positions";
+
+/// A position is useful for recovery even after this device has been let in again.
+/// It can only name the signed copy policy, never the control's original body.
+const PUBLISHED: &str = "sequenced-copy-restriction";
+
+pub(crate) fn published(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Narrowing>> {
+    tx.get(PUBLISHED, &seq_key(space, seq))
+}
+
+pub(crate) fn has_narrowing(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    gap: &crate::missed::MissingRestriction,
+) -> Result<bool> {
+    match published(tx, space, seq)? {
+        Some(held) => held.answers(space, gap),
+        None => Ok(false),
+    }
+}
+
+fn branch(space: SpaceId, author: PrincipalId, device: DeviceId) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        author.as_bytes(),
+        device.as_bytes(),
+    ]
+    .concat()
+}
+
+impl Narrowing {
+    fn verified(&self, space: SpaceId) -> Result<bool> {
+        let manifest = &self.signed.statement;
+        Ok(rtk_codec::to_vec(&self.signed)?.len() <= MAX_NARROWING
+            && self.signed.verify(&self.key).is_ok()
+            && manifest.rules == derivative_rules(manifest, space))
+    }
+
+    // This evidence travels beside the signed projection. A repair may
+    // omit it or attach a rotation for another device, principal or key.
+    fn valid_rotation(&self) -> Option<&rtk_identity::DeviceKeyRotation> {
+        self.rotation.as_ref().filter(|rotation| {
+            rotation.device == self.device
+                && rotation.new_key == self.key
+                && rotation.verify(self.author()).is_ok()
+        })
+    }
+
+    /// Check continuity at use. An incomplete local key history must never roll
+    /// back delivery or admission. The signed handoff names a departed device's key.
+    fn known(&self, facts: &crate::PrincipalFacts) -> bool {
+        let mut keys = facts.keys_of(self.device).peekable();
+        keys.peek().is_none()
+            || keys.any(|key| *key == self.key)
+            || self
+                .valid_rotation()
+                .is_some_and(|r| facts.keys_of(self.device).any(|key| *key == r.old_key))
+    }
+
+    fn covers(&self, other: &Self) -> bool {
+        let old = &other.signed.statement;
+        let new = &self.signed.statement;
+        if new == old || new.rules.iter().any(closes_space) {
+            return true;
+        }
+        // New asks can replace private allows that were never published.
+        // Keeping every earlier restriction verbatim is sufficient in that case.
+        if new.version > old.version && old.rules.iter().all(|rule| new.rules.contains(rule)) {
+            return true;
+        }
+        let mut next = new.clone();
+        next.base_version = Some(old.version);
+        rtk_policy::validate_narrowing(old, &next).is_ok()
+    }
+
+    pub(crate) fn author(&self) -> PrincipalId {
+        self.signed.statement.principal
+    }
+
+    fn branch(&self, space: SpaceId) -> Vec<u8> {
+        branch(space, self.author(), self.device)
+    }
+
+    fn position(&self, space: SpaceId) -> Vec<u8> {
+        let mut key = self.branch(space);
+        key.extend_from_slice(&self.seq.0.to_be_bytes());
+        key
+    }
+
+    /// Decide in log order. Even at the limit a covering successor fits.
+    fn consider(self, active: &mut Vec<Self>) -> bool {
+        if active
+            .iter()
+            .any(|old| old.covers(&self) && !self.covers(old))
+        {
+            return true;
+        }
+        active.retain(|old| !self.covers(old));
+        if active.len() == MAX_BRANCHES {
+            return false;
+        }
+        active.push(self);
+        true
+    }
+
+    /// The header, when available, decides a conflict. Key hints are not
+    /// signed policy. Keep useful continuity evidence on a repeated statement.
+    pub(crate) fn keep(&self, tx: &Tx<'_>, space: SpaceId, proven: bool) -> Result<bool> {
+        if !self.verified(space)? {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let mut entry = self.clone();
+        entry.rotation = self.valid_rotation().cloned();
+        let key = seq_key(space, self.seq);
+        let prefix = self.branch(space);
+        let mut active = narrowings(tx, space, &prefix)?;
+        let previous = published(tx, space, self.seq)?;
+        if let Some(old) = &previous {
+            if old.device == self.device && old.signed == self.signed {
+                if old.rotation.is_none() && entry.rotation.is_some() {
+                    tx.put(PUBLISHED, &key, &entry)?;
+                }
+                return Ok(true);
+            }
+            if !proven {
+                return Ok(false);
+            }
+            tx.delete(POSITIONS, &old.position(space))?;
+            if old.branch(space) != prefix {
+                replay(tx, space, &old.branch(space))?;
+            }
+        }
+        tx.put(PUBLISHED, &key, &entry)?;
+        let position = self.position(space);
+        tx.put(POSITIONS, &position, &self.seq)?;
+        if previous.is_some()
+            || !tx
+                .scan_after::<Seq>(POSITIONS, &prefix, Some(&position), 1)?
+                .is_empty()
+        {
+            replay(tx, space, &prefix)?;
+            return Ok(true);
+        }
+        let accepted = entry.consider(&mut active);
+        if accepted {
+            save_branches(tx, space, &prefix, &active)?;
+        }
+        Ok(accepted)
+    }
+}
+
+fn save_branches(tx: &Tx<'_>, space: SpaceId, prefix: &[u8], active: &[Narrowing]) -> Result<()> {
+    tx.delete_prefix(NARROWING_PROJECTION, prefix)?;
+    for entry in active {
+        tx.put(NARROWING_PROJECTION, &entry.position(space), &entry.signed)?;
+    }
+    Ok(())
+}
+
+/// Only late recovery needs to revisit the log. Read one device's positions
+/// in bounded batches and retain at most four statements during replay.
+fn replay(tx: &Tx<'_>, space: SpaceId, prefix: &[u8]) -> Result<()> {
+    let mut active = Vec::new();
+    history(tx, space, prefix, |held| {
+        held.consider(&mut active);
+        Ok(())
+    })?;
+    save_branches(tx, space, prefix, &active)
+}
+
+/// When a statement is missing, which branches fit after it is provisional.
+/// Hand over the state just before the gap and the subsequent publications,
+/// omitting the branches that are already on the main list.
+pub(crate) fn pending_replay(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    author: PrincipalId,
+    device: DeviceId,
+    first: Seq,
+    mut send: impl FnMut(Narrowing) -> Result<()>,
+) -> Result<()> {
+    let prefix = branch(space, author, device);
+    if tx
+        .last::<Seq>(POSITIONS, &prefix)?
+        .is_none_or(|(_, last)| last < first)
+    {
+        return Ok(());
+    }
+    let mut before = Vec::new();
+    let mut include = |held: Narrowing| -> Result<()> {
+        if !tx.exists(NARROWING_PROJECTION, &held.position(space))? {
+            send(held)?;
+        }
+        Ok(())
+    };
+    history(tx, space, &prefix, |held| {
+        if held.seq < first {
+            held.consider(&mut before);
+        } else {
+            include(held)?;
+        }
+        Ok(())
+    })?;
+    for held in before {
+        include(held)?;
+    }
+    Ok(())
+}
+
+fn history(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    prefix: &[u8],
+    mut visit: impl FnMut(Narrowing) -> Result<()>,
+) -> Result<()> {
+    let mut after = None;
+    loop {
+        let batch = tx.scan_after::<Seq>(POSITIONS, prefix, after.as_deref(), 128)?;
+        if batch.is_empty() {
+            break;
+        }
+        for (position, seq) in batch {
+            let damaged = || crate::store::corrupt("copy restriction history");
+            let held = published(tx, space, seq)?.ok_or_else(damaged)?;
+            if held.position(space) != position || !held.verified(space)? {
+                return Err(damaged());
+            }
+            visit(held)?;
+            after = Some(position);
+        }
+    }
+    Ok(())
+}
+
+/// The request ID of a narrowing commits to just the signed projection. A holder
+/// can therefore answer a gap after admission without forwarding the old message,
+/// its opening, or anything else in its sealed body (§7.3). The random outbox ID
+/// keeps repeated publications independent.
+pub(crate) fn narrowing_id(space: SpaceId, nonce: [u8; 16], bytes: &[u8]) -> Result<RequestId> {
+    let digest = rtk_proto::tagged_digest(
+        "ratatoskr.sdk.derivative-narrowing",
+        &(space, nonce, serde_bytes::Bytes::new(bytes)),
+    )?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Ok(RequestId::from_bytes(id))
+}
+
+impl Narrowing {
+    pub(crate) fn answers(
+        &self,
+        space: SpaceId,
+        gap: &crate::missed::MissingRestriction,
+    ) -> Result<bool> {
+        Ok(self.device == gap.device
+            && self.author() == gap.author
+            && narrowing_id(space, gap.nonce, &rtk_codec::to_vec(&self.signed)?)? == gap.request)
+    }
+}
+
 pub(crate) fn apply_narrowing(
     ctx: &Ctx<'_>,
     at: rtk_types::MessageRef,
     sender: PrincipalId,
-    device: DeviceId,
+    header: &rtk_proto::PublicHeader,
     bytes: &[u8],
-) -> Result<()> {
-    let projection: rtk_proto::Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
-    crate::facts::sent(ctx, sender, device, &projection)?;
-    let manifest = &projection.statement;
-    let space = at.space;
-    if manifest.principal != sender || manifest.rules != derivative_rules(manifest, space) {
+) -> Result<bool> {
+    let device = header.sender_device;
+    if bytes.len() > MAX_NARROWING {
+        return Err(Outcome::Overloaded.into());
+    }
+    if narrowing_id(at.space, header.idempotency_key.0, bytes)? != header.request_id {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let signed: Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
+    if signed.statement.principal != sender {
         return Err(Outcome::PolicyDenied.into());
     }
-    let key = rtk_codec::to_vec(&(space, sender))?;
-    if let Some(prior) = ctx
-        .tx
-        .get::<rtk_proto::Signed<ConsentManifest>>(NARROWING_PROJECTION, &key)?
-    {
-        let facts = crate::facts::load(ctx.tx, sender)?
-            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
-        if !facts.chain.iter().any(|entry| {
-            prior
-                .verify(&entry.certificate.statement.device_key)
-                .is_ok()
-        }) {
-            return Err(crate::store::corrupt("derivative narrowing"));
-        }
-        if prior == projection {
-            return Ok(());
-        }
-        // A copy that came after a later narrowing. If that one was made of this, it says all of it.
-        // If not, the others refused it, and what counts for them cannot be told from the two.
-        if last_said(ctx.tx, space, sender, Said::Narrowing)? > at.seq {
-            let mut later = prior.statement.clone();
-            later.base_version = Some(manifest.version);
-            let made_of_it = rtk_policy::validate_narrowing(manifest, &later);
-            return Ok(made_of_it.inspect_err(|_| ctx.unjudged.set(true))?);
-        }
-        let mut next = manifest.clone();
-        next.base_version = Some(prior.statement.version);
-        rtk_policy::validate_narrowing(&prior.statement, &next)?;
-    }
-    ctx.tx.put(NARROWING_PROJECTION, &key, &projection)
+    let facts = crate::facts::load(ctx.tx, sender)?.ok_or(Outcome::NotAdmitted)?;
+    let key = facts
+        .keys_of(device)
+        .find(|key| signed.verify(key).is_ok())
+        .copied()
+        .ok_or(Outcome::SignatureInvalid)?;
+    let rotation = facts
+        .rotations
+        .into_iter()
+        .map(|entry| entry.rotation)
+        .find(|r| r.device == device && r.new_key == key);
+    let entry = Narrowing {
+        rotation,
+        seq: at.seq,
+        device,
+        key,
+        signed,
+    };
+    entry.keep(ctx.tx, at.space, true)
 }
+
+pub(crate) fn narrowings(tx: &Tx<'_>, space: SpaceId, prefix: &[u8]) -> Result<Vec<Narrowing>> {
+    let mut found = Vec::new();
+    for (row, signed) in tx.scan::<Signed<ConsentManifest>>(NARROWING_PROJECTION, prefix)? {
+        let damaged = || crate::store::corrupt("derivative narrowing");
+        let suffix = row.get(48..).ok_or_else(damaged)?;
+        let seq = Seq(u64::from_be_bytes(crate::store::exact(
+            suffix,
+            "narrowing position",
+        )?));
+        let held = published(tx, space, seq)?.ok_or_else(damaged)?;
+        if row != held.position(space) || signed != held.signed || !held.verified(space)? {
+            return Err(damaged());
+        }
+        found.push(held);
+    }
+    Ok(found)
+}
+
+fn restrictions(tx: &Tx<'_>, space: SpaceId, author: PrincipalId) -> Result<Vec<Narrowing>> {
+    let prefix = [space.as_bytes().as_slice(), author.as_bytes()].concat();
+    let held = narrowings(tx, space, &prefix)?;
+    if !held.is_empty()
+        && crate::facts::load(tx, author)?
+            .is_some_and(|facts| held.iter().any(|entry| !entry.known(&facts)))
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(held)
+}
+
 impl Endpoint {
-    /// Only the sequenced derivative rules for this space, without the author's private manifest.
+    /// All signed branches. Copies require agreement of every branch (§12.9).
+    pub async fn derivative_narrowings(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+    ) -> Result<Vec<Signed<ConsentManifest>>> {
+        self.run(move |ctx| {
+            crate::space::load(ctx.tx, space)?;
+            Ok(restrictions(ctx.tx, space, principal)?
+                .into_iter()
+                .map(|held| held.signed)
+                .collect())
+        })
+        .await
+    }
+
+    /// The single sequenced projection. No single signature represents concurrent
+    /// branches. Use [Self::derivative_narrowings] in that case.
     pub async fn derivative_narrowing(
         &self,
         space: SpaceId,
         principal: PrincipalId,
-    ) -> Result<Option<rtk_proto::Signed<ConsentManifest>>> {
-        self.run(move |ctx| {
-            crate::space::load(ctx.tx, space)?;
-            let projection: Option<rtk_proto::Signed<ConsentManifest>> = ctx.tx.get(
-                NARROWING_PROJECTION,
-                &rtk_codec::to_vec(&(space, principal))?,
-            )?;
-            if let Some(projection) = &projection {
-                let facts = crate::facts::load(ctx.tx, principal)?
-                    .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
-                if !facts.chain.iter().any(|entry| {
-                    projection
-                        .verify(&entry.certificate.statement.device_key)
-                        .is_ok()
-                }) {
-                    return Err(crate::store::corrupt("derivative narrowing"));
-                }
-            }
-            Ok(projection)
-        })
-        .await
+    ) -> Result<Option<Signed<ConsentManifest>>> {
+        let mut held = self.derivative_narrowings(space, principal).await?;
+        if held.len() > 1 {
+            return Err(Outcome::CasConflict.into());
+        }
+        Ok(held.pop())
     }
 }
 /// What an author says about derivatives of its messages: what holds for the space in general, or the
@@ -2811,10 +3141,6 @@ pub(crate) fn consent_said(
     let before: Option<Seq> = tx.get(CONSENT_SAID, &key)?;
     let newest = before.map_or(at.seq, |before| before.max(at.seq));
     tx.put(CONSENT_SAID, &key, &newest)
-}
-fn last_said(tx: &Tx<'_>, space: SpaceId, author: PrincipalId, said: Said) -> Result<Seq> {
-    let of_all = tx.scan::<Seq>(CONSENT_SAID, &said_key(space, author, said))?;
-    Ok(of_all.into_iter().map(|(_, at)| at).max().unwrap_or(Seq(0)))
 }
 /// Whether `author` said both anew after `missed`, a control of its `device` that this one never read.
 /// It cannot tell which of the two that was. Only the device that sent it is sure to have known it: the
@@ -2849,24 +3175,22 @@ pub(crate) fn derivative_narrowing_gate(
     if crate::missed::may_have_forbidden_copies(ctx.tx, record.space, author, leaves)? {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if let Some(projection) = ctx.tx.get::<rtk_proto::Signed<ConsentManifest>>(
-        NARROWING_PROJECTION,
-        &rtk_codec::to_vec(&(record.space, author))?,
-    )? {
-        let facts = crate::facts::load(ctx.tx, author)?
-            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
-        if !facts.chain.iter().any(|entry| {
-            projection
-                .verify(&entry.certificate.statement.device_key)
-                .is_ok()
-        }) {
-            return Err(crate::store::corrupt("derivative narrowing"));
-        }
+    let mut projections = restrictions(ctx.tx, record.space, author)?
+        .into_iter()
+        .map(|held| held.signed.statement)
+        .collect::<Vec<_>>();
+    // Private policy applies here immediately, even before the control is sequenced.
+    if author == ctx.principal()? {
+        projections.push(in_force(ctx)?);
+    }
+    // Intersect the results, not the signatures. The private common base need not be
+    // available here, and one device can never relax another device's restriction.
+    for projection in projections {
         let world = crate::consent::world(ctx, record, ctx.principal()?, Some(thread))?;
         // With no matching restriction this projection adds nothing to the derivative decision.
         let decision = rtk_policy::ruled_consent(
             ctx.now,
-            &projection.statement,
+            &projection,
             rtk_proto::ConsentAction::Derivatives,
             &world,
             rtk_proto::PrincipalKind::Human,

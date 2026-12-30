@@ -1440,7 +1440,13 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         }
         None => {
             let request_id =
-                if body.quote.is_some() && crate::request_close::waits(&burn_class.triggers) {
+                if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                    &body.payload
+                    && name == crate::governance::NARROWING_CONTROL
+                {
+                    crate::governance::narrowing_id(compose.space, id.0, body)?
+                } else if body.quote.is_some() && crate::request_close::waits(&burn_class.triggers)
+                {
                     crate::request_close::independent_id(&body)?
                 } else {
                     RequestId::from_bytes(ctx.random())

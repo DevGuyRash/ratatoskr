@@ -22,6 +22,11 @@ pub enum SdkError {
         org: String,
         until: Timestamp,
     },
+    /// This space's signed copy restrictions would exceed the projection limit.
+    #[error(
+        "Copy restrictions for this space exceed 16 KiB. You can still deny copies for the whole space."
+    )]
+    CopyRestrictionTooLarge,
     /// Public KT reports the quota scope without identifying the reader.
     #[error("overloaded: {0}")]
     LookupLimited(&'static str),
@@ -315,7 +320,9 @@ impl HasOutcome for SdkError {
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
             SdkError::Consent(why) => why.outcome(),
-            SdkError::LookupLimited(_) | SdkError::CarriesEnough => Outcome::Overloaded,
+            SdkError::LookupLimited(_)
+            | SdkError::CarriesEnough
+            | Self::CopyRestrictionTooLarge => Outcome::Overloaded,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
             SdkError::Link(error) => error.outcome(),
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
@@ -345,6 +352,7 @@ impl HasOutcome for SdkError {
             SdkError::Codec(error) => error.explanation(),
             SdkError::Link(error) => error.explanation(),
             Self::HandleForward { principal, org, until } => Some(format!("Retired handle. Forward to {principal} at {org} until {} (Unix ms).", until.as_millis())),
+            Self::CopyRestrictionTooLarge => Some(self.to_string()),
             SdkError::LookupLimited(reason) => Some((*reason).to_owned()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::CarriesEnough => Some(CARRIES_ENOUGH.to_owned()),

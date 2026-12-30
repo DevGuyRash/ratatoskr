@@ -3309,9 +3309,14 @@ pub(crate) fn open_copy(
     let mut signers = space::roster(ctx, statement.space)?;
     if let Some(principal) = facts::principal_of(ctx.tx, statement.sender_device)?
         && let Some(facts) = facts::load(ctx.tx, principal)?
+        && let Some(entry) = facts.entry(statement.sender_device)
+        && let Some(key) = facts
+            .keys_of(statement.sender_device)
+            .find(|key| header.verify(key).is_ok())
     {
-        let chain = facts.chain.into_iter();
-        signers.extend(chain.map(|entry| entry.certificate.statement));
+        let mut certificate = entry.certificate.statement.clone();
+        certificate.device_key = *key;
+        signers.push(certificate);
     }
     let sender = signers
         .into_iter()
