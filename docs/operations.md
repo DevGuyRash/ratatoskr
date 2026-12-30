@@ -822,6 +822,10 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
 
+### Join requests
+
+To extend the join window beyond its 14-day default, set `airlock-window` in the endpoints’ `[bounds]` and `airlock_window_ms` in the broker’s `[limits]` to the same duration. For example, use `"21d"` and `1814400000` for three weeks. A deciding endpoint refuses a requested lifetime beyond its own window. The broker bounds storage independently.
+
 ### Moderate directory cards
 
 To hide a listing on this broker, add a top-level `suppressed_cards = [{ principal = "PRINCIPAL_ID" }, { space = "SPACE_ID" }]` before the first table in the broker TOML. Substitute the IDs to suppress and omit any unwanted entries. Restart the broker. Suppression follows the subject through edits, relisting and journal replay. Remove the entry and restart to show the latest card if still listed. Owners still see their listing policy and signed card. Public join-card reads stop and transparent feeds omit the card title and description. Exact handles, membership, feed posts and previously obtained copies are unaffected.

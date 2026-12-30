@@ -1676,6 +1676,7 @@ async fn join_cap(env: Env) {
             clock: Some(clock.clone()),
             limits: rtk_broker::config::Limits {
                 space_mailbox: 2,
+                airlock_window_ms: DurationMs::from_days(21).as_millis(),
                 ..Default::default()
             },
             rates: RateLimits {
@@ -1757,6 +1758,13 @@ async fn join_cap(env: Env) {
     owner.close().await;
     requester.close().await;
     clock.advance(DurationMs::from_days(14));
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    assert_eq!(
+        refused(&requester.call(&submit(4)).await),
+        Outcome::Overloaded
+    );
+    requester.close().await;
+    clock.advance(DurationMs::from_days(7));
     let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
     open_or_refusal::<Accepted>(&requester.call(&submit(4)).await)
         .expect("expired entries release live slots");

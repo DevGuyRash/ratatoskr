@@ -186,6 +186,7 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     .await;
     assert_eq!(waiting.request, asked.request);
     assert_eq!(waiting.untrusted_note, note);
+    assert_eq!(waiting.trust_floor, rtk_api::dto::TrustFloorView::External);
     let id = json!({"request": asked.request});
     let approver: JoinRequestView = done(owner, &["join", "get"], id.clone()).await;
     let requester: JoinRequestView = done(outsider, &["join", "get"], id).await;

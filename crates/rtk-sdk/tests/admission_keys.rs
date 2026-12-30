@@ -57,6 +57,18 @@ where
             .any(|window| window == b"sealed note that must not reach the broker"),
         "join notes are sealed to the admission key"
     );
+    let window = rtk_types::DurationMs::from_days(21);
+    for member in [&alice, &bob, &carol] {
+        member
+            .endpoint
+            .configure_operational_defaults(rtk_types::OperationalDefaults {
+                airlock_window: window,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let earliest = pki.now().saturating_add(window);
     let request = carol
         .endpoint
         .seal_join_request(
@@ -66,6 +78,15 @@ where
         )
         .await
         .unwrap();
+    assert!(
+        alice
+            .endpoint
+            .open_join_request(request.clone())
+            .await
+            .unwrap()
+            .expires
+            >= earliest
+    );
     assert_eq!(
         alice
             .endpoint

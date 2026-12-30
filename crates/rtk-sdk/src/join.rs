@@ -266,6 +266,8 @@ pub struct JoinRequestInfo {
     /// What the requester is, and who holds the device's keys.
     pub kind: rtk_proto::PrincipalKind,
     pub key_custody: rtk_types::KeyCustody,
+    /// A request from outside the group is external data even with a verified device.
+    pub trust_floor: rtk_proto::TrustFloor,
     pub note: String,
     pub expires: Timestamp,
     /// Where the device declares it sends what it reads, and whether the host operates it as far
@@ -326,6 +328,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         requester: pending.requester,
         device: pending.device,
         client_class: pending.client_class,
+        trust_floor: rtk_proto::TrustFloor::External,
         note: pending.note,
         expires: pending.expires,
         approved: approved_by.is_some(),

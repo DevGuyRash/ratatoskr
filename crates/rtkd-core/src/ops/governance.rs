@@ -1250,6 +1250,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
             })
             .collect(),
         untrusted_note: request.note,
+        trust_floor: request.trust_floor.into(),
         expires: request.expires,
         approved: request.approved,
         approved_by: request

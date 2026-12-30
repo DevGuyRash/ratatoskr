@@ -7018,7 +7018,9 @@ where
             requester_device: Some(caller.device),
             approver: None,
             approver_device: None,
-            expires: now.saturating_add(DurationMs::from_days(14)),
+            expires: now.saturating_add(DurationMs::from_millis(
+                self.shared.limits.airlock_window_ms,
+            )),
             phase: JoinPhase::AwaitApproval,
             responses: BTreeMap::new(),
             handoffs: BTreeMap::new(),
