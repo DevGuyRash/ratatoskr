@@ -13,7 +13,7 @@ const HEADER: usize = 8 + 1;
 pub(crate) const COMBINED: usize = FRAME_BYTES + HEADER + STRIP;
 pub(crate) const ENCRYPTED: usize = crate::keys::ENCRYPTED_FRAME_BYTES + HEADER + STRIP;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Picture {
     pub sender: DeviceId,
     pub timestamp: u64,
