@@ -204,11 +204,18 @@ async fn what_a_removed_device_said_still_counts() {
     };
     eventually(&alice.endpoint, heard).await;
     join(&pki, &alice, &a, &phone, space).await;
+    let through = alice.endpoint.space_info(space).await.unwrap().cursor;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= through
+    }).await;
+    b.close().await;
     let removed = alice.endpoint.remove_device(space, bob.device).await;
     a.wait_accepted(removed.unwrap(), WAIT).await.unwrap();
     let info = alice.endpoint.space_info(space).await.unwrap();
     assert!(!info.devices.contains(&bob.device));
     assert!(info.devices.contains(&phone.device));
+
+
     let checkpoint = alice.endpoint.chain_checkpoint(space).await.unwrap();
     assert!(
         !checkpoint
@@ -230,7 +237,13 @@ async fn what_a_removed_device_said_still_counts() {
             .await
             .unwrap()
     );
-    for client in [a, b, c] {
+    // The broker never tells the subject. A remaining member hands over the signed commit.
+    let files = phone.endpoint.export_bundle_with_options(space, through, rtk_proto::MAX_BUNDLE_LEN, 100, false).await.unwrap();
+    for file in files {
+        bob.endpoint.import_bundle(file).await.unwrap();
+    }
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().state, rtk_sdk::SpaceState::Removed);
+    for client in [a, c] {
         client.close().await;
     }
 }
