@@ -1985,7 +1985,7 @@ fn veiled(api: &CredentialApi, value: &str) {
             .then_some(())
             .ok_or_else(|| view.to_string())
     });
-    let handle = create_with("endpoint", &up, space, value, |policy| {
+    let handle = create_in("endpoint", &up, space, value, |policy| {
         policy["acknowledgments"] = json!([]);
         policy["veiled_uses"] = json!([{
             "form": {"kind": "env", "name": "API_TOKEN"},
@@ -2174,9 +2174,7 @@ fn holds(directory: &Path, value: &[u8]) -> bool {
 /// The operator creates a credential for `api` with `rtk secret put`, confirms its activation on
 /// their other device, and gets its handle.
 fn create(service: &str, up: &Value, api: &CredentialApi, value: &str) -> SecretHandleId {
-    create_with(service, up, &up["solo"]["space"], value, |policy| {
-        contained_use(policy, api)
-    })
+    create_with(service, up, value, |policy| contained_use(policy, api))
 }
 /// `policy` lets a confined tool send the credential to `api`.
 fn contained_use(policy: &mut Value, api: &CredentialApi) {
@@ -2229,6 +2227,14 @@ fn put_with(
     )
 }
 fn create_with(
+    service: &str,
+    up: &Value,
+    value: &str,
+    uses: impl FnOnce(&mut Value),
+) -> SecretHandleId {
+    create_in(service, up, &up["solo"]["space"], value, uses)
+}
+fn create_in(
     service: &str,
     up: &Value,
     space: &Value,
