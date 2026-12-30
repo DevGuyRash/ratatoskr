@@ -62,6 +62,15 @@ impl<J: JournalStore> JournalStore for Opened<J> {
     ) -> StoreResult<Vec<JournalEntry>> {
         self.store()?.read_from(scope, position, max).await
     }
+    async fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        bytes: usize,
+    ) -> StoreResult<Vec<JournalEntry>> {
+        self.store()?.read_page(scope, position, max, bytes).await
+    }
     async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
         self.store()?.find_dedup(scope, key).await
     }
