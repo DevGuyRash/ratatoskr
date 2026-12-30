@@ -5217,9 +5217,13 @@ where
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
-        let sender = crate::reports::sender(&mut txn, &denial.message, false)
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
+        let sender = crate::reports::sender(
+            &mut txn,
+            &denial.message,
+            denial.outcome == Outcome::BurnedBeforeDelivery,
+        )
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
         crate::reports::keep(&mut txn, sender, &[denial.clone().into()]).await?;
         txn.commit().await?;
         if let Some(owner) = self.roster.members.get(&sender) {

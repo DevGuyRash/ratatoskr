@@ -577,7 +577,7 @@ Three things concern whoever runs the installation:
 
 Set `targets` to a single principal for a request with a matching target constraint. A subscriber audience or a list of multiple principals cannot establish one target. A wake names whom to notify and grants no authority.
 
-For `rtk wait-for`, an unknown space or message yields `dependency-missing`. A burned dependency yields `dependency-burned`.
+For `rtk wait-for`, an unknown space or message yields `dependency-missing`. A burned dependency yields `dependency-burned`. A recipient that refuses dispatch after validation reports the typed outcome to the sender. A pending dependency or quiet inbox alone causes no refusal.
 
 ## Look up a request after a lost reply
 
