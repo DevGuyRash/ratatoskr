@@ -817,6 +817,10 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     // Stage privately, then check every anchored position before opening the destinations.
     let heads = Arc::new(heads);
     let compare = async {
+        // Offline recovery has no running broker pool. Compare one partner
+        // at a time while the download keeps draining the selected stream.
+        let one = std::num::NonZeroUsize::MIN;
+        let compute = rtk_crypto::ComputePool::new(one, one)?;
         let mut unchecked = Vec::new();
         for pin in config.federation.iter().flat_map(|f| &f.peers) {
             if matches!(source, Source::Partner(name) if name==pin.name) {
@@ -835,35 +839,35 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             // when this backup predates the succession. Verify each independently
             // against our pins, off the task that drains the selected copy.
             let selected = heads.clone();
-            let (other, partial) = tokio::task::spawn_blocking(move || {
-                let now = SystemClock.now();
-                let mut partial = false;
-                for (kind, list) in [
-                    (rtk_kt::JournalKind::Authority, &mut other.authority),
-                    (rtk_kt::JournalKind::Evidence, &mut other.evidence),
-                ] {
-                    list.retain(|head| {
-                        let valid = rtk_kt::check_journal_mirror(
-                            kind,
-                            head,
-                            &head.journal_head,
-                            &selected.policy,
-                            &head.checkpoint.head().origin,
-                            &selected.log_key,
-                            now,
-                        )
-                        .is_ok();
-                        partial |= !valid;
-                        valid
-                    });
-                }
-                if streams(&other).next().is_some() {
-                    boundary("comparing")?;
-                }
-                Ok::<_, BrokerError>((other, partial))
-            })
-            .await
-            .map_err(|_| BrokerError::Failed("partner comparison worker"))??;
+            let (other, partial) = compute
+                .submit(move || {
+                    let now = SystemClock.now();
+                    let mut partial = false;
+                    for (kind, list) in [
+                        (rtk_kt::JournalKind::Authority, &mut other.authority),
+                        (rtk_kt::JournalKind::Evidence, &mut other.evidence),
+                    ] {
+                        list.retain(|head| {
+                            let valid = rtk_kt::check_journal_mirror(
+                                kind,
+                                head,
+                                &head.journal_head,
+                                &selected.policy,
+                                &head.checkpoint.head().origin,
+                                &selected.log_key,
+                                now,
+                            )
+                            .is_ok();
+                            partial |= !valid;
+                            valid
+                        });
+                    }
+                    if streams(&other).next().is_some() {
+                        boundary("comparing")?;
+                    }
+                    Ok::<_, BrokerError>((other, partial))
+                })?
+                .await??;
             if partial || streams(&other).next().is_none() {
                 unchecked.push(pin.name.clone());
             }
