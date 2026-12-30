@@ -237,7 +237,6 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
-            blobs: Vec::new(),
             header: signed,
             mls,
             device_generation: 1,
@@ -284,7 +283,6 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
-            blobs: Vec::new(),
             header: signed,
             mls,
             device_generation: 1,
@@ -306,7 +304,6 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
-            blobs: Vec::new(),
             header: signed,
             mls,
             device_generation: 1,

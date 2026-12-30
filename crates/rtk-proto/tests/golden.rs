@@ -339,7 +339,6 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 2,
                 &SendMessage {
-                    blobs: Vec::new(),
                     header: sent.deliver.header.clone(),
                     mls: vec![0xee; 8],
                     device_generation: 12,

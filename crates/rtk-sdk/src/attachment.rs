@@ -875,19 +875,6 @@ impl Endpoint {
 
 const REFS: &str = "attachment-refs";
 const DELETE: &str = "attachment-delete";
-/// Resharing borrows the original upload. Only its first message controls deletion.
-pub(crate) fn owned_blobs(body: &rtk_proto::SealedBody) -> Vec<[u8; 32]> {
-    if matches!(&body.payload, rtk_proto::Payload::External(value)
-        if value.source == rtk_delivery::RESHARE_SOURCE)
-    {
-        return Vec::new();
-    }
-    body.attachments
-        .iter()
-        .map(|a| a.sealed.ciphertext_hash)
-        .collect()
-}
-
 pub(crate) fn record(
     ctx: &Ctx<'_>,
     message: MessageRef,
@@ -908,8 +895,15 @@ pub(crate) fn record(
     {
         expire(tx, ctx.clock)?;
     }
-    let hashes = owned_blobs(body);
-    if !hashes.is_empty() {
+    // A message shared again carries its original's attachments, which burn with the original.
+    let shared = matches!(&body.payload, rtk_proto::Payload::External(value)
+        if value.source == rtk_delivery::RESHARE_SOURCE);
+    if !body.attachments.is_empty() && !shared {
+        let hashes: Vec<_> = body
+            .attachments
+            .iter()
+            .map(|a| a.sealed.ciphertext_hash)
+            .collect();
         tx.put(
             REFS,
             &crate::store::seq_key(message.space, message.seq),

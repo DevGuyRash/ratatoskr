@@ -15,9 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::journal::Journals;
 use rtk_proto::FrameBody;
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, Outcome, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -119,7 +117,6 @@ pub(crate) struct BlobStore {
     deadlines: tokio::sync::Mutex<()>,
 }
 
-const SOURCE: &str = "source";
 const OWNER: &str = "owner";
 const SEALED: &str = "sealed";
 const UNTIL: &str = "until";
@@ -156,34 +153,6 @@ async fn ended(dir: &Path, now: Timestamp) -> BrokerResult<bool> {
         .is_some_and(|until| Timestamp::from_millis(u64::from_be_bytes(until)) <= now))
 }
 
-/// A space hold or a delayed send moves the deadline. Follow the actual
-/// sequencer decision, independently of an earlier explicit file deadline.
-async fn retired<P, J>(dir: &Path, now: Timestamp, journals: &Journals<P, J>) -> BrokerResult<bool>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    if ended(dir, now).await? {
-        return Ok(true);
-    }
-    let Some(bytes) = read_optional(&dir.join(SOURCE)).await? else {
-        return Ok(false);
-    };
-    let message: rtk_types::MessageRef = crate::wire::decode(&bytes)?;
-    let Some(bytes) = journals
-        .authority_state(
-            rtk_proto::Scope::Space(message.space),
-            crate::journal::burn_key(message.seq),
-        )
-        .await?
-    else {
-        return Ok(false);
-    };
-    let notice: rtk_proto::BurnNotice = crate::wire::decode(&bytes)?;
-    Ok(notice.header_digest == message.header_digest
-        && notice.trigger_class != rtk_proto::BurnTriggerClass::PerPrincipal)
-}
-
 /// The directories in `dir`, none if there is no `dir` yet.
 async fn entries(dir: &Path) -> BrokerResult<Vec<PathBuf>> {
     let mut listing = match tokio::fs::read_dir(dir).await {
@@ -217,7 +186,7 @@ where
             () = shared.cancel.cancelled() => return,
             _ = interval.tick() => {}
         }
-        if let Err(error) = shared.blobs.sweep(shared.now(), &shared.journals).await {
+        if let Err(error) = shared.blobs.sweep(shared.now()).await {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "ended blobs not deleted");
         }
     }
@@ -314,41 +283,9 @@ impl BlobStore {
         write_atomic(&dir.join(SEALED), &seal.chunks.to_be_bytes()).await
     }
 
-    /// A sender can schedule deletion only for its own uploads (§7.9).
-    pub(crate) async fn bind(
-        &self,
-        device: DeviceId,
-        source: rtk_types::MessageRef,
-        blobs: &[BlobName],
-    ) -> BrokerResult<()> {
-        if blobs.is_empty() {
-            return Ok(());
-        }
-        if blobs.len() > rtk_proto::SendMessage::MAX_ATTACHMENTS {
-            return Err(BrokerError::refused(Outcome::Malformed));
-        }
-        let _guard = self.deadlines.lock().await;
-        let bytes = crate::wire::encode(&source)?;
-        for blob in blobs {
-            if self.owner(source.space, blob).await? == Some(device) {
-                write_atomic(&self.path(source.space, blob).join(SOURCE), &bytes).await?;
-            }
-        }
-        Ok(())
-    }
-
     /// Chunk `index` of a sealed blob that has not ended, with the blob's chunk count.
-    pub(crate) async fn get<P, J>(
-        &self,
-        get: &BlobGet,
-        now: Timestamp,
-        journals: &Journals<P, J>,
-    ) -> BrokerResult<BlobChunk>
-    where
-        P: PrimaryStore + JournalApplier + Clone + 'static,
-        J: JournalStore + Clone + 'static,
-    {
-        if retired(&self.path(get.space, &get.blob), now, journals).await? {
+    pub(crate) async fn get(&self, get: &BlobGet, now: Timestamp) -> BrokerResult<BlobChunk> {
+        if ended(&self.path(get.space, &get.blob), now).await? {
             return Err(BrokerError::not_found());
         }
         let Some(chunks) = self.sealed(get.space, &get.blob).await? else {
@@ -393,18 +330,10 @@ impl BlobStore {
     }
 
     /// Delete the blobs that have ended, in every space.
-    pub(crate) async fn sweep<P, J>(
-        &self,
-        now: Timestamp,
-        journals: &Journals<P, J>,
-    ) -> BrokerResult<()>
-    where
-        P: PrimaryStore + JournalApplier + Clone + 'static,
-        J: JournalStore + Clone + 'static,
-    {
+    pub(crate) async fn sweep(&self, now: Timestamp) -> BrokerResult<()> {
         for space in entries(&self.dir).await? {
             for blob in entries(&space).await? {
-                if retired(&blob, now, journals).await? {
+                if ended(&blob, now).await? {
                     tokio::fs::remove_dir_all(blob).await.map_err(io)?;
                 }
             }

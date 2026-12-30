@@ -737,7 +737,7 @@ pub(super) async fn dispatch(
 }
 
 /// The most attachments one message carries.
-const MAX_ATTACHMENTS: usize = rtk_proto::SendMessage::MAX_ATTACHMENTS;
+const MAX_ATTACHMENTS: usize = 64;
 /// The largest attachment a local API send encrypts.
 pub(super) const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 

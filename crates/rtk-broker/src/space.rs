@@ -2907,20 +2907,6 @@ where
                 return Err(BrokerError::Overloaded { retry_after });
             }
         };
-        // Save before committing. A rolled-back position reused for another
-        // header cannot end this upload because the digest must match as well.
-        shared
-            .blobs
-            .bind(
-                caller.device,
-                MessageRef {
-                    space: self.space,
-                    seq: acceptance.seq,
-                    header_digest: digest,
-                },
-                &message.blobs,
-            )
-            .await?;
         advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
         next.retention_changed()?;

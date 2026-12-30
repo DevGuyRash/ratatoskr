@@ -3376,10 +3376,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
             let get: crate::blob::BlobGet = frame.open()?;
             member_of(shared, &caller, get.space).await?;
-            let chunk = shared
-                .blobs
-                .get(&get, shared.now(), &shared.journals)
-                .await?;
+            let chunk = shared.blobs.get(&get, shared.now()).await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {

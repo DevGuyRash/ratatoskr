@@ -1258,9 +1258,6 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             .derived_from
             .retain(|source| source.space == compose.space);
     }
-    if compose.attachments.len() > SendMessage::MAX_ATTACHMENTS {
-        return Err(Outcome::Malformed.into());
-    }
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());
@@ -2418,7 +2415,6 @@ pub(crate) fn for_release(
     {
         return Ok(None);
     }
-    let mut blobs = Vec::new();
     let mut refusal = match burn_refusal(ctx.tx, &entry)? {
         Some(outcome) => Some(outcome),
         None if excerpt_burned(ctx.tx, &entry)? => {
@@ -2456,7 +2452,6 @@ pub(crate) fn for_release(
                 return Ok(None);
             }
         }
-        blobs = crate::attachment::owned_blobs(&body);
         refusal = verdict(check_mechanisms(ctx, &record, &body.payload, &body.refs))?.err();
     }
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
@@ -2504,7 +2499,6 @@ pub(crate) fn for_release(
         crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
     }
     Ok(Some(SendMessage {
-        blobs,
         header,
         mls,
         device_generation: generation,

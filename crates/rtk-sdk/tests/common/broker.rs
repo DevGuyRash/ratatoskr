@@ -2055,7 +2055,6 @@ where
             }
             readmitted = rtk_broker::wire::readmitted_device(&commit.adds, &commit.removes);
             let send = SendMessage {
-                blobs: Vec::new(),
                 header: commit.header,
                 mls: commit.mls,
                 device_generation: commit.device_generation,

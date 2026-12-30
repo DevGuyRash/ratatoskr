@@ -882,6 +882,8 @@ async fn reproducible_request_rejects_short_lived_attachment() {
 }
 
 /// The sequencer, not the sender's next maintenance pass, ends the upload.
+/// Requires the sealed file-lifetime binding in feat/sealed-files. Until that
+/// branch joins, the old broker still serves this ciphertext after expiry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_message_ceiling_ends_a_blob_while_the_sender_is_offline() {
     use rtk_sdk::BlobTransport;

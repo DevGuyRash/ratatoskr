@@ -159,10 +159,6 @@ pub mod ops {
 /// state generation rides along, signed with the frame batch (§4.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessage {
-    /// Names of the sender's uploads to retire with this send (§7.9).
-    /// Only on submission, never in the public header or delivery.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blobs: Vec<[u8; 32]>,
     /// The signed header; its `idempotency_key` deduplicates retries of this send.
     pub header: SignedHeader,
     /// The MLS message, its AAD the signed header. In a transparent space, for a kind that travels
@@ -171,11 +167,6 @@ pub struct SendMessage {
     pub mls: Vec<u8>,
     /// The device's monotonic state generation.
     pub device_generation: u64,
-}
-
-impl SendMessage {
-    /// Maximum files submitted with one send (§7.9).
-    pub const MAX_ATTACHMENTS: usize = 64;
 }
 
 /// The broker accepted a send: the `accepted-by-broker` receipt, the annotation with the
