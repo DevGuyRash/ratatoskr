@@ -187,7 +187,7 @@ pub(super) async fn resolve(
                 .map_err(|_| unavailable(offline))?;
             runtime
                 .endpoint()
-                .resolve_handle(&client, &kt, canonical.to_owned())
+                .resolve_handle(&client, &kt, state_dir, canonical.to_owned())
                 .await
                 .map_err(|error| match error.outcome() {
                     Outcome::TargetUnavailable => unavailable(

@@ -680,7 +680,13 @@ impl Endpoint {
     ) -> Result<()> {
         let source = self.log_source(source, principal).await?;
         let request = kt_lookup_request(principal)?;
-        let answer = look_up_within(&source.network, &source.broker, request, tries).await;
+        let answer = look_up_within(
+            Reader::Monitor(&source.network),
+            &source.broker,
+            request,
+            tries,
+        )
+        .await;
         if let Err(SdkError::LookupLimited(_)) = answer {
             self.run(move |ctx| {
                 let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
@@ -1201,15 +1207,29 @@ pub(crate) async fn look_up(
     broker: &str,
     request: Vec<u8>,
 ) -> Result<Option<crate::KtProof>> {
-    look_up_within(network, broker, request, TRIES).await
+    look_up_within(Reader::Monitor(network), broker, request, TRIES).await
 }
 
 /// How often the log is asked at most for one lookup: it can grow between the two reads, and the pair
 /// is retried once before giving up.
 const TRIES: usize = 2;
 
+#[derive(Clone, Copy)]
+enum Reader<'a> {
+    Monitor(&'a rtk_net::Network),
+    Public(&'a crate::public_fetch::PublicFetcher),
+}
+
+pub(crate) async fn public_lookup(
+    fetcher: &crate::public_fetch::PublicFetcher,
+    broker: &str,
+    request: Vec<u8>,
+) -> Result<Option<crate::KtProof>> {
+    look_up_within(Reader::Public(fetcher), broker, request, TRIES).await
+}
+
 async fn look_up_within(
-    network: &rtk_net::Network,
+    network: Reader<'_>,
     broker: &str,
     request: Vec<u8>,
     tries: usize,
@@ -1219,12 +1239,13 @@ async fn look_up_within(
         let Some(lookup) = fetch_held(network, &url, request.clone()).await? else {
             return Ok(None);
         };
-        let checkpoint = fetch(
+        let checkpoint = fetch_held(
             network,
             &format!("{broker}{KT_CHECKPOINT_PATH}"),
             Vec::new(),
         )
-        .await?;
+        .await?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
         if let Some(proof) = kt_lookup_proof(&lookup, checkpoint)? {
             return Ok(Some(proof));
         }
@@ -1310,42 +1331,53 @@ pub(crate) fn check_lookup_limit(response: &rtk_net::HttpResponse) -> Result<()>
 }
 
 async fn fetch(network: &rtk_net::Network, url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
-    fetch_held(network, url, body)
+    fetch_held(Reader::Monitor(network), url, body)
         .await?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
 }
 
 /// What `url` answers, or `None` where it has nothing.
-async fn fetch_held(
-    network: &rtk_net::Network,
-    url: &str,
-    body: Vec<u8>,
-) -> Result<Option<Vec<u8>>> {
+async fn fetch_held(network: Reader<'_>, url: &str, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
     let destination = rtk_net::Destination::parse(url)?;
     if destination.protocol() != rtk_net::Protocol::Https {
         return Err(Outcome::PolicyDenied.into());
     }
-    let response = network
-        .send(
-            rtk_net::HttpRequest::new(
-                if body.is_empty() {
-                    http::Method::GET
-                } else {
-                    http::Method::POST
-                },
-                destination,
-                zeroize::Zeroizing::new(body),
-            ),
-            rtk_net::Limits {
-                response_bytes: rtk_proto::MAX_FRAME_LEN,
-                ..Default::default()
-            },
-            rtk_net::SendProgress::default(),
-        )
-        .await?;
-    if url.ends_with(KT_LOOKUP_PATH) {
-        check_lookup_limit(&response)?;
-    }
+    let request = rtk_net::HttpRequest::new(
+        if body.is_empty() {
+            http::Method::GET
+        } else {
+            http::Method::POST
+        },
+        destination,
+        zeroize::Zeroizing::new(body),
+    );
+    let limits = rtk_net::Limits {
+        response_bytes: rtk_proto::MAX_FRAME_LEN,
+        ..Default::default()
+    };
+    let response = match network {
+        Reader::Monitor(network) => {
+            let response = network
+                .send(request, limits, rtk_net::SendProgress::default())
+                .await?;
+            if url.ends_with(KT_LOOKUP_PATH) {
+                check_lookup_limit(&response)?;
+            }
+            response
+        }
+        Reader::Public(fetcher) => {
+            fetcher
+                .send(request, limits, |notice| {
+                    use std::io::Write;
+                    writeln!(std::io::stderr(), "{}", notice.text()).map_err(|_| {
+                        rtk_net::Error::new(rtk_net::ErrorKind::DirectFetchDisclosureRequired)
+                    })?;
+                    Ok(notice.displayed())
+                })
+                .await?
+                .response
+        }
+    };
     match response.status {
         http::StatusCode::OK => Ok(Some(response.body.to_vec())),
         http::StatusCode::NOT_FOUND => Ok(None),

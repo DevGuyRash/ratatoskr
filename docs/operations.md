@@ -166,6 +166,8 @@ rtk --state-dir /srv/ratatoskr/server/operator handle issue \
 rtk dm ada@example.org                                                  # anywhere
 ```
 
+When you use a handle with `handle resolve`, `dm` or an invitation, the daemon uses its public-fetch relay settings for the exact name and its log checkpoint. A failed relay stops the lookup. The relay configuration must cover the target broker, including for a partner name. For direct reads the daemon prints “The host sees the fetch IP.” to its standard error before sending. Opening a conversation still identifies you to your broker.
+
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
 
 ### A second computer for the same person
