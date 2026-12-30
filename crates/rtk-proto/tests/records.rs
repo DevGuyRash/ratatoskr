@@ -328,7 +328,10 @@ fn an_external_message_with_an_operation_is_refused_and_one_that_talks_of_one_is
     let sent = rtk_codec::to_vec(&attempt).unwrap();
     let read: rtk_proto::ExternalPayload = rtk_codec::from_slice(&sent).unwrap();
     assert_eq!(read.content, content);
-    assert_eq!(rtk_proto::Payload::External(read).kind(), Kind::External);
+    assert_eq!(
+        rtk_proto::Payload::External(read).kind(),
+        rtk_types::Kind::External
+    );
     attempt.operation = Some("space.update");
     let sent = rtk_codec::to_vec(&attempt).unwrap();
     assert!(rtk_codec::from_slice::<rtk_proto::ExternalPayload>(&sent).is_err());
