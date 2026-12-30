@@ -620,5 +620,11 @@ fn disclosures_for(ctx: &Ctx<'_>, message: MessageRef) -> Result<DisclosureAnswe
         &paths,
     );
     answer.limits.extend(limits.into_iter().map(str::to_owned));
+    answer
+        .limits
+        .push(rtk_retention::limits::CHAIN_LIMIT.into());
+    answer
+        .limits
+        .push(rtk_retention::limits::WITHHOLDING_LIMIT.into());
     Ok(answer)
 }

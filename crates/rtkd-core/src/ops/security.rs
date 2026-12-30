@@ -926,6 +926,9 @@ async fn guarantees(
     let facts = endpoint.checked_conditions(space).await.map_err(domain)?;
 
     let entries = match &selected {
+        Some(id) if id == "burn-and-expiry" => catalog()
+            .filter(|entry| rtk_labels::guarantees::BURN_GUARANTEES.contains(&entry.id))
+            .collect(),
         Some(id) => vec![lookup(id).ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?],
         None => catalog().collect(),
     };
