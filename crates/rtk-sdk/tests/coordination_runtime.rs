@@ -1153,16 +1153,20 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
         panic!("interrupt")
     };
     assert_eq!(expired.state(), InterruptState::DeadlineMissed);
-    for (index, could_not) in [false, true].into_iter().enumerate() {
-        let mut compose = Compose::new(
-            space,
-            thread,
+    for (index, could_not) in [false, true, false].into_iter().enumerate() {
+        let payload = if index == 2 {
+            Payload::Text(TextPayload {
+                text: "pause for review".into(),
+                supersedes: None,
+            })
+        } else {
             Payload::Interrupt(rtk_proto::InterruptPayload {
                 request: None,
                 reason: format!("terminal report {index}"),
                 deadline: pki.now().saturating_add(DurationMs::from_secs(30)),
-            }),
-        );
+            })
+        };
+        let mut compose = Compose::new(space, thread, payload);
         compose.audience = Audience::Principals([bob.principal].into());
         compose.wake = WakeLevel::Interrupt;
         compose.wake_targets.insert(bob.principal);

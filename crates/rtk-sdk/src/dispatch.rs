@@ -1321,17 +1321,15 @@ fn gate(
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let rights = wake_rights(ctx, &record, entry.sender);
     let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender, &validated)?;
-    let interrupt = match &validated.body().payload {
-        Payload::Interrupt(payload) => Some(payload),
-        _ => None,
-    };
+    let (interrupt_request, interrupt_deadline) =
+        crate::safety::interrupt_terms(&validated.body().payload, annotation.delivered_at);
     let mut local_ceiling = if entry.bundled {
         WakeLevel::None
     } else {
         crate::quiet_hours::ceiling(ctx)?
     };
     // Reopening a settled copy under a looser policy must not start a new interrupt.
-    if interrupt.is_none()
+    if interrupt_deadline <= ctx.now
         || !matches!(
             entry.state,
             InboxState::Pending | InboxState::Dispatched(WakeLevel::Interrupt)
@@ -1420,7 +1418,7 @@ fn gate(
                 replied_to: entry.replied_to,
             },
             now: ctx.now,
-            interrupt_deadline: interrupt.map_or(ctx.now, |payload| payload.deadline),
+            interrupt_deadline,
             // Replays within a day are refused here; older ones find their inbox entry settled.
             expires_at: ctx.now.saturating_add(rtk_types::DurationMs::from_days(1)),
         },
@@ -1605,10 +1603,8 @@ fn gate(
     if header.kind == Kind::Request && !explicit && !crate::handling::begin(ctx, message)? {
         return Ok(Gate::Settled(InboxState::Pending));
     }
-    if level == WakeLevel::Interrupt
-        && let Some(payload) = interrupt
-    {
-        crate::safety::start_interrupt(ctx, message, payload)?;
+    if level == WakeLevel::Interrupt {
+        crate::safety::start_interrupt(ctx, message, interrupt_request, interrupt_deadline)?;
     }
     let gates = match &joined {
         Some(join) => GatesPassed::attest_joined(

@@ -541,6 +541,12 @@ pub(crate) fn apply_sequenced(
     } else {
         crate::mention::record_unresolved(ctx, message, &body.mentions)?;
     }
+    if !history_only
+        && header.statement.wake_requested == rtk_types::WakeLevel::Interrupt
+        && let Err(error) = crate::safety::notify(ctx, message, sender, &body.payload)
+    {
+        return Ok(Some(void(error)?));
+    }
     match &body.payload {
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
@@ -1096,11 +1102,6 @@ pub(crate) fn apply_sequenced(
                 );
                 ctx.tx
                     .put(kind::MESSAGE, &seq_key(target.space, target.seq), &held)?;
-            }
-        }
-        Payload::Interrupt(payload) if !history_only => {
-            if let Err(error) = crate::safety::notify(ctx, message, sender, payload) {
-                return Ok(Some(void(error)?));
             }
         }
         Payload::Request(request) => {

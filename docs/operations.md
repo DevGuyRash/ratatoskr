@@ -129,6 +129,8 @@ rtk up --agent NAME --ticket @invitation
 rtk --agent NAME consent review
 ```
 
+For a running agent that accepts interrupts, a message with an `interrupt` wake asks for a cooperative stop. Ordinary mail gives the agent 30 seconds from broker delivery. Use `rtk interrupt` to specify a deadline and reason. A grant alone does not prove a stop. Check the recipient’s report against the returned message reference. A missed deadline means no timely answer was observed.
+
 ### A person
 
 A person's first device needs a computer of their own where no agent runs, and a passkey or security key.

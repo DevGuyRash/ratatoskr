@@ -699,11 +699,26 @@ fn interrupt_key(message: MessageRef, principal: PrincipalId) -> Vec<u8> {
     key.extend_from_slice(principal.as_bytes());
     key
 }
+/// Ordinary mail has no deadline field. Both ends derive the same window from
+/// the signed delivery timestamp, even after a restart (§11.1, §14.6).
+pub(crate) fn interrupt_terms(
+    payload: &Payload,
+    delivered: Timestamp,
+) -> (Option<RequestId>, Timestamp) {
+    match payload {
+        Payload::Interrupt(terms) => (terms.request, terms.deadline),
+        _ => (
+            None,
+            delivered.saturating_add(rtk_types::DurationMs::from_secs(30)),
+        ),
+    }
+}
+
 pub(crate) fn notify(
     ctx: &mut Ctx<'_>,
     message: MessageRef,
     sender: PrincipalId,
-    payload: &rtk_proto::InterruptPayload,
+    payload: &Payload,
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, message.space)?;
     let me = ctx.principal()?;
@@ -716,6 +731,7 @@ pub(crate) fn notify(
     if !crate::dispatch::wake_rights(ctx, &record, sender).interrupt {
         return Ok(());
     }
+    let (request, deadline) = interrupt_terms(payload, original.annotation.statement.delivered_at);
     // A remote slot tracks issuance, not delivery or preemption. Only that recipient's signed control advances it past Notified.
     for recipient in header
         .wake_targets
@@ -729,8 +745,8 @@ pub(crate) fn notify(
         let key = interrupt_key(message, recipient);
         if !ctx.tx.exists(INTERRUPT, &key)? {
             let pending = CooperativeInterrupt::notify(
-                payload.request,
-                payload.deadline,
+                request,
+                deadline,
                 original.annotation.statement.delivered_at,
                 true,
                 Ok(()),
@@ -746,7 +762,8 @@ pub(crate) fn notify(
 pub(crate) fn start_interrupt(
     ctx: &Ctx<'_>,
     message: MessageRef,
-    payload: &rtk_proto::InterruptPayload,
+    request: Option<RequestId>,
+    deadline: Timestamp,
 ) -> Result<()> {
     let me = ctx.principal()?;
     let key = interrupt_key(message, me);
@@ -755,14 +772,7 @@ pub(crate) fn start_interrupt(
     }
     let tier = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
         .map_or(rtk_types::WakeTier::A, |p| p.declaration.wake_tier);
-    let interrupt = CooperativeInterrupt::notify(
-        payload.request,
-        payload.deadline,
-        ctx.now,
-        true,
-        Ok(()),
-        tier,
-    )?;
+    let interrupt = CooperativeInterrupt::notify(request, deadline, ctx.now, true, Ok(()), tier)?;
     ctx.tx.put(INTERRUPT, &key, &interrupt)
 }
 impl Endpoint {
