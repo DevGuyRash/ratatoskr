@@ -4659,7 +4659,19 @@ impl Clocked {
     }
 }
 
+#[test]
+fn members_wait_for_the_expelled_members_journal_after_restore() {
+    reissue(Reissue::Roster);
+}
+
+#[test]
+fn members_wait_for_an_unmet_member_until_expelled() {
+    reissue(Reissue::Unmet);
+}
+
 enum Reissue {
+    Roster,
+    Unmet,
     Expelled,
     DuringCeremony,
     Ended,
@@ -4758,6 +4770,9 @@ async fn run_reissue(case: Reissue) {
     .decode()
     .unwrap();
     let previous = grant.ticket.principal.unwrap();
+    if matches!(case, Reissue::Unmet) {
+        daemon.backup();
+    }
     let (old_dir, old) = daemon.device(93).await;
     let approval = api::completed(
         a.call::<ops::Enroll>(&enroll_with(&old, &grant, &native, 101).await)
@@ -4769,6 +4784,44 @@ async fn run_reissue(case: Reissue) {
     .unwrap();
     old.install_link(approval).await.unwrap();
     drop((old, old_dir));
+    if matches!(case, Reissue::Roster | Reissue::Unmet) {
+        let known = matches!(case, Reissue::Roster);
+        let page = PageRequest::default();
+        let endpoint = daemon.runtime.endpoint();
+        assert_eq!(
+            api::completed(a.call::<ops::OrgRootMembers>(&page).await)
+                .items
+                .len(),
+            2
+        );
+        endpoint.open_expulsion(previous).await.unwrap();
+        reported(
+            a.call::<ops::OrgRootMembers>(&page).await,
+            Outcome::PolicyInputStale,
+        );
+        endpoint.close_expulsion(previous).await.unwrap();
+        if known {
+            daemon.backup();
+            expel(&daemon, &a, previous).await;
+        }
+        let (daemon, a, unknown) = daemon.restore(a).await;
+        assert_eq!(unknown, usize::from(!known));
+        reported(
+            a.call::<ops::OrgRootMembers>(&page).await,
+            Outcome::PolicyInputStale,
+        );
+        if !known {
+            expel(&daemon, &a, previous).await;
+        }
+        maintain_clocked(&daemon).await;
+        let members = api::completed(a.call::<ops::OrgRootMembers>(&page).await);
+        assert_eq!(members.items.len(), 1);
+        assert_eq!(members.items[0].principal, daemon.runtime.principal());
+        a.close().await;
+        drop(daemon.runtime);
+        daemon.broker.shutdown().await;
+        return;
+    }
 
     // The authority's re-identification procedure re-issues it: the new principal's ticket
     // redeems only once the re-issuance stood unvetoed through its window.

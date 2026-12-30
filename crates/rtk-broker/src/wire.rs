@@ -2156,6 +2156,8 @@ pub struct EnrollmentPost {
 /// One relayed request, as the authority takes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentRequest {
+    /// The broker holding the device's connection. Request numbers are local to it.
+    pub broker: BrokerId,
     /// Names the request in the authority's answer.
     pub id: u64,
     /// The request.
@@ -2166,6 +2168,8 @@ pub struct EnrollmentRequest {
 /// The authority's answer to one relayed request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentAnswer {
+    /// The broker holding the device's connection. Request numbers are local to it.
+    pub broker: BrokerId,
     /// The request it answers.
     pub id: u64,
     /// The answer.

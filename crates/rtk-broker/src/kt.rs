@@ -25,7 +25,7 @@ use rtk_kt::{
     CheckpointNote, KtEntry, LogAppend, LogHead, LogUpdate, LookupIdentifier, LookupResult,
     SqliteStore, TransparencyLog, TransparencySigningKey, VrfKey,
 };
-use rtk_proto::{JournalEntry, Scope};
+use rtk_proto::{JournalEntry, JournalHead, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore, Qualification};
 use rtk_types::{OrgId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -130,6 +130,8 @@ enum Standing {
 /// The hosted log.
 pub struct KtLog {
     log: Mutex<TransparencyLog<SqliteStore>>,
+    /// Last journal entry verified against this projection, including its chain hash.
+    tip: Mutex<Option<JournalHead>>,
     cosigned: Mutex<Option<CheckpointNote>>,
     standing: RwLock<Standing>,
     /// Set from before a journal append until the log holds it.
@@ -159,6 +161,7 @@ impl KtLog {
         let storage = SqliteStore::open(path)?;
         Ok(Self {
             log: Mutex::new(TransparencyLog::open(origin, vrf, storage)?),
+            tip: Mutex::new(None),
             cosigned: Mutex::new(None),
             standing: RwLock::new(Standing::Incomplete),
             behind: AtomicBool::new(true),
@@ -173,6 +176,17 @@ impl KtLog {
     ) -> BrokerResult<T> {
         let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut log)
+    }
+
+    fn tip(&self, scope: Scope) -> JournalHead {
+        self.tip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|| JournalHead::genesis(scope))
+    }
+
+    fn remember(&self, head: JournalHead) {
+        *self.tip.lock().unwrap_or_else(|e| e.into_inner()) = Some(head);
     }
 
     fn standing(&self) -> Standing {
@@ -306,13 +320,43 @@ pub fn logged_principals(
     Ok(listed)
 }
 
-/// The log's own journal scope. A cluster's brokers share their journals but each hosts its own
-/// log, so the scope is named by the log's key, in the form of an org ID.
+impl KtLog {
+    /// One reserved authority scope per deployment, independent of the supplied
+    /// seed. A misconfigured node must encounter the other nodes' records.
+    pub const CLUSTER_SCOPE: Scope = Scope::Org(OrgId::from_bytes(*b"ratatoskr.kt.v01"));
+}
+
+/// A standalone log keeps its original scope.
 pub(crate) fn scope(keys: &BrokerKeys) -> BrokerResult<Scope> {
+    if keys.cluster {
+        return Ok(KtLog::CLUSTER_SCOPE);
+    }
     let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &keys.transparency_key())?;
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
     Ok(Scope::Org(OrgId::from_bytes(id)))
+}
+
+/// A remote writer never touches our dirty flag. Read the shared commit point
+/// before relying on this node's projection. Only replay needs the writer lock.
+pub(crate) async fn refresh<P, J>(shared: &Shared<P, J>) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if !shared.keys.cluster {
+        return Ok(());
+    }
+    shared.kt.require_complete()?;
+    let scope = scope(&shared.keys)?;
+    let head = shared.journals.authority.head(scope).await?;
+    let tip = shared.kt.tip(scope);
+    if tip.position == head.position && tip.hash == head.hash {
+        return Ok(());
+    }
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    catch_up(shared, scope).await
 }
 
 /// The entry the log holds for `principal`.
@@ -324,6 +368,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    refresh(shared).await?;
     let kt = shared.kt.clone();
     run_compute(shared, move || kt.entry(principal)).await
 }
@@ -432,10 +477,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    journal(shared, scope, &record).await?;
+    let tip = journal(shared, scope, &record).await?;
     rtk_env::failpoint!("broker.kt_after_journal")
         .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
-    let appended = append(shared, record).await?;
+    let appended = append(shared, record, tip).await?;
     shared.kt.behind.store(false, Ordering::Release);
     Ok(appended)
 }
@@ -445,7 +490,7 @@ async fn journal<P, J>(
     shared: &Arc<Shared<P, J>>,
     scope: Scope,
     record: &KtRecord,
-) -> BrokerResult<()>
+) -> BrokerResult<JournalHead>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -457,7 +502,7 @@ where
     )?);
     shared.kt.behind.store(true, Ordering::Release);
     let position = record.kt_position;
-    shared
+    let outcome = shared
         .journals
         .commit_authority_body(lease, scope, key, encode(record)?, move |tx| {
             // The commit has just applied the whole journal. A record that does not name the next
@@ -472,10 +517,17 @@ where
             })
         })
         .await?;
-    Ok(())
+    Ok(match outcome {
+        rtk_store::AppendOutcome::Committed(head) => head,
+        rtk_store::AppendOutcome::Deduplicated(entry) => entry.head(),
+    })
 }
 
-async fn append<P, J>(shared: &Arc<Shared<P, J>>, record: KtRecord) -> BrokerResult<LogAppend>
+async fn append<P, J>(
+    shared: &Shared<P, J>,
+    record: KtRecord,
+    tip: JournalHead,
+) -> BrokerResult<LogAppend>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -490,7 +542,9 @@ where
                     "the KT log differs from what its journal continues",
                 ));
             }
-            Ok(log.append(update.identifier, update.entry, update.recorded_at)?)
+            let result = log.append(update.identifier, update.entry, update.recorded_at)?;
+            kt.remember(tip);
+            Ok(result)
         })
         .inspect(|_| kt.grown.notify_one())
     })
@@ -498,26 +552,38 @@ where
 }
 
 /// Append every journaled publication the log lacks.
-async fn catch_up<P, J>(shared: &Arc<Shared<P, J>>, scope: Scope) -> BrokerResult<()>
+async fn catch_up<P, J>(shared: &Shared<P, J>, scope: Scope) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if !shared.kt.behind.load(Ordering::Acquire) {
+    if !shared.keys.cluster && !shared.kt.behind.load(Ordering::Acquire) {
         return Ok(());
     }
-    loop {
-        let entries = shared
-            .journals
-            .authority
-            .read_from(scope, shared.kt.head().size + 1, 128)
-            .await?;
-        if entries.is_empty() {
-            break;
+    let journal = &shared.journals.authority;
+    let target = journal.head(scope).await?;
+    let mut tip = shared.kt.tip(scope);
+    let unavailable = || BrokerError::refused(Outcome::JournalUnavailable);
+    // Stop at a captured head. A short page is not evidence of completion.
+    while tip.position < target.position {
+        let count = (target.position - tip.position).min(128) as usize;
+        let page = journal.read_from(scope, tip.position + 1, count).await?;
+        if page.is_empty() {
+            return Err(unavailable());
         }
-        for entry in entries {
-            append(shared, KtRecord::open(&shared.keys, &entry)?).await?;
+        let last = rtk_proto::verify_chain(&tip, &page)?;
+        if last.position > target.position
+            || (last.position == target.position && last.hash != target.hash)
+        {
+            return Err(unavailable());
         }
+        for entry in page {
+            append(shared, KtRecord::open(&shared.keys, &entry)?, entry.head()).await?;
+        }
+        tip = last;
+    }
+    if tip.position != target.position || tip.hash != target.hash {
+        return Err(unavailable());
     }
     shared.kt.behind.store(false, Ordering::Release);
     Ok(())
@@ -565,18 +631,22 @@ where
             let (_, held) = updates
                 .next()
                 .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
-            if (record.before, record.update) != held {
+            if entry.scope() != scope
+                || entry.position() != common
+                || (record.before, record.update) != held
+            {
                 return Err(BrokerError::Failed("the KT log differs from its journal"));
             }
+            shared.kt.remember(entry.head());
         }
-        if shared.kt.restored && updates.peek().is_some() {
+        if (shared.keys.cluster || shared.kt.restored) && updates.peek().is_some() {
             return Err(BrokerError::Failed(
                 "the KT log holds publications that its journal does not",
             ));
         }
         for (position, (before, update)) in updates {
             let record = KtRecord::seal(&shared.keys, scope, position, before, update)?;
-            journal(shared, scope, &record).await?;
+            shared.kt.remember(journal(shared, scope, &record).await?);
         }
         shared.kt.behind.store(true, Ordering::Release);
         catch_up(shared, scope).await?;

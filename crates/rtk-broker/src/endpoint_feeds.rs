@@ -52,6 +52,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     let Some(service) = &shared.enrollment else {
+        crate::kt::refresh(shared).await.ok()?;
         shared.kt.require_complete().ok()?;
         return Some(shared.kt.head());
     };

@@ -33084,6 +33084,85 @@
     }
   },
   {
+    "name": "org_root_members",
+    "description": "List members on the daemon that runs this organization. Only the operator can do this.",
+    "inputSchema": {
+      "$defs": {
+        "PageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "limit"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.org-root.members/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
     "name": "org_root_apply",
     "description": "Follow a signed rotation or declared compromise of an org's root, and give it to the broker and this endpoint's spaces.",
     "inputSchema": {

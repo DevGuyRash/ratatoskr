@@ -256,6 +256,8 @@ pub(crate) fn ended(closer: &Closer, expires: Timestamp, now: Timestamp) -> Opti
 
 /// An established session.
 pub(crate) struct Session {
+    /// Last shared log size at which this session's certificate was current.
+    checked_kt: AtomicU64,
     pub(crate) cluster_managed: bool,
     pub(crate) ownership_until: Arc<AtomicU64>,
     /// Admission lasts for every reference to the session, including an outstanding request.
@@ -538,6 +540,7 @@ impl Sessions {
         let closer = Arc::new(Closer::default());
         let liveness = Arc::new(liveness);
         let session = Arc::new(Session {
+            checked_kt: AtomicU64::new(0),
             cluster_managed: true,
             ownership_until: Arc::new(AtomicU64::new(0)),
             _permit: self.reserve(shared)?,
@@ -664,6 +667,7 @@ impl Sessions {
             None => Liveness::passive(),
         });
         let session = Arc::new(Session {
+            checked_kt: AtomicU64::new(0),
             cluster_managed: false,
             ownership_until: Arc::new(AtomicU64::new(0)),
             _permit: self.reserve(shared)?,
@@ -1087,6 +1091,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    crate::kt::refresh(shared).await?;
     let trust = crate::org_root::trust(shared, credential.statement.org).await?;
     let kt = shared.kt.clone();
     let credential = credential.clone();
@@ -1198,6 +1203,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
@@ -1318,13 +1324,32 @@ impl Session {
         rtk_env::failpoint!("broker.session_standing")
             .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
         crate::device_sessions::check(shared, self).await?;
+        if shared.keys.cluster {
+            crate::kt::refresh(shared).await?;
+            let size = shared.kt.head().size;
+            if self.origin.is_none() && self.checked_kt.load(Ordering::Acquire) < size {
+                let kt = shared.kt.clone();
+                let certificate = self.caller.certificate.statement.clone();
+                let removed = run_compute(shared, move || {
+                    Ok(kt
+                        .entry(certificate.principal)?
+                        .is_some_and(|entry| !entry.devices.contains(&certificate)))
+                })
+                .await?;
+                if removed {
+                    self.closer.close(Outcome::NotAdmitted);
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                self.checked_kt.fetch_max(size, Ordering::Release);
+            }
+        }
         match shared.caller_revoked(&self.caller).await {
             Ok(true) => {
                 self.closer.close(Outcome::PolicyDenied);
                 Err(BrokerError::refused(Outcome::PolicyDenied))
             }
             Ok(false) => Ok(()),
-            Err(_) if recovery_read => Ok(()),
+            Err(_) if recovery_read && !shared.keys.cluster => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -4288,9 +4313,29 @@ where
         wire::ops::ENROLLMENT_EXCHANGE => {
             let exchange: wire::EnrollmentExchange = frame.open()?;
             crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
-            let requests = shared
-                .enrollment_relay
-                .exchange(exchange.access.authority.org, exchange.answers)?;
+            #[cfg(feature = "postgres")]
+            if let Some(pool) = shared.leases.postgres_pool() {
+                let requests = crate::enrollment_relay::postgres::exchange(
+                    pool,
+                    &shared.keys,
+                    exchange.access.authority.org,
+                    exchange.answers,
+                )
+                .await?;
+                return Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?]);
+            }
+            let requests = if let Some(federation) = &shared.federation {
+                federation
+                    .enrollment(&shared.enrollment_relay, exchange)
+                    .await?
+            } else {
+                shared.enrollment_relay.exchange(
+                    shared.broker_id(),
+                    exchange.access.authority.org,
+                    exchange.answers,
+                    crate::enrollment_relay::PAGE,
+                )?
+            };
             Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
         }
         wire::ops::KT_PUBLISH => {

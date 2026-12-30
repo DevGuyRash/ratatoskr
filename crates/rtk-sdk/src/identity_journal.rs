@@ -269,6 +269,22 @@ struct Reading {
     takes_away: bool,
 }
 
+// A restored operator can revoke a logged principal before learning its card.
+// Only the local broker can have acknowledged that removal.
+fn reading_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::VerifyingKey> {
+    if ctx
+        .tx
+        .exists(crate::resumption::UNREAD, principal.as_bytes())?
+        && ctx
+            .tx
+            .exists(kind::LOGGED_AT_RESTORE, principal.as_bytes())?
+        && crate::facts::load(ctx.tx, principal)?.is_none()
+    {
+        return Ok(ctx.inner.trust.broker);
+    }
+    journal_key(ctx, principal)
+}
+
 impl Reading {
     fn begin(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
         let after = read_through(ctx, principal)?;
@@ -276,7 +292,7 @@ impl Reading {
         Ok(Self {
             principal,
             org: facts.map(|facts| facts.credential.statement.org),
-            key: journal_key(ctx, principal)?,
+            key: reading_key(ctx, principal)?,
             after,
             through: after,
             notices: Vec::new(),
@@ -304,7 +320,7 @@ impl Reading {
             ctx.tx
                 .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
         }
-        if journal_key(ctx, principal)? != self.key {
+        if reading_key(ctx, principal)? != self.key {
             return Err(Outcome::PolicyInputStale.into());
         }
         // Only a verified terminal page dates the read. A concurrent or replayed
@@ -2355,7 +2371,17 @@ impl Endpoint {
         if reading.is_empty() {
             more = Ok(more?);
         }
-        let through = self.run_changed(|ctx| reading.finish(ctx)).await?;
+        let complete = matches!(more, Ok(false));
+        let through = self
+            .run_changed(move |ctx| {
+                let through = reading.finish(ctx)?;
+                if complete {
+                    ctx.tx
+                        .delete(crate::resumption::UNREAD, principal.as_bytes())?;
+                }
+                Ok(through)
+            })
+            .await?;
         Ok((through, !more?))
     }
 

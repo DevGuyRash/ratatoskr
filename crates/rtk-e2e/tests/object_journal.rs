@@ -1186,6 +1186,7 @@ async fn a_single_broker_grows_into_a_cluster_with_its_journals() {
     let (again, _) = run(&export).await;
     assert!(!again, "an existing file is not written over");
     let keyed = journal.replacen("ca = ", "key = \"journal.key\"\nca = ", 1);
+    private_file(&state.join("cluster.seed"), &env.seed);
     let config = configure(&env, &state, &format!("{keyed}{cluster}"));
     let process = Process::spawn(&config, None, false).await;
     assert_eq!(process.mode, "Serving");

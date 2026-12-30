@@ -1314,7 +1314,7 @@ pub struct DeviceRevokeArgs {
 }
 simple_group!(DeviceOperation { Get => DeviceGet, Rotate => DeviceRotate, Alerts => DeviceAlerts, AcceptAlerts => DeviceAcceptAlerts });
 simple_group!(CustodianCommand { Get => CustodianGet, Rotate => CustodianRotate });
-simple_group!(OrgRootCommand { Get => OrgRootGet, Apply => OrgRootApply });
+simple_group!(OrgRootCommand { Get => OrgRootGet, Members => OrgRootMembers, Apply => OrgRootApply });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
 simple_group!(InboxCommand { Watch => InboxWatch, Hook => InboxHook, Presented => InboxPresented });
 

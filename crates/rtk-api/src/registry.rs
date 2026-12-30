@@ -1090,6 +1090,7 @@ catalogue! {
     CustodianGet: "custodian.get", 1, CustodianKeyRequest => CustodianKeyView, Read, false, "Read this endpoint's custodian key.";
     CustodianRotate: "custodian.rotate", 2, CustodianKeyRequest => CustodianKeyView, Identity, false, "Seal every held secret again to a new custodian key and destroy the old one.";
     OrgRootGet: "org-root.get", 1, OrgRootRequest => OrgRootView, Read, false, "Read an org's pinned root as this endpoint trusts it now.";
+    OrgRootMembers: "org-root.members", 1, PageRequest => Page<OrgMember>, Read, false, "List members on the daemon that runs this organization. Only the operator can do this.";
     OrgRootApply: "org-root.apply", 1, OrgRootApplyRequest => OrgRootView, Identity, false, "Follow a signed rotation or declared compromise of an org's root, and give it to the broker and this endpoint's spaces.";
     KeyRevoke: "key.revoke", 3, KeyRequest => Committed, Identity, false, "Revoke an external key's role binding in its exact authority scope.";
     Recover: "recover", 2, RecoverRequest => ProposalView, Identity, false, "Prepare recovery on the separated recovery channel.";

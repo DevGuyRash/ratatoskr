@@ -1271,6 +1271,18 @@ pub struct CustodianKeyView {
     pub published: Option<bool>,
 }
 
+/// One member known to the organization's identity authority (§13.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OrgMember {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub kind: String,
+    pub name: Option<String>,
+    #[schemars(with = "Option<Via<DeviceId>>")]
+    pub first_device: Option<DeviceId>,
+    pub warning: Option<String>,
+}
+
 /// Name an org whose root this endpoint pins; the caller's own when absent.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

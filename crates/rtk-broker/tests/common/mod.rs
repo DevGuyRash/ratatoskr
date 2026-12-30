@@ -965,7 +965,8 @@ impl Env {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let keys = BrokerKeys::from_seed(&seed, rtk_broker::KT_KEY_NAME).unwrap();
+        let cluster = (options.node || options.lease_pool.is_some()).then_some(&self.seed);
+        let keys = BrokerKeys::from_seeds(&seed, cluster, rtk_broker::KT_KEY_NAME).unwrap();
         let clock = match &options.clock {
             Some(clock) => clock.clone() as Arc<dyn rtk_env::Clock>,
             None => Arc::new(rtk_env::SystemClock),
@@ -3200,6 +3201,9 @@ pub fn write_config_for(
     extra: &str,
 ) -> PathBuf {
     broker_directory(state);
+    if extra.contains("[lease]") && !state.join("cluster.seed").exists() {
+        private_file(&state.join("cluster.seed"), &env.seed);
+    }
     std::fs::write(state.join("cert.pem"), env.cert.cert_pem()).unwrap();
     private_file(&state.join("key.pem"), env.cert.key_pem().as_bytes());
     std::fs::write(state.join("ca.pem"), env.ca.cert_pem()).unwrap();

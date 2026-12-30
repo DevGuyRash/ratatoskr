@@ -413,6 +413,17 @@ pub enum PeerMessage {
         /// Why there is none: the outcome the read is refused with.
         refused: Option<rtk_types::Outcome>,
     },
+    /// A single hop inside a cluster, from the authority's node to the device's.
+    EnrollmentPoll {
+        id: u64,
+        exchange: Box<crate::wire::EnrollmentExchange>,
+        limit: u8,
+    },
+    /// The local requests selected for this poll.
+    EnrollmentRequests {
+        id: u64,
+        requests: Vec<crate::wire::EnrollmentRequest>,
+    },
     /// A heartbeat.
     Ping,
     /// The hosting log cannot answer an exact lookup (§13.9, §18.1).
@@ -653,6 +664,7 @@ pub(crate) struct Federation {
     /// The other members of this broker's cluster. They share its store, so none has a space that it
     /// does not know.
     cluster: OnceLock<BTreeSet<BrokerId>>,
+    enrollment_turn: AtomicU64,
 }
 
 /// Resolves only the configured peers' names, to their pinned addresses.
@@ -811,6 +823,7 @@ impl Federation {
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
             cluster: OnceLock::new(),
+            enrollment_turn: AtomicU64::new(0),
         })
     }
 
@@ -1459,6 +1472,68 @@ impl Federation {
             // Nobody decided anything, so the device may ask again.
             Err(_) => Err(unavailable()),
         }
+    }
+
+    /// Split one bounded page across cluster nodes, rotating the first slot so a
+    /// busy node cannot starve another. Answers go only to the node that asked.
+    pub(crate) async fn enrollment(
+        &self,
+        relay: &crate::enrollment_relay::Relay,
+        exchange: crate::wire::EnrollmentExchange,
+    ) -> BrokerResult<Vec<crate::wire::EnrollmentRequest>> {
+        use crate::enrollment_relay::{MAX_BODY, PAGE};
+        let org = exchange.access.authority.org;
+        let Some(cluster) = self.cluster.get() else {
+            return relay.exchange(self.id, org, exchange.answers, PAGE);
+        };
+        if exchange.answers.len() > PAGE
+            || exchange
+                .answers
+                .iter()
+                .any(|answer| answer.body.len() > MAX_BODY || !cluster.contains(&answer.broker))
+        {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        let mut polls = BTreeMap::new();
+        let start = self.enrollment_turn.fetch_add(1, Ordering::Relaxed) as usize % cluster.len();
+        for node in cluster.iter().cycle().skip(start).take(PAGE) {
+            let (limit, _) = polls.entry(*node).or_insert((0u8, Vec::new()));
+            *limit += 1;
+        }
+        for answer in exchange.answers {
+            polls.entry(answer.broker).or_default().1.push(answer);
+        }
+        let (limit, answers) = polls.remove(&self.id).unwrap_or_default();
+        let mut page = relay.exchange(self.id, org, answers, usize::from(limit))?;
+        let remote = polls.into_iter().map(|(peer, (limit, answers))| {
+            let exchange = Box::new(crate::wire::EnrollmentExchange {
+                access: exchange.access.clone(),
+                answers,
+            });
+            async move {
+                let reply = self.ask(peer, |id| PeerMessage::EnrollmentPoll {
+                    id,
+                    exchange,
+                    limit,
+                });
+                // Leave time for the authority to answer even with a silent node.
+                match tokio::time::timeout(Duration::from_secs(2), reply).await {
+                    Ok(Ok(PeerMessage::EnrollmentRequests { requests, .. }))
+                        if requests.len() <= usize::from(limit)
+                            && requests
+                                .iter()
+                                .all(|r| r.broker == peer && r.body.len() <= MAX_BODY) =>
+                    {
+                        requests
+                    }
+                    _ => Vec::new(),
+                }
+            }
+        });
+        for requests in futures::future::join_all(remote).await {
+            page.extend(requests);
+        }
+        Ok(page)
     }
 
     /// Resolve a handle through the KT of the peer hosting its domain.
@@ -2505,6 +2580,43 @@ where
         PeerMessage::AuthorityReady => {
             ready.outgoing.store(true, Ordering::Release);
             ready.offer.notify_one();
+        }
+        PeerMessage::EnrollmentRequests { id, .. } => federation.answer(peer, id, message),
+        PeerMessage::EnrollmentPoll {
+            id,
+            exchange,
+            limit,
+        } => {
+            if !federation
+                .cluster
+                .get()
+                .is_some_and(|nodes| nodes.contains(&peer))
+            {
+                return false;
+            }
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                let _permit = permit;
+                if shared.journals.mode() != crate::ServingMode::Serving
+                    || crate::identity::verify_access(&shared, &exchange.access, None)
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                if let Ok(requests) = shared.enrollment_relay.exchange(
+                    shared.broker_id(),
+                    exchange.access.authority.org,
+                    exchange.answers,
+                    usize::from(limit),
+                ) {
+                    federation.notify(peer, PeerMessage::EnrollmentRequests { id, requests });
+                }
+            });
         }
         #[cfg(feature = "raft")]
         PeerMessage::RaftAnswer { id, .. } => federation.answer(peer, id, message),

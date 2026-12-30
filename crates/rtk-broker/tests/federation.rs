@@ -414,6 +414,21 @@ async fn replay_gate(env: Env) {
             response: None
         })
     ));
+    // Even a fully synchronized partner with a valid authority statement
+    // cannot poll a node's enrollment queue. Only cluster members can.
+    fake.send(&PeerMessage::EnrollmentPoll {
+        id: 125,
+        exchange: Box::new(rtk_broker::wire::EnrollmentExchange {
+            access: env
+                .org
+                .authority_access(env.org.identity().principal, now()),
+            answers: Vec::new(),
+        }),
+        limit: 1,
+    })
+    .await;
+    assert!(fake.recv(WAIT).await.is_none());
+    assert!(!broker.running.peered(peer));
     drop(fake);
     broker.stop().await;
 }

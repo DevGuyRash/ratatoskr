@@ -350,7 +350,7 @@ pub(crate) fn sign_domain(
     Ok(signed)
 }
 
-fn kind(kind: PrincipalKind) -> &'static str {
+pub(crate) fn kind(kind: PrincipalKind) -> &'static str {
     match kind {
         PrincipalKind::Human => "person",
         PrincipalKind::Agent => "agent",

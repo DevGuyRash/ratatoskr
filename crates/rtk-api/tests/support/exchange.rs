@@ -179,6 +179,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::CustodianGet(args) => unary::<ops::CustodianGet>(client, args),
         Request::CustodianRotate(args) => unary::<ops::CustodianRotate>(client, args),
         Request::OrgRootGet(args) => unary::<ops::OrgRootGet>(client, args),
+        Request::OrgRootMembers(args) => unary::<ops::OrgRootMembers>(client, args),
         Request::OrgRootApply(args) => unary::<ops::OrgRootApply>(client, args),
         Request::IdentityVeto(args) => unary::<ops::IdentityVeto>(client, args),
         Request::LinkCreate(args) => unary::<ops::LinkCreate>(client, args),

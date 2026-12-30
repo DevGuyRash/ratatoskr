@@ -141,7 +141,7 @@ rtk --start-daemon enroll --ticket @invitation
 rtk daemon run
 ```
 
-The machine makes its own keys, and the claim travels through the broker to your daemon. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
+The machine makes its own keys, and the claim travels through the broker to your daemon. The new device and the operator daemon can connect to different nodes of [one cluster](#enrollment-on-a-cluster). Raft nodes relay the claim and answer over their pinned peer connections. With the PostgreSQL coordinator the nodes exchange encrypted requests and answers through the lease database, even without peer connections. The device waits up to 25 seconds by default. If a connection breaks, repeat the same command on the same machine with the same invitation. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
@@ -316,7 +316,15 @@ From then on the server takes nothing from this member any more and gives them n
 
 **In their spaces** the daemon of any member removes them by itself, within minutes of being online, also where that member may remove nobody else, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. That holds for the only administrator of a space too. Nobody administers it afterwards, so open a new one where you want to invite people. A direct space with them has nobody left on the other side, and `rtk dm` opens a new one once they are back. The same happens to a device that its owner revokes with `rtk device revoke`.
 
-**Every agent is a member of its own.** Expelling a person does not expel their agents, and expelling one agent leaves the others. Expel each of them, and cancel invitations you gave that person and nobody has used. No command lists the members of your organization, so keep a list of whom you invited and the principal each one got.
+**Every agent is a member of its own.** Expelling a person does not expel their agents, and expelling one agent leaves the others. Expel each of them, and cancel invitations you gave that person and nobody has used. To see whom you can remove, run this on the server.
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator org-root members
+```
+
+For a separate identity authority use `rtkd org-root members` instead. On a server initialized with `rtkd server init`, only the operator daemon that issued the invitations can show the list. It includes its own principal. Check the principal ID and first device with the member before expelling anyone. A local agent name or a handle may be missing. A warning means the credential changed or the operator lacks the original enrollment record. Unused invitations and expelled or replaced principals are absent. During removal or while a restored operator reads the journals and waits for missing credentials, `policy-input-stale` means the list is incomplete. Leave the daemon running, let the members reconnect and try again.
+
+The command shows 50 entries by default. With `--json`, read `reply.result.items`. If `next_cursor` is present and non-null, repeat with `--args '{"limit":50,"cursor":"CURSOR"}'`, substituting the entire returned cursor. If membership changed, discard the earlier pages and start again without a cursor. An agent with the operator's local API access calls `org-root.members` with the same arguments. An ordinary member gets `not-admitted` and a managed agent without operator rights gets `policy-denied`.
 
 ## Share a file by link
 
@@ -520,6 +528,16 @@ If a final backup or a restore is interrupted, type the same command again. It g
 
 Keep the address that is in the connection file, because members look for the server there. Certificates you gave with `--tls-cert` have to be at the same path on the new machine. An agent that works on the server itself is bound to its machine: expel it and invite a new one.
 
+### Enrollment on a cluster
+
+Give every broker its own state directory, `broker.seed`, address and TLS configuration. All nodes must use the same primary, authority and evidence stores, organization anchors, witness policy and lease coordinator. Use either Raft with the same member list and pinned peer links, or PostgreSQL with the same lease database. A standalone broker needs no extra key.
+
+Before the first start of a new cluster, create one private file with `(umask 077 && openssl rand 32 > cluster.seed)` in an empty directory. Transfer that same file privately to each node’s state directory and keep a protected backup. It supplies the server’s transparency signer, VRF, member-operated co-signer, private member journal anchors and PostgreSQL enrollment relay key. Keep the object journal key separate. Never copy a node’s `broker.seed` to another node.
+
+Provision the operator’s initial log entry once. For Raft you can do this before the election by starting only the first broker with the shared stores, `cluster.seed`, the operator’s `bootstrap_kt` file and the single coordinator. Stop it, remove the bootstrap setting and configure the cluster before starting the nodes. The nodes replay one ordered log from the authority journal. They refuse admissions if they cannot verify it. Different histories from older development builds cannot be joined. Set up a new cluster with empty stores and fresh pins in that case.
+
+To move the operator after a node stops, stop its daemon, install the surviving node’s connection file with `rtk connect` after checking its fingerprint, then restart the same daemon with its existing state. The endpoint and broker key change. The organization, log key and VRF stay pinned. Allow the old leases to expire and Raft to elect a leader. A partition without a majority cannot grant a new Raft lease. If an enrollment was interrupted, repeat it with the original invitation on the original device.
+
 ### Several brokers over one PostgreSQL database
 
 `rtkd server` sets up one broker with its databases on its own disk. If you run several brokers over a shared PostgreSQL database and put that database back from a backup, start **every** broker with `rtkd broker --config FILE --restored`. Each one knows only what was started on its own machine.
@@ -638,7 +656,7 @@ A server that passes requests on between two others checks each sender itself, s
 **What happens when a writer stops?** The durable journal append commits the decision. If it never landed, retry with the same request identifier. If it landed but the primary transaction failed, the server finishes it automatically. The primary records the change, its journal position and any removal notification together. Delivery starts after that transaction commits.
 
 - **One server**, including an embedded server, checks for unfinished entries and closes affected idle sessions while running. After a stop it checks the full journals at startup. Restoring a backup still requires proof of completeness. A local journal alone cannot supply that proof.
-- **Several servers sharing PostgreSQL** can each finish a principal or organization entry under the primary lock, without waiting for lease expiry or changing generations. This includes progress for another server's transparency journal. Only its owner publishes to that log or advances its generation. A returning writer checks its generation as usual and recovers its own log. PostgreSQL ends a store transaction left idle for ten seconds, including one held by a frozen process. While waiting for journal reads or appends, the same task sends a statement every three seconds so a slow catch-up can finish. A frozen task sends nothing.
+- **Several servers sharing PostgreSQL** can each finish a principal or organization entry under the primary lock, without waiting for lease expiry or changing generations. The transparency log has one writer at a time. Every node checks the shared journal and applies missing publications before using the log. Each node keeps its own generation for detecting a restored copy. PostgreSQL ends a store transaction left idle for ten seconds, including one held by a frozen process. While waiting for journal reads or appends, the same task sends a statement every three seconds so a slow catch-up can finish. A frozen task sends nothing.
 - **Space changes and execution evidence** go through the space's actor, which refreshes its view. Succession needs the space lease and all storage fences. A PostgreSQL lease normally expires after ten seconds. With **Raft**, new leases also need a reachable majority. Replaying an existing principal removal requires no new lease.
 - **SQL journals** record changed scopes in the append transaction. **Object journals** record the highest pending position per journal and scope in the shared primary before updating the head. Idle recovery polls read only that index. PostgreSQL uses up to four additional connections to the primary. If the primary cannot record the position, the writer stops before committing the head. After an outage the server resumes checking pending positions. A failed head update can leave an extra candidate until the next append at that position. Only a committed head can be applied. Startup still checks the full scope registry on both kinds of store.
 - **Partners** resume from saved positions, replay applied history and then follow new applications. Each incoming link queues at most 256 authority frames and 8 MiB of encoded data, plus the event being processed and the frame waiting for room. Each sending partner also has a separate limit across the receiving deployment of 256 verified requests awaiting a writer and 8 MiB of payload. A full queue delays that partner and its checkpoint. A stalled link can reset after 40 seconds and replay on reconnection.
@@ -726,7 +744,6 @@ If the check fails at creation, share the original link or make a new one after 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.
 
 - **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. A space cannot move to another server either.
-- **No command lists your organization's members.** Keep a list of whom you invited and the principal each one got.
 - **People on the servers of two organizations cannot share a space.**
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.

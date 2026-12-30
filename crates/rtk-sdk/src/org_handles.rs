@@ -23,6 +23,18 @@ struct Given {
 }
 
 impl Endpoint {
+    /// The last handle this operator assigned to each principal, including renames.
+    pub async fn org_handles(&self) -> Result<std::collections::BTreeMap<PrincipalId, String>> {
+        self.run(|ctx| {
+            let given: Vec<Given> = ctx.tx.get(kind::SINGLETON, GIVEN)?.unwrap_or_default();
+            Ok(given
+                .into_iter()
+                .map(|change| (change.principal, change.handle))
+                .collect())
+        })
+        .await
+    }
+
     /// At the org's identity authority: give `principal` the name `raw`, instead of `from` when it
     /// had that. Returns the normalized handle. Repeating a change that was made succeeds, so that
     /// its publication can be repeated.

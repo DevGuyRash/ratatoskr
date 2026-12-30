@@ -1478,13 +1478,12 @@ where
     if shared.anchor(post.org).is_none() || post.body.len() > crate::enrollment_relay::MAX_BODY {
         return closing(not_found());
     }
-    let mut held = match shared.enrollment_relay.hold(post.org, post.body) {
-        Ok(held) => held,
-        Err(error) => return enrollment_failure(error),
-    };
+    let wait_ms = shared.limits.long_poll_ms;
     let waited = tokio::time::timeout(
-        Duration::from_millis(shared.limits.long_poll_ms),
-        &mut held.answer,
+        Duration::from_millis(wait_ms),
+        shared
+            .enrollment_relay
+            .post(&shared.leases, &shared.keys, post, wait_ms),
     );
     tokio::select! {
         () = shared.cancel.cancelled() => closing(not_found()),
@@ -1494,6 +1493,7 @@ where
                 "application/octet-stream",
                 Bytes::from(answer),
             ),
+            Ok(Err(error)) => enrollment_failure(error),
             // The authority is not attached now. Nothing was decided; the device may ask again.
             _ => enrollment_failure(BrokerError::refused(Outcome::TargetUnavailable)),
         },
@@ -1679,6 +1679,7 @@ where
             .transparency(crate::TransparencyQuery::Lookup(identifier))
             .await;
     }
+    crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     crate::space::run_compute(shared, move || {
         kt.require_complete()?;
@@ -1952,6 +1953,11 @@ where
     } else {
         None
     };
+    if remote.is_none()
+        && let Err(error) = crate::kt::refresh(&shared).await
+    {
+        return kt_answer(Err(error), content);
+    }
     let kt = shared.kt.clone();
     let keys = shared.keys.clone();
     let member_operated = server.member_operated_log;
@@ -2012,7 +2018,10 @@ where
             "application/octet-stream",
         );
     }
-    if let Err(error) = shared.kt.require_complete() {
+    if let Err(error) = crate::kt::refresh(shared)
+        .await
+        .and_then(|()| shared.kt.require_complete())
+    {
         return kt_answer(Err(error), "application/octet-stream");
     }
     let old = LogHead {

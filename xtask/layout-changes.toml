@@ -139,3 +139,5 @@
 "ux.rs rtk-labels::UnknownEffect.held_answer: added Option<HeldAnswer> without a known default and omission pair" = "Projected for a live security answer, never stored."
 "body.rs rtk-proto::ResultPayload.output_unavailable: added bool skip_serializing_if=crate::compat::is_unset without a known default and omission pair" = "Its own reader takes an absent mark as false, and false is omitted, so the bytes of an earlier result stay as they were."
 "evidence.rs rtk-sdk::EvidenceHead: removed type named { at: Timestamp, claims: BTreeMap<RequestId, Generation>, head: JournalHead, nonce: [u8; 32], space: SpaceId }" = "Re-exported from rtk-broker with the same fields and one more, whose default is omitted."
+"wire.rs rtk-broker::EnrollmentRequest.broker: added BrokerId without a known default and omission pair" = "sent only between the broker and the operator daemon, never persisted"
+"wire.rs rtk-broker::EnrollmentAnswer.broker: added BrokerId without a known default and omission pair" = "sent only between the broker and the operator daemon, never persisted"

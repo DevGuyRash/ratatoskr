@@ -9019,6 +9019,25 @@
     },
     "schema": "cli.json.org-root.get/1"
   },
+  "org-root.members": {
+    "operation": "org-root.members",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "first_device": null,
+            "kind": "agent",
+            "name": null,
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "warning": null
+          }
+        ],
+        "next_cursor": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.org-root.members/1"
+  },
   "pair": {
     "operation": "pair",
     "reply": {

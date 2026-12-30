@@ -431,6 +431,7 @@ async fn dispatch_scoped(
             operation,
             OperationId::RequestForceClose
                 | OperationId::BudgetApply
+                | OperationId::OrgRootMembers
                 | OperationId::ConfigSet
                 | OperationId::Install
                 | OperationId::DaemonStart
@@ -644,7 +645,9 @@ async fn dispatch_scoped(
         CustodianGet | CustodianRotate => {
             apart(move || custodian::dispatch(operation, request, context))
         }
-        OrgRootGet | OrgRootApply => apart(move || org_root::dispatch(operation, request, context)),
+        OrgRootGet | OrgRootMembers | OrgRootApply => {
+            apart(move || org_root::dispatch(operation, request, context))
+        }
         KeyList | KeyBind | KeyRevoke => apart(move || key::dispatch(operation, request, context)),
         HandleIssue | HandleRename | HandleResolve => {
             apart(move || handle::dispatch(operation, request, context))

@@ -4665,6 +4665,7 @@ where
         {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
+        crate::kt::refresh(&self.shared).await?;
         let mut validations = Vec::new();
         for ((certificate, permission), consent) in commit
             .adds

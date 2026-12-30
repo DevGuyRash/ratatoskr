@@ -188,6 +188,24 @@ where
         if self.inactive(principal, device, org).await? {
             return Ok(true);
         }
+        if self.keys.cluster {
+            // The other node can die between the durable revocation and its
+            // application. Never authorize from an older primary projection.
+            let scope = Scope::Principal(principal);
+            let committed = self.journals.authority.head(scope).await?;
+            let applied = self
+                .journals
+                .primary
+                .applied_head(rtk_store::JournalKind::Authority, scope)
+                .await?;
+            if applied.position < committed.position
+                || (applied.position == committed.position && applied.hash != committed.hash)
+            {
+                return Err(crate::BrokerError::refused(
+                    rtk_types::Outcome::JournalUnavailable,
+                ));
+            }
+        }
         self.journal_revoked(None, principal, device).await
     }
 

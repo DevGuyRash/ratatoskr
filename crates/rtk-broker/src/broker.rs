@@ -351,6 +351,12 @@ where
 
     /// Repair and check the journals, then serve.
     pub async fn start(mut self) -> BrokerResult<Broker<P, J>> {
+        if self.leases.renew_interval().is_some() && !self.keys.cluster {
+            return Err(BrokerError::Config(
+                "a cluster needs the same private 32-byte cluster.seed in each state directory"
+                    .into(),
+            ));
+        }
         let durability = self.primary.primary_durability().await?;
         log_durability(durability);
         if let Some(configuration) = &self.witnessing {
@@ -1123,11 +1129,11 @@ where
     }
 
     /// Read an operator-provisioned principal entry for idempotent startup bootstrap.
-    pub fn kt_entry(
+    pub async fn kt_entry(
         &self,
         principal: rtk_types::PrincipalId,
     ) -> BrokerResult<Option<rtk_kt::KtEntry>> {
-        self.shared.kt.entry(principal)
+        crate::kt::held(&self.shared, principal).await
     }
 
     /// The current KT checkpoint's signer key.

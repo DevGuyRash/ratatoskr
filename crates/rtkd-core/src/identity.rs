@@ -362,6 +362,12 @@ async fn publish_with(
         let Some(authority) = authority.filter(|_| certified) else {
             return Ok(());
         };
+        for principal in endpoint.unread_without_cards().await.map_err(domain)? {
+            let access = authority_access(endpoint, authority, principal).await?;
+            if let Err(error) = endpoint.authority_sync(client, access).await {
+                tracing::warn!(target: "rtk_service", %principal, outcome = %error.outcome(), "removed member journal not read");
+            }
+        }
         for other in endpoint
             .certified_principals(authority.verifying_key())
             .await
@@ -1092,6 +1098,10 @@ async fn shut_out(
         .await
         .map_err(domain)?;
     rtk_env::failpoint!("member.expulsion.revoked").map_err(domain)?;
+    endpoint
+        .expulsion_committed(principal)
+        .await
+        .map_err(domain)?;
     // Keep a local copy for a later root replacement. The other members
     // already have everything they need in the broker journal.
     if let Err(error) = endpoint
@@ -1694,6 +1704,7 @@ pub async fn serve_enrollment(
             let answer = answer_enrollment(&runtime, &context, &request.body).await;
             if let Ok(body) = serde_json::to_vec(&answer) {
                 answers.push(rtk_broker::wire::EnrollmentAnswer {
+                    broker: request.broker,
                     id: request.id,
                     body,
                 });

@@ -614,6 +614,15 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let give = name(carol, "Carol@example.org");
     let given = server.machine.done(&["handle", "issue", "--args", &give]);
     assert_eq!(given["canonical_handle"], "carol@example.org");
+    let roster = server.machine.done(&["org-root", "members"]);
+    assert!(
+        roster["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["principal"] == carol && row["name"] == "carol@example.org"),
+        "{roster}"
+    );
     let resolve = |machine: &Machine, handle: &str| {
         let asked = json!({ "handle": handle }).to_string();
         machine.rtk(&["handle", "resolve", "--args", &asked])["reply"].take()
@@ -1113,6 +1122,65 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     petra_daemon.stop();
     ada_daemon.stop();
+    running.stop();
+}
+
+/// §13.9. The operator sees actual enrollments, including their own, even before
+/// sharing a space. Neither an unused invitation nor a former member is on the list.
+#[test]
+fn only_the_operator_can_page_through_org_members() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (member, daemon, id) = server.enroll_undecided_agent();
+    let operator = &server.machine;
+    let own = operator.done(&["up"])["principal"].clone();
+    let _unused = server.invitation(&[]);
+    let list = ["org-root", "members"];
+    let refused = member.rtk(&list);
+    assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    assert!(!refused.to_string().contains(own.as_str().unwrap()));
+
+    let all = operator.done(&list);
+    let rows = all["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{all}");
+    assert!(rows.iter().any(|row| row["principal"] == own));
+    assert!(
+        rows.iter()
+            .any(|row| row["principal"] == id && row["kind"] == "agent")
+    );
+    let first = operator.done(&["org-root", "members", "--args", r#"{"limit":1}"#]);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let args = json!({"limit": 1, "cursor": cursor}).to_string();
+    let last = operator.done(&["org-root", "members", "--args", &args]);
+    assert_eq!(first["items"], json!([rows[0]]));
+    assert_eq!(last["items"], json!([rows[1]]));
+    assert!(last["next_cursor"].is_null());
+
+    let (_machine, second, _) = server.enroll_undecided_agent();
+    let added = operator.rtk(&["org-root", "members", "--args", &args]);
+    let fresh = operator.done(&["org-root", "members", "--args", r#"{"limit":1}"#]);
+    let next = json!({"limit":1, "cursor":fresh["next_cursor"]}).to_string();
+    operator.expel(&id);
+    let removed = operator.rtk(&["org-root", "members", "--args", &next]);
+    for response in [&added, &removed] {
+        assert_eq!(
+            response["reply"]["outcome"], "policy-input-stale",
+            "{added} {removed}"
+        );
+        assert!(
+            response["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("start")
+        );
+    }
+    second.stop();
+    let after = operator.done(&list);
+    let remaining = after["items"].as_array().unwrap();
+    assert_eq!(remaining.len(), 2, "{after}");
+    assert!(remaining.iter().any(|row| row["principal"] == own));
+    assert!(remaining.iter().all(|row| row["principal"] != id));
+    daemon.stop();
     running.stop();
 }
 
