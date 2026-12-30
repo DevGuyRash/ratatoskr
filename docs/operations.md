@@ -628,3 +628,7 @@ A PostgreSQL snapshot may take as long as needed while rows keep arriving. Five 
 The custodian proposes an hourly epoch. Each installed verifier refuses to sign an advance beyond its own current hour and journals its signed step with the head. Keep the clocks of the custodian and verifiers synchronized. A fast custodian alone cannot move the quorum into the future. A fast quorum together with a fast custodian, or a fast local bootstrap clock, can still defer the next allowance until time catches up. Rolling back the counter would renew spent allowance.
 
 During a custodian key rotation the daemon hands over unopened local envelopes, including those awaiting a confined first use. The custodian seals them to the new key along with any completed exchange answers that still await installation. The same policy and first-use checks still apply. If the unopened envelopes exceed the rotation request limit, use or retire some secrets before rotating.
+
+## Publish a summary
+
+Use `rtk role create` in the group to name the agent principal directly in the holders of the `summarizer` role. No extra rights are needed in the role. Run `rtk summarize` as that agent with the sources and summary text. The agent still needs ordinary access and the authors’ consent. Removing the agent with `rtk role edit` or letting the role expire stops pending summaries from taking effect. In spaces without named roles, use an ordinary message for personal notes.

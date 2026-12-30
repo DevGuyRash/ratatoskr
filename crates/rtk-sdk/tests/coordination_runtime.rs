@@ -229,18 +229,19 @@ async fn inherited_restrictions_cannot_be_dropped_by_existing_or_new_children() 
 async fn ordinary_derived_messages_carry_the_lowest_input_trust_floor() {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
-    let member = Member::enroll(&pki, 883, PrincipalKind::Human).await;
+    let member = Member::enroll(&pki, 883, PrincipalKind::Agent).await;
     let space = member
         .endpoint
         .create_space(
-            pki.template(rtk_policy::SpaceTemplate::Solo),
-            SpaceKind::Solo,
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
         )
         .await
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    common::declare_summarizer(&member, &client, space, &member).await;
     let id = member
         .endpoint
         .send(Compose::new(
@@ -482,18 +483,19 @@ async fn a_burn_withholds_the_prepared_suffix_then_relinks_unaffected_text() {
 async fn burned_summaries(prepared: bool) {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
-    let mut member = Member::enroll(&pki, 1900, PrincipalKind::Human).await;
+    let mut member = Member::enroll(&pki, 1900, PrincipalKind::Agent).await;
     let space = member
         .endpoint
         .create_space(
-            pki.template(rtk_policy::SpaceTemplate::Solo),
-            SpaceKind::Solo,
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
         )
         .await
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    common::declare_summarizer(&member, &client, space, &member).await;
     let id = member
         .endpoint
         .send_text(space, thread, "retained source".into())
@@ -2262,4 +2264,55 @@ async fn a_completed_result_cannot_finish_a_workflow_with_unresolved_e3_attempts
     assert_eq!(graph.state(request), Some(WorkflowStepState::Executing));
     assert_eq!(graph.state(next), Some(WorkflowStepState::Pending));
     client.close().await;
+}
+
+#[tokio::test]
+async fn only_the_named_agent_can_publish_a_summary() {
+    for kind in [PrincipalKind::Human, PrincipalKind::Agent] {
+        let pki = system_pki();
+        let broker = pki.sqlite_broker();
+        let member = Member::enroll(&pki, 1961, kind).await;
+        let endpoint = &member.endpoint;
+        let space = endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let client = BrokerClient::start(endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let sent = endpoint
+            .send_text(space, thread, "plan".into())
+            .await
+            .unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        let source = endpoint.sent_ref(sent).await.unwrap();
+        let consent = endpoint
+            .publish_derivative_consent(space, rtk_proto::DerivativeValue::WithinSpace)
+            .await
+            .unwrap();
+        client.wait_accepted(consent, WAIT).await.unwrap();
+        let draft = || endpoint.summarize(space, thread, vec![source], "plan".into());
+        assert_eq!(draft().await.unwrap_err().outcome(), Outcome::PolicyDenied);
+        common::declare_summarizer(&member, &client, space, &member).await;
+        if kind == PrincipalKind::Human {
+            assert_eq!(draft().await.unwrap_err().outcome(), Outcome::PolicyDenied);
+        } else {
+            let id = draft().await.unwrap();
+            client.wait_accepted(id, WAIT).await.unwrap();
+            let accepted = endpoint.sent_ref(id).await.unwrap();
+            assert!(
+                endpoint
+                    .body(accepted)
+                    .await
+                    .unwrap()
+                    .lineage
+                    .derived_from
+                    .contains(&source)
+            );
+        }
+        client.close().await;
+    }
 }

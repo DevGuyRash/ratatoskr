@@ -85,7 +85,7 @@ async fn derivatives<P, J>(
 {
     let alice = Member::enroll(pki, 6101, PrincipalKind::Human).await;
     let bob = Member::enroll(pki, 6102, PrincipalKind::Human).await;
-    let carol = Member::enroll(pki, 6103, PrincipalKind::Human).await;
+    let carol = Member::enroll(pki, 6103, PrincipalKind::Agent).await;
     introduce(&alice, &bob).await;
     introduce(&alice, &carol).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
@@ -805,6 +805,7 @@ async fn derivatives<P, J>(
         carol.endpoint.space_info(destination).await.unwrap().cursor >= seq
     })
     .await;
+    common::declare_summarizer(&alice, &a, destination, &carol).await;
     let digest = carol
         .endpoint
         .summarize(

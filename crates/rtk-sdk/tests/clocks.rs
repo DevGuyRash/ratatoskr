@@ -35,6 +35,9 @@ struct Room {
 
 impl Room {
     async fn open(seed: u64) -> Self {
+        Self::with_bob(seed, PrincipalKind::Human).await
+    }
+    async fn with_bob(seed: u64, kind: PrincipalKind) -> Self {
         let theirs = OffClock::default();
         let mut pki = Pki::new(Arc::new(theirs.clone()));
         let broker = pki.sqlite_broker();
@@ -42,7 +45,7 @@ impl Room {
         let carol = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
         let his = OffClock::default();
         let right = std::mem::replace(&mut pki.clock, Arc::new(his.clone()));
-        let bob = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 2, kind).await;
         pki.clock = right;
         introduce(&alice, &bob).await;
         introduce(&alice, &carol).await;
@@ -502,7 +505,8 @@ async fn a_right_that_had_ended_when_the_server_took_the_request_starts_no_work(
 /// export and its destination deadline are exercised in derivations.rs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
-    let room = Room::open(9_891).await;
+    let room = Room::with_bob(9_891, PrincipalKind::Agent).await;
+    common::declare_summarizer(&room.alice, &room.clients[0], room.space, &room.bob).await;
     let (bob, client) = (&room.bob.endpoint, &room.clients[1]);
     let thread = bob.space_info(room.space).await.unwrap().main_thread;
     let lasts = DurationMs::from_mins(10);

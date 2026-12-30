@@ -320,7 +320,19 @@ async fn a_raised_floor_that_names_a_ceiling_holds_nothing() {
 /// not a whole ceiling after it was made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_made_of_a_message_ends_with_it() {
-    let pair = Pair::new(15_031).await;
+    let world = world::broker_world(
+        rtk_proto::PrincipalKind::Agent,
+        rtk_types::KeyCustody::PrincipalHeld,
+    )
+    .await;
+    let pair = Pair::of(world, 15_031).await;
+    common::declare_summarizer(
+        &pair.world.alice,
+        &pair.world.client,
+        pair.space,
+        &pair.world.alice,
+    )
+    .await;
     let alice = &pair.world.alice.endpoint;
     let text = pair.says("source").await;
     let consent = alice

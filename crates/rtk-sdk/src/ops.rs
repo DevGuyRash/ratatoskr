@@ -520,6 +520,11 @@ pub(crate) fn apply_sequenced(
     {
         return Ok(Some(Outcome::HeaderMismatch));
     }
+    if matches!(&body.payload, Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == crate::SUMMARY_CONTROL)
+        && !crate::summary::declared(ctx, &record.policy, sender, at)?
+    {
+        return Ok(Some(Outcome::PolicyDenied));
+    }
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, body)?;
     if own && !history_only {
