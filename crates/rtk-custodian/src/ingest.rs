@@ -28,6 +28,23 @@ use rtk_types::HasOutcome;
 use rtk_types::{MraClass, Outcome, SecretHandle, SecretHandleId, Timestamp, UseClass};
 use zeroize::Zeroizing;
 
+/// The public keys the service administrator admitted for its own imports (§17.5).
+/// Read from the installation, never from the endpoint's delivery evidence.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ImportDevice {
+    pub principal: rtk_types::PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub key: rtk_crypto::VerifyingKey,
+    pub controllers: Vec<rtk_proto::KeyMaterial>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Entry<'a> {
+    Local(Option<&'a ImportDevice>),
+    #[cfg(feature = "remote-custodian")]
+    Remote,
+}
+
 /// Where to seal after confirmation (§4.5). A separated installation
 /// independently resolves the keys from the device and KT evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -185,7 +202,7 @@ impl Custodian {
             &approval.device_key,
             &approval.grants,
             &approval.delivery,
-            false,
+            Entry::Local(None),
         )
         .await
         .map(Some)
@@ -772,11 +789,14 @@ impl Custodian {
                 named: evidence.to_vec(),
                 local: vec![],
             },
+            None,
         )
         .await
     }
 
     /// Activation with the current keys certified for the selected devices.
+    /// Only the installed service may supply its administrator's admission.
+    #[allow(clippy::too_many_arguments)]
     pub async fn activate_delivery(
         &self,
         creator: &CreatorContext,
@@ -785,6 +805,7 @@ impl Custodian {
         device_key: &rtk_crypto::VerifyingKey,
         grants: &[Signed<ControllerGrant>],
         delivery: &Delivery,
+        admitted: Option<&ImportDevice>,
     ) -> IngestAnswer {
         self.activate_inner(
             creator,
@@ -793,7 +814,7 @@ impl Custodian {
             device_key,
             grants,
             delivery,
-            false,
+            Entry::Local(admitted),
         )
         .await
         .unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
@@ -808,7 +829,7 @@ impl Custodian {
         device_key: &rtk_crypto::VerifyingKey,
         grants: &[Signed<ControllerGrant>],
         delivery: &Delivery,
-        remote_entry: bool,
+        entry: Entry<'_>,
     ) -> Result<IngestAnswer> {
         let mut pending = self
             .read(|state, _| {
@@ -835,7 +856,7 @@ impl Custodian {
                 device_key,
                 grants,
                 delivery,
-                remote_entry,
+                entry,
             )
             .await?;
         let activation = rtk_proto::tagged_digest(
@@ -956,10 +977,17 @@ impl Custodian {
         device_key: &rtk_crypto::VerifyingKey,
         grants: &[Signed<ControllerGrant>],
         delivery: &Delivery,
-        remote_entry: bool,
+        entry: Entry<'_>,
     ) -> Result<Vec<CustodianRecipient>> {
         let evidence = &delivery.named;
         let mut targets = recipients.to_vec();
+        let others = self.names_others(creator.principal, recipients);
+        let (remote_entry, admitted) = match entry {
+            Entry::Local(device) => (false, device),
+            #[cfg(feature = "remote-custodian")]
+            Entry::Remote => (true, None),
+        };
+        let own_import = !others && self.stands_apart();
         if !remote_entry && self.takes_named_keys() {
             for target in &mut targets {
                 if let Some(current) = delivery
@@ -970,7 +998,7 @@ impl Custodian {
                     target.custodian_key = current.custodian_key;
                 }
             }
-        } else if remote_entry || self.names_others(creator.principal, recipients) {
+        } else if remote_entry || own_import || others {
             if !activates(statement, policy, grants)
                 || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
                 || statement.rendered != activation_grant_digest(policy, grants)
@@ -982,11 +1010,17 @@ impl Custodian {
             }
             let confirming = evidence
                 .iter()
-                .find(|evidence| evidence.named.statement.device == statement.device);
+                .find(|e| e.named.statement.device == statement.device);
             let named = self
-                .deciding_device(creator.principal, statement.device, device_key, confirming)
+                .deciding_device(
+                    creator.principal,
+                    statement.device,
+                    device_key,
+                    confirming,
+                    admitted.filter(|pin| own_import && pin.principal == creator.principal),
+                )
                 .await?;
-            if remote_entry {
+            if remote_entry || own_import {
                 if statement.class != rtk_proto::CeremonyClass::SecretActivation
                     || statement.proposal != proposal_id(policy)?
                 {

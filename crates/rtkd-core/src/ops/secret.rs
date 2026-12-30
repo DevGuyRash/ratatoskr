@@ -738,6 +738,12 @@ async fn prepare_put(
             ));
         }
     };
+    if others.is_empty() && created.is_none() && !remote_entry {
+        let custodian = peer(&context)?;
+        if custodian.needs_import_evidence(principal)? {
+            recipients::check_import_device(&endpoint, custodian).await?;
+        }
+    }
     let releases = if others.is_empty() {
         Ok(())
     } else {

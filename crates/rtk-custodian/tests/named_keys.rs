@@ -1627,3 +1627,64 @@ async fn ending_an_entry_invalidates_even_an_open_preview() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn installed_import_requires_the_creators_deciding_device() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    custodian.stand_apart();
+    let creator = Creator::new(1);
+    let own = custodian.identity().custodian_key;
+    let laptop = Device::new(20, Some(own));
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let mut org = Org::new();
+    let now = env.now();
+    org.publish(creator.principal, &[&laptop, &phone], &controller, now);
+    let evidence = org.names(creator.principal, &phone, &[&controller], now);
+    let policy = own_policy(&creator, own, now);
+    let value = token();
+    let mut request = creator.request(&policy, IngestOrigin::Import, own, value.len(), now);
+    request.recipients[0].principal = creator.principal;
+    request.recipients[0].device = laptop.id;
+    let pending = custodian
+        .put(&creator.context(), request, Zeroizing::new(value))
+        .await;
+    assert!(
+        matches!(pending, IngestAnswer::PendingActivation { .. }),
+        "{pending:?}"
+    );
+
+    let activate = async |key: &SigningKey, proofs: &[KeyEvidence]| {
+        let mut statement = creator
+            .confirm_with_grants(key, &policy, &[], now)
+            .statement;
+        statement.class = CeremonyClass::SecretActivation;
+        statement.proposal = rtk_custodian::ingest::proposal_id(&policy).unwrap();
+        custodian
+            .activate_named(
+                &creator.context(),
+                policy.handle,
+                &Signed::sign(statement, key).unwrap(),
+                &key.verifying_key(),
+                &[],
+                proofs,
+            )
+            .await
+    };
+    let proofs = &[evidence];
+    assert_eq!(
+        activate(&device_key(), proofs).await,
+        IngestAnswer::Refused(Outcome::CapabilityAbsent)
+    );
+    custodian.pin_keys(org.pins());
+    assert_eq!(
+        activate(&device_key(), proofs).await,
+        IngestAnswer::Refused(Outcome::PolicyDenied)
+    );
+    assert_eq!(
+        activate(&phone.key, &[]).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    sealed(activate(&phone.key, proofs).await);
+}

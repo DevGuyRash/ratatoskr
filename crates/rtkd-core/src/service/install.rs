@@ -1138,6 +1138,7 @@ fn remove_service(root: &Path, service: Service) -> Result<()> {
     for name in service.credentials() {
         remove(&within(root, &credential_file(service, name)))?;
     }
+    remove(&within(root, &service.configured("import-device", "rce")))?;
     remove(&within(root, &operator_file(service)))
 }
 

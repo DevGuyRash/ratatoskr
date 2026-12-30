@@ -886,6 +886,19 @@ impl CustodianPeer {
             Self::Remote(remote) => !remote.vouched,
         }
     }
+    /// An installed custodian can also check a creator-only import against
+    /// the device admitted by its administrator after the service started.
+    pub(crate) fn needs_import_evidence(&self, principal: PrincipalId) -> Result<bool> {
+        match self {
+            Self::Local(_) => Ok(false),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Self::Service(peer) => Ok(crate::service::import_device(peer.service)?
+                .is_none_or(|pin| pin.principal != principal)),
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => Ok(true),
+        }
+    }
+
     /// Refuse what this custodian will even with evidence ([`rtk_custodian::KeyEvidence`]): one
     /// apart from this daemon for which root pinned no organization and log checks no key.
     pub(crate) fn checks_named_keys(&self) -> Result<()> {
@@ -2101,18 +2114,30 @@ impl Calls {
                 device_key,
                 grants,
                 evidence,
-            }) => Answer::Ingest(Box::new(
-                self.custodian
-                    .activate_delivery(
-                        &creator,
-                        handle,
-                        &confirmation,
-                        &device_key,
-                        &grants,
-                        &evidence,
-                    )
-                    .await,
-            )),
+            }) => {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                let admitted = self
+                    .installed
+                    .as_ref()
+                    .map(|installed| crate::service::import_device(installed.service))
+                    .transpose()?
+                    .flatten();
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                let admitted = None;
+                Answer::Ingest(Box::new(
+                    self.custodian
+                        .activate_delivery(
+                            &creator,
+                            handle,
+                            &confirmation,
+                            &device_key,
+                            &grants,
+                            &evidence,
+                            admitted.as_ref(),
+                        )
+                        .await,
+                ))
+            }
             Ok(Command::DropBoxRecipient { drop_box }) => {
                 match self.custodian.drop_box_recipient(&drop_box) {
                     Ok(recipient) => Answer::Recipient(recipient),

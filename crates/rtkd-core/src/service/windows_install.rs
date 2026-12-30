@@ -365,7 +365,7 @@ fn lock() -> Result<fs::File> {
 
 /// Put `bytes` at `path` whole, for the administrators and `readers`: a crash leaves the old file
 /// or the new one.
-fn replace(path: &Path, bytes: &[u8], readers: &[&str]) -> Result<()> {
+pub(super) fn replace(path: &Path, bytes: &[u8], readers: &[&str]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::malformed("install file parent"))?;
@@ -389,14 +389,14 @@ fn replace(path: &Path, bytes: &[u8], readers: &[&str]) -> Result<()> {
     Ok(())
 }
 /// For everyone to read, as every file of the installation without a secret is.
-const PUBLIC: &[&str] = &[acl::EVERYONE];
+pub(super) const PUBLIC: &[&str] = &[acl::EVERYONE];
 
 /// The executable that was replaced last.
 fn retired() -> PathBuf {
     prefix().join("rtkd.replaced.exe")
 }
 
-fn remove(path: &Path) -> Result<()> {
+pub(super) fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
@@ -531,6 +531,7 @@ fn remove_service(manager: &ServiceManager, service: Service) -> Result<()> {
     for name in ["link", "api"] {
         remove(&credential_file(service, name))?;
     }
+    remove(&service.configured("import-device", "rce"))?;
     remove(&operator_file(service))
 }
 

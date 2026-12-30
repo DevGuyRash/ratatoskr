@@ -313,6 +313,39 @@ pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins
     crate::connection::recipient_pins(&broker, log).map(Some)
 }
 
+/// Public admission for this service alone. The device is ordinarily admitted
+/// after both processes start, so read the administrator's file on every decision.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn import_device(
+    service: Service,
+) -> Result<Option<rtk_custodian::ingest::ImportDevice>> {
+    configuration(service, "import-device")?
+        .map(|bytes| {
+            rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("installed import device"))
+        })
+        .transpose()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn set_import_device(
+    service: Service,
+    device: Option<&rtk_custodian::ingest::ImportDevice>,
+) -> Result<()> {
+    let path = service.configured("import-device", "rce");
+    #[cfg(unix)]
+    use install::remove;
+    #[cfg(windows)]
+    use windows_install::remove;
+    let Some(device) = device else {
+        return remove(&path);
+    };
+    let bytes = rtk_codec::to_vec(device).map_err(crate::ops::domain)?;
+    #[cfg(unix)]
+    return install::replace(&path, &bytes, 0o644, 0);
+    #[cfg(windows)]
+    windows_install::replace(&path, &bytes, windows_install::PUBLIC)
+}
+
 /// What the person's recovery code says their backups are sealed to, as the administrator gave it
 /// for `service` (§7.9). Nothing here knows the signer in force: the administrator vouches for it,
 /// and the daemon checks it.

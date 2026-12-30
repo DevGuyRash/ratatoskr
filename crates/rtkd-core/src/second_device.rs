@@ -547,6 +547,45 @@ async fn asked_as_root<O: rtk_api::Operation>(
     }
 }
 
+fn compared_answer(answer: &str, code: &str) -> Result<Answer> {
+    let answer: Answer = parse(answer, "second device answer")?;
+    let plain = |code: &str| {
+        code.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    if plain(&answer.code()?) != plain(code) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the code differs from the one this answer makes: something changed it on its way, or it is another device's",
+        ));
+    }
+    Ok(answer)
+}
+
+fn checked_handover(answered: &Answer, handover: &str) -> Result<Handover> {
+    let invited = &answered.invitation.statement;
+    let compact: String = handover.split_whitespace().collect();
+    let handover: Signed<Handover> = crate::device_handover::decode(&compact, "device approval")?;
+    let handover = handover
+        .verify(&invited.link.approving_key)
+        .map_err(|_| {
+            Error::refused(
+                Outcome::SignatureInvalid,
+                "the daemon this device answered did not sign this: something changed it on its way. Repeat the admission there with the same answer and code, and carry the result again",
+            )
+        })?
+        .clone();
+    if handover.answer != answered.digest()? {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this belongs to another answer than the one this device gave: repeat the admission with this device's answer and code, which `rtkd device join` prints again",
+        ));
+    }
+    Ok(handover)
+}
+
 /// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that
 /// device printed comes on the input, and what to carry back is printed. This executable is root's
 /// own, where `rtk` may lie in a directory the agents write to.
@@ -555,7 +594,11 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
     // Nobody else is asked for the answer or told to wait.
     require_root()?;
     let answer = read().await?;
-    let checked = compared(&answer, &code)?;
+    // Check the person's code here as well. The endpoint cannot choose which
+    // device or controller keys the administrator gives the custodian.
+    let compared = compared_answer(&answer, &code)?;
+    let link = &compared.invitation.statement.link;
+    compared.check(&link.approving_key)?;
     let request = rtk_api::dto::EnrollRequest {
         new_device: false,
         principal: None,
@@ -567,25 +610,36 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
         "rtkd: the server has to record this identity's recovery code before another device is let in; this waits for it"
     );
     let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
-    if let Some(binding) = &checked.backup_key {
-        let handover: Signed<Handover> = parse(
-            result
-                .handover
-                .as_deref()
-                .ok_or_else(|| Error::malformed("device admission"))?,
-            "device admission",
+    let admitted = checked_handover(
+        &compared,
+        result
+            .handover
+            .as_deref()
+            .ok_or_else(|| Error::malformed("device admission"))?,
+    )?;
+    if admitted.backs_up
+        && let Some(binding) = &compared.backup_key
+    {
+        crate::custody::pin_recovery(service, compared.recovery, binding.clone()).await?;
+    }
+    if admitted.pending.is_none()
+        && !compared.changes.is_empty()
+        && compared
+            .standing
+            .statement
+            .host
+            .same_machine(&host_mark(link.principal))
+            == Some(false)
+    {
+        crate::service::set_import_device(
+            service,
+            Some(&rtk_custodian::ingest::ImportDevice {
+                principal: link.principal,
+                device: compared.offer.statement.device,
+                key: compared.offer.statement.device_key,
+                controllers: compared.keys().cloned().collect(),
+            }),
         )?;
-        let confirmed = handover
-            .verify(&checked.invitation.statement.link.approving_key)
-            .map_err(domain)?;
-        if confirmed.answer != checked.digest()? {
-            return Err(Error::denied(
-                "the approval belongs to another device answer",
-            ));
-        }
-        if confirmed.backs_up {
-            crate::custody::pin_recovery(service, checked.recovery, binding.clone()).await?;
-        }
     }
     print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
 }
@@ -597,6 +651,10 @@ pub async fn revoke_as_root(
     service: crate::service::Service,
     device: rtk_types::DeviceId,
 ) -> Result<()> {
+    require_root()?;
+    if crate::service::import_device(service)?.is_some_and(|pin| pin.device == device) {
+        crate::service::set_import_device(service, None)?;
+    }
     let request = rtk_api::dto::DeviceRequest { device };
     asked_as_root::<rtk_api::ops::DeviceRevoke>(service, &request).await?;
     print(&serde_json::json!({ "removed": device }))
@@ -677,23 +735,6 @@ pub(crate) struct Admitted {
     pub note: String,
 }
 
-fn compared(answer: &str, code: &str) -> Result<Answer> {
-    let answer: Answer = parse(answer, "second device answer")?;
-    let plain = |code: &str| {
-        code.chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
-    if plain(&answer.code()?) != plain(code) {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "the code differs from the one this answer makes: something changed it on its way, or it is another device's",
-        ));
-    }
-    Ok(answer)
-}
-
 /// On the daemon: link the device that answered, change the controller set to the keys made on
 /// it, and destroy the ones held here. `code` is what the person read on the second device.
 /// Repeating it with the same answer goes on where it stopped.
@@ -713,7 +754,7 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
             ),
         ));
     }
-    let answer = compared(answer, code)?;
+    let answer = compared_answer(answer, code)?;
     // Everything is checked before anything is journaled.
     answer.check(&endpoint.device_key())?;
     // The new device puts its own code in the place of this one below.
@@ -1007,24 +1048,7 @@ pub async fn take_on(
 ) -> Result<Option<rtk_kt::MonitorAlert>> {
     let answered = answered(runtime.state_directory())?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "this device answered no invitation"))?;
-    let invited = &answered.invitation.statement;
-    let compact: String = handover.split_whitespace().collect();
-    let handover: Signed<Handover> = crate::device_handover::decode(&compact, "device approval")?;
-    let handover = handover
-        .verify(&invited.link.approving_key)
-        .map_err(|_| {
-            Error::refused(
-                Outcome::SignatureInvalid,
-                "the daemon this device answered did not sign this: something changed it on its way. Repeat the admission there with the same answer and code, and carry the result again",
-            )
-        })?
-        .clone();
-    if handover.answer != answered.digest()? {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "this belongs to another answer than the one this device gave: repeat the admission with this device's answer and code, which `rtkd device join` prints again",
-        ));
-    }
+    let handover = checked_handover(&answered, handover)?;
     if let Some(until) = handover.pending {
         eprintln!(
             "rtkd: the change of the controllers waits until {}; repeat the admission then",

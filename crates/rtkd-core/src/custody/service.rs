@@ -313,7 +313,7 @@ pub(super) fn hand_off(socket: &Path, token: &ClientToken, _creator: u32) -> Res
 
 /// The client's side of the installed custodian that serves `service`.
 pub struct ServicePeer {
-    service: Service,
+    pub(super) service: Service,
     installation: Arc<Installation>,
     /// The custodian's user, which every connection to it must find.
     custodian: u32,

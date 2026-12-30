@@ -202,6 +202,20 @@ pub(super) async fn checkable(
     Ok(())
 }
 
+/// A system installation without an administrator admission needs the
+/// same independent authority and log evidence as a remote custodian.
+pub(super) async fn check_import_device(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    custodian: &crate::custody::CustodianPeer,
+) -> Result<()> {
+    match checkable(endpoint, custodian).await {
+        Err(error) if error.outcome() == Outcome::CapabilityAbsent => Err(Error::absent(
+            "the installed custodian cannot check your confirming device. Link one with rtk enroll --add-device and have the administrator run rtkd device admit --service NAME --code CODE. For an existing device repeat its admission with the original answer and code, or install the organization's --broker and --kt-trust files and wait for its device declaration",
+        )),
+        result => result,
+    }
+}
+
 /// The evidence for whose key the key of `principal`'s `device` is, which a custodian apart from
 /// this daemon checks itself (§7.11 zero-trust table).
 pub(crate) async fn evidence(
@@ -246,9 +260,8 @@ pub(crate) async fn evidence(
     }
 }
 
-/// The evidence an activation of `policy` confirmed on `device` needs before `custodian` seals the
-/// value to another one: for the confirming device and each remote recipient. A local
-/// custodian uses the current keys verified here.
+/// Evidence for the deciding device and each remote recipient. An installed
+/// custodian can use its own admission for imports that stay with the creator.
 pub(super) async fn activation_evidence(
     endpoint: &crate::endpoint::EndpointRuntime,
     custodian: &crate::custody::CustodianPeer,
@@ -271,7 +284,15 @@ pub(super) async fn activation_evidence(
         })
         .collect();
     if others.is_empty() && custodian.ingests_locally().is_ok() {
-        return Ok(delivery);
+        if !custodian.needs_import_evidence(policy.creator)?
+            || !matches!(
+                creation_origin(record)?,
+                IngestOrigin::Import | IngestOrigin::ImportFromDevice
+            )
+        {
+            return Ok(delivery);
+        }
+        check_import_device(endpoint, custodian).await?;
     }
     // Refresh an offer that expired while the person was deciding. The
     // recipient's device signature, not a status from this endpoint, travels.

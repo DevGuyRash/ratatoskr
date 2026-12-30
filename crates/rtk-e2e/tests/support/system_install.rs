@@ -2494,11 +2494,65 @@ fn create_in(
     {
         assert!(read.contains(said), "{rendered}");
     }
-    result(rtk(
-        OPERATOR,
-        &["--service", service, "confirm", "--args", &confirmation],
-        b"",
-    ));
+    let confirm = || {
+        rtk(
+            OPERATOR,
+            &["--service", service, "confirm", "--args", &confirmation],
+            b"",
+        )
+    };
+    if service == "endpoint" {
+        // Keep the endpoint's view and the genuine signed confirmation unchanged.
+        // Only the custodian's administrator now names a different public key.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Admission {
+            principal: rtk_types::PrincipalId,
+            device: rtk_types::DeviceId,
+            key: rtk_crypto::VerifyingKey,
+            controllers: Vec<rtk_proto::KeyMaterial>,
+        }
+        let path = Service::Endpoint.configured("import-device", "rce");
+        let saved = fs::read(&path).ok();
+        let signed: rtk_api::dto::ConfirmRequest = serde_json::from_str(&confirmation).unwrap();
+        let device = signed
+            .confirmation
+            .unwrap()
+            .decode()
+            .unwrap()
+            .statement
+            .device;
+        let key =
+            rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device)
+                .verifying_key();
+        let mut admission: Admission = saved
+            .as_deref()
+            .map(|bytes| rtk_codec::from_slice(bytes).unwrap())
+            .unwrap_or(Admission {
+                principal: policy.creator,
+                device,
+                key,
+                controllers: Vec::new(),
+            });
+        assert_eq!(admission.principal, policy.creator);
+        assert_eq!(admission.device, device);
+        admission.key = key;
+        fs::write(&path, rtk_codec::to_vec(&admission).unwrap()).unwrap();
+        let denied = confirm();
+        refused(&denied, "policy-denied");
+        assert!(
+            denied["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("custodian"),
+            "{denied}"
+        );
+        fs::write(
+            path,
+            saved.expect("administrator recorded the deciding device"),
+        )
+        .unwrap();
+    }
+    result(confirm());
     policy.handle
 }
 
