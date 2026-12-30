@@ -346,10 +346,12 @@ impl Custodian {
                 return refused(Outcome::Overloaded, None);
             }
             let custodian = self.clone();
-            tasks.spawn(async move {
+            // A spawned use does not inherit the caller's per-poll diagnostics scope.
+            let context = rtk_env::log::Context::current().sealed();
+            tasks.spawn(context.scope(async move {
                 let answer = custodian.use_owned(call, gate).await;
                 let _ = send.send(answer);
-            });
+            }));
         }
         receive
             .await

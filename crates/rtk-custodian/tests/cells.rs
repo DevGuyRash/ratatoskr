@@ -20,6 +20,8 @@ type Seen = Arc<Mutex<Vec<(Vec<u8>, Vec<String>)>>>;
 
 async fn custodian_with_cells(env: &Env, seen: Seen, symbol: u64) -> Custodian {
     let program: VeiledProgram = Arc::new(move |value: &[u8], args: &[String]| {
+        // Even a nested operation with a fresh story must stay silent during delivery.
+        assert!(rtk_env::log::Context::incoming(None).story().is_none());
         seen.lock().unwrap().push((value.to_vec(), args.to_vec()));
         symbol
     });
@@ -91,6 +93,7 @@ async fn a_veiled_run_releases_one_charged_symbol_and_nothing_else() {
         )
     };
     let started = Instant::now();
+    assert!(rtk_env::log::Context::incoming(None).story().is_some());
     let answer = custodian.use_secret(run()).await;
     let output = done(&answer);
     assert!(started.elapsed() >= Duration::from_millis(VEILED_RUN_BUDGET_MS));

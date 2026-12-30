@@ -1934,11 +1934,12 @@ impl Calls {
     /// Own a creator's or proxy's session until it ends, and report one that failed.
     fn session(&self, session: impl Future<Output = Result<()>> + Send + 'static) {
         let failed = self.failed.clone();
-        self.sessions.spawn(async move {
+        let context = rtk_env::log::Context::current().sealed();
+        self.sessions.spawn(context.scope(async move {
             if let Err(error) = session.await {
                 let _ = failed.send(error);
             }
-        });
+        }));
     }
     async fn stop(&self) {
         self.cancellation.cancel();
