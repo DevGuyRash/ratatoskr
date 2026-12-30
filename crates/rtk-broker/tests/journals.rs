@@ -2509,42 +2509,6 @@ async fn journal_unavailable(env: Env) {
     let state = env.path("broker");
     let config = write_config(&env, &state, "");
     let text = std::fs::read_to_string(&config).unwrap();
-    let unreachable = match env.backend {
-        Backend::Sqlite => {
-            let missing = env.path("no-such-directory").join("authority.db");
-            let original = format!(
-                "path = \"{}\"",
-                env.path("authority.db")
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            );
-            text.replace(
-                &original,
-                &format!(
-                    "path = \"{}\"",
-                    missing.to_string_lossy().replace('\\', "/")
-                ),
-            )
-        }
-        Backend::Postgres => {
-            let pg = env.pg.as_ref().unwrap();
-            let original = pg.conninfo(&pg.authority);
-            let closed = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let dead = original.replace(
-                &format!("port={}", pg.cluster.primary().port()),
-                &format!("port={closed}"),
-            );
-            text.replace(&original, &dead)
-        }
-    };
-    assert_ne!(unreachable, text);
-    let broken = state.join("unreachable.toml");
-    std::fs::write(&broken, unreachable).unwrap();
-
     let process = Process::spawn(&config, Some("journal.before_append=error"), false).await;
     assert_eq!(process.mode, "Serving");
     let alice_id = env.org.identity();
@@ -2577,35 +2541,6 @@ async fn journal_unavailable(env: Env) {
     bob.close().await;
     process.stop().await;
 
-    // The primary has the request. Failure to connect to the authority store
-    // must not hide it or permit an attempt.
-    let process = Process::spawn(&broken, None, false).await;
-    assert_eq!(process.mode, "FailClosed");
-    let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
-    let read = bob
-        .call(&CursorRead {
-            space,
-            after: Seq(added),
-            max: 1,
-        })
-        .await;
-    assert_eq!(
-        Item::from_frame(&read).and_then(|item| item.body()),
-        Some(b"request".to_vec())
-    );
-    let reply = bob
-        .call(&attempt(
-            &bob_id,
-            space,
-            request,
-            Generation(1),
-            EffectClass::E2,
-        ))
-        .await;
-    assert_eq!(refused(&reply), Outcome::JournalUnavailable);
-    bob.close().await;
-    process.stop().await;
-
     let process = Process::spawn(&config, Some("journal.before_append=error"), false).await;
     let mut alice = Client::connect(process.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
@@ -2629,6 +2564,86 @@ async fn journal_unavailable(env: Env) {
     alice.close().await;
     bob.close().await;
     process.stop().await;
+
+    // Keep the other journal available. Loss of evidence marks uncertain
+    // requests durably, so exercise that case last.
+    for journal in ["authority", "evidence"] {
+        let unreachable = match env.backend {
+            Backend::Sqlite => {
+                let missing = env.path("no-such-directory").join(format!("{journal}.db"));
+                let original = format!(
+                    "path = \"{}\"",
+                    env.path(&format!("{journal}.db"))
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                );
+                text.replace(
+                    &original,
+                    &format!(
+                        "path = \"{}\"",
+                        missing.to_string_lossy().replace('\\', "/")
+                    ),
+                )
+            }
+            Backend::Postgres => {
+                let pg = env.pg.as_ref().unwrap();
+                let original = pg.conninfo(if journal == "authority" {
+                    &pg.authority
+                } else {
+                    &pg.evidence
+                });
+                let closed = std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                let dead = original.replace(
+                    &format!("port={}", pg.cluster.primary().port()),
+                    &format!("port={closed}"),
+                );
+                text.replace(&original, &dead)
+            }
+        };
+        assert_ne!(unreachable, text);
+        let broken = state.join("unreachable.toml");
+        std::fs::write(&broken, unreachable).unwrap();
+
+        let process = Process::spawn(&broken, None, false).await;
+        assert_eq!(process.mode, "FailClosed");
+        let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+        let read = bob
+            .call(&CursorRead {
+                space,
+                after: Seq(added),
+                max: 1,
+            })
+            .await;
+        assert_eq!(
+            Item::from_frame(&read).and_then(|item| item.body()),
+            Some(b"request".to_vec())
+        );
+        let reply = bob
+            .call(&attempt(
+                &bob_id,
+                space,
+                request,
+                Generation(1),
+                EffectClass::E2,
+            ))
+            .await;
+        assert_eq!(refused(&reply), Outcome::JournalUnavailable);
+        bob.close().await;
+        let marked =
+            process.lines.lock().unwrap().iter().any(|line| {
+                line.starts_with("evidence-gap") && line.contains(&request.to_string())
+            });
+        assert_eq!(
+            marked,
+            journal == "evidence",
+            "only missing evidence makes this request uncertain"
+        );
+        process.stop().await;
+    }
 }
 
 /// A server restored from a backup of its own disk knows nothing of a device removed since (§19).

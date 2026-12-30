@@ -26,6 +26,8 @@ impl<J> Opened<J> {
     }
 }
 
+// A new default must never silently replace the backend implementation.
+#[deny(clippy::missing_trait_methods)]
 impl<J: JournalStore> JournalStore for Opened<J> {
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         self.store()?.scopes().await
