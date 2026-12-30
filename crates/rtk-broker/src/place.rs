@@ -525,3 +525,15 @@ pub(crate) fn personal(
         _identity: identity,
     })
 }
+/// A service manager can restart the server before the previous children have finished
+/// shutting down. Only startup waits for them. A move must still refuse a live server.
+pub async fn hold_for_start(directory: &Path) -> io::Result<Option<Held>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let held = hold(directory)?;
+        if held.is_some() || tokio::time::Instant::now() >= deadline {
+            return Ok(held);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

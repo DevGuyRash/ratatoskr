@@ -20,6 +20,7 @@ pub enum Step {
     /// machines join with.
     Init(InitArgs),
     /// Run the broker and the operator's daemon in the foreground until interrupted.
+    /// For automatic restart, have your service manager restart this command on failure.
     Run {
         #[arg(long)]
         dir: PathBuf,
@@ -712,6 +713,18 @@ async fn serve(dir: &Path) -> Result<()> {
             "this is a copy: `rtkd server resume` makes it the server",
         ));
     }
+    // Do not announce the previous daemon's socket as ready or start a broker beside it.
+    // The new daemon still takes and holds its own lock before opening the state.
+    if whole
+        && rtk_broker::place::hold_for_start(&layout.operator())
+            .await?
+            .is_none()
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the operator's daemon is still running: stop it before starting the server",
+        ));
+    }
     if whole && let Some(connection) = upkeep::follow_root(&layout)? {
         eprintln!(
             "The organization's root changed, and {} names the new one. Its fingerprint is now {}. Nobody may join with an earlier file any more: hand this one out, and tell the fingerprint over another channel.",
@@ -732,6 +745,10 @@ async fn serve(dir: &Path) -> Result<()> {
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    // Child::wait closes stdin before waiting. Keep the only writer ourselves, including
+    // when serving a copy, so EOF means the server really has gone away.
+    #[cfg(not(target_os = "linux"))]
+    let _broker_lifetime = broker.stdin.take();
     if !whole {
         eprintln!(
             "Only the broker of {} runs, without the operator's daemon: this directory is a copy. `rtkd server check` says more. Stop it with Ctrl-C.",
@@ -752,11 +769,13 @@ async fn serve(dir: &Path) -> Result<()> {
     // Left alone by a server that was killed, it would keep the next one from starting.
     #[cfg(target_os = "linux")]
     daemon.args(["--parent-pid", &std::process::id().to_string()]);
+    #[cfg(not(target_os = "linux"))]
+    daemon.arg("--parent-stdin");
     let mut daemon = daemon
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    {
+    let _daemon_lifetime = {
         use tokio::io::AsyncWriteExt;
         let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
         rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut *seed);
@@ -765,7 +784,8 @@ async fn serve(dir: &Path) -> Result<()> {
             .take()
             .ok_or_else(|| Error::refused(Outcome::Failed, "daemon input"))?;
         input.write_all(&*seed).await?;
-    }
+        input
+    };
     let operator = layout.operator();
     // Whoever reads that they run types the next command, which needs the daemon's answer.
     let announced = async {

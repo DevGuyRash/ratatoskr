@@ -34,7 +34,7 @@
           "default": false
         },
         "macos": {
-          "description": "Instead of the whole check: the proof of the system install on macOS",
+          "description": "Instead of the whole check: the proof of the system install on macOS, or the tests named above on macOS",
           "type": "boolean",
           "default": false
         },
@@ -285,7 +285,7 @@
     },
     "chosen": {
       "name": "${{ matrix.tests }}",
-      "if": "${{ (inputs.tests || '[]') != '[]' && !inputs.windows }}",
+      "if": "${{ (inputs.tests || '[]') != '[]' && !inputs.windows && !inputs.macos }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 240,
       "strategy": {
@@ -391,6 +391,75 @@
             "name": "results-${{ strategy.job-index }}",
             "path": "target/xtask-results/**",
             "if-no-files-found": "error",
+            "retention-days": 7
+          }
+        }
+      ]
+    },
+    "macos-tests": {
+      "name": "macOS: ${{ matrix.tests }}",
+      "if": "${{ inputs.macos && (inputs.tests || '[]') != '[]' }}",
+      "runs-on": "macos-15",
+      "timeout-minutes": 240,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "tests": "${{ fromJSON(inputs.tests || '[]') }}"
+        }
+      },
+      "steps": [
+        {
+          "timeout-minutes": 10,
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "timeout-minutes": 10,
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "ci-setup",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "timeout-minutes": 10,
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
+          "timeout-minutes": 10,
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Build what the tests start",
+          "if": "${{ inputs.build }}",
+          "env": {
+            "BUILD": "${{ inputs.build }}"
+          },
+          "run": "set -euo pipefail\nread -ra arguments <<< \"$BUILD\"\ncargo build --locked \"${arguments[@]}\"\n"
+        },
+        {
+          "name": "Run the named tests",
+          "env": {
+            "TESTS": "${{ matrix.tests }}"
+          },
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/run-tests.sh\""
+        },
+        {
+          "name": "Keep the output",
+          "if": "always()",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "macos-output-${{ strategy.job-index }}",
+            "path": "${{ runner.temp }}/output.log",
+            "if-no-files-found": "warn",
             "retention-days": 7
           }
         }
@@ -594,7 +663,7 @@
     },
     "macos-system-install": {
       "name": "macOS: system install",
-      "if": "${{ inputs.macos }}",
+      "if": "${{ inputs.macos && (inputs.tests || '[]') == '[]' }}",
       "runs-on": "macos-15",
       "timeout-minutes": 150,
       "steps": [

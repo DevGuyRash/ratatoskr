@@ -110,11 +110,11 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
         scripts_parse(steps.iter().filter(|step| step["shell"] != "pwsh"));
     }
 
-    // Chosen tests run the same way on both systems.
+    // Chosen tests run the same way on all three systems.
     let script = xtask::workspace::root().join(".github/run-tests.sh");
     let script = serde_json::json!({ "run": std::fs::read_to_string(script).unwrap() });
     scripts_parse([&script]);
-    for job in ["chosen", "windows-tests"] {
+    for job in ["chosen", "windows-tests", "macos-tests"] {
         let steps = workflow["jobs"][job]["steps"].as_array().unwrap();
         assert!(
             steps
@@ -123,6 +123,16 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
             "{job}"
         );
     }
+    let jobs = &workflow["jobs"];
+    assert_eq!(jobs["macos-tests"]["runs-on"], "macos-15");
+    assert_eq!(
+        jobs["macos-tests"]["if"],
+        "${{ inputs.macos && (inputs.tests || '[]') != '[]' }}"
+    );
+    assert_eq!(
+        jobs["chosen"]["if"],
+        "${{ (inputs.tests || '[]') != '[]' && !inputs.windows && !inputs.macos }}"
+    );
 
     let part = &workflow["jobs"]["part"];
     // GitHub's machines are too slow for `installed` (xtask/README.md). The verdict misses it there.
@@ -217,7 +227,12 @@ fn every_full_check_lints_the_native_workspace_including_tests() {
 fn a_system_install_is_proved_only_on_a_machine_of_github() {
     let workflow = workflow("ci.yml");
     for (system, allows, machine, asked) in [
-        ("macos", "RTK_PROVE_ON_THIS_MAC", "macos-15", "macos"),
+        (
+            "macos",
+            "RTK_PROVE_ON_THIS_MAC",
+            "macos-15",
+            "macos && (inputs.tests || '[]') == '[]'",
+        ),
         (
             "windows",
             "RTK_PROVE_ON_THIS_COMPUTER",

@@ -696,6 +696,10 @@ enum Command {
         #[cfg(target_os = "linux")]
         #[arg(long, hide = true)]
         parent_pid: Option<u32>,
+        /// The server keeps the bootstrap pipe open for the lifetime of this daemon.
+        #[cfg(feature = "broker")]
+        #[arg(long, hide = true, requires = "token_stdin")]
+        parent_stdin: bool,
     },
     /// Start the registered user service without a console, as a Windows logon does.
     #[cfg(windows)]
@@ -1718,6 +1722,8 @@ fn execute(cli: Cli) -> Result<()> {
             share_token,
             token_stdin,
             token_file,
+            #[cfg(feature = "broker")]
+            parent_stdin,
             ..
         } => {
             let state_dir =
@@ -1753,6 +1759,10 @@ fn execute(cli: Cli) -> Result<()> {
                         share_token,
                         None,
                         None,
+                        #[cfg(feature = "broker")]
+                        shutdown_or_parent(parent_stdin),
+                        #[cfg(not(feature = "broker"))]
+                        shutdown_signal(),
                     ))
                 });
                 if let (Err(error), true) = (&ended, resume_embedded) {
@@ -1828,12 +1838,7 @@ fn execute(cli: Cli) -> Result<()> {
                     } else {
                         None
                     };
-                    let stop = async {
-                        tokio::select! {
-                            signal = shutdown_signal() => signal,
-                            closed = rtk_broker::parent_closed(), if parent_stdin => closed,
-                        }
-                    };
+                    let stop = shutdown_or_parent(parent_stdin);
                     let stopped = match live {
                         Some(policy) => policy.serve_until(stop).await,
                         None => stop.await,
@@ -1937,6 +1942,7 @@ fn execute(cli: Cli) -> Result<()> {
                     false,
                     Some(role),
                     None,
+                    shutdown_signal(),
                 ))
             }
             #[cfg(not(all(any(unix, windows), feature = "notify")))]
@@ -2034,6 +2040,7 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
         false,
         bridge,
         Some((service, custodian)),
+        shutdown_signal(),
     ))
 }
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -2240,6 +2247,16 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()
         .map_err(Error::from)
 }
+/// Only a server-owned pipe carries a lifetime after bootstrap. Other clients send the
+/// same seed and close their writer immediately.
+#[cfg(feature = "broker")]
+async fn shutdown_or_parent(parent_stdin: bool) -> std::io::Result<()> {
+    tokio::select! {
+        signal = shutdown_signal() => signal,
+        closed = rtk_broker::parent_closed(), if parent_stdin => closed,
+    }
+}
+
 async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -2394,6 +2411,7 @@ async fn run(
     share_token: bool,
     bridge: Option<BridgeRole>,
     installed: Option<InstalledCustodian>,
+    signal: impl Future<Output = std::io::Result<()>>,
 ) -> Result<()> {
     use rtkd_core::{
         api::LocalApi,
@@ -2906,7 +2924,6 @@ async fn run(
         startup.finish(None);
         let api_result = api
             .run(async {
-                let signal = shutdown_signal();
                 tokio::pin!(signal);
                 loop {
                     // Register the OS signal before admitting work, and stop admission when

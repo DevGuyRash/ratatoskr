@@ -87,6 +87,8 @@ sudo systemctl enable --now ratatoskr
 
 `rtkd server run` runs two processes, the broker and your own daemon. If one ends, both stop and the command fails, so that systemd starts them again. `journalctl -u ratatoskr` shows why.
 
+On Windows and macOS, have your service manager start `rtkd server run --dir DIR` under the server account and restart that command on failure. Give it the same directory every time. If the command is killed, both children stop and release their state. A new start waits up to ten seconds for the previous operator's daemon to finish. If it still reports `policy-denied`, check for a separately started daemon using `DIR/operator`. Stop that daemon before trying again. A foreground command you start by hand needs you to start it again.
+
 | In the directory | What it is |
 |---|---|
 | `connection.toml` | What you hand out. Everything in it is public. |
@@ -405,6 +407,10 @@ Pastes count toward both your link creation limit and your organization’s limi
 ## Keep the server
 
 ### Restart and upgrade
+
+Leave members' daemons running through an outage. If `rtk send` or the daemon's `message.send` answers `durably-queued`, the message is saved on the sending machine. Once the server is reachable, the daemon sends it with the same key. Check `rtk daemon status`. Sending the text again with a fresh key makes a second message.
+
+For a sequencer that changes address on the local network, configure [LAN discovery](../crates/rtkd-core/README.md#a-sequencer-on-the-lan) on each member's machine. The standalone broker announces itself with `rtkd broker --config FILE --announce-lan`, which requires `server.client_ca`. Keep the same port, certified name and broker identity. After a failed connection the daemon looks again on the approved networks and checks the peer over mutual TLS. If no announcement qualifies it tries the configured addresses. There is no need to repeat `rtk up`.
 
 Stop `rtkd server run` with Ctrl-C or through your service manager and start it again. Members reconnect by themselves, and what they wrote meanwhile arrives afterwards. To upgrade, stop it, make a backup, replace `rtk` and `rtkd` and start it. Upgrade the server before the members' machines. A backup from before the upgrade lets members read and no more, so it is no way back. Until the first signed release a new version may refuse the server's data: read its release notes first.
 

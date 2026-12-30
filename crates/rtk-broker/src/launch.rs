@@ -326,21 +326,15 @@ fn unusable(error: std::io::Error) -> BrokerError {
 
 /// Run alone on a state directory. A broker that was just told to stop gets the time for it.
 pub(crate) async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        if let Some(held) = place::hold(directory)
-            .map_err(|e| BrokerError::Config(format!("cannot lock {}: {e}", directory.display())))?
-        {
-            return Ok(held);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(BrokerError::Config(format!(
+    place::hold_for_start(directory)
+        .await
+        .map_err(|e| BrokerError::Config(format!("cannot lock {}: {e}", directory.display())))?
+        .ok_or_else(|| {
+            BrokerError::Config(format!(
                 "a broker already runs on {}. Stop it before trying to start another.",
                 directory.display()
-            )));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+            ))
+        })
 }
 
 fn claim(directory: &std::path::Path) -> BrokerResult<()> {

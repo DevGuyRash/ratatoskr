@@ -171,22 +171,31 @@ pub(super) struct Listener {
     _path: File,
 }
 
-fn name(path: &Path) -> Result<String, IpcError> {
-    if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(IpcError::InsecureSocketPath);
-    }
-    let path = std::path::absolute(path)?;
+fn require_local_disk(path: &Path) -> Result<(), IpcError> {
     if !matches!(path.components().next(),Some(Component::Prefix(prefix)) if matches!(prefix.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))
     {
         return Err(IpcError::InsecureSocketPath);
     }
-    let mut units = path.as_os_str().encode_wide().collect::<Vec<_>>();
-    let verbatim = [92, 92, 63, 92];
-    if units.starts_with(&verbatim) {
-        units.drain(..4);
+    Ok(())
+}
+
+fn name(path: &Path, create_parent: bool) -> Result<String, IpcError> {
+    if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(IpcError::InsecureSocketPath);
     }
+    let path = std::path::absolute(path)?;
+    require_local_disk(&path)?;
+    // The marker is opened exclusively and may not exist yet. Resolve only its
+    // directory so a junction or short path names the same pipe on both sides.
+    let parent = path.parent().ok_or(IpcError::InsecureSocketPath)?;
+    let leaf = path.file_name().ok_or(IpcError::InsecureSocketPath)?;
+    if create_parent {
+        std::fs::create_dir_all(parent)?;
+    }
+    let path = parent.canonicalize()?.join(leaf);
+    require_local_disk(&path)?;
     let mut hash = Sha256::new();
-    for unit in units {
+    for unit in path.as_os_str().encode_wide() {
         let unit = if (u16::from(b'a')..=u16::from(b'z')).contains(&unit) {
             unit - 32
         } else {
@@ -208,7 +217,7 @@ fn name_for(name: &str, sid: &str) -> String {
 /// Serve `path` to each of `accounts`, by a pipe of its own that Windows opens to nobody else.
 pub(super) async fn bind(path: impl AsRef<Path>, accounts: &[u32]) -> Result<Listener, IpcError> {
     let path = path.as_ref();
-    let name = name(path)?;
+    let name = name(path, true)?;
     let own = current_account()?;
     let mut policies = Vec::new();
     for (place, &account) in accounts.iter().enumerate() {
@@ -225,9 +234,6 @@ pub(super) async fn bind(path: impl AsRef<Path>, accounts: &[u32]) -> Result<Lis
                 Some(account),
             )
         });
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
     }
     let marker = OpenOptions::new()
         .create_new(true)
@@ -320,7 +326,7 @@ pub async fn connect_stream(path: impl AsRef<Path>) -> Result<LocalStream, IpcEr
         rtk_crypto::log::Step::Ipc,
         Some(super::HANDSHAKE_TIMEOUT),
         async {
-            let name = name(path.as_ref())?;
+            let name = name(path.as_ref(), false)?;
             tokio::time::timeout(super::HANDSHAKE_TIMEOUT, async {
                 loop {
                     let opened = match open_admitted(&name) {
@@ -418,7 +424,7 @@ mod tests {
     async fn a_broader_pipe_acl_is_refused_before_token_transmission() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("other.sock");
-        let name = name(&path).unwrap();
+        let name = name(&path, false).unwrap();
         let sid = ConvertSidToStringSid(&current_process_sid().unwrap())
             .unwrap()
             .into_string()
