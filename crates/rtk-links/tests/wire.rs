@@ -67,6 +67,7 @@ fn public_wire_records_match_compatibility_vectors() {
             created_at: NOW,
             source_label: ConfidentialityLabel::Sealed,
             level: LinkLevel::L2,
+            view_kind: None,
             content_digest: rtk_crypto::sha256(b"compatibility fixture"),
         },
         &signer(),

@@ -21,6 +21,7 @@ use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
 use rtk_links::{
     LinkVerb, RetrievalMode,
     endpoint::{self as wire, activate_runner},
+    linkbox::ViewKind,
     machine::{Declaration, DropReceiver, IpClass, State},
     snapshot::{Snapshot, SnapshotAttachment, SnapshotMessage},
 };
@@ -1727,7 +1728,7 @@ impl CreationSystem<'_> {
                         let ticket = rtk_links::ticket::seal_box(
                             &fragment,
                             options,
-                            provenance(&declaration),
+                            provenance(&declaration, None),
                             &content,
                             ctx.inner.keys().signing(),
                             ctx.rng,
@@ -1736,18 +1737,18 @@ impl CreationSystem<'_> {
                         rtk_links::machine::NewLink::ticket(active, ticket).map_err(mapped)?
                     }
                     _ => {
-                        let content =
+                        let (kind, content) =
                             box_content(&state.input, &declaration.skipped, &messages, &contents)?;
                         let ciphertext = rtk_links::linkbox::seal(
                             &fragment,
                             options,
-                            provenance(&declaration),
+                            provenance(&declaration, Some(kind)),
                             &content,
                             ctx.inner.keys().signing(),
                             ctx.rng,
                         )
                         .map_err(mapped)?;
-                        rtk_links::machine::NewLink::new(active, Some(ciphertext), None)
+                        rtk_links::machine::NewLink::view(active, ciphertext, kind)
                             .map_err(mapped)?
                     }
                 };
@@ -1864,7 +1865,10 @@ pub(crate) fn capability(level: LinkLevel) -> Result<CapabilityId> {
 }
 
 /// What the creating device signs about a box it seals.
-fn provenance(declaration: &Declaration) -> rtk_links::linkbox::Provenance {
+fn provenance(
+    declaration: &Declaration,
+    view_kind: Option<ViewKind>,
+) -> rtk_links::linkbox::Provenance {
     rtk_links::linkbox::Provenance {
         link: declaration.link,
         creator: declaration.creator,
@@ -1872,6 +1876,7 @@ fn provenance(declaration: &Declaration) -> rtk_links::linkbox::Provenance {
         created_at: declaration.created_at,
         source_label: declaration.source_label,
         level: declaration.level,
+        view_kind,
         content_digest: [0; 32],
     }
 }
@@ -1883,7 +1888,7 @@ fn box_content(
     skipped: &[MessageRef],
     messages: &[Included],
     contents: &[Vec<Vec<u8>>],
-) -> Result<Zeroizing<Vec<u8>>> {
+) -> Result<(ViewKind, Zeroizing<Vec<u8>>)> {
     if input.paste {
         let [(.., body)] = messages else {
             return Err(Outcome::PolicyDenied.into());
@@ -1895,7 +1900,7 @@ fn box_content(
             return Err(Outcome::PolicyDenied.into());
         };
         let _ = body;
-        return Ok(Zeroizing::new(bytes.clone()));
+        return Ok((ViewKind::Paste, Zeroizing::new(bytes.clone())));
     }
     let mut snapshot = Snapshot {
         messages: Vec::new(),
@@ -1927,7 +1932,10 @@ fn box_content(
                 .collect(),
         });
     }
-    Ok(Zeroizing::new(snapshot.encode().map_err(mapped)?))
+    Ok((
+        ViewKind::Snapshot,
+        Zeroizing::new(snapshot.encode().map_err(mapped)?),
+    ))
 }
 
 impl BrokerClient {

@@ -97,6 +97,9 @@ impl CreateRequest {
                 request.record.credential_hash
             },
         )?;
+        if let Some(kind) = request.record.view_kind {
+            expected.set_view_kind(kind)?;
+        }
         if factor {
             expected.0.credential_hash = request.record.credential_hash;
         }
