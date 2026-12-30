@@ -739,10 +739,34 @@ async fn interrupted(agent: &Agent<'_>, handle: SecretHandleId, api: &Credential
         assert!(victim > 1);
         let body = request(7 + index as u8);
         api.hold_completion();
-        let pending = agent.start(&body);
-        tokio::time::timeout(WAIT, api.completion_accepted())
+        let mut pending = agent.start(&body);
+        let started = tokio::time::Instant::now();
+        if tokio::time::timeout(WAIT, api.completion_accepted())
             .await
-            .expect("destination did not accept cancellation");
+            .is_err()
+        {
+            let at_timeout = pending.try_wait().unwrap();
+            api.release_completion();
+            let output = pending.wait_with_output().unwrap();
+            assert!(agent.scanner.scan(&output.stdout).is_empty());
+            let response = String::from_utf8_lossy(&output.stdout);
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_default();
+            let answer = serde_json::from_str::<Value>(body).unwrap_or_default();
+            panic!(
+                "before killing {target}: destination did not accept cancellation within {WAIT:?} \
+                 (authorized {}, refused {}). curl at timeout: {at_timeout:?}, after {:?}: {}, {} reply: {}",
+                api.authorized(),
+                api.refused(),
+                started.elapsed(),
+                output.status,
+                headers.lines().next().unwrap_or_default(),
+                answer["reply"]
+            );
+        }
+        println!(
+            "before killing {target}: destination accepted cancellation after {:?}",
+            started.elapsed()
+        );
         nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(victim),
             nix::sys::signal::Signal::SIGKILL,
