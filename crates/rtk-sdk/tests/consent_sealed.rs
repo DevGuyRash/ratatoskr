@@ -906,3 +906,61 @@ async fn an_agents_first_local_manifest_cannot_opt_in_to_a_bridge() {
             .is_none()
     );
 }
+
+/// A broadcast receipt proves one position, never the absence of a later objection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_veto_cannot_lose_to_the_other_devices_clock() {
+    for veto in [true, false] {
+        let clock = Arc::new(ManualClock::new(SystemClock.now()));
+        let pki = Pki::new(clock.clone());
+        let broker = pki.sqlite_broker();
+        broker.serve_journal_pages(JournalPage::Kept);
+        let mut desk = Member::enroll(&pki, 8861, PrincipalKind::Human).await;
+        let phone = desk.link_device(&pki, 8862).await;
+        introduce(&desk, &phone).await;
+        let d = online(&broker, &desk).await;
+        let key = SigningKey::generate(&mut SeededRng::from_u64(8863), KeyClass::Controller);
+        let mut change = decided(
+            &desk,
+            ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                proposed_at: pki.now(),
+                change: rtk_proto::ControllerSetChange::AddKey(KeyMaterial::Ed25519(
+                    key.verifying_key(),
+                )),
+            },
+        );
+        change.signatures.truncate(1);
+        let ControllerWrite::Pending(open) = desk
+            .endpoint
+            .submit_controller_statement(&d, change)
+            .await
+            .unwrap()
+        else {
+            panic!("one-key change waits")
+        };
+        let notices = desk.endpoint.identity_notices().await.unwrap();
+        phone.endpoint.take_identity_notices(notices).await.unwrap();
+        if veto {
+            desk.endpoint
+                .veto_as_device(&d, rtk_sdk::proposal_id(&open.digest))
+                .await
+                .unwrap();
+        }
+        clock.advance(DurationMs::from_hours(73));
+        for member in [&desk, &phone] {
+            member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+        }
+        assert_eq!(phone.endpoint.controller_set().await.unwrap().version(), 1);
+        let p = online(&broker, &phone).await;
+        for (member, client) in [(&phone, &p), (&desk, &d)] {
+            member.endpoint.sync_identity(client).await.unwrap();
+            assert_eq!(
+                member.endpoint.controller_set().await.unwrap().version(),
+                if veto { 1 } else { 2 }
+            );
+        }
+        p.close().await;
+        d.close().await;
+    }
+}

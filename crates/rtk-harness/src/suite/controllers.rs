@@ -158,6 +158,79 @@ pub(super) fn run(
         "timely veto prevents a set change after the window",
         vetoed.controller_set.as_ref() == Some(&pair) && !vetoed.contested(),
     )];
+    // The proposal is sequenced at hour 1. A veto signed at hour 2 counts by
+    // sequencing time, even if its notice arrives after a device's deadline.
+    // Journal reads contain every position up to the certified time. A read at
+    // hour 73 can precede a veto sequenced exactly then.
+    for hour in [72, 73, 74] {
+        let objection = entry(2, hour, veto(&first, &b)?);
+        let time = at(75);
+        let context = IdentityContext {
+            owner: p(1),
+            initial_set: &pair,
+            device_set: devices,
+            root: Some(&root),
+            bindings: &[],
+            kt_head_at: time,
+            kt_max_staleness: DurationMs::from_hours(6),
+            window: DurationMs::from_hours(72),
+            suspect: &[],
+            recorded: &[],
+            verifier: None,
+        };
+        let mut versions = Vec::new();
+        for seen in 0..16 {
+            let complete = seen & READ != 0;
+            let elapsed = seen & DEADLINE != 0;
+            let mut received = Vec::new();
+            if seen & PROPOSAL != 0 || complete {
+                received.push(initial.clone());
+            }
+            if seen & VETO != 0 || (complete && hour < 73) {
+                received.push(objection.clone());
+            }
+            let read = if complete {
+                rtk_identity::JournalPoint {
+                    at: at(73),
+                    position: if hour < 73 { 2 } else { 1 },
+                }
+            } else {
+                rtk_identity::JournalPoint::first_at(now)
+            };
+            let state = rtk_identity::replay_observed_identity(
+                &received,
+                &context,
+                if elapsed { time } else { at(72) },
+                read,
+            )?;
+            versions.push(state.controller_set.map(|set| set.version()));
+        }
+        // Interleaving deliveries to different devices cannot change either
+        // local prefix. Check every pair of independent orders and each prefix.
+        let orders = delivery_orders();
+        let mut passed = true;
+        for left in &orders {
+            for right in &orders {
+                let mut observed = [0usize, 0];
+                for (&a, &b) in left.iter().zip(right) {
+                    for (seen, event) in observed.iter_mut().zip([a, b]) {
+                        *seen |= event;
+                        let effective =
+                            hour >= 73 && *seen & (READ | DEADLINE) == (READ | DEADLINE);
+                        passed &= versions[*seen] == Some(if effective { 2 } else { 1 });
+                    }
+                }
+                passed &= versions[observed[0]] == versions[observed[1]];
+            }
+        }
+        race.push(check(
+            &format!(
+                "delayed propagation of veto at hour {hour}, {} two-device orders",
+                orders.len().pow(2)
+            ),
+            passed,
+        ));
+    }
     journal = vec![
         initial,
         entry(2, 1, IdentityEvent::Statement(second.clone())),
@@ -419,4 +492,23 @@ fn separation(
         ));
     }
     Ok(())
+}
+
+// Independent inputs to the two device views of H-RACE-9.
+const PROPOSAL: usize = 1;
+const VETO: usize = 2;
+const DEADLINE: usize = 4;
+const READ: usize = 8;
+
+fn delivery_orders() -> Vec<[usize; 4]> {
+    let events = [PROPOSAL, VETO, DEADLINE, READ];
+    let mut orders = Vec::new();
+    for a in events {
+        for b in events.into_iter().filter(|e| *e != a) {
+            for c in events.into_iter().filter(|e| *e != a && *e != b) {
+                orders.push([a, b, c, 15 ^ a ^ b ^ c]);
+            }
+        }
+    }
+    orders
 }

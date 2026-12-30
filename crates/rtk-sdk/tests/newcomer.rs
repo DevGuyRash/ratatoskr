@@ -5009,6 +5009,7 @@ fn named_attachment(t: &Team, bytes: &[u8]) -> Vec<u8> {
         kind: PrincipalKind::Human,
         key: device_key(&t.bob).verifying_key(),
         controllers: controllers.keys().to_vec(),
+        settled: vec![],
     };
     posture.expires = posture.at.saturating_add(DurationMs::from_days(1));
     posture.issued = Some(rtk_sdk::IssuedPosture {

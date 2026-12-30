@@ -2025,6 +2025,7 @@ impl Endpoint {
                     proposal: entry.proposal,
                 });
             }
+            crate::consent_ask::list(ctx, &mut items)?;
             items.sort_by_key(|item| item.until);
             Ok(items)
         })

@@ -106,6 +106,9 @@ pub fn statement_risk(statement: &rtk_proto::ControllerStatement) -> StatementRi
         | ControllerStatementBody::LiftThread { .. }
         | ControllerStatementBody::MentionPull { .. }
         | ControllerStatementBody::BridgeOptIn { .. }
+        | ControllerStatementBody::RevealAllow { .. }
+        | ControllerStatementBody::DispatchAllow { .. }
+        | ControllerStatementBody::Approval { .. }
         | ControllerStatementBody::Reveal { .. }
         | ControllerStatementBody::RoleBinding(_) => StatementRisk::HighRisk,
     }
@@ -439,7 +442,13 @@ pub fn effective_without_window(
         ControllerStatementBody::ControllerChange { .. } => {
             !set.is_single_key() && count >= usize::from(set.change_threshold())
         }
-        _ => count >= usize::from(set.use_threshold().max(2)),
+        _ => {
+            count
+                >= usize::from(
+                    set.use_threshold()
+                        .max(rtk_types::defaults::HIGH_RISK_CONTROLLER_KEYS),
+                )
+        }
     }
 }
 

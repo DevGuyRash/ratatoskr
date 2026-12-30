@@ -770,6 +770,7 @@ pub(super) struct RevocationObservations {
     pub answer: ux::RevocationAnswer,
     pub unknown: Vec<String>,
     pub disclosures: Vec<rtk_proto::LedgerId>,
+    pub suspect_range_actions: Vec<String>,
     pub suspect: Vec<rtk_explain::explain::SuspectAction>,
     pub epochs: Vec<rtk_api::dto::EpochExposure>,
     pub held: BTreeSet<rtk_types::SecretHandleId>,
@@ -801,6 +802,7 @@ pub(super) async fn revocation_observations(
     let mut escaped = Vec::new();
     let mut rotate = BTreeSet::new();
     let mut suspect = Vec::new();
+    let mut suspect_range_actions = Vec::new();
     let mut epochs = Vec::new();
     let mut held = BTreeSet::new();
     let mut contained = BTreeSet::new();
@@ -845,7 +847,9 @@ pub(super) async fn revocation_observations(
             stopped.push("statements the key signs that are sequenced after this".into());
             if *principal == runtime.principal() {
                 suspect = endpoint.suspect_actions_of(*key).await.map_err(domain)?;
-                escaped.extend(crate::identity::suspect_range_actions(&suspect));
+                suspect_range_actions =
+                    crate::identity::suspect_range_actions(endpoint, record, key, &suspect).await?;
+                escaped.extend(suspect_range_actions.iter().cloned());
             }
         }
         RevocationTarget::Device { .. } | RevocationTarget::Principal(_) => {
@@ -991,6 +995,7 @@ pub(super) async fn revocation_observations(
         },
         disclosures,
         suspect,
+        suspect_range_actions,
         epochs,
         held,
         contained,

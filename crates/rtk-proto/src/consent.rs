@@ -542,6 +542,25 @@ pub enum ControllerStatementBody {
         /// The secret.
         secret: SecretHandleId,
     },
+    /// F1 authorization of one exact reveal of the principal's own secret, for whoever signs it with
+    /// too few keys to reveal at once: it counts once nobody objected (§12.9).
+    RevealAllow {
+        /// The secret, for whoever may object.
+        secret: SecretHandleId,
+        /// The digest the confirming device signed: the policy, the device, the key the value is
+        /// sealed to and the controller grants.
+        decision: [u8; 32],
+    },
+    /// F1 authorization to dispatch one high-risk request from the airlock.
+    DispatchAllow {
+        /// The exact proposal seen by the controllers.
+        proposal: ProposalId,
+    },
+    /// F1 approval of an exact decision, without exposing the space or request in the identity journal.
+    Approval {
+        /// Commitment to the typed approval, including scope, generation and lifetime.
+        digest: [u8; 32],
+    },
     /// An external-key role binding (the controller direction).
     RoleBinding(RoleBinding),
     /// Stop applying just the named thread's restrictions in one signed projection (§12.9).
@@ -775,6 +794,9 @@ impl Statement for ControllerStatement {
             ControllerStatementBody::MentionPull { .. } => classes::CONTROLLER_MENTION_PULL,
             ControllerStatementBody::BridgeOptIn { .. } => classes::CONTROLLER_BRIDGE_OPT_IN,
             ControllerStatementBody::AskAnswer { .. } => classes::CONTROLLER_ASK_ANSWER,
+            ControllerStatementBody::RevealAllow { .. } => classes::CONTROLLER_REVEAL_ALLOW,
+            ControllerStatementBody::DispatchAllow { .. } => classes::CONTROLLER_DISPATCH_ALLOW,
+            ControllerStatementBody::Approval { .. } => classes::CONTROLLER_APPROVAL,
             ControllerStatementBody::Reveal { .. } => classes::CONTROLLER_REVEAL,
             ControllerStatementBody::RoleBinding(_) => classes::CONTROLLER_ROLE_BINDING,
         }

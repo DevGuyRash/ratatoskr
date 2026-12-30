@@ -3243,6 +3243,21 @@ async fn reveal(
     let proposal = match current {
         Some(proposal) => proposal,
         None => {
+            let held = record.disclosure.reveal.as_ref();
+            // Another key in its place would undo what a person waits 72 hours for.
+            if held.is_some_and(|held| held.expiry > now)
+                && record.disclosure.revealed.is_none()
+                && endpoint
+                    .endpoint()
+                    .reveal_waits(input.handle)
+                    .await
+                    .map_err(domain)?
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "a reveal of this secret already waits for objections or can be carried out: finish it, or object to it with `rtk controller object`",
+                ));
+            }
             let mut id = [0; 16];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
             if record.disclosure.pending_ledger.is_some() {
@@ -3257,6 +3272,12 @@ async fn reveal(
             }
             record.disclosure.revealed = None;
             record.disclosure.revealed_at = None;
+            // Whoever holds one controller key can carry it out after the objection window (§12.9).
+            let lasts = match record.policy.reveal {
+                Reveal::Controller => rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
+                    .saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME),
+                _ => rtk_types::DurationMs::from_mins(15),
+            };
             rtk_proto::Proposal {
                 id: rtk_types::ProposalId::from_bytes(id),
                 class: rtk_proto::CeremonyClass::SecretReveal,
@@ -3268,10 +3289,7 @@ async fn reveal(
                 })
                 .map_err(domain)?,
                 created_at: now,
-                expiry: record
-                    .policy
-                    .expires
-                    .min(now.saturating_add(rtk_types::DurationMs::from_mins(15))),
+                expiry: record.policy.expires.min(now.saturating_add(lasts)),
             }
         }
     };
@@ -3415,18 +3433,17 @@ async fn confirm_reveal(
     }
     // A reveal is a high-risk controller statement (Appendix F1). It takes effect at once only
     // when rtk-identity's evaluator, the one threshold and window rule, counts its distinct
-    // current controller keys as enough without a window; one key's statement takes effect only
-    // after a broadcast, vetoable objection window, which this lane does not assemble yet, so a
-    // reveal below the immediate rule is refused.
-    if decision.policy.reveal == Reveal::Controller
+    // current controller keys as enough without a window. Fewer take effect once their statement
+    // over exactly this reveal waited out the objection window in the principal's journal (§12.9).
+    let waited = decision.policy.reveal == Reveal::Controller
         && !rtk_identity::effective_without_window(
             &controllers,
             &rtk_proto::ControllerStatementBody::Reveal {
                 secret: record.policy.handle,
             },
             signers.len(),
-        )
-    {
+        );
+    if waited && signers.is_empty() {
         return Err(Error::refused(
             Outcome::CeremonyRequired,
             "controller grant threshold",
@@ -3439,6 +3456,9 @@ async fn confirm_reveal(
         ));
     }
     let client = endpoint.sequencer().await?;
+    if waited {
+        unopposed(endpoint.endpoint(), &client, digest).await?;
+    }
     if record.disclosure.revealed.is_some() {
         // The custodian revealed already. If a crash came before the use-ledger record reached
         // the space, this confirmation finishes that publication and nothing else.
@@ -3490,6 +3510,14 @@ async fn confirm_reveal(
     )?;
     let evidence = if peer(context)?.stands_apart() {
         let found = recipients::evidence(&endpoint, decision.recipient, confirmed.device).await?;
+        // That custodian takes the end of the wait from the identity authority alone.
+        let named = &found.named.statement;
+        if waited && !named.settled.iter().any(|of| of.decision == digest.0) {
+            return Err(Error::refused(
+                Outcome::PolicyInputStale,
+                "nobody objected to this reveal in time, but the identity authority has not told the custodian yet: repeat this command within the hour",
+            ));
+        }
         Some(Box::new(found))
     } else {
         None
@@ -3551,6 +3579,7 @@ async fn confirm_reveal(
     };
     // The sealed value and the obligation to publish its ledger record are saved together.
     record.disclosure.revealed = Some(envelope);
+    record.disclosure.reveal_signers = signers.into_iter().collect();
     record.disclosure.pending_ledger = Some(ledger);
     record.save_disclosure(&context.state_dir)?;
     rtk_env::failpoint!("secret.reveal.before_publication")
@@ -3571,6 +3600,38 @@ async fn confirm_reveal(
     )
 }
 
+/// Refuse a reveal that too few controller keys signed until the principal's devices had their
+/// objection window for exactly it (§12.9).
+async fn unopposed(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    digest: rtk_proto::RenderedDigest,
+) -> Result<()> {
+    use rtk_sdk::RevealStanding;
+    match endpoint
+        .reveal_standing(client, digest.0)
+        .await
+        .map_err(domain)?
+    {
+        RevealStanding::Settled => Ok(()),
+        RevealStanding::Unasked => Err(Error::refused(
+            Outcome::CeremonyRequired,
+            "controller grant threshold",
+        )),
+        RevealStanding::Waits(until) => Err(Error::Explained {
+            outcome: Outcome::CeremonyRequired,
+            reason: format!(
+                "any device of this principal can object to this reveal until {}: repeat this command after that",
+                until.rfc3339()
+            ),
+        }),
+        RevealStanding::Stopped => Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a device objected to this reveal, or its controller key no longer counts",
+        )),
+    }
+}
+
 /// Publish a reveal's pending use-ledger record to the space and discharge the obligation.
 async fn publish_reveal(
     endpoint: &rtk_sdk::Endpoint,
@@ -3585,7 +3646,20 @@ async fn publish_reveal(
             .ok_or_else(|| Error::malformed("secret reveal publication"));
     };
     let seq = post_ledger(endpoint, client, record.space, &ledger).await?;
+    if !record.disclosure.reveal_signers.is_empty() {
+        rtk_sdk::secret_driver::published_reveal(
+            endpoint,
+            record.space,
+            seq,
+            record.policy.generation,
+            &ledger,
+            record.disclosure.reveal_signers.clone(),
+        )
+        .await
+        .map_err(domain)?;
+    }
     record.disclosure.pending_ledger = None;
+    record.disclosure.reveal_signers.clear();
     record.disclosure.revealed_at = Some(seq);
     record.save_disclosure(state)?;
     Ok(seq)

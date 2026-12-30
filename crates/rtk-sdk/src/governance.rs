@@ -2400,6 +2400,13 @@ fn apply_routine(
                 return Err(Outcome::PolicyDenied.into());
             }
             let space = match crate::ceremony::decision(&held)? {
+                crate::TypedDecision::Incoming(inquiry) => {
+                    if inquiry.answer(*proposal, *answer) != statement.statement.body {
+                        return Err(Outcome::JournalUnavailable.into());
+                    }
+                    crate::consent_ask::decide(ctx, &held, &inquiry, *answer)?;
+                    return Ok(ControllerWrite::Applied);
+                }
                 crate::ceremony::TypedDecision::AirlockAsk(value) => value.space,
                 crate::ceremony::TypedDecision::IntroductionAccept(value) => value.space,
                 _ => return Err(Outcome::Malformed.into()),
@@ -2582,6 +2589,9 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
         | ControllerStatementBody::MentionPull { .. }
+        | ControllerStatementBody::RevealAllow { .. }
+        | ControllerStatementBody::DispatchAllow { .. }
+        | ControllerStatementBody::Approval { .. }
         | ControllerStatementBody::Reveal { .. } => {}
     }
     Ok(())

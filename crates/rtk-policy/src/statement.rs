@@ -276,6 +276,9 @@ pub fn render_statement_body(body: &ControllerStatementBody) -> Result<String, P
         // device of the principal, a reveal on the device that generates its key.
         ControllerStatementBody::AskAnswer { .. }
         | ControllerStatementBody::Veto { .. }
+        | ControllerStatementBody::RevealAllow { .. }
+        | ControllerStatementBody::DispatchAllow { .. }
+        | ControllerStatementBody::Approval { .. }
         | ControllerStatementBody::Reveal { .. } => return Err(PolicyError::PolicyDenied),
         ControllerStatementBody::RoleBinding(binding) => {
             let role = match binding.role {

@@ -1364,6 +1364,28 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
         .decode()
         .unwrap();
     assert_eq!(sealed.custodian_key.to_bytes(), reveal_key);
+    let trace = completed(
+        fixture
+            .daemon
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Controller(fixture.up.principal),
+                diagram: false,
+            })
+            .await,
+    );
+    let detail = trace.detail.unwrap();
+    let actions = detail["controller"]["actions"].as_array().unwrap();
+    assert_eq!(
+        actions.len(),
+        1,
+        "only the completed reveal, exactly once after restart"
+    );
+    assert_eq!(actions[0]["signers"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        actions[0]["action"]["reveal"]["handle"],
+        serde_json::json!(handle)
+    );
+    assert_eq!(actions[0]["sequence"], serde_json::json!(committed.seq));
     secret::scan_endpoint(&scanner, endpoint_pid);
     let shown = tokio::task::block_in_place(|| device.show(&sealed));
     assert!(shown["value"].as_str().unwrap().as_bytes() == canary.value());

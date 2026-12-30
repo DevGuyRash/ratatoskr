@@ -38,10 +38,21 @@ struct Setup {
 }
 
 async fn setup(clock: Arc<dyn Clock>, seed: u64) -> Setup {
+    setup_consent(clock, seed, None).await
+}
+
+async fn setup_consent(
+    clock: Arc<dyn Clock>,
+    seed: u64,
+    rule: Option<rtk_proto::ConsentRule>,
+) -> Setup {
     let pki = Pki::new(clock);
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    let bob = match rule {
+        Some(rule) => Member::enroll_with_rule(&pki, seed + 1, PrincipalKind::Human, rule).await,
+        None => Member::enroll(&pki, seed + 1, PrincipalKind::Human).await,
+    };
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
@@ -1266,4 +1277,61 @@ async fn review_expiry_wins_when_feeds_arrive_before_the_next_tick() {
     );
     assert!(ep.inbox_entry(message).await.unwrap().is_none());
     s.a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispatch_ask_releases_only_the_answered_request() {
+    let rule = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Ask,
+        None,
+        rtk_proto::ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let s = setup_consent(clock.clone(), 8560, Some(rule)).await;
+    let args = rtk_codec::to_vec(&5u32).unwrap();
+    let capability = token(&s.alice, s.space, CHARGE_E2).await;
+    let (_, first) = send_request(&s, CHARGE_E2, capability.clone(), args.clone()).await;
+    let (_, second) = send_request(&s, CHARGE_E2, capability, args.clone()).await;
+    let endpoint = &s.bob.endpoint;
+    eventually(endpoint, || async {
+        endpoint.space_info(s.space).await.unwrap().cursor >= second.seq
+    })
+    .await;
+    let items = endpoint.airlock().await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(endpoint.body(first).await.is_err());
+    assert!(endpoint.inbox_entry(second).await.unwrap().is_none());
+    let proposal = items[0].proposal;
+    let statement = rtk_proto::ControllerStatement {
+        principal: s.bob.principal,
+        body: rtk_proto::ControllerStatementBody::AskAnswer {
+            proposal,
+            answer: rtk_proto::AskAnswer::Allow,
+        },
+        signed_at: endpoint.now(),
+    };
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        statement,
+        &[&common::controller_key(s.bob.principal)],
+    )
+    .unwrap();
+    endpoint.apply_controller_statement(signed).await.unwrap();
+    assert!(endpoint.inbox_entry(first).await.unwrap().is_some());
+    endpoint
+        .authorize_tool(first, CHARGE_E2.into(), args)
+        .await
+        .unwrap();
+    assert!(endpoint.body(second).await.is_err());
+    clock.advance(DurationMs::from_hours(2));
+    assert!(endpoint.airlock().await.unwrap().is_empty());
+    assert!(endpoint.body(second).await.is_err());
+    s.a.close().await;
+    s.b.close().await;
 }

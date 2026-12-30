@@ -367,7 +367,11 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     // Whoever runs this reviewed what both accept, and `up` says what that is worth here.
     for up in [&first, &second] {
         assert_eq!(up["consent"]["state"], "self-reviewed");
-        assert!(text(&up["consent"], "explanation").contains("not against your own agents"));
+        let limits = text(&up["consent"], "explanation");
+        assert!(limits.contains("not against your own agents"));
+        assert!(limits.contains("does not control a controller key"));
+        assert!(limits.contains("malicious or compromised controller"));
+        assert!(limits.contains("already holds the plaintext"));
     }
     assert_eq!(machine.done(Some("bob"), &["up"])["principal"], bob);
     for up in [&first, &second] {
@@ -834,6 +838,10 @@ fn an_operator_reviews_what_their_agents_accept() {
         );
         let (hints, decision) = version.split_once("Decision covered by the code:").unwrap();
         assert!(hints.contains("Local hints only"));
+        assert!(hints.contains("does not control a controller key cannot widen its own exposure."));
+        assert!(hints.contains("malicious or compromised controller"));
+        assert!(hints.contains("CC-3"));
+        assert!(hints.contains("already holds the plaintext"));
         assert!(hints.contains("another 89 days") || hints.contains("another 90 days"));
         assert!(hints.contains("up to 30 days longer"), "{hints}");
         assert!(decision.contains("operations executed on request: send"));

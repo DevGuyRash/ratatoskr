@@ -687,3 +687,63 @@ async fn each_secret_use_and_the_operator_containment_list_must_allow_the_offer(
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_ask_waits_for_the_controller() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7441, PrincipalKind::Human).await;
+    let rule = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Ask,
+        None,
+        rtk_proto::ConsentScope::Global,
+        Some(pki.now().saturating_add(DurationMs::from_days(2))),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let recipient = Member::enroll_with_rule(&pki, 7442, PrincipalKind::Human, rule).await;
+    introduce(&creator, &recipient).await;
+    let a = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(recipient.endpoint.clone(), broker.connector());
+    for client in [&a, &b] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &creator, &a, &[&recipient]).await;
+    let offer = secret(&creator, 8, 1, MraClass::Mra1);
+    assert_eq!(
+        ask(&a, space, &recipient, offer.clone(), SILENCE).await,
+        Err(Outcome::PolicyInputStale)
+    );
+    let held = recipient.endpoint.airlock().await.unwrap();
+    assert_eq!(held.len(), 1);
+    let proposal = held[0].proposal;
+    let statement = rtk_proto::ControllerStatement {
+        principal: recipient.principal,
+        body: rtk_proto::ControllerStatementBody::AskAnswer {
+            proposal,
+            answer: rtk_proto::AskAnswer::Allow,
+        },
+        signed_at: recipient.endpoint.now(),
+    };
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        statement,
+        &[&common::controller_key(recipient.principal)],
+    )
+    .unwrap();
+    recipient
+        .endpoint
+        .apply_controller_statement(signed)
+        .await
+        .unwrap();
+    let accepted = ask(&a, space, &recipient, offer.clone(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(accepted.acceptance.unwrap().statement.handle, offer.handle);
+    assert!(recipient.endpoint.airlock().await.unwrap().is_empty());
+    a.close().await;
+    b.close().await;
+}

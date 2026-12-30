@@ -19,6 +19,9 @@ use rtk_proto::{
 use rtk_sdk::ConsentUnderReview;
 use rtk_types::{Outcome, PrincipalId, Timestamp};
 
+/// The protection and its limits, shown before the controller decides (§12.9).
+const CONTROLLER_LIMIT: &str = "An injected or misbehaving agent that does not control a controller key cannot widen its own exposure. A malicious or compromised controller can loosen the manifest. This protection does not cover a sidecar that can reach the controller key (CC-3) or a compromised endpoint that already holds the plaintext.";
+
 const DAY: u64 = 24 * 60 * 60 * 1000;
 /// What somebody hears whose widening has its place in the space.
 pub(crate) const WIDENED: &str = "widened. It holds for what is sent there from now on and until something narrower is published; what was sent while it was narrower stays as it is";
@@ -118,7 +121,7 @@ pub(crate) async fn standing(runtime: &EndpointRuntime) -> Result<rtk_api::dto::
     Ok(ConsentStanding {
         state,
         due: review.as_ref().map(rtk_sdk::ConsentReview::due),
-        explanation: explanation.into(),
+        explanation: format!("{explanation} {CONTROLLER_LIMIT}"),
     })
 }
 
@@ -434,6 +437,7 @@ pub(crate) enum Loosening {
 
 /// Separate local instructions from the exact decision being approved.
 fn preview(hints: &str, decision: &str, code: Option<&str>) -> String {
+    let hints = format!("{CONTROLLER_LIMIT}\n{hints}");
     match code {
         Some(code) => format!(
             "Local hints only (not covered by the code). Verify the IDs independently.\n{hints}\n\nDecision covered by the code:\n{decision}\nCode: {code}"
@@ -849,6 +853,10 @@ fn render(
             ControllerStatementBody::ControllerChange { .. } => {
                 ("the controller keys of this principal change", &[][..])
             }
+            ControllerStatementBody::RevealAllow { .. } => (
+                "the value of a stored secret can be shown on the device that asked",
+                &[][..],
+            ),
             _ => (
                 "another signed change of this principal takes effect",
                 &[][..],

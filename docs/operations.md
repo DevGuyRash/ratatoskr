@@ -241,6 +241,33 @@ A copy restriction you sign applies in the spaces you already use. Global restri
 
 After you restore a backup and rejoin, the device checks the space's latest copy decision. If it is newer than the backup, the device publishes again above that generation, keeping a refusal and granting at most copying within the space. A backup cannot renew a bridge permission.
 
+### Controller decisions
+
+An injected or misbehaving agent that does not control a controller key cannot widen its own exposure. A malicious or compromised controller can loosen the manifest. This protection does not cover a sidecar that can reach the controller key (CC-3) or a compromised endpoint that already holds the plaintext. Read the consent explanation in `rtk up` and `rtk consent review` before approving the rules.
+
+Use `rtk airlock list` to find a dispatch request or secret offer waiting for you. Get the named proposal with `rtk proposal get --args '{"proposal":"ID"}'`. On your deciding device, give `rtkd device sign` a JSON object containing the encoded proposal in `proposal` and either `"allow"` or `"deny"` in `answer`. Read the operation or the secret and its uses before signing. Return the signed statement with `rtk consent answer --args @FILE`. An answer covers only this item. An offer lapses after five minutes. A request lapses at its deadline or the end of the airlock period, whichever comes first. A high-risk dispatch for a managed agent needs the same controller signatures or objection period as a high-risk approval.
+
+When an organization-managed agent answers an E3 or high-authority question with `rtk approval decide`, an approval first returns `ceremony-required`. Read the typed proposal, including its scope, arguments and expiry. On a deciding device for that principal, pass the quoted proposal string from `rtk proposal get` to `rtkd device sign`. Submit the signed statement with `rtk consent answer --args @FILE`. Two distinct current controller keys can authorize immediately. With one, wait for the 72-hour objection period and a complete journal sync. A timely objection stops the approval. Repeat the same decision before the proposal and request expire. A registry requirement for a human still needs an eligible person's ceremony.
+
+After a one-key controller change, reconnect each device to read the identity journal through the deadline. A device that has received only a broadcast cannot conclude that nobody objected. An objection sequenced before the deadline counts even if the notice reaches that device later. The `H-RACE-9` rehearsal checks the deadline and both sides of it.
+
+To see your own stored secret again, run `rtkd device reveal` on a separate deciding device. Give the key it prints to `rtk secret reveal`, and paste back what that prints. With two controller keys on that device, confirm once and hand in the confirmation with `rtk confirm`. Run `rtk secret reveal` again with the same key and paste its answer. The value appears on that device alone.
+
+With one controller key, all your devices first have 72 hours to object:
+
+1. The deciding device says that it holds too few keys, and prints two lines after you confirm. Keep both, and the key from the start.
+2. Hand in the second line with `rtk consent answer --args @FILE`. The 72 hours start then. The answer names a proposal. To stop the reveal, run `rtk controller object` with that proposal on any of your devices.
+3. After 72 hours, and within two days of that, hand in the first line with `rtk confirm --args @FILE`. Handed in earlier, it says until when your devices can object. A custodian installed apart from the daemon learns the end of the wait from your organization's identity authority, which can take another hour.
+4. Run `rtk secret reveal` again with the same key, and give its answer to `rtkd device reveal --finish` on the deciding device.
+
+While a reveal waits, another key for the same secret is refused, so nobody can restart the wait unnoticed. Until the wait ends, the key that signed counts for no other high-risk controller decision. `rtk explain controller` and `rtk consent review` show on each of your devices what waits. If you did not ask for it, object and replace the controller key. Where your whole controller set is a single key, only the identity authority of your organization can object.
+
+Use `rtk explain controller` to see which controller keys authorized approvals and completed reveals recorded on this endpoint. Each entry names a space and sequence. After a compromise, `rtk explain revocation` lists the affected actions for the revoked key and time range. Review those requests and rotate any revealed credential at its source. A recorded reveal means the custodian sealed it for the deciding device. The endpoint cannot tell whether a person read it.
+
+### Resuming work after a role replacement
+
+After an emergency role replacement, leave continuing work on its original authority. For work selected to stop, wait for a safe point and check for outstanding effects before resuming. Submit a new child request with the stopped request's ID in `parent_request`, a new request ID and idempotency key, and a capability issued under the new authority. Where the endpoint can issue that capability, omit `capability_ref`. The old request stays stopped. Use `rtk explain request` on the child to read the role versions and authority generations along the chain. A missing historical authority generation is unknown (zero in the delegation list).
+
 ### When the consent rules are lost
 
 If `rtk consent review` reports a change this device cannot read, bring another device online in the same note-to-self or give this one the original signed statement. The controller report and diagnostics list the affected changes under `unread_consent`.

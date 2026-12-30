@@ -521,6 +521,14 @@ async fn a_grant_counts_in_its_scope_until_revoked_or_its_issuer_is_tightened() 
 }
 
 async fn charge(t: &Team, capability: CapabilityRef) -> (MessageRef, RequestId) {
+    charge_under(t, capability, None).await
+}
+
+async fn charge_under(
+    t: &Team,
+    capability: CapabilityRef,
+    parent: Option<RequestId>,
+) -> (MessageRef, RequestId) {
     let (id, request) = t
         .alice
         .endpoint
@@ -535,7 +543,7 @@ async fn charge(t: &Team, capability: CapabilityRef) -> (MessageRef, RequestId) 
                 .endpoint
                 .now()
                 .saturating_add(DurationMs::from_hours(1)),
-            parent: None,
+            parent,
             audience: Audience::ThreadSubscribers,
             wake: WakeLevel::Normal,
             wake_targets: BTreeSet::from([t.bob.principal]),
@@ -619,8 +627,39 @@ async fn replacement_authority_fences_old_tokens_and_grants_but_in_flight_work_c
     // token of the new generation proceeds.
     let late = charge_or_denial(&t, old).await;
     assert!(late.is_err(), "an old-generation token starts no new work");
-    let (fresh, _) = charge(&t, token(&t).await).await;
+    let (fresh, child) = charge_under(&t, token(&t).await, Some(stopped_id)).await;
     tool(&t, fresh).await.unwrap();
+    let lineage = t
+        .bob
+        .endpoint
+        .request_diagnostic_lineage(t.space, child)
+        .await
+        .unwrap();
+    assert_eq!(lineage.len(), 1);
+    assert_eq!((lineage[0].0, lineage[0].3), (stopped_id, Generation(1)));
+    assert_eq!(lineage[0].2, Some(Generation(1)));
+    assert_eq!(
+        t.bob
+            .endpoint
+            .message_trace(fresh)
+            .await
+            .unwrap()
+            .role_version(),
+        Some(Generation(2))
+    );
+    assert_eq!(
+        t.bob
+            .endpoint
+            .message_trace(fresh)
+            .await
+            .unwrap()
+            .generation,
+        Generation(2)
+    );
+    assert_eq!(
+        tool(&t, stopped).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
     // A grant issued under the new generation counts.
     t.grant(&["call:join"], None).await.unwrap();
     t.bob_reaches("call:join", None, None).await;

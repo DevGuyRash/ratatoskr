@@ -1091,17 +1091,79 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     let line = input
         .text(MAX_TEXT, "controller statement on this device")
         .await?;
-    let body: ControllerStatementBody =
-        serde_json::from_slice(&line).map_err(|_| Error::malformed("controller statement"))?;
+    // A raw commitment says nothing a person can check. Derive it here from the typed proposal.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Answer {
+        proposal: rtk_api::dto::Rce<rtk_proto::Proposal>,
+        answer: rtk_proto::AskAnswer,
+    }
+    let (body, rendered) = if let Ok(Answer { proposal, answer }) = serde_json::from_slice(&line) {
+        let proposal = proposal.decode().map_err(domain)?;
+        let typed = rtk_sdk::proposal_decision(&proposal).map_err(domain)?;
+        let rtk_sdk::TypedDecision::Incoming(inquiry) = &typed else {
+            return Err(Error::malformed("incoming decision"));
+        };
+        let shown = rtk_sdk::make_proposal(
+            runtime.principal(),
+            &typed,
+            proposal.created_at,
+            proposal.expiry,
+        )
+        .map_err(domain)?;
+        if shown != proposal || runtime.endpoint().now() >= proposal.expiry {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "ask principal or lifetime",
+            ));
+        }
+        (
+            inquiry.answer(proposal.id, answer),
+            Some(format!(
+                "Decision {answer:?}. {}",
+                rtk_sdk::render_proposal(&proposal).map_err(domain)?.text
+            )),
+        )
+    } else if let Ok(encoded) =
+        serde_json::from_slice::<rtk_api::dto::Rce<rtk_proto::Proposal>>(&line)
+    {
+        let proposal = encoded.decode().map_err(domain)?;
+        let rtk_sdk::TypedDecision::HumanApproval(decision) =
+            rtk_sdk::proposal_decision(&proposal).map_err(domain)?
+        else {
+            return Err(Error::malformed("approval decision"));
+        };
+        if decision.approval.approver_principal != runtime.principal()
+            || decision.approval.decision != rtk_proto::ApprovalDecision::Approve
+            || decision.approval.expiry <= runtime.endpoint().now()
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "approval principal or lifetime",
+            ));
+        }
+        (
+            decision
+                .approval
+                .controller_body(&decision.schema)
+                .map_err(domain)?,
+            Some(rtk_sdk::render_proposal(&proposal).map_err(domain)?.text),
+        )
+    } else {
+        (
+            serde_json::from_slice(&line).map_err(|_| Error::malformed("controller statement"))?,
+            None,
+        )
+    };
     // These name what they are about by an ID alone, and this device has nothing to show for it.
     let elsewhere = match &body {
-        ControllerStatementBody::AskAnswer { .. } => {
+        ControllerStatementBody::AskAnswer { .. } if rendered.is_none() => {
             Some("answer a request on its own proposal, with `rtkd device confirm`")
         }
         ControllerStatementBody::Veto { .. } => {
             Some("any device of the principal vetoes a change: use `rtk controller object`")
         }
-        ControllerStatementBody::Reveal { .. } => {
+        ControllerStatementBody::Reveal { .. } | ControllerStatementBody::RevealAllow { .. } => {
             Some("a reveal is made for a key this device generates: use `rtkd device reveal`")
         }
         _ => None,
@@ -1115,7 +1177,10 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
         body: body.sealed(&mut rand_core::OsRng).map_err(domain)?,
         signed_at: endpoint.now(),
     };
-    let shown = rtk_policy::render_statement(&statement).map_err(domain)?;
+    let shown = match rendered {
+        Some(text) => text,
+        None => rtk_policy::render_statement(&statement).map_err(domain)?,
+    };
     let digest = data_encoding::HEXLOWER.encode(
         &rtk_proto::tagged_digest("ratatoskr.daemon.controller-statement", &statement)
             .map_err(domain)?,

@@ -70,6 +70,7 @@ pub(crate) fn derived(
     if let Some(body) = body {
         crate::effect::replay::burned(tx, &body.payload);
     }
+    crate::consent_ask::forget(tx, message)?;
     crate::attachment::clear_cache(tx, message)?;
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;

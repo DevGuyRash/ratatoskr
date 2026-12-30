@@ -323,8 +323,12 @@ pub const BURN_SYNC_MAX_STALENESS: DurationMs = DurationMs::from_mins(15);
 pub const DEDUP_RETENTION: DurationMs = DurationMs::from_days(30);
 /// Floor of the dedup-retention bound (§3.9).
 pub const DEDUP_RETENTION_FLOOR: DurationMs = DurationMs::from_days(7);
+/// Minimum distinct controller signatures for immediate high-risk effect (§25 F1).
+pub const HIGH_RISK_CONTROLLER_KEYS: u8 = 2;
 /// Controller-set objection window (§3.9).
 pub const CONTROLLER_OBJECTION_WINDOW: DurationMs = DurationMs::from_hours(72);
+/// How long a reveal that waited out its objection window can still be carried out (§12.9).
+pub const SETTLED_REVEAL_LIFETIME: DurationMs = DurationMs::from_days(2);
 /// External-key role-binding lifetime (§3.9).
 pub const EXTERNAL_KEY_ROLE_BINDING_LIFETIME: DurationMs = DurationMs::from_days(90);
 /// External-key status polling interval (§3.9).

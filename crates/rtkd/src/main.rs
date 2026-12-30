@@ -115,10 +115,14 @@ enum DeviceStep {
         state_dir: PathBuf,
     },
     /// Read a secret's value here and nowhere else: prints a key for `rtk secret reveal`, confirms
-    /// the proposal that printed, and shows the value the same command then seals to the key.
+    /// the proposal that printed, and shows the value the same command then seals to the key. A
+    /// device with one controller key signs for the 72 hours in which your devices can object.
     Reveal {
         #[arg(long)]
         state_dir: PathBuf,
+        /// After those 72 hours: show the value `rtk secret reveal` printed for the same key.
+        #[arg(long)]
+        finish: bool,
     },
     /// Show a controller statement given as JSON, and sign it with this device's controller keys
     /// once its code is typed back.
@@ -1200,7 +1204,11 @@ fn execute(cli: Cli) -> Result<()> {
                 DeviceStep::Confirm { state_dir } => {
                     rtkd_core::secret_confirmation::confirm_device(&state_dir, false).await
                 }
-                DeviceStep::Reveal { state_dir } => {
+                DeviceStep::Reveal {
+                    state_dir,
+                    finish: true,
+                } => rtkd_core::secret_confirmation::finish_reveal(&state_dir).await,
+                DeviceStep::Reveal { state_dir, .. } => {
                     rtkd_core::secret_confirmation::confirm_device(&state_dir, true).await
                 }
                 DeviceStep::Sign { state_dir } => second_device::sign_statement(&state_dir).await,

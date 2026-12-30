@@ -67,6 +67,8 @@ pub enum TypedDecision {
     HumanApproval(HumanApprovalDecision),
     /// CER-6b: sending into a membership that grew under `expansion: hold`.
     DestinationGrowth(GrowthDecision),
+    /// CER-3a: an individual request or offer for this principal.
+    Incoming(Box<crate::Inquiry>),
     /// CER-3a: answering an `ask` from the airlock with a join.
     AirlockAsk(Box<AirlockDecision>),
     /// CER-3b: accepting an introduction.
@@ -169,7 +171,7 @@ impl TypedDecision {
             TypedDecision::HumanApproval(_) => CeremonyClass::HumanApproval,
             TypedDecision::EgressExpansion { .. } => CeremonyClass::DestinationGrowth,
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
-            TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
+            TypedDecision::Incoming(_) | TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
             TypedDecision::AcknowledgeContradiction(_) | TypedDecision::Reinitialize(_) => {
                 CeremonyClass::AcknowledgeContradiction
@@ -543,6 +545,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 text.push_str("Send to this membership?\n");
             }
         }
+        TypedDecision::Incoming(inquiry) => text.push_str(&inquiry.render()),
         TypedDecision::AirlockAsk(airlock) => {
             invitation_route(
                 &mut text,

@@ -268,6 +268,7 @@ async fn judged<P: JournalApplier, J: JournalStore>(
                 set,
                 &standing.active,
                 &standing.custody,
+                &standing.settled,
             );
             let Some(posture) = MemberPosture::issue(
                 principal,

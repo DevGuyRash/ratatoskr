@@ -545,6 +545,44 @@ pub async fn queue_ledger(
     )
     .await
 }
+/// Persist local evidence only after the custodian returned a reveal and its use was published.
+/// Replaying the publication after a crash writes the same space position.
+pub async fn published_reveal(
+    endpoint: &Endpoint,
+    space: rtk_types::SpaceId,
+    sequence: rtk_types::Seq,
+    generation: rtk_types::Generation,
+    ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    signers: Vec<rtk_proto::ControllerKeyId>,
+) -> Result<()> {
+    let rtk_custodian::LedgerEvent::Reveal { device, recipient } = ledger.statement.event else {
+        return Err(Outcome::TargetMismatch.into());
+    };
+    let at = ledger.statement.at;
+    let handle = ledger.statement.handle;
+    endpoint
+        .run(move |ctx| {
+            if recipient != ctx.principal()? {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            crate::diagnostics::record_action(
+                ctx.tx,
+                &rtk_explain::explain::ControllerAction {
+                    signers,
+                    at,
+                    space,
+                    sequence,
+                    action: rtk_explain::explain::ControllerUse::Reveal {
+                        handle,
+                        generation,
+                        device,
+                    },
+                },
+            )
+        })
+        .await
+}
+
 /// Queue a sealed, idempotent record in the secret's space (§7.11).
 pub async fn queue_record(
     endpoint: &crate::Endpoint,

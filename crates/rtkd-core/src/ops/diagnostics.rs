@@ -453,7 +453,6 @@ async fn explain(
         }
         rtk_api::dto::ExplainTarget::Revocation(id) => {
             let (head, record) = committed_revocation(&runtime, (*id).into()).await?;
-            let target = record.target.clone();
             let observed =
                 super::security::revocation_observations(context, &runtime, &record).await?;
             let until = observed.answer.stops_at;
@@ -501,7 +500,7 @@ async fn explain(
                         at: *at,
                     }));
             }
-            let suspect_range_actions = crate::identity::suspect_range_actions(&observed.suspect);
+            let suspect_range_actions = observed.suspect_range_actions;
             report.suspect_actions = observed.suspect;
             let item = rtk_explain::explain::Item::Revocation(report);
             let report = assemble_metadata(endpoint, &item)?;
@@ -1545,6 +1544,13 @@ async fn explain_endpoint(
         _ => return Err(Error::refused(Outcome::NotFound, "explain target")),
     };
     let trace = endpoint.message_trace(message).await.map_err(domain)?;
+    let lineage = match request_target {
+        Some(request) => endpoint
+            .request_diagnostic_lineage(message.space, request)
+            .await
+            .map_err(domain)?,
+        None => Vec::new(),
+    };
     let entry = &trace.entry;
     let mut denials = Vec::new();
     let published_reason = trace
@@ -1786,7 +1792,7 @@ async fn explain_endpoint(
         match authority_pages(&client, rtk_proto::Scope::Space(message.space)).await {
             Ok(entries) => {
                 for (head, event) in entries {
-                    if head.generation != trace.generation {
+                    if head.generation != trace.sequencer_generation {
                         continue;
                     }
                     authority.push(
@@ -1810,6 +1816,9 @@ async fn explain_endpoint(
                     missing.push(format!(
                         "delivery reports in this space are incomplete through report {lost}"
                     ));
+                }
+                if trace.generation.0 == 0 || lineage.iter().any(|entry| entry.3.0 == 0) {
+                    missing.push("authority generation at sequencing".into());
                 }
                 if trace.roles.is_none() {
                     missing.push("role version at sequencing".into());
@@ -1896,6 +1905,12 @@ async fn explain_endpoint(
                     detail["effect_assurance"] = rtk_labels::guarantees::EFFECT_ASSURANCE.into();
                 }
                 detail["authority_events"] = Value::Array(events);
+                if !lineage.is_empty() {
+                    let roles = lineage.iter().map(|(request,_,_,_,roles)| {
+                        serde_json::json!({"request":request,"roles":roles})
+                    }).collect::<Vec<_>>();
+                    detail["delegation_roles"] = Value::Array(roles);
+                }
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
@@ -1929,25 +1944,18 @@ async fn explain_endpoint(
                         .map_err(|_| Error::malformed("burn tombstone"))
                 })
                 .collect::<Result<_>>()?,
-            delegations: if let Some(request) = request_target {
-                endpoint
-                    .request_diagnostic_lineage(message.space, request)
-                    .await
-                    .map_err(domain)?
-                    .into_iter()
-                    .map(|(request, principal, role_version, generation)| {
-                        rtk_api::dto::DelegationTrace {
-                            request,
-                            principal,
-                            role_version,
-                            generation,
-                        }
-                    })
-                    .collect()
-            } else {
-                vec![]
-            },
-            generation: Some(trace.generation),
+            delegations: lineage
+                .into_iter()
+                .map(|(request, principal, role_version, generation, _)| {
+                    rtk_api::dto::DelegationTrace {
+                        request,
+                        principal,
+                        role_version,
+                        generation,
+                    }
+                })
+                .collect(),
+            generation: (trace.generation.0 != 0).then_some(trace.generation),
             role_version: trace.role_version(),
             registration: None,
             secret: None,

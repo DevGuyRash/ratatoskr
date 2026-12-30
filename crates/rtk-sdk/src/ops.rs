@@ -251,6 +251,7 @@ pub(crate) fn install_notices(
             mls: Vec::new(),
             bundled: Vec::new(),
             joined: 0,
+            authority_generation: None,
             status: MessageStatus::HistoryOnly,
             received_at: ctx.now,
             superseded_by: None,
@@ -2807,9 +2808,26 @@ impl Endpoint {
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let audience = crate::approval::answered_to(ctx, &request)?;
-            if ctx.inner.registry.resolve(&request.op).ceremony_required {
+            let human = ctx.inner.registry.resolve(&request.op).ceremony_required;
+            let controllers = !human
+                && decision == ApprovalDecision::Approve
+                && crate::approval::controller_required(ctx, &request)?;
+            let approval = approval_statement(ctx, &request, decision, expiry)?;
+            let resumed = if controllers {
+                crate::approval::pending_decision(ctx, &approval, &audience)?
+            } else {
+                None
+            };
+            let approval = if let Some(held) = resumed {
+                held
+            } else if human || controllers {
                 // Proposed and kept; the machine path refuses (committed, so the proposal stays).
-                let value = human_approval(ctx, &request, decision, expiry)?;
+                let value = crate::ceremony::HumanApprovalDecision {
+                    approval,
+                    schema: ctx.inner.registry.resolve(&request.op).args_schema_id,
+                    args: request.args,
+                    scope: request.scope,
+                };
                 let refused = crate::ceremony::require(
                     ctx,
                     crate::ceremony::TypedDecision::HumanApproval(value),
@@ -2832,8 +2850,9 @@ impl Endpoint {
                     )?;
                 }
                 return Ok(Err(refused));
-            }
-            let approval = approval_statement(ctx, &request, decision, expiry)?;
+            } else {
+                approval
+            };
             let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
             let mut compose =
                 Compose::new(request.space, request.thread, Payload::Approval(signed));
@@ -2931,6 +2950,15 @@ impl Endpoint {
             else {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             };
+            // A device confirmation cannot substitute for the controller signatures on a managed decision.
+            if !ctx
+                .inner
+                .registry
+                .resolve(&decision.approval.op_id)
+                .ceremony_required
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             crate::ceremony::complete_own(
                 ctx,
                 &pending,

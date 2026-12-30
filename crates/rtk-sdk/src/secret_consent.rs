@@ -161,7 +161,8 @@ struct Delivery {
     relay: bool,
 }
 
-fn consents(ctx: &Ctx<'_>, record: &SpaceRecord, delivery: Delivery, uses: &Uses) -> Result<()> {
+fn consents(ctx: &Ctx<'_>, record: &SpaceRecord, delivery: Delivery, uses: &Uses) -> Result<bool> {
+    let mut ask = false;
     let identity = ctx.identity()?;
     let me = ctx.principal()?;
     if delivery.sealed {
@@ -186,12 +187,46 @@ fn consents(ctx: &Ctx<'_>, record: &SpaceRecord, delivery: Delivery, uses: &Uses
             if !own {
                 result = crate::consent::at_event(ctx, delivery.message, action, &world, result)?;
             }
-            if !(result.is_allow() || own && matches!(result, rtk_policy::ConsentResult::Ask)) {
-                return Err(Outcome::DeclinedByRecipientPolicy.into());
+            match result {
+                rtk_policy::ConsentResult::Ask => ask |= !own,
+                rtk_policy::ConsentResult::Allow { .. } => (),
+                _ => return Err(Outcome::DeclinedByRecipientPolicy.into()),
             }
         }
     }
-    Ok(())
+    Ok(ask)
+}
+
+const PERMITTED: &str = "controller-accepted-offer";
+
+fn permission(
+    space: SpaceId,
+    sender: PrincipalId,
+    creator: PrincipalId,
+    handle: SecretHandleId,
+    generation: Generation,
+    uses: &Uses,
+) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.secret.consent-once",
+        &(space, sender, creator, handle, generation, uses),
+    )?)
+}
+
+fn permitted(ctx: &Ctx<'_>, key: &[u8; 32], message: MessageRef) -> Result<()> {
+    let Some((expires, used)) = ctx
+        .tx
+        .get::<(Timestamp, Option<MessageRef>)>(PERMITTED, key)?
+    else {
+        return Err(Outcome::DeclinedByRecipientPolicy.into());
+    };
+    if used == Some(message) {
+        return Ok(());
+    }
+    if expires <= ctx.clock || used.is_some() {
+        return Err(Outcome::DeclinedByRecipientPolicy.into());
+    }
+    ctx.tx.put(PERMITTED, key, &(expires, Some(message)))
 }
 
 /// Step 5 for a received `secret` message (§6.4): the space's constraints and this principal's
@@ -223,7 +258,7 @@ pub(crate) fn receive(
     } else {
         false
     };
-    consents(
+    if consents(
         ctx,
         record,
         Delivery {
@@ -236,7 +271,23 @@ pub(crate) fn receive(
             relay,
         },
         &uses,
-    )
+    )? {
+        let authority = &payload
+            .authority
+            .as_ref()
+            .ok_or(Outcome::PolicyDenied)?
+            .statement;
+        let key = permission(
+            record.space,
+            sender,
+            authority.creator,
+            payload.handle.id(),
+            authority.generation,
+            &uses,
+        )?;
+        permitted(ctx, &key, message)?;
+    }
+    Ok(())
 }
 
 const TAKEN: &str = "secret-generation-taken";
@@ -273,6 +324,17 @@ pub(crate) fn answer(
     annotation: &SignedAnnotation,
     sender: PrincipalId,
     bytes: &[u8],
+) -> Result<()> {
+    answer_offer(ctx, record, annotation, sender, bytes, None)
+}
+
+pub(crate) fn answer_offer(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    annotation: &SignedAnnotation,
+    sender: PrincipalId,
+    bytes: &[u8],
+    decision: Option<rtk_proto::AskAnswer>,
 ) -> Result<()> {
     // Whatever a member puts in an offer is no fault of this endpoint's.
     let Ok(offer) = rtk_codec::from_slice::<Offer>(bytes) else {
@@ -351,7 +413,7 @@ pub(crate) fn answer(
         Some(Outcome::PolicyDenied)
     } else {
         let uses = &offer.secret.uses;
-        crate::receive::verdict(
+        let checked = crate::receive::verdict(
             crate::handoff::check_secret_constraints(ctx, record, uses).and_then(|()| {
                 consents(
                     ctx,
@@ -368,9 +430,38 @@ pub(crate) fn answer(
                     uses,
                 )
             }),
-        )?
-        .err()
+        )?;
+        match (checked, decision) {
+            (Err(outcome), _) => Some(outcome),
+            (_, Some(rtk_proto::AskAnswer::Deny)) => Some(Outcome::DeclinedByRecipientPolicy),
+            (Ok(true), None) => {
+                let until = at.saturating_add(OFFER_AGE);
+                if ctx.clock < until {
+                    crate::consent_ask::hold(
+                        ctx,
+                        crate::Inquiry {
+                            message: annotation.statement.message_ref(),
+                            sender,
+                            incoming: crate::Incoming::Offer(Box::new(offer.secret)),
+                        },
+                        until,
+                        None,
+                        None,
+                    )?;
+                }
+                return Ok(());
+            }
+            (Ok(_), _) => None,
+        }
     };
+    let permit = permission(
+        record.space,
+        sender,
+        creator,
+        offer.secret.handle,
+        offer.secret.generation,
+        &offer.secret.uses,
+    )?;
     let acceptance = if refusal.is_none() {
         Some(Signed::sign(
             rtk_proto::SecretAcceptance {
@@ -399,6 +490,16 @@ pub(crate) fn answer(
     let queued = crate::outbox::queue(ctx, control(record, ANSWER_CONTROL, &answer)?);
     // One this principal may not send is no answer; the offer itself stands in the space.
     if crate::receive::verdict(queued)?.is_ok() {
+        if decision == Some(rtk_proto::AskAnswer::Allow) && answer.acceptance.is_some() {
+            ctx.tx.put(
+                PERMITTED,
+                &permit,
+                &(
+                    ctx.clock.saturating_add(defaults::CONSENT_FRESHNESS),
+                    None::<MessageRef>,
+                ),
+            )?;
+        }
         if offer.secret.transfer.is_some() && answer.acceptance.is_some() {
             ctx.tx.put(
                 RESERVED,
@@ -906,7 +1007,7 @@ impl Endpoint {
             let relay = sender != creator
                 || (given.gift.space == message.space
                     && crate::secret_standing::gift_in(ctx, message)?.is_none());
-            consents(
+            if consents(
                 ctx,
                 &record,
                 Delivery {
@@ -919,7 +1020,18 @@ impl Endpoint {
                     relay,
                 },
                 &uses,
-            )
+            )? {
+                let key = permission(
+                    message.space,
+                    sender,
+                    creator,
+                    given.gift.handle,
+                    given.gift.generation,
+                    &uses,
+                )?;
+                permitted(ctx, &key, message)?;
+            }
+            Ok(())
         })
         .await
     }

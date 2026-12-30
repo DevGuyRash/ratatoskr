@@ -3075,10 +3075,13 @@ pub(crate) async fn suspect_ranges(endpoint: &Endpoint) -> Result<Vec<rtk_api::d
 
 /// What a revoked external key's declared compromise left behind (§4.7, §4.11): each statement
 /// it signed inside its suspect range, for `explain revocation`. Other revocations list none.
-pub(crate) fn suspect_range_actions(
-    actions: &[rtk_explain::explain::SuspectAction],
-) -> Vec<String> {
-    actions
+pub(crate) async fn suspect_range_actions(
+    endpoint: &Endpoint,
+    record: &rtk_identity::RevocationRecord,
+    key: &rtk_proto::ControllerKeyId,
+    suspect: &[rtk_explain::explain::SuspectAction],
+) -> Result<Vec<String>> {
+    let mut actions: Vec<_> = suspect
         .iter()
         .map(|action| {
             format!(
@@ -3094,10 +3097,37 @@ pub(crate) fn suspect_range_actions(
                         "the consent manifest returned to its version before the range"
                     }
                     rtk_explain::explain::SuspectRemedy::Quarantine => {
-                        "already acted on; it cannot be undone"
+                        "quarantine the decision and check any recorded use"
                     }
                 }
             )
         })
-        .collect()
+        .collect();
+    if let Some(since) = record.compromised_since {
+        for entry in endpoint.controller_actions().await.map_err(domain)? {
+            if !entry.signers.contains(key) || entry.at < since || entry.at > record.sequenced_at {
+                continue;
+            }
+            let action = match entry.action {
+                rtk_explain::explain::ControllerUse::Approval { request } => {
+                    format!("approval of request {request}")
+                }
+                rtk_explain::explain::ControllerUse::Reveal {
+                    handle,
+                    generation,
+                    device,
+                } => format!(
+                    "reveal of {handle} generation {} to device {device}",
+                    generation.0
+                ),
+            };
+            actions.push(format!(
+                "{action} in space {} at sequence {} (time {}), already acted on",
+                entry.space,
+                entry.sequence.0,
+                entry.at.as_millis()
+            ));
+        }
+    }
+    Ok(actions)
 }

@@ -542,7 +542,7 @@ pub fn operations() -> OperationRegistry {
         .register(
             OperationDescriptor::new(
                 NOTIFY_E3,
-                "pager.notify/1",
+                "rtk.scalar.u64/1",
                 [Right::new(NOTIFY_E3).unwrap()],
                 OpClass::Act,
                 EffectClass::E3,

@@ -126,6 +126,8 @@ mod client;
 mod compaction;
 mod conformance;
 mod consent;
+mod consent_ask;
+pub use consent_ask::{Incoming, Inquiry};
 mod consent_review;
 mod contacts;
 mod contradiction;
@@ -371,7 +373,7 @@ pub use handoff::{
 };
 pub use identity_card::{HoldReason, IdentityCard, StoredIntroductions};
 pub use identity_confirm::IdentityOutcome;
-pub use identity_journal::{IdentityNotice, proposal_id};
+pub use identity_journal::{IdentityNotice, RevealStanding, proposal_id};
 pub use identity_link::{DeviceSetNotice, LinkProposal};
 pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};

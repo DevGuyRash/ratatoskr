@@ -272,6 +272,24 @@ pub(crate) fn record(
     if statement.space_id != space || statement.approver_principal != principal {
         return Ok(());
     }
+    let key = rtk_proto::tagged_digest("ratatoskr.approval.local", statement)?;
+    if let Some((at, signers)) =
+        tx.get::<(Timestamp, Vec<rtk_proto::ControllerKeyId>)>("controller-approved", &key)?
+    {
+        crate::diagnostics::record_action(
+            tx,
+            &rtk_explain::explain::ControllerAction {
+                at,
+                signers,
+                space,
+                sequence: message.seq,
+                action: rtk_explain::explain::ControllerUse::Approval {
+                    request: statement.request_id,
+                },
+            },
+        )?;
+        tx.delete("controller-approved", &key)?;
+    }
     tx.put(
         kind::APPROVAL,
         &approval_key(space, statement.request_id, message),
@@ -310,6 +328,94 @@ pub(crate) fn required(record: &SpaceRecord, descriptor: &rtk_policy::OperationD
     descriptor.approval_required
         || descriptor.ceremony_required
         || (record.policy.policy.approvals_on_e3 && descriptor.effect_class == EffectClass::E3)
+}
+
+/// An agent's first admission establishes management for the whole chain, including linked devices.
+pub(crate) fn managed(facts: &crate::PrincipalFacts) -> bool {
+    facts.credential.statement.kind == rtk_proto::PrincipalKind::Agent
+        && facts.chain.first().is_some_and(|entry| {
+            matches!(
+                entry.certificate.statement.admitted_by,
+                rtk_proto::Admitter::OrgEnrollment(_)
+            )
+        })
+}
+
+pub(crate) fn controller_required(ctx: &Ctx<'_>, request: &ApprovalRequest) -> Result<bool> {
+    let descriptor = ctx.inner.registry.resolve(&request.op);
+    if !rtk_policy::ApprovalRequirement::high_risk_operation(&descriptor) {
+        return Ok(false);
+    }
+    let facts = facts::load(ctx.tx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?;
+    Ok(managed(&facts))
+}
+
+/// Journal replay checks distinct current controller signatures, use threshold and vetoes.
+/// Never infer approval from the number of keys enrolled or the number of devices that answered.
+fn authorization(
+    ctx: &Ctx<'_>,
+    approval: &Approval,
+    at: Timestamp,
+) -> Result<Option<rtk_identity::StatementRecord>> {
+    let schema = ctx.inner.registry.resolve(&approval.op_id).args_schema_id;
+    let body = approval.controller_body(&schema)?;
+    Ok(
+        crate::identity_journal::applied(ctx, approval.approver_principal, |candidate| {
+            candidate == &body
+        })?
+        .into_iter().find(|entry| {
+            matches!(entry.state, rtk_identity::StatementState::Applied { at: effective } if effective <= at)
+        }),
+    )
+}
+
+/// A retry must send exactly what the controllers saw, including its original expiry and audience.
+pub(crate) fn pending_decision(
+    ctx: &Ctx<'_>,
+    current: &Approval,
+    audience: &Audience,
+) -> Result<Option<Approval>> {
+    let prefix = crate::request::key(current.space_id, current.request_id);
+    for (_, id) in ctx
+        .tx
+        .scan::<rtk_types::ProposalId>("proposal-request", &prefix)?
+    {
+        let Some(proposal) = ceremony::pending(ctx.tx, id)? else {
+            continue;
+        };
+        if proposal.expiry <= ctx.now || proposal.expiry > current.expiry {
+            continue;
+        }
+        let ceremony::TypedDecision::HumanApproval(decision) = ceremony::decision(&proposal)?
+        else {
+            continue;
+        };
+        let approval = decision.approval;
+        let mut expected = current.clone();
+        expected.not_before = approval.not_before;
+        expected.expiry = approval.expiry;
+        if approval != expected
+            || ctx
+                .tx
+                .get::<Audience>(PROPOSED_AUDIENCE, id.as_bytes())?
+                .as_ref()
+                != Some(audience)
+        {
+            continue;
+        }
+        let Some(entry) = authorization(ctx, &approval, ctx.now)? else {
+            return Err(SdkError::CeremonyRequired(id));
+        };
+        ctx.tx.put(
+            "controller-approved",
+            &rtk_proto::tagged_digest("ratatoskr.approval.local", &approval)?,
+            &(entry.sequenced_at, entry.verified_signers),
+        )?;
+        ctx.tx.delete(kind::PROPOSAL, id.as_bytes())?;
+        ctx.tx.delete(PROPOSED_AUDIENCE, id.as_bytes())?;
+        return Ok(Some(approval));
+    }
+    Ok(None)
 }
 
 /// The approvers a space's policy names (§6.9): the members holding `approval:sign`, never one of
@@ -645,6 +751,9 @@ pub(crate) fn judge(
     stored: Vec<Held>,
 ) -> Result<BTreeSet<ApprovalDigest>> {
     let mut candidates = Vec::new();
+    let high_risk = rtk_policy::ApprovalRequirement::high_risk_operation(
+        &ctx.inner.registry.resolve(decision.op),
+    );
     for (approval, evidence) in stored {
         let Some(approver) = facts::load(ctx.tx, approval.principal)? else {
             continue;
@@ -658,6 +767,12 @@ pub(crate) fn judge(
         else {
             continue;
         };
+        if high_risk
+            && managed(&approver)
+            && authorization(ctx, &approval.approval.statement, decision.at)?.is_none()
+        {
+            continue;
+        }
         let human = approver.credential.statement.kind == rtk_proto::PrincipalKind::Human;
         let (ceremony_confirmed, separation) = match evidence {
             Some(evidence)

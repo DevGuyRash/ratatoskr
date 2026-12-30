@@ -26,6 +26,8 @@ pub struct MessageTrace {
     pub refusal_rule: Option<rtk_policy::RuleRef>,
     pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
+    pub sequencer_generation: Generation,
+    /// Authority generation. Zero when the position was never evaluated here.
     pub generation: Generation,
     pub policy_generation: Generation,
     pub requested: WakeLevel,
@@ -88,7 +90,33 @@ pub(crate) fn visible_device(
     Err(Outcome::NotFound.into())
 }
 
+const ACTION: &str = "controller-space-action";
+
+pub(crate) fn record_action(
+    tx: &crate::store::Tx<'_>,
+    action: &rtk_explain::explain::ControllerAction,
+) -> Result<()> {
+    tx.put(
+        ACTION,
+        &crate::store::seq_key(action.space, action.sequence),
+        action,
+    )
+}
+
+fn actions(tx: &crate::store::Tx<'_>) -> Result<Vec<rtk_explain::explain::ControllerAction>> {
+    Ok(tx
+        .scan(ACTION, &[])?
+        .into_iter()
+        .map(|(_, action)| action)
+        .collect())
+}
+
 impl Endpoint {
+    /// Local approvals and completed reveals attributable to controller signatures (§4.11).
+    pub async fn controller_actions(&self) -> Result<Vec<rtk_explain::explain::ControllerAction>> {
+        self.run(|ctx| actions(ctx.tx)).await
+    }
+
     /// Compose an authorized metadata target from the same persisted facts execution uses.
     pub async fn explain_metadata(
         &self,
@@ -201,6 +229,7 @@ impl Endpoint {
                         })
                         .map(|record| crate::identity_journal::proposal_id(&record.digest))
                         .collect();
+                    report.actions = actions(ctx.tx)?;
                     report.suspect_actions =
                         crate::identity_bindings::suspect_actions(ctx, &state, None)?;
                     Item::Controller(report)
@@ -531,7 +560,8 @@ impl Endpoint {
                 },
                 burn: held.header.statement.burn_class.clone(),
                 received_at: held.received_at,
-                generation: held.annotation.statement.generation,
+                sequencer_generation: held.annotation.statement.generation,
+                generation: held.authority_generation.unwrap_or(Generation(0)),
                 policy_generation: held.header.statement.policy_generation,
                 requested: held.header.statement.wake_requested,
                 granted: crate::outbox::effective_wake(ctx.tx, &held.annotation.statement)?,
@@ -581,7 +611,7 @@ impl Endpoint {
     ) -> Result<MessageExplanation> {
         let observed = self.message_trace(reference).await?;
         let mut trace = rtk_explain::explain::Trace {
-            authority_generation: Some(observed.generation),
+            authority_generation: (observed.generation.0 != 0).then_some(observed.generation),
             role_version: observed.role_version(),
             lifecycle: vec![rtk_explain::explain::LifecycleEvent {
                 stage: rtk_explain::explain::Stage::Sequenced,
@@ -859,6 +889,7 @@ pub type RequestLineage = (
     rtk_types::PrincipalId,
     Option<Generation>,
     Generation,
+    Option<Vec<(String, Generation)>>,
 );
 impl Endpoint {
     pub async fn request_diagnostic_lineage(
@@ -883,16 +914,17 @@ impl Endpoint {
                     return Err(Outcome::TargetMismatch.into());
                 }
                 held = crate::request::require(ctx.tx, space, parent)?;
-                ancestors.push((
-                    parent,
-                    held.requester,
-                    crate::receive::message(ctx.tx, space, held.annotation.statement.seq)?
-                        .and_then(|row| match row.roles.as_deref()? {
-                            [(_, version)] => Some(*version),
-                            _ => None,
-                        }),
-                    held.annotation.statement.generation,
-                ));
+                let row = crate::receive::message(ctx.tx, space, held.annotation.statement.seq)?;
+                let generation = row
+                    .as_ref()
+                    .and_then(|r| r.authority_generation)
+                    .unwrap_or(Generation(0));
+                let roles = row.and_then(|r| r.roles);
+                let single = match roles.as_deref() {
+                    Some([(_, version)]) => Some(*version),
+                    _ => None,
+                };
+                ancestors.push((parent, held.requester, single, generation, roles));
             }
             ancestors.reverse();
             Ok(ancestors)

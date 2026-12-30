@@ -433,8 +433,32 @@ pub struct ControllerKey {
     pub id: ControllerKeyId,
     pub separation: ControllerSeparation,
 }
+/// Local evidence of an action in a space (§4.11). No arguments, content or sealed values.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct ControllerAction {
+    pub signers: Vec<ControllerKeyId>,
+    pub space: SpaceId,
+    pub sequence: Seq,
+    pub at: Timestamp,
+    pub action: ControllerUse,
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControllerUse {
+    Approval {
+        request: RequestId,
+    },
+    Reveal {
+        handle: SecretHandleId,
+        generation: Generation,
+        device: DeviceId,
+    },
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ControllerReport {
+    pub actions: Vec<ControllerAction>,
     pub principal: PrincipalId,
     pub version: u64,
     pub keys: Vec<ControllerKey>,
@@ -474,6 +498,7 @@ impl ControllerReport {
             .ok_or(Error(Outcome::Malformed))?;
         Ok(Self {
             principal,
+            actions: Vec::new(),
             version: set.version(),
             keys: displayed,
             use_threshold: set.use_threshold(),

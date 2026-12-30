@@ -25,6 +25,9 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
         ) | (
             OperationId::ConsentAnswer,
             ControllerStatementBody::AskAnswer { .. }
+                | ControllerStatementBody::DispatchAllow { .. }
+                | ControllerStatementBody::Approval { .. }
+                | ControllerStatementBody::RevealAllow { .. }
         ) | (
             OperationId::ConsentDerivativeRelax,
             ControllerStatementBody::DerivativeRelax { .. }

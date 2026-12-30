@@ -412,6 +412,51 @@ async fn controllers_that_moved_are_the_ones_in_force() {
     assert_eq!(after.entry.controller_set, Some(set));
 }
 
+/// §12.9: a reveal that one controller key signed is named to the person's custodian once each of
+/// their devices had its time to object, for as long as it can be carried out, and never when one did.
+#[tokio::test]
+async fn only_a_reveal_nobody_objected_to_is_named() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let controllers = f.controllers.remove(&person.principal).unwrap();
+    let asked_at = f.clock.now();
+    let mut digests = Vec::new();
+    for (index, controller) in controllers.iter().enumerate() {
+        let statement = ControllerStatement {
+            principal: person.principal,
+            body: ControllerStatementBody::RevealAllow {
+                secret: SecretHandleId::from_bytes([1; 16]),
+                decision: [index as u8; 32],
+            },
+            signed_at: f.clock.now(),
+        };
+        let signed = SignedControllerStatement::sign_ed25519(statement, &[controller]).unwrap();
+        digests.push(signed.digest().unwrap());
+        person.write(&f, IdentityEvent::Statement(signed));
+    }
+    let veto = rtk_identity::DeviceControllerVeto {
+        principal: person.principal,
+        change: digests[1],
+    };
+    let veto = Signed::sign(veto, &person.key).unwrap();
+    person.write(&f, IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)));
+    assert_eq!(person.read_by(&a).await.settled, []);
+
+    let window = DurationMs::from_hours(72);
+    f.clock.advance(window);
+    // An objection the broker took at the last moment may still be on its way.
+    assert_eq!(person.read_by(&a).await.settled, []);
+    f.clock.advance(DurationMs::from_mins(1));
+    let settled = rtk_identity::SettledReveal {
+        decision: [0; 32],
+        at: asked_at.saturating_add(window),
+    };
+    assert_eq!(person.read_by(&a).await.settled, [settled]);
+    f.clock.advance(DurationMs::from_days(2));
+    assert_eq!(person.read_by(&a).await.settled, []);
+}
+
 /// §4.7: for somebody it revoked, and for nobody else, the authority signs one word, and the broker
 /// learns of them from any place of its journal.
 #[tokio::test]

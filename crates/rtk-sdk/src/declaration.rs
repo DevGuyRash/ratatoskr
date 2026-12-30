@@ -100,6 +100,8 @@ pub struct DeviceKeys {
     pub kind: rtk_proto::PrincipalKind,
     pub key: rtk_crypto::VerifyingKey,
     pub controllers: Vec<rtk_proto::KeyMaterial>,
+    /// What its person decided there with too few keys to act at once, and nobody objected to.
+    pub settled: Vec<rtk_identity::SettledReveal>,
 }
 impl DeviceKeys {
     /// Of `device` of `principal`, or nothing where no active key of it is known here.
@@ -110,6 +112,7 @@ impl DeviceKeys {
         set: &ControllerSet,
         active: &BTreeSet<DeviceId>,
         records: &rtk_identity::CustodyRecords,
+        settled: &[rtk_identity::SettledReveal],
     ) -> Result<Option<Self>> {
         let key = crate::receive::verdict(crate::facts::device_key(
             ctx.tx,
@@ -125,12 +128,13 @@ impl DeviceKeys {
             .statement
             .kind;
         Ok(Some(Self::from_journal(
-            kind, key, device, set, active, records,
+            kind, key, device, set, active, records, settled,
         )))
     }
 
     /// The active device key and those controller keys the principal's
-    /// verified journal says it holds apart from agents (§20.1).
+    /// verified journal says it holds apart from agents (§20.1). A device that holds none is told
+    /// nothing of what was `settled`.
     pub fn from_journal(
         kind: rtk_proto::PrincipalKind,
         key: rtk_crypto::VerifyingKey,
@@ -138,8 +142,9 @@ impl DeviceKeys {
         set: &ControllerSet,
         active: &BTreeSet<DeviceId>,
         records: &rtk_identity::CustodyRecords,
+        settled: &[rtk_identity::SettledReveal],
     ) -> Self {
-        let controllers = if records.decides(device, set, active) {
+        let controllers: Vec<_> = if records.decides(device, set, active) {
             rtk_identity::controller_custody(set, device, active, records)
                 .into_iter()
                 .filter(|held| held.basis == CustodyBasis::OwnDevice)
@@ -151,6 +156,11 @@ impl DeviceKeys {
         Self {
             kind,
             key,
+            settled: if controllers.is_empty() {
+                Vec::new()
+            } else {
+                settled.to_vec()
+            },
             controllers,
         }
     }
@@ -158,6 +168,7 @@ impl DeviceKeys {
         named.kind == Some(self.kind)
             && named.key == self.key
             && named.controllers == self.controllers
+            && named.settled == self.settled
     }
 }
 impl IssuedPosture {
@@ -310,6 +321,7 @@ impl MemberPosture {
             key: keys.key,
             controllers: keys.controllers,
             custodian: issued.custodian.clone(),
+            settled: keys.settled,
             at: self.at,
             expires: self.expires,
         })
@@ -502,6 +514,10 @@ fn owed(
     let Some(set) = crate::identity_journal::state_of(ctx, principal)?.controller_set else {
         return Ok(Vec::new());
     };
+    let settled = rtk_identity::SettledReveal::among(
+        &crate::identity_journal::applied(ctx, principal, |_| true)?,
+        ctx.now,
+    );
     // What this authority journaled last is what it said last, also where this endpoint could not
     // take it on because it knows the member's journal and not all of its devices.
     let own = principal == ctx.principal()?;
@@ -525,7 +541,7 @@ fn owed(
         {
             continue;
         }
-        let keys = DeviceKeys::of(ctx, principal, device, &set, &active, &records)?;
+        let keys = DeviceKeys::of(ctx, principal, device, &set, &active, &records, &settled)?;
         let Some(mut posture) = MemberPosture::issue(
             principal,
             device,
