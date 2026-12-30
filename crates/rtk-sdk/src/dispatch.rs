@@ -1931,7 +1931,10 @@ impl Endpoint {
         op: String,
         args: Vec<u8>,
     ) -> Result<()> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
+            if crate::safety::pause(ctx)? {
+                return Ok(Err(Outcome::PolicyDenied));
+            }
             crate::recovery_evidence::require_ready(ctx)?;
             let record = space::load(ctx.tx, executing.space)?;
             // A warning pauses automation; a stop-execution andon interrupts running work at its

@@ -13,6 +13,7 @@ use rtk_types::{
 pub(crate) const CONTROL: &str = "rtk-sdk.safety";
 const TREE: &str = "cancellation-tree";
 const CONSTRAINTS: &str = "request-constraints";
+const PENDING: &str = "native-pending-interrupt";
 const INTERRUPT: &str = "cooperative-interrupt";
 const UNKNOWN_CLEANUP: &str = "cancellation-unknown-cleanup";
 const NODE: &str = "cancellation-request";
@@ -679,6 +680,11 @@ pub(crate) fn apply(
                 Command::SafePoint { .. } => held.safe_point(at)?,
                 _ => held.report_could_not(at)?,
             }
+            if sender == ctx.principal()?
+                && !matches!(command, Command::AcknowledgeInterrupt { .. })
+            {
+                ctx.tx.delete(PENDING, &key)?;
+            }
             ctx.tx.put(INTERRUPT, &key, &held)?;
         }
     }
@@ -760,7 +766,7 @@ pub(crate) fn notify(
 
 /// Only the final dispatch minimum can authorize this device's safe-point transition.
 pub(crate) fn start_interrupt(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     message: MessageRef,
     request: Option<RequestId>,
     deadline: Timestamp,
@@ -773,9 +779,114 @@ pub(crate) fn start_interrupt(
     let tier = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
         .map_or(rtk_types::WakeTier::A, |p| p.declaration.wake_tier);
     let interrupt = CooperativeInterrupt::notify(request, deadline, ctx.now, true, Ok(()), tier)?;
-    ctx.tx.put(INTERRUPT, &key, &interrupt)
+    ctx.tx.put(INTERRUPT, &key, &interrupt)?;
+    if tier == rtk_types::WakeTier::A {
+        if ctx
+            .inner
+            .native_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            // A non-cancellable call is already committed. Never promise its return by a deadline.
+            queue_control(
+                ctx,
+                message.space,
+                Command::CouldNotInterrupt { interrupt: message },
+            )?;
+        } else {
+            ctx.tx.put(PENDING, &key, &(message, deadline))?;
+        }
+    }
+    Ok(())
 }
+
+fn queue_control(ctx: &mut Ctx<'_>, space: SpaceId, command: Command) -> Result<OutboxId> {
+    let thread = crate::space::load(ctx.tx, space)?.main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Control(ControlPayload::Domain {
+            name: CONTROL.into(),
+            body: rtk_codec::to_vec(&command)?,
+        }),
+    );
+    // The header states the change, so that the sequencer burns what the request's
+    // closure burns (§8.4). A claimed request is cancelled once its holder stopped.
+    let me = ctx.principal()?;
+    let cancelled = match command {
+        Command::Stopped {
+            request,
+            generation,
+        } => Some((request, rtk_proto::StateChange::Cancel, generation)),
+        Command::Cancel { request, .. } => crate::request::load(ctx.tx, space, request)?
+            .filter(|held| held.requester == me)
+            .map(|held| {
+                (
+                    request,
+                    if held.claim.is_none() && held.result.is_none() {
+                        rtk_proto::StateChange::Cancel
+                    } else {
+                        rtk_proto::StateChange::CancelDescendants
+                    },
+                    rtk_types::Generation(0),
+                )
+            }),
+        _ => None,
+    };
+    if let Some((request, change, generation)) = cancelled {
+        compose.request = Some(crate::outbox::RequestHeader {
+            request_id: request,
+            parent: None,
+            op_class: rtk_types::OpClass::Control,
+            effect_class: None,
+            capability: None,
+            effect_key: None,
+        });
+        compose.state_change = Some((change, generation));
+    }
+    crate::outbox::queue(ctx, compose)
+}
+
+/// Consume each pending stop once, in the same transaction as its report. A refusal
+/// must commit so the sender can see the report even if the runtime never retries.
+pub(crate) fn pause(ctx: &mut Ctx<'_>) -> Result<bool> {
+    let mut stopped = false;
+    for (key, (interrupt, deadline)) in ctx.tx.scan::<(MessageRef, Timestamp)>(PENDING, &[])? {
+        if ctx.now < deadline {
+            queue_control(ctx, interrupt.space, Command::SafePoint { interrupt })?;
+            stopped = true;
+        }
+        ctx.tx.delete(PENDING, &key)?;
+    }
+    Ok(stopped)
+}
+
+struct NativeCall(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for NativeCall {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl Endpoint {
+    /// Run one non-cancellable Tier A model or tool call (§14.6). Drive
+    /// `next_dispatch` concurrently. A pending stop returns policy-denied
+    /// without polling the future. Calls already in progress run to completion.
+    pub async fn native_call<F: std::future::Future>(&self, call: F) -> Result<F::Output> {
+        let _active = self
+            .run_changed(|ctx| {
+                if pause(ctx)? {
+                    return Ok(None);
+                }
+                let calls = ctx.inner.native_calls.clone();
+                calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(Some(NativeCall(calls)))
+            })
+            .await?
+            .ok_or(Outcome::PolicyDenied)?;
+        Ok(call.await)
+    }
+
     /// Sequence a cancellation or safe-point report using the owning delivery machine (§14.4–14.6).
     pub async fn safety_control(&self, space: SpaceId, command: Command) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
@@ -792,50 +903,7 @@ impl Endpoint {
                 .raw()
                 .execute_batch("ROLLBACK TO safety_preview; RELEASE safety_preview")?;
             preview?;
-            let thread = crate::space::load(ctx.tx, space)?.main_thread;
-            let mut compose = Compose::new(
-                space,
-                thread,
-                Payload::Control(ControlPayload::Domain {
-                    name: CONTROL.into(),
-                    body: rtk_codec::to_vec(&command)?,
-                }),
-            );
-            // The header states the change, so that the sequencer burns what the request's
-            // closure burns (§8.4). A claimed request is cancelled once its holder stopped.
-            let me = ctx.principal()?;
-            let cancelled = match command {
-                Command::Stopped {
-                    request,
-                    generation,
-                } => Some((request, rtk_proto::StateChange::Cancel, generation)),
-                Command::Cancel { request, .. } => crate::request::load(ctx.tx, space, request)?
-                    .filter(|held| held.requester == me)
-                    .map(|held| {
-                        (
-                            request,
-                            if held.claim.is_none() && held.result.is_none() {
-                                rtk_proto::StateChange::Cancel
-                            } else {
-                                rtk_proto::StateChange::CancelDescendants
-                            },
-                            rtk_types::Generation(0),
-                        )
-                    }),
-                _ => None,
-            };
-            if let Some((request, change, generation)) = cancelled {
-                compose.request = Some(crate::outbox::RequestHeader {
-                    request_id: request,
-                    parent: None,
-                    op_class: rtk_types::OpClass::Control,
-                    effect_class: None,
-                    capability: None,
-                    effect_key: None,
-                });
-                compose.state_change = Some((change, generation));
-            }
-            crate::outbox::queue(ctx, compose)
+            queue_control(ctx, space, command)
         })
         .await
     }

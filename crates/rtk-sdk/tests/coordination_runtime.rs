@@ -1063,6 +1063,9 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
         bob.endpoint.notices(space).await.unwrap().len() == 1
     })
     .await;
+    let mut native = pki.posture(&bob.endpoint, 2, rtk_types::EnforcementClass::X1).await.statement;
+    native.declaration.wake_tier = rtk_types::WakeTier::A;
+    bob.endpoint.record_posture(rtk_proto::Signed::sign(native, &pki.root).unwrap()).await.unwrap();
     bob.endpoint.set_wake_ceiling(WakeLevel::Interrupt);
     let mut compose = Compose::new(
         space,
@@ -1153,7 +1156,7 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
         panic!("interrupt")
     };
     assert_eq!(expired.state(), InterruptState::DeadlineMissed);
-    for (index, could_not) in [false, true, false].into_iter().enumerate() {
+    for (index, could_not) in [false, true, false, true, false].into_iter().enumerate() {
         let payload = if index == 2 {
             Payload::Text(TextPayload {
                 text: "pause for review".into(),
@@ -1177,17 +1180,56 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
             bob.endpoint.inbox_entry(next).await.unwrap().is_some()
         })
         .await;
-        assert_eq!(
-            bob.endpoint.next_dispatch().await.unwrap().unwrap().message,
-            next
-        );
-        let report = if could_not {
-            SafetyCommand::CouldNotInterrupt { interrupt: next }
-        } else {
-            SafetyCommand::SafePoint { interrupt: next }
-        };
-        let id = bob.endpoint.safety_control(space, report).await.unwrap();
-        b.wait_accepted(id, WAIT).await.unwrap();
+        // Keep a real non-cancellable native call in progress while the dispatch loop runs.
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (finish, blocked) = tokio::sync::oneshot::channel::<()>();
+        let endpoint = bob.endpoint.clone();
+        let busy = tokio::spawn(async move {
+            if index == 3 {
+                endpoint
+                    .native_call(async {
+                        started.send(()).unwrap();
+                        blocked.await.unwrap();
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+        if index == 3 {
+            running.await.unwrap();
+        }
+        let dispatched = bob.endpoint.next_dispatch().await.unwrap().unwrap();
+        assert_eq!(dispatched.message, next);
+        assert_eq!(dispatched.level, WakeLevel::Interrupt);
+        match index {
+            0 | 1 => {
+                let report = if could_not {
+                    SafetyCommand::CouldNotInterrupt { interrupt: next }
+                } else {
+                    SafetyCommand::SafePoint { interrupt: next }
+                };
+                let id = bob.endpoint.safety_control(space, report).await.unwrap();
+                b.wait_accepted(id, WAIT).await.unwrap();
+            }
+            2 => {
+                assert_eq!(
+                    bob.endpoint
+                        .authorize_tool(next, "send".into(), Vec::new())
+                        .await
+                        .unwrap_err()
+                        .outcome(),
+                    Outcome::PolicyDenied
+                );
+            }
+            3 => {}
+            _ => {
+                let refused: rtk_sdk::Result<()> = bob
+                    .endpoint
+                    .native_call(async { panic!("model call started") })
+                    .await;
+                assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyDenied);
+            }
+        }
         let expected = if could_not {
             InterruptState::ReportedCouldNot
         } else {
@@ -1205,6 +1247,10 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
                 })
         })
         .await;
+        if index == 3 {
+            finish.send(()).unwrap();
+        }
+        busy.await.unwrap();
     }
     // The report is sequenced on time while its observer is offline. Reading an expired
     // local view must not make that already accepted report inapplicable during catch-up.

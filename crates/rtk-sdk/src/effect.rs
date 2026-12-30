@@ -1201,7 +1201,9 @@ impl EffectRunner {
         // state off each caller's poll stack instead of requiring a larger runtime stack.
         // Retention has its own explicit/daemon owner. Cleanup failure after an acknowledged
         // external call must not replace that effect's durable outcome with an unrelated error.
-        Box::pin(self.execute(client, space, request, system)).await
+        self.endpoint
+            .native_call(Box::pin(self.execute(client, space, request, system)))
+            .await?
     }
 
     async fn execute<S: ExternalSystem>(
