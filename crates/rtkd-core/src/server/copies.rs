@@ -157,7 +157,7 @@ pub fn hold_operator(state: &Path) -> Result<Option<Held>> {
 }
 
 /// What can still be done for a server that was closed because its disk or its machine changed.
-pub const WAY_BACK: &str = "If you changed the disk or the machine yourself, the old disk is still the server while it exists: put it back into its machine, start the server there, stop it, and move it with `rtkd server backup --final` and `rtkd server restore`. Without the old disk this stays closed: set up a new server and invite everybody again.";
+pub const WAY_BACK: &str = "If you changed the disk or the machine yourself, the old disk is still the server while it exists: put it back into its machine, start the server there, stop it, and move it with `rtkd server backup --final` and `rtkd server restore`. Without the old disk, `rtkd server resume --dir DIR --original-is-gone` says what may be missing and goes on once you accept that.";
 
 /// The same for a server whose journals are in an object store.
 pub const GOES_ON: &str = "If the original is gone for good, `rtkd server resume` makes this copy the server, once the journals in the object store show that nothing is missing.";

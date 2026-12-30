@@ -229,6 +229,32 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
     launch_with_enrollment(config, restored, None).await
 }
 
+/// Reconcile a restored broker whose journals lay beside its database (§19 step 3): nothing can show
+/// what happened after the copy was made, so a person has to take that loss. Without `code` nothing
+/// changes, and [`RestoreReport::acceptance`] is what the person repeats. With it, every request
+/// that may have had an effect is journaled as an evidence gap, the state becomes the server, and
+/// the next ordinary start serves. Journals that show that something is missing are never accepted.
+///
+/// Nobody reaches the broker meanwhile: it listens on a loopback port that nobody knows.
+pub async fn accept_loss(
+    config: &BrokerConfig,
+    restored: bool,
+    code: Option<&str>,
+) -> BrokerResult<RestoreReport> {
+    let mut config = config.clone();
+    config.server.listen = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    config.acme = None;
+    config.federation = None;
+    config.state.acceptance = Some(match code {
+        Some(code) => crate::Acceptance::Code(code.to_owned()),
+        None => crate::Acceptance::Ask,
+    });
+    let launched = launch(&config, restored).await?;
+    let report = launched.report.clone();
+    launched.shutdown().await;
+    Ok(report)
+}
+
 /// Start the ordinary broker with an optional supervised device-code service (§4.2).
 pub async fn launch_with_enrollment(
     config: &BrokerConfig,
@@ -909,6 +935,7 @@ where
     .kt_origin(KT_ORIGIN)
     .member_operated_log(config.state.member_operated_log)
     .restored(restored)
+    .acceptance(config.state.acceptance.clone())
     .embedded(config.state.embedded)
     .postgres(postgres)
     .enrollment(enrollment)

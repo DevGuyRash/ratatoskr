@@ -275,6 +275,9 @@ pub struct StateConfig {
     pub embedded: bool,
     /// Optional root outside personal server backups (§19).
     pub progress_dir: Option<PathBuf>,
+    /// Set for one start by [`crate::accept_loss`], and by no configuration file.
+    #[serde(skip)]
+    pub(crate) acceptance: Option<crate::journal::Acceptance>,
 }
 
 /// How one hot space is stored apart from the others (§15.2).

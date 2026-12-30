@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::RwLock;
 
 use rtk_crypto::ComputePool;
+use rtk_env::log::{Step, note};
 use rtk_proto::{AuthorityEvent, EvidenceEvent, JournalEntry, RevocationTarget, Scope};
 use rtk_store::{
     AppendOutcome, ApplyFuture, ApplyTxn, EvidenceGap, JournalApplier, JournalHealth, JournalKind,
@@ -413,9 +414,22 @@ impl WitnessedHeads {
 /// What whoever runs the broker can do about one of [`RestoreReport::closed_spaces`].
 pub const SPACE_CLOSED: &str = "the restored history of this space is incomplete or conflicts with the journal. It can be read and takes nothing new. Before accepting writes anywhere, check for a newer backup. Switching backups later may lose new messages or give one number to different messages. Members can continue in a new space";
 
+/// What the operator says to a loss that journals beside the database cannot rule out (§19 step 3).
+#[derive(Clone, Debug)]
+pub enum Acceptance {
+    /// Nothing yet: serve reads alone and say what there is to accept.
+    Ask,
+    /// The [`RestoreReport::acceptance`] of the decision that was shown.
+    Code(String),
+}
+
 /// What a startup found and decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoreReport {
+    /// What the operator repeats to accept this very loss ([`crate::accept_loss`]). Absent where
+    /// nothing is missing, and where the journals show that something is: accepting that would
+    /// revive what was revoked with the proof of it at hand.
+    pub acceptance: Option<String>,
     /// The mode the broker serves in.
     pub mode: ServingMode,
     /// Every journal problem found, by journal and scope.
@@ -432,6 +446,37 @@ pub struct RestoreReport {
     /// Whether the hosted KT log holds every publication the journal does. While it does not,
     /// the broker serves no part of it.
     pub kt_complete: bool,
+}
+
+impl RestoreReport {
+    /// The decision that [`Self::acceptance`] stands for, in fixed words (§20.1).
+    pub fn loss(&self) -> String {
+        let mut text = String::from(
+            "The journals of this copy lay beside its database, so they end where the copy does, and nothing can show what happened after it was made. If you accept that loss, the server goes on from the copy:\n\
+             - Whoever and whatever was removed or revoked after the copy was made is back, and what was deleted since may be there again. Repeat each removal, revocation and deletion at once.\n\
+             - Messages from after the copy are lost here. A device that holds some of them stops in that space until a person there decides.\n\
+             - The original never runs again. Two of them would show members two histories.\n",
+        );
+        match self.evidence_gaps.len() {
+            0 => text.push_str("- No request with an effect outside is open in this copy.\n"),
+            count => {
+                text.push_str(&format!("- Nobody can tell whether these {count} requests took effect. None is ever tried again. Look each one up where it would have had its effect:\n"));
+                for (space, gap) in &self.evidence_gaps {
+                    text.push_str(&format!(
+                        "    request {} in space {space}\n",
+                        gap.request_id
+                    ));
+                }
+            }
+        }
+        for (space, missing) in &self.closed_spaces {
+            text.push_str(&format!(
+                "- Space {space} stays closed from message {} on, because its history conflicts with the journals.\n",
+                missing.0
+            ));
+        }
+        text
+    }
 }
 
 /// An outstanding read can straddle both marking and clearing a scope.
@@ -1231,6 +1276,7 @@ where
         &self,
         restored: bool,
         embedded: bool,
+        acceptance: Option<&Acceptance>,
         recovery: &crate::partner_return::Start,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
@@ -1414,7 +1460,13 @@ where
                 ));
             }
         }
-        let mode = if !partner_return
+        // Whole as far as they go, and only without an independent store that could show the end:
+        // that is a person's to accept.
+        let acceptance = acceptance.filter(|_| decision.local_only());
+        let mode = if acceptance.is_some() {
+            // Until the decision itself is known below, and while it was only asked for.
+            ServingMode::FailClosed
+        } else if !partner_return
             && (decision.evidence_gap_only() || embedded && decision.local_only())
         {
             ServingMode::EvidenceGap
@@ -1423,7 +1475,6 @@ where
         } else {
             ServingMode::FailClosed
         };
-        *self.refusal.write().unwrap_or_else(|e| e.into_inner()) = decision.refusal();
         // Evidence gaps are marked exactly when the execution-evidence journal cannot be shown
         // complete (§19 step 4), not because the authority journal could not.
         let evidence_incomplete = match &decision {
@@ -1441,6 +1492,10 @@ where
             }
         }
         recovery.boundary("scan")?;
+        let heads = healths
+            .iter()
+            .filter_map(|(kind, health)| Some((kind_tag(*kind), health.head()?)))
+            .collect::<Vec<_>>();
         if evidence_incomplete || partner_return {
             // A space keeps its requests only where an independent journal shows its evidence
             // whole, and nothing is wrong with the journal as such.
@@ -1458,8 +1513,9 @@ where
         // server and those made on an earlier, less complete inspection.
         let mut evidence_gaps = Vec::new();
         let mut pending = Unjournaled::new();
+        let journaled = acceptance.is_some() || partner_return && mode == ServingMode::Serving;
         for space in spaces {
-            let position = if partner_return && mode == ServingMode::Serving {
+            let position = if journaled {
                 self.primary
                     .applied_head(JournalKind::Evidence, Scope::Space(space))
                     .await?
@@ -1469,10 +1525,7 @@ where
             };
             for (request, source) in rtk_store::evidence_marks(&self.primary, space).await? {
                 evidence_gaps.push((space, EvidenceGap::new(request)));
-                if partner_return
-                    && mode == ServingMode::Serving
-                    && source == rtk_store::GapSource::Primary
-                {
+                if journaled && source == rtk_store::GapSource::Primary {
                     pending
                         .entry(space)
                         .or_insert_with(|| (position, Vec::new()))
@@ -1492,9 +1545,40 @@ where
                 closed_spaces.push((space, gap));
             }
         }
+        let code = acceptance.map(|_| {
+            let requests: Vec<_> = evidence_gaps
+                .iter()
+                .map(|(space, gap)| (space, gap.request_id))
+                .collect();
+            let decision = encode(&(&heads, &requests, &closed_spaces))?;
+            let digest = rtk_crypto::sha256(&decision);
+            Ok::<_, BrokerError>(data_encoding::HEXLOWER.encode(&digest[..8]))
+        });
+        let code = code.transpose()?;
+        let mode = match (acceptance, &code) {
+            (Some(Acceptance::Code(given)), Some(code)) if given == code => {
+                note!(
+                    Warn,
+                    Step::Broker,
+                    "the operator accepted that the journals end with this copy",
+                    requests = evidence_gaps.len(),
+                    closed_spaces = closed_spaces.len()
+                );
+                ServingMode::Serving
+            }
+            (Some(Acceptance::Code(_)), _) => {
+                return Err(BrokerError::Config(
+                    "this copy is not as it was when that code was shown. Repeat --accept-loss without a code and read it again".into(),
+                ));
+            }
+            _ => mode,
+        };
+        *self.refusal.write().unwrap_or_else(|e| e.into_inner()) =
+            decision.refusal().filter(|_| mode != ServingMode::Serving);
         self.set_mode(mode);
         Ok((
             RestoreReport {
+                acceptance: code.filter(|_| mode != ServingMode::Serving),
                 mode,
                 closed_spaces,
                 failures: failures.into_iter().collect(),
@@ -1503,7 +1587,7 @@ where
                 // `crate::kt::recover` decides, once the journals are repaired.
                 kt_complete: false,
             },
-            partner_return.then_some(pending),
+            (partner_return || acceptance.is_some()).then_some(pending),
         ))
     }
 

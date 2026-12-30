@@ -56,6 +56,7 @@ pub struct BrokerBuilder<P, J> {
     state_dir: PathBuf,
     kt_origin: String,
     restored: bool,
+    acceptance: Option<crate::journal::Acceptance>,
     embedded: bool,
     postgres: bool,
     behind_proxy: bool,
@@ -139,6 +140,7 @@ where
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
+            acceptance: None,
             embedded: false,
             postgres: false,
             behind_proxy: false,
@@ -316,6 +318,12 @@ where
         self
     }
 
+    /// What the operator says to a loss that journals beside the database cannot rule out (§19).
+    pub(crate) fn acceptance(mut self, acceptance: Option<crate::journal::Acceptance>) -> Self {
+        self.acceptance = acceptance;
+        self
+    }
+
     /// Run inside a member's own daemon (§5.1): restored over journals without an independent store,
     /// it keeps messages flowing for its owner and refuses effects and authority changes.
     pub fn embedded(mut self, embedded: bool) -> Self {
@@ -429,6 +437,7 @@ where
             .restore(
                 self.restored,
                 self.embedded,
+                self.acceptance.as_ref(),
                 &recovery,
                 self.witnessed.as_ref(),
                 self.clock.now(),

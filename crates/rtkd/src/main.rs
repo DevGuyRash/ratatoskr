@@ -734,11 +734,14 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         restored: bool,
+        /// Say what a restored copy may miss, or accept it by the code shown before, and exit.
+        #[arg(long, value_name = "CODE", num_args = 0..=1, default_missing_value = "")]
+        accept_loss: Option<String>,
         /// Announce over mDNS that a sequencer is present on this network and how to reach it.
         #[arg(long)]
         announce_lan: bool,
         /// Internal authenticated enrollment broker role.
-        #[arg(long, hide = true, conflicts_with_all = ["config", "restored", "announce_lan"])]
+        #[arg(long, hide = true, conflicts_with_all = ["config", "restored", "accept_loss", "announce_lan"])]
         enrollment_child: bool,
         /// Internal lifetime binding for the daemon's embedded broker child.
         #[cfg(target_os = "linux")]
@@ -1801,6 +1804,7 @@ fn execute(cli: Cli) -> Result<()> {
         Command::Broker {
             config: Some(config),
             restored,
+            accept_loss,
             announce_lan,
             parent_stdin,
             ..
@@ -1819,6 +1823,11 @@ fn execute(cli: Cli) -> Result<()> {
                         service_error(error)
                     };
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(failed)?;
+                    if let Some(code) = accept_loss {
+                        return server::accept_loss(&config, restored, &code)
+                            .await
+                            .map_err(failed);
+                    }
                     if announce_lan && config.server.client_ca.is_none() {
                         // §5.1: a sequencer found on a local network is reached over mutual TLS.
                         return Err(Error::refused(
@@ -1863,7 +1872,7 @@ fn execute(cli: Cli) -> Result<()> {
             }
             #[cfg(not(feature = "broker"))]
             {
-                let _ = (config, restored, announce_lan, parent_stdin);
+                let _ = (config, restored, accept_loss, announce_lan, parent_stdin);
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "broker feature is disabled",
