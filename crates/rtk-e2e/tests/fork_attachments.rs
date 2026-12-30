@@ -10,7 +10,7 @@ use rtk_crypto::KeyStore;
 use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentScope, ConsentSubject, Payload, TextPayload,
 };
-use rtk_types::{Confidentiality, Discoverability, DurationMs, Outcome};
+use rtk_types::{Confidentiality, Discoverability, DurationMs, HasOutcome, Outcome};
 use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
 use support::{Daemon, Process, WAIT, completed};
 
@@ -231,6 +231,28 @@ async fn fork_attachments(backend: Backend) {
     let outbox = runtime.endpoint().send(compose).await.unwrap();
     client.wait_accepted(outbox, WAIT).await.unwrap();
     let original = runtime.endpoint().sent_ref(outbox).await.unwrap();
+    // T-DOD-2. Keep both inputs across restart for the local API and CLI.
+    let native = runtime.endpoint().create_locator(original).await.unwrap();
+    assert_eq!(
+        runtime
+            .endpoint()
+            .resolve_locator(native.clone())
+            .await
+            .unwrap(),
+        rtk_sdk::LocatorResolution::Resolved(original)
+    );
+    let mut unknown = rtk_sdk::parse_locator(&native).unwrap();
+    unknown.key_id.0[0] ^= 1;
+    let hidden = rtk_sdk::native_locator(&unknown);
+    assert_eq!(
+        runtime
+            .endpoint()
+            .resolve_locator(hidden.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotVisible
+    );
     let mut rights = runtime
         .endpoint()
         .authority_view(source, runtime.principal())
@@ -306,6 +328,52 @@ async fn fork_attachments(backend: Backend) {
             })
             .await,
     );
+    let parity = daemon
+        .evidence_case("parity/locator.resolve", &["locator"])
+        .await;
+    for url in [&native, &hidden] {
+        let request = LocatorResolveRequest {
+            locator: Rce::new(&rtk_sdk::parse_locator(url).unwrap()).unwrap(),
+        };
+        let api = daemon.call::<ops::LocatorResolve>(&request).await;
+        let (status, envelope) = daemon.cli(&["open", url], None).await;
+        let cli: Response<LocatorView> = serde_json::from_value(envelope).unwrap();
+        if url == &native {
+            assert!(status.success());
+            for result in [completed(api), completed(cli)] {
+                assert!(
+                    matches!(result, LocatorView::Message { message, edited: None } if message.message == original)
+                );
+            }
+        } else {
+            assert!(!status.success());
+            for reply in [api.reply, cli.reply] {
+                assert!(matches!(
+                    reply,
+                    Reply::Reported {
+                        outcome: Outcome::NotVisible,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+    parity.passed();
+    let explain = daemon.evidence_case("explain/locator", &["locator"]).await;
+    let target =
+        ExplainTarget::Locator(Rce::new(&rtk_sdk::parse_locator(&native).unwrap()).unwrap());
+    let args = serde_json::to_string(&ExplainRequest {
+        target: target.clone(),
+        diagram: false,
+    })
+    .unwrap();
+    let (status, envelope) = daemon.cli(&["explain", "--args", &args], None).await;
+    assert!(status.success(), "{envelope}");
+    let explained: ExplainResult = completed(serde_json::from_value(envelope).unwrap());
+    assert_eq!(explained.target, target);
+    assert!(explained.generation.is_some());
+    explain.passed();
+
     // T-PC-04/08/13/81. The same invalid policy must stop before preview,
     // creation, template application or fork can leave a new space behind.
     let spaces = async || {
