@@ -147,6 +147,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
         ));
     }
     layout.require_short()?;
+    let pool = crate::release_desk::deployment_pool()?.map(|pool| pool.list);
     let endpoint = format!("wss://{}/v1/ws", setup.address);
     let destination = rtk_net::Destination::parse(&endpoint).map_err(domain)?;
     for value in [&setup.operator, &setup.jurisdiction, &setup.infrastructure]
@@ -224,6 +225,17 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     rtk_broker::place::claim(&layout.operator(), &layout.operator().canonicalize()?)?;
     // The daemon has to accept what it will start with.
     EndpointRuntime::open(&layout.operator()).await?;
+    if let Some(list) = pool {
+        let witnesses = list
+            .witnesses
+            .into_iter()
+            .map(|record| upkeep::Witness {
+                record,
+                route: Default::default(),
+            })
+            .collect();
+        return upkeep::configure_witnesses(&layout, connection, witnesses, list.k);
+    }
     crate::connection::replace(&layout.root, CONNECTION, text.as_bytes())?;
     Ok(connection)
 }
@@ -507,8 +519,8 @@ fn configuration(
          # `rtkd server check` and restart. It never holds a secret, only the files that do.\n\
          [server]\nlisten = \"{listen}\"\ntls_cert = {chain}\ntls_key = {key}\n\
          \n[state]\ndir = {state}\n\
-         # Nobody else watches this server's transparency log yet: spaces here are sealed, never\n\
-         # host-confidential. `rtkd server witnesses` changes that.\n\
+         # The operator dates log heads. For independent witnesses, see [journal] and\n\
+         # `rtkd server witnesses`.\n\
          member_operated_log = true\n\
          \n[store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
          \n{journals}\

@@ -106,6 +106,20 @@ struct Exchange {
     asked_at: Option<Timestamp>,
     /// This device's latest comparison control.
     sent: Option<OutboxId>,
+    #[serde(default)]
+    before: Option<Before>,
+    #[serde(default)]
+    answer: bool,
+}
+
+/// One exchange for one named send. Only a signed view covering our
+/// sequenced question can release it, even if the clock has not advanced.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Before {
+    entry: OutboxId,
+    generation: rtk_types::Generation,
+    question: OutboxId,
+    agreed: Option<Timestamp>,
 }
 
 fn exchange(tx: &Tx<'_>, space: SpaceId) -> Result<Exchange> {
@@ -183,6 +197,7 @@ pub(crate) fn epoch_started(
     // A guest cannot verify a member's view. Its independently provable
     // contradictions are still processed by observe.
     let policy = crate::space::load(ctx.tx, space)?.policy;
+    exchange.before = None;
     exchange.others = members
         .iter()
         .any(|member| member.principal != me && !policy.is_guest(member.principal));
@@ -193,7 +208,8 @@ pub(crate) fn epoch_started(
 pub(crate) fn joined(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(EXCHANGE, space.as_bytes())?;
     tx.delete_prefix(CONFLICTS, space.as_bytes())?;
-    tx.delete(VIEW, space.as_bytes())
+    tx.delete_prefix(UNJUDGED, space.as_bytes())?;
+    tx.delete_prefix(VIEW, space.as_bytes())
 }
 
 /// The time within which this device must have verified `record`'s space to send content there.
@@ -292,8 +308,11 @@ fn key(space: SpaceId, device: DeviceId) -> Vec<u8> {
 /// head and what is held against it are heads of the log of its own org.
 fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<VerificationState> {
     let log = log_of_principal(ctx.tx, &ctx.inner.trust, pair.right_device.principal)?;
-    let trust = &log.kt;
-    Ok(rtk_kt::compare_views(
+    let record = crate::space::load(ctx.tx, pair.left.checkpoint.statement.space)?;
+    let founder = log_of_principal(ctx.tx, &ctx.inner.trust, record.policy.creator)?;
+    let same_log = log.partner() == founder.partner();
+    let trust = log.kt;
+    let state = rtk_kt::compare_views(
         &VerificationState::Unchecked,
         &pair.left,
         &pair.left_device,
@@ -304,10 +323,31 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         &trust.log_key,
         &trust.origin,
         now,
-        crate::space::load(ctx.tx, pair.left.checkpoint.statement.space)?
-            .policy
-            .kt_max_staleness,
-    )?)
+        record.policy.kt_max_staleness,
+    )?;
+    // A broker-relayed agreement cannot restore contact with the witnesses (§7.6).
+    if matches!(state, VerificationState::Verified { .. }) {
+        let mut pins = trust.witnesses;
+        if same_log {
+            crate::partner::select_pins(&mut pins, &record.group);
+        }
+        if crate::transparency::isolated(ctx, &record)?
+            || (!record.group.witness_keys.is_empty()
+                && [&pair.left, &pair.right].iter().any(|view| {
+                    (pins.count_independent(
+                        &view.kt_checkpoint,
+                        now,
+                        record.policy.kt_max_staleness,
+                    ) as u64)
+                        < record.policy.witness_k
+                }))
+        {
+            return Ok(VerificationState::Stale {
+                last_verified: None,
+            });
+        }
+    }
+    Ok(state)
 }
 /// Keep the first attributed contradiction as the fork report, but retain a proof for each
 /// conflicting principal for recovery. A later comparison must not erase an earlier exclusion.
@@ -426,7 +466,30 @@ fn compared_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState
     })
 }
 fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
-    match ctx.tx.get::<Compared>(VIEW, space.as_bytes())? {
+    read_view(ctx, space, space.as_bytes(), None)
+}
+
+/// Each other device has its own last judged comparison. A response from
+/// another member cannot refresh or displace it.
+pub(crate) fn member_view(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    epoch: u64,
+    device: DeviceId,
+) -> Result<Option<VerificationState>> {
+    if device == ctx.inner.device {
+        return Ok(None);
+    }
+    read_view(ctx, space, &key(space, device), Some(epoch)).map(Some)
+}
+
+fn read_view(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    at: &[u8],
+    epoch: Option<u64>,
+) -> Result<VerificationState> {
+    match ctx.tx.get::<Compared>(VIEW, at)? {
         Some(pair) => {
             // A withdrawn or contradictory log cannot renew a saved comparison.
             // The space keeps its separate stop and the signed evidence.
@@ -440,9 +503,12 @@ fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> 
                 other => other?,
             };
             if matches!(state, VerificationState::Verified { .. }) {
-                let epoch = crate::endpoint::with_mls_read(ctx, |p, v| {
-                    Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
-                })?;
+                let epoch = match epoch {
+                    Some(epoch) => epoch,
+                    None => crate::endpoint::with_mls_read(ctx, |p, v| {
+                        Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
+                    })?,
+                };
                 if epoch != pair.left.checkpoint.statement.epoch {
                     return Ok(VerificationState::Stale {
                         last_verified: Some(pair.at),
@@ -604,15 +670,48 @@ pub(crate) fn receive(
     }
     let Comparison { view, asks } = rtk_codec::from_slice(bytes)?;
     let statement = &view.checkpoint.statement;
-    if statement.space != space || statement.signer != device {
+    if statement.signer != device {
         return Err(Outcome::HeaderMismatch.into());
+    }
+    let carrier = space;
+    let space = statement.space;
+    if space != carrier {
+        let direct = crate::space::load(ctx.tx, carrier)?;
+        if crate::space::direct_peer(&direct, ctx.principal()?) != Some(sender) {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        // The two logs progress independently. A delayed copy for a space we or
+        // the sender have left says nothing about the direct conversation.
+        if !crate::space::find(ctx.tx, space)?.is_some_and(|record| record.is_operational())
+            || !crate::space::roster(ctx, space)?
+                .iter()
+                .any(|m| m.device == device && m.principal == sender)
+        {
+            return Ok(());
+        }
     }
     observe(ctx, view, Some(at))?;
     if let Some(round) = asks
-        && !asked_too_soon(ctx, space, device, at)?
+        && !asked_too_soon(ctx, carrier, device, at)?
         && answers(ctx, space, seq, sender, round)?
     {
-        send(ctx, space, None)?;
+        if carrier == space {
+            // The sender chain and cursor advance after the body is applied. A
+            // response signed here would omit the question it is answering.
+            let mut state = exchange(ctx.tx, space)?;
+            state.answer = true;
+            put_exchange(ctx.tx, space, &state)?;
+        } else {
+            let direct = crate::space::load(ctx.tx, carrier)?;
+            if !shared_direct(ctx, &direct, space)?
+                || note(ctx.tx, &OrgLog::own(&ctx.inner.trust))?.is_none()
+            {
+                return Ok(());
+            }
+            let view = own(ctx, space)?;
+            let reply = rtk_codec::to_vec(&Comparison { view, asks: None })?;
+            queue_view(ctx, &direct, reply)?;
+        }
     }
     Ok(())
 }
@@ -730,6 +829,7 @@ pub(crate) fn observe(
         if party.is_none() {
             crate::contradiction::concerns(ctx, space, certificate.principal)?;
         }
+        ctx.tx.put(VIEW, &own_claims, &pair)?;
         ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
         crate::contradiction::mark(ctx, space, party.is_some())?;
         crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
@@ -743,10 +843,10 @@ pub(crate) fn observe(
             return state(ctx, space);
         }
         // Perhaps once this device learns more of the KT log.
-        ctx.tx.put(UNJUDGED, space.as_bytes(), &(remote, at))?;
+        ctx.tx.put(UNJUDGED, &own_claims, &(remote, at))?;
         return state(ctx, space);
     };
-    ctx.tx.delete(UNJUDGED, space.as_bytes())?;
+    ctx.tx.delete(UNJUDGED, &own_claims)?;
     let pair = Compared {
         at: ctx.now,
         left,
@@ -759,6 +859,7 @@ pub(crate) fn observe(
     if guest && !proves_itself(&result) || at.is_none() && !contradicts {
         return state(ctx, space);
     }
+    ctx.tx.put(VIEW, &own_claims, &pair)?;
     ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
     match result {
         VerificationState::Contradicted { .. } => {
@@ -768,6 +869,15 @@ pub(crate) fn observe(
         VerificationState::Verified { .. } => {
             let mut exchange = exchange(ctx.tx, space)?;
             exchange.verified = exchange.verified.max(at.map(|at| at.min(ctx.now)));
+            if let Some(before) = &mut exchange.before
+                && let Some(question) = crate::outbox::load(ctx.tx, before.question)?
+                && let EntryState::Accepted { seq, .. } = question.state
+                && pair.right.checkpoint.statement.position >= seq
+                && last_epoch(ctx.tx, space)?
+                    .is_some_and(|(epoch, _)| epoch == pair.right.checkpoint.statement.epoch)
+            {
+                before.agreed = at.map(|at| at.min(ctx.now));
+            }
             exchange.asked = 0;
             put_exchange(ctx.tx, space, &exchange)?;
         }
@@ -863,6 +973,51 @@ fn on_its_way(tx: &Tx<'_>, exchange: &Exchange) -> Result<bool> {
     }))
 }
 
+/// A copy of a group checkpoint may travel only to devices that can
+/// already read it. Check the current rosters again immediately before sealing.
+fn shared_direct(ctx: &mut Ctx<'_>, carrier: &SpaceRecord, space: SpaceId) -> Result<bool> {
+    let Some(peer) = crate::space::direct_peer(carrier, ctx.principal()?) else {
+        return Ok(false);
+    };
+    let Some(record) = crate::space::find(ctx.tx, space)? else {
+        return Ok(false);
+    };
+    if !record.is_operational()
+        || record.policy.is_guest(peer)
+        || !matches!(record.policy.kind, crate::SpaceKind::Group)
+    {
+        return Ok(false);
+    }
+    let group = crate::space::roster(ctx, space)?;
+    let direct = crate::space::roster(ctx, carrier.space)?;
+    Ok(direct.iter().any(|m| m.principal == peer)
+        && direct.iter().all(|m| {
+            group
+                .iter()
+                .any(|g| g.device == m.device && g.principal == m.principal)
+        }))
+}
+
+pub(crate) fn can_seal(ctx: &mut Ctx<'_>, carrier: &SpaceRecord, body: &[u8]) -> Result<bool> {
+    let comparison: Comparison = rtk_codec::from_slice(body)?;
+    let space = comparison.view.checkpoint.statement.space;
+    Ok(space == carrier.space || shared_direct(ctx, carrier, space)?)
+}
+
+fn queue_view(ctx: &mut Ctx<'_>, record: &SpaceRecord, body: Vec<u8>) -> Result<OutboxId> {
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            record.space,
+            record.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: CONTROL.into(),
+                body,
+            }),
+        ),
+    )
+}
+
 /// Queue this device's view. Without a KT checkpoint it has none to give.
 fn send(ctx: &mut Ctx<'_>, space: SpaceId, asks: Option<u32>) -> Result<Option<OutboxId>> {
     let record = crate::space::load(ctx.tx, space)?;
@@ -870,17 +1025,26 @@ fn send(ctx: &mut Ctx<'_>, space: SpaceId, asks: Option<u32>) -> Result<Option<O
         return Ok(None);
     }
     let view = own(ctx, space)?;
-    let id = crate::outbox::queue(
-        ctx,
-        crate::Compose::new(
-            space,
-            record.main_thread,
-            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: CONTROL.into(),
-                body: rtk_codec::to_vec(&Comparison { view, asks })?,
-            }),
-        ),
-    )?;
+    let body = rtk_codec::to_vec(&Comparison { view, asks })?;
+    let id = queue_view(ctx, &record, body.clone())?;
+    if matches!(record.policy.kind, crate::SpaceKind::Group) {
+        let me = ctx.principal()?;
+        let mut sent = std::collections::BTreeSet::new();
+        let mut routes = crate::space::all(ctx.tx)?;
+        routes.retain(|route| {
+            route.is_operational() && crate::space::direct_peer(route, me).is_some()
+        });
+        routes.sort_by_key(SpaceRecord::direct_order);
+        for route in routes.into_iter().rev() {
+            if let Some(peer) = crate::space::direct_peer(&route, me)
+                && !sent.contains(&peer)
+                && shared_direct(ctx, &route, space)?
+                && crate::receive::verdict(queue_view(ctx, &route, body.clone()))?.is_ok()
+            {
+                sent.insert(peer);
+            }
+        }
+    }
     let mut exchange = exchange(ctx.tx, space)?;
     exchange.sent = Some(id);
     if asks.is_some() {
@@ -909,8 +1073,54 @@ fn ask(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
     send(ctx, space, Some(exchange.asked))
 }
 
+/// Whether the exchange specifically required for this send is still missing.
+pub(crate) fn waiting_for_peer(ctx: &Ctx<'_>, record: &SpaceRecord, id: OutboxId) -> Result<bool> {
+    let state = exchange(ctx.tx, record.space)?;
+    Ok(!state.before.is_some_and(|before| {
+        before.entry == id
+            && before.generation == record.policy.generation
+            && before
+                .agreed
+                .is_some_and(|at| at.is_fresh(ctx.now, record.policy.kt_max_staleness))
+    }) || crate::transparency::isolated(ctx, record)?)
+}
+
+pub(crate) fn start_exchange(ctx: &mut Ctx<'_>, record: &SpaceRecord, id: OutboxId) -> Result<()> {
+    let space = record.space;
+    let state = exchange(ctx.tx, space)?;
+    if !state.others || !record.is_operational() {
+        return Ok(());
+    }
+    let generation = record.policy.generation;
+    let pending = state
+        .before
+        .is_some_and(|gate| gate.entry == id && gate.generation == generation);
+    let question = if pending {
+        ask(ctx, space)?
+    } else {
+        send(ctx, space, Some(0))?
+    };
+    if let Some(question) = question {
+        let mut state = exchange(ctx.tx, space)?;
+        state.before = Some(Before {
+            entry: id,
+            generation,
+            question,
+            agreed: None,
+        });
+        put_exchange(ctx.tx, space, &state)?;
+    }
+    Ok(())
+}
+
 /// After an item of `space` was applied: a device whose content waits asks at once.
 pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let mut state = exchange(ctx.tx, space)?;
+    if state.answer {
+        state.answer = false;
+        put_exchange(ctx.tx, space, &state)?;
+        send(ctx, space, None)?;
+    }
     if let Some(record) = crate::space::find(ctx.tx, space)?
         && record.is_operational()
         && hold(ctx, &record)?.is_some()
@@ -945,10 +1155,23 @@ impl Endpoint {
         })
         .await
     }
-    /// Publish the comparison as a sealed protocol control, never model input.
+    /// Sign a local snapshot even offline. If there are peers and a KT view,
+    /// request a response without waiting for the periodic exchange.
+    pub async fn request_checkpoint(&self, space: SpaceId) -> Result<Signed<Checkpoint>> {
+        self.run_changed(move |ctx| {
+            let checkpoint = own_checkpoint(ctx, space)?;
+            if exchange(ctx.tx, space)?.others {
+                send(ctx, space, Some(0))?;
+            }
+            Ok(checkpoint)
+        })
+        .await
+    }
+
+    /// Ask for a comparison as a sealed protocol control, never model input.
     pub async fn send_checkpoint(&self, space: SpaceId) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            send(ctx, space, None)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+            send(ctx, space, Some(0))?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
         })
         .await
     }

@@ -168,6 +168,14 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         policy.kt_max_staleness,
     ))?;
     policy.verified_within.check()?;
+    let names = &policy.policy.checkpoint_before;
+    if names.len() > 256
+        || names.iter().any(|name| {
+            name.is_empty() || name.len() > 256 || name.chars().any(char::is_whitespace)
+        })
+    {
+        return Err(Outcome::Malformed.into());
+    }
     if !rtk_proto::SizeBucket::valid(policy.padding()) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -321,7 +329,9 @@ fn plan_named(
         .group
         .required_proven
         .extend(options.group.required_proven);
-    planned.group.witness_keys = options.group.witness_keys;
+    if !options.group.witness_keys.is_empty() {
+        planned.group.witness_keys = options.group.witness_keys;
+    }
     if let Some(k) = options.witness_k {
         planned.policy.witness_k = k;
     }
@@ -382,7 +392,7 @@ impl Endpoint {
                 ctx,
                 planned.space,
                 &planned.policy,
-                &planned.group.history,
+                &planned.group,
                 &[creator],
                 0,
             )?
@@ -458,7 +468,7 @@ impl Endpoint {
                 ctx,
                 planned.space,
                 &planned.policy,
-                &planned.group.history,
+                &planned.group,
                 &[certificate],
                 0,
             )?

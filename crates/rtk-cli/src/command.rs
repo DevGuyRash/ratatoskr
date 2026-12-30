@@ -924,6 +924,9 @@ pub struct SpaceRemoveArgs {
 #[derive(Args, Debug)]
 #[command(group = clap::ArgGroup::new("what").required(true).args(["name", "args"]))]
 pub struct SpaceCreateArgs {
+    /// Select pinned witnesses as JSON or @FILE with witnesses (hex keys) and threshold.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub witnesses: Option<String>,
     /// What members call the space.
     #[arg(long)]
     pub name: Option<String>,
@@ -2436,7 +2439,14 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         profile: Default::default(),
         history_policy: Default::default(),
         archive_custodians: Vec::new(),
-        witnesses: None,
+        witnesses: args
+            .witnesses
+            .as_deref()
+            .map(|source| {
+                serde_json::from_slice(&json_arguments(Some(source))?)
+                    .map_err(|_| SurfaceError::Malformed)
+            })
+            .transpose()?,
         kt_max_staleness: None,
         verified_within: None,
     };

@@ -36,6 +36,11 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
         .unwrap();
     join(pki, &alice, &a, &bob, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let pins = bob.endpoint.managed_group_policy(space).await.unwrap();
+    assert_eq!(
+        pins.witness_keys.len(),
+        pki.kt_trust.witnesses.witnesses.len()
+    );
     let content = || {
         Compose::new(
             space,
@@ -363,6 +368,20 @@ async fn a_community_newcomer_slot_opens_on_sequenced_role_assignment() {
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
+    let group = bob.endpoint.managed_group_policy(space).await.unwrap();
+    assert_eq!(
+        group
+            .witness_keys
+            .iter()
+            .map(|key| key.to_bytes())
+            .collect::<Vec<_>>(),
+        pki.kt_trust
+            .witnesses
+            .witnesses
+            .iter()
+            .map(|record| record.public_key.to_bytes())
+            .collect::<Vec<_>>()
+    );
     let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
     let rtk_sdk::JoinDecision::Offer(offer) = carol
         .endpoint

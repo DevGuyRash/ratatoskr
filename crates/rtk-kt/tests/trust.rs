@@ -1363,6 +1363,7 @@ fn curated(seed: u8) -> CuratedPoolMember {
         &[seed],
     );
     let mut member = CuratedPoolMember {
+        verifier_key: None,
         witness,
         operator_statement: sign_operator_statement(operator, &key).unwrap(),
         operator_key: key.verifying_key(),

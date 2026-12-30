@@ -28,6 +28,7 @@ pub fn reviewed(
         gateway_configs: vec![],
     };
     let mut member = CuratedPoolMember {
+        verifier_key: None,
         witness,
         operator_statement: sign_operator_statement(statement, &operator).unwrap(),
         operator_key: operator.verifying_key(),

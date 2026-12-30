@@ -62,6 +62,13 @@ async fn status(
     space: rtk_types::SpaceId,
 ) -> Result<SpaceRecoveryView> {
     let trouble = endpoint.trouble(space).await.map_err(domain)?;
+    let prepared = match &trouble.contradiction {
+        Some((fork, _)) => endpoint
+            .pending_reinitialization(space, fork.evidence)
+            .await
+            .map_err(domain)?,
+        None => None,
+    };
     let only_inviter = endpoint
         .space_info(space)
         .await
@@ -101,7 +108,10 @@ async fn status(
                 evidence_digest: data_encoding::HEXLOWER.encode(&fork.evidence),
                 fault,
                 disputed_with: trouble.disputed_with.iter().copied().collect(),
-                guidance: guidance.into(),
+                guidance: match prepared {
+                    Some(id) => format!("{guidance} Pending proposal {id}. Use the propose step without members or carry to retrieve its invitations. Nobody has agreed yet by acknowledging the conflict."),
+                    None => guidance.into(),
+                },
                 acknowledged_at,
             }
         }),
@@ -337,10 +347,14 @@ pub(super) async fn confirm(
     runtime: &EndpointRuntime,
     proposal: &rtk_proto::Proposal,
     confirmation: &rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+    config: &ConfigStore,
 ) -> Result<Option<Value>> {
     use rtk_sdk::TypedDecision;
     let endpoint = runtime.endpoint();
-    let space = match rtk_sdk::proposal_decision(proposal).map_err(domain)? {
+    let decision = rtk_sdk::proposal_decision(proposal).map_err(domain)?;
+    let prepare = matches!(decision, TypedDecision::AcknowledgeContradiction(_))
+        && config.active()?.propose_after_contradiction();
+    let space = match decision {
         TypedDecision::AcknowledgeContradiction(decision) => Some(decision.space),
         TypedDecision::AcknowledgeEvidenceGap(decision) => Some(decision.space),
         TypedDecision::AcknowledgeRegression(decision) => decision.space,
@@ -369,6 +383,27 @@ pub(super) async fn confirm(
         .map(Some);
     };
     let info = endpoint.space_info(space).await.map_err(domain)?;
+    // Acknowledgment stands even if a fresh plan cannot be prepared yet.
+    // Only a member's own conflicting signatures justify automatic exclusion.
+    if prepare
+        && matches!(
+            endpoint.fork_response(space).await,
+            Ok(rtk_sdk::ForkResponse::MemberReinitialize { .. })
+        )
+    {
+        let template = if info.members.len() <= 2 {
+            rtk_policy::SpaceTemplate::Solo
+        } else {
+            info.template
+        };
+        if let Ok(template) = runtime.release_template(template)
+            && let Err(error) = endpoint
+                .propose_reinitialization(space, None, Vec::new(), template)
+                .await
+        {
+            tracing::warn!(outcome = %error.outcome(), "recovery proposal unavailable after acknowledgment");
+        }
+    }
     crate::api::completed(
         operation,
         rtk_api::dto::Committed {

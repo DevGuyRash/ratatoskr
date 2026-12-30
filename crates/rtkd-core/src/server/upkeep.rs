@@ -436,7 +436,15 @@ pub struct Witness {
 /// effect for the broker at its next start, and for members once they connect with the new
 /// connection file, whose fingerprint is another one.
 pub fn set_witnesses(layout: &Layout, witnesses: Vec<Witness>, required: u8) -> Result<Connection> {
-    let mut connection = layout.read_connection()?;
+    configure_witnesses(layout, layout.read_connection()?, witnesses, required)
+}
+
+pub(super) fn configure_witnesses(
+    layout: &Layout,
+    mut connection: Connection,
+    witnesses: Vec<Witness>,
+    required: u8,
+) -> Result<Connection> {
     let configuration = layout.broker_configuration();
     let config = rtk_broker::BrokerConfig::load(&configuration).map_err(domain)?;
     let records: Vec<_> = witnesses.iter().map(|w| w.record.clone()).collect();

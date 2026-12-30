@@ -291,7 +291,7 @@ fn send_in(
         ctx,
         space,
         &record.policy,
-        &record.group.history,
+        &record.group,
         &roster,
         info.epoch,
     )?

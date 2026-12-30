@@ -1097,6 +1097,8 @@ pub(crate) struct Marks {
     /// How many independently operated witnesses cosigned that head, as verified here.
     #[serde(default)]
     pub kt_witnesses: u64,
+    #[serde(default)]
+    pub observed: Vec<([u8; 32], Timestamp)>,
 }
 
 /// The highest sequencer generation seen in a verified annotation of `space`: generations
@@ -1901,6 +1903,7 @@ fn apply_heads(
             }
             marks.kt_at = feeds.kt_at;
             marks.kt_witnesses = 0;
+            marks.observed.clear();
         }
     }
     ctx.tx.put(

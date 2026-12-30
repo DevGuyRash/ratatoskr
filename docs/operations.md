@@ -60,6 +60,8 @@ A replacement E2 executor refreshes execution evidence under its own claim befor
 
 Each space keeps the latest 8,192 unacknowledged receipts and denials for each sending device. The device reads pages of 128 and acknowledges each page after storing it. If older reports were evicted, `rtk explain message` warns the sender about the gap for that space. It cannot identify which messages lost reports. During normal service both signed deletion claims survive replay of the complete authority journal. While a restored embedded broker serves messages with an evidence gap, it can only store incoming claims on the primary. Ping inspection gives the latest signed acceptance and `last_ping_possible_duplicates`, the number of earlier attempts of that event which may also have reached the sink. A missing count means the receipt predates counting or there is no receipt.
 
+A package with a signed public pool configures those witnesses automatically. The broker registers its log keys with them. After starting the server, run `rtkd server check --dir /srv/ratatoskr/server` and wait for a quorum before inviting members. Without a public list, [add independent witnesses](#add-independent-witnesses) yourself. An invalid public list stops setup. The embedded broker in `rtk up` stays member-operated.
+
 `init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 
 ```ini
@@ -578,7 +580,29 @@ To move the operator after a node stops, stop its daemon, install the surviving 
 
 `rtkd server` sets up one broker with its databases on its own disk. If you run several brokers over a shared PostgreSQL database and put that database back from a backup, start **every** broker with `rtkd broker --config FILE --restored`. Each one knows only what was started on its own machine.
 
+## Compare a space with another member
+
+When a log checkpoint and other members are available, `rtk checkpoint` also queues a sealed request for their views. Check `rtk space get SPACE_ID` for replies. A request can be delayed by the network or by a peer limiting repeated requests. Group members also exchange copies over their shared direct conversation when every device in it belongs to the group.
+
+In `rtk space get SPACE_ID` and `rtk space list`, look under `member_classes` for the `comparison` next to each device. Your own row has no comparison. A peer you have never compared with is `unchecked`, even if another peer agrees. A new epoch or an expired comparison makes an earlier agreement `stale`. The separate space-wide state also covers the confirmation of a newcomer’s starting state.
+
+Each of you runs `rtk checkpoint --args '{"space":"SPACE_ID"}'` with the same space ID. Call each other on a separate trusted channel. Check the space and epoch first. If the epochs differ, let both devices catch up and try again. Read all eight groups of digits to each other. If they differ at the same epoch, stop using the space and keep both signed checkpoints for investigation. A match checks the shared MLS epoch. It does not attest to log freshness or message delivery. The number also works offline. With `--json`, use `Checkpoint::safety_number` on the decoded signed statement.
+
+### Require another comparison before sending
+
+In the full template policy supplied to `space.create` or `space.update`, set `"checkpoint_before":["approval","secret","billing.transfer"]` to require a separate exchange before each approval, secret message or request whose operation is exactly `billing.transfer`. Use the content kind `request` for every request or `text` for every text message. An empty list clears this rule. Until a peer signs a matching view that covers the new question, the send waits with `verification-stale`, even when the previous agreement is recent. A space without another member cannot complete such a send. The rule covers sending content, so maintenance controls can still get through.
+
+### Prepare recovery after a member contradicts itself
+
+The default is manual. To prepare a replacement automatically when a person confirms `acknowledge-contradiction`, put `propose_after_contradiction = true` at the top of `daemon.toml` and restart that daemon. Choose one proposer among the members. When a member’s own signatures prove the conflict, the proposer’s device prepares a plan excluding the proven offenders and carrying no history. A broker conflict still needs a new sequencer. For an unattributed dispute, people choose who goes on.
+
+Read the proposal ID in `rtk space recovery SPACE_ID`. Get the invitations with `rtk space recover --args '{"step":"propose","space":"SPACE_ID"}'`. If preparation could not finish, that command tries again. Review and confirm the plan separately. Each survivor must agree before completion. The original space stays stopped.
+
 ## Add independent witnesses
+
+When witness contact fails, `rtk space get` shows a previously verified comparison as `stale` immediately. New admissions to a host-confidential space stop immediately. Existing members can still send until the last agreement ages past the space’s verification window. After that, messages wait for witness contact and a fresh comparison. A contradiction stops sending immediately.
+
+New spaces record the configured independent witness keys and threshold when created. To choose a subset, run `rtk space create --name project --witnesses @selection.json`. The file contains `{"witnesses":["KEY_ONE","KEY_TWO"],"threshold":2}` with each placeholder replaced by the 64 hexadecimal digits of a configured public key. Changing a connection file cannot substitute different keys in existing spaces. While the old witnesses are still available, use `space.update` with `witnesses` to change the group policy.
 
 Until independent parties watch the log, members rely on you alone to list every device truthfully, so their spaces are labeled *sealed* and never *host-confidential*. A witness is a small server that another party runs on infrastructure of its own. At least two have to agree, and none may be yours.
 
@@ -787,6 +811,12 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 ### Moderate directory cards
 
 To hide a listing on this broker, add a top-level `suppressed_cards = [{ principal = "PRINCIPAL_ID" }, { space = "SPACE_ID" }]` before the first table in the broker TOML. Substitute the IDs to suppress and omit any unwanted entries. Restart the broker. Suppression follows the subject through edits, relisting and journal replay. Remove the entry and restart to show the latest card if still listed. Owners still see their listing policy and signed card. Public join-card reads stop and transparent feeds omit the card title and description. Exact handles, membership, feed posts and previously obtained copies are unaffected.
+
+### Check a public verifier
+
+Run `rtkd release show --channel FILE` on the packaged channel. Compare each reviewed verifier key and operator with the signed declaration from `rtkd verifier-key`. That declaration says what the service sees and commits to its availability. Put the public keys of the pool members in the top-level `pool_verifiers` array of the plan for `rtkd verifier-init`, using the exact `statement.key` values from their declarations. Use the same plan for `verifier-install` and the same package on all machines. Other members are peer organizations you choose and check yourself.
+
+The installer checks the signed public list, curation history, operator facts, availability and visibility statement. Do not count the same operator for both witnessing and verification. Check `checked_pool_verifiers` and the live signature count with `rtkd verifier-check`. A change of membership requires `rtkd verifier-change`. This build has no qualified hardware counter driver.
 
 ### Custodian commit recovery and verifier time (§7.11)
 

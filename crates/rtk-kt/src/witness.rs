@@ -312,6 +312,11 @@ impl WitnessPolicy {
         Ok(())
     }
 
+    /// Apply the same independence rule to a subset of previously checked observations.
+    pub fn count_observed_keys(&self, keys: &BTreeSet<[u8; 32]>) -> usize {
+        self.count_matching(|record| keys.contains(&record.public_key.to_bytes()))
+    }
+
     fn count_matching(&self, matches: impl Fn(&WitnessRecord) -> bool) -> usize {
         let mut parties = Vec::new();
         let mut counted_keys = BTreeSet::new();

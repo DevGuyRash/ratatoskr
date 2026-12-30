@@ -629,7 +629,7 @@ pub(super) async fn dispatch(
         (OperationId::Checkpoint, Request::Checkpoint(input)) => {
             let checkpoint = endpoint
                 .endpoint()
-                .chain_checkpoint(input.space)
+                .request_checkpoint(input.space)
                 .await
                 .map_err(domain)?;
             crate::api::completed(

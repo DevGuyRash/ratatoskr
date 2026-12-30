@@ -33,6 +33,8 @@ use std::time::Duration;
 
 /// What this device proposed, by the space it plans.
 const PROPOSED: &str = "recovery-proposed";
+/// The pending no-history plan for this source and its current evidence.
+const DEFAULT_PLAN: &str = "recovery-default-plan";
 /// The invitation this device was given into a planned space.
 const INVITED: &str = "recovery-invited";
 /// This device's own agreement to a plan, by the planned space.
@@ -330,7 +332,51 @@ fn member_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
     [space.as_bytes().as_slice(), principal.as_bytes()].concat()
 }
 
+fn invitations(
+    ctx: &Ctx<'_>,
+    planned: &ProposedSpace,
+    plan: &ReinitializationPlan,
+) -> Result<Vec<(PrincipalId, RecoveryInvitation)>> {
+    let me = ctx.principal()?;
+    let mut invitations = Vec::new();
+    for survivor in plan.survivors.iter().filter(|member| **member != me) {
+        invitations.push((
+            *survivor,
+            RecoveryInvitation {
+                plan: plan.clone(),
+                invitation: space::invite_planned(ctx, planned, *survivor, None, false)?,
+            },
+        ));
+    }
+    Ok(invitations)
+}
+
+fn pending_plan(
+    ctx: &Ctx<'_>,
+    source: SpaceId,
+    evidence: [u8; 32],
+) -> Result<Option<(SpaceId, ProposalId)>> {
+    let Some((digest, destination, proposal)) = ctx
+        .tx
+        .get::<([u8; 32], SpaceId, ProposalId)>(DEFAULT_PLAN, source.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    Ok((digest == evidence
+        && crate::ceremony::pending(ctx.tx, proposal)?.is_some_and(|p| ctx.now < p.expiry))
+    .then_some((destination, proposal)))
+}
+
 impl Endpoint {
+    /// A pending proposal without history for this exact contradiction, if any.
+    pub async fn pending_reinitialization(
+        &self,
+        source: SpaceId,
+        evidence: [u8; 32],
+    ) -> Result<Option<ProposalId>> {
+        self.run(move |ctx| Ok(pending_plan(ctx, source, evidence)?.map(|(_, id)| id)))
+            .await
+    }
     /// Propose to go on from a contradicted space, or from one of which this device lacks a change that
     /// may have been a stop. `survivors` are the members to go on with. When
     /// omitted, everyone except the members identified by the evidence goes on. Without an
@@ -347,7 +393,6 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_in(ctx, source)?;
             crate::recovery_evidence::require_ready(ctx)?;
-            let me = ctx.principal()?;
             let record = space::load(ctx.tx, source)?;
             // One that lacks a change nobody can give it any more is no way on either: its agents would
             // be held for good, and it could admit nobody ([`crate::missed`]).
@@ -357,6 +402,19 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let found = found(ctx, source)?;
+            let default_plan = survivors.is_none() && carry.is_empty();
+            if default_plan
+                && let Some((destination, proposal)) = pending_plan(ctx, source, found.evidence)?
+                && let Some(saved) = ctx.tx.get::<Proposed>(PROPOSED, destination.as_bytes())?
+                && saved.plan.template == template
+            {
+                check(ctx, &saved.plan)?;
+                return Ok(RecoveryProposal {
+                    invitations: invitations(ctx, &saved.planned, &saved.plan)?,
+                    plan: saved.plan,
+                    proposal,
+                });
+            }
             let conflicts = crate::verification::conflicts(ctx.tx, source, found.named)?;
             let excluded: BTreeSet<_> = conflicts.keys().copied().chain(found.named).collect();
             let survivors = match survivors {
@@ -398,15 +456,13 @@ impl Endpoint {
                 template,
             };
             let proposal = ask(ctx, &plan)?;
-            let mut invitations = Vec::new();
-            for survivor in plan.survivors.iter().filter(|member| **member != me) {
-                invitations.push((
-                    *survivor,
-                    RecoveryInvitation {
-                        plan: plan.clone(),
-                        invitation: space::invite_planned(ctx, &planned, *survivor, None, false)?,
-                    },
-                ));
+            let invitations = invitations(ctx, &planned, &plan)?;
+            if default_plan {
+                ctx.tx.put(
+                    DEFAULT_PLAN,
+                    source.as_bytes(),
+                    &(found.evidence, plan.destination, proposal),
+                )?;
             }
             ctx.tx.put(
                 PROPOSED,

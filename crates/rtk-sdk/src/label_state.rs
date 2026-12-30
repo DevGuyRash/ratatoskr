@@ -81,6 +81,7 @@ fn cached_inputs(
         ctx,
         record.space,
         &record.policy,
+        &record.group,
         members,
         epoch,
         &declarations,
@@ -310,10 +311,67 @@ fn add_host(
     );
     Ok(())
 }
+/// Count only direct, timely observations under this space's authenticated pins.
+/// A partner's pins select witnesses for its own log, never for ours.
+pub(crate) fn space_kt(
+    ctx: &Ctx<'_>,
+    policy: &SpacePolicy,
+    group: &rtk_mls::GroupPolicy,
+    marks: &crate::facts::Marks,
+) -> Result<rtk_labels::labels::KtStatus> {
+    let mut status = rtk_labels::labels::KtStatus {
+        head_at: marks.kt_at,
+        max_staleness: policy.kt_max_staleness,
+        required_witnesses: policy.witness_k,
+        independent_witnesses: 0,
+    };
+    if marks.kt_witnesses == 0 || group.witness_keys.is_empty() {
+        return Ok(status);
+    }
+    let mut pins = ctx.inner.trust.kt.witnesses.clone();
+    if crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, policy.creator)?
+        .partner()
+        .is_none()
+    {
+        crate::partner::select_pins(&mut pins, group);
+    }
+    let mut times = marks
+        .observed
+        .iter()
+        .map(|(_, at)| *at)
+        .filter(|at| at.is_fresh(ctx.now, policy.kt_max_staleness))
+        .collect::<Vec<_>>();
+    times.sort_unstable();
+    times.dedup();
+    let count = |since| {
+        let keys = marks
+            .observed
+            .iter()
+            .filter(|(_, at)| *at >= since && *at <= ctx.now)
+            .map(|(key, _)| *key)
+            .collect();
+        pins.count_observed_keys(&keys) as u64
+    };
+    if let Some(first) = times.first() {
+        status.independent_witnesses = count(*first);
+        // The latest time at which a whole independent quorum still signed.
+        if status.independent_witnesses >= policy.witness_k {
+            for at in times.into_iter().rev() {
+                if count(at) >= policy.witness_k {
+                    status.head_at = status.head_at.min(Some(at));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(status)
+}
+
 pub(crate) fn inputs(
     ctx: &Ctx<'_>,
     space: SpaceId,
     policy: &SpacePolicy,
+    group: &rtk_mls::GroupPolicy,
     certificates: &[DeviceCertificate],
     epoch: u64,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
@@ -391,12 +449,7 @@ pub(crate) fn inputs(
             .keys()
             .filter_map(|principal| policy.rules(*principal))
             .any(|rules| rules.host_exports && !rules.revoked),
-        kt: rtk_labels::labels::KtStatus {
-            head_at: marks.kt_at,
-            max_staleness: policy.kt_max_staleness,
-            required_witnesses: policy.witness_k,
-            independent_witnesses: marks.kt_witnesses,
-        },
+        kt: space_kt(ctx, policy, group, &marks)?,
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
         member_embedded_sequencer: crate::sequencer::partner(ctx.tx, space)?.is_none()
             && crate::operator_labels::embedded(ctx.tx)?,
@@ -891,7 +944,15 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         .map(|snapshot| (snapshot.epoch, snapshot.members))
         .unwrap_or_else(|| (0, Vec::new()));
     let declarations = crate::egress::declarations(ctx, space)?;
-    let input = inputs(ctx, space, &record.policy, &members, epoch, &declarations)?;
+    let input = inputs(
+        ctx,
+        space,
+        &record.policy,
+        &record.group,
+        &members,
+        epoch,
+        &declarations,
+    )?;
     let generations = input
         .roster
         .iter()

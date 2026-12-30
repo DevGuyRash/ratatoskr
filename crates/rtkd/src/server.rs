@@ -387,13 +387,18 @@ async fn init(setup: Setup) -> Result<()> {
     println!(
         "The server for {domain} is set up in {dir}.\n\
          \n  Organization  {org}\n  Broker        {address}\n  Certificate   {certificate}\n  Journals      {journals}\n  Connection    {connection}\n  Fingerprint   {fingerprint}\n\
-         \nNot done: nothing runs yet, nobody is invited, and no independent witness watches the transparency log, so spaces here are sealed and never host-confidential. Check [operator] in {config}. What encrypts stored metadata (at_rest_encryption)? How many days can deleted messages stay in backups (backup_retention_days)? Set encryption_layer (volume, storage-layer or none), the actual method and a day limit (0 to 36525), or members see §19 storage as unqualified.\n\
+         \nNot done: nothing runs yet, nobody is invited, and {witnesses} Check [operator] in {config}. What encrypts stored metadata (at_rest_encryption)? How many days can deleted messages stay in backups (backup_retention_days)? Set encryption_layer (volume, storage-layer or none), the actual method and a day limit (0 to 36525), or members see §19 storage as unqualified.\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}\n\
          2. Give people {connection}. It is public. Tell them the fingerprint over another channel, such as a call: whoever replaces the file decides whom they trust.\n\
          3. Invite each agent: rtk --state-dir {operator} enroll --issue-ticket\n\
          4. Back up {dir}. It holds the root key of {domain}; losing it loses the organization.\n\
          \n{lost} Before you change the disk or the machine, stop it and take it away with `rtkd server backup --final`. Afterwards is too late: a copy made in any other way, and a server whose disk or machine was changed, only let members read{for_good}.",
+        witnesses = if connection.kt.witnesses.is_member_operated() {
+            "no independent witness watches the transparency log, so spaces here are sealed and never host-confidential."
+        } else {
+            "the signed public witness pool is configured. The broker registers its log keys on startup. Check for a quorum with rtkd server check before inviting members."
+        },
         for_good = if setup.journals.is_some() {
             " until you resume it"
         } else {

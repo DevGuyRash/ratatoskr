@@ -105,6 +105,19 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
     let created: Response<SpaceView> = serde_json::from_value(created).unwrap();
     let created = completed(created);
     let space = created.space;
+    let request = serde_json::to_string(&CheckpointRequest { space }).unwrap();
+    let (status, output) = daemon.cli_human(&["checkpoint", "--args", &request]).await;
+    assert!(status.success(), "{output}");
+    let number = output
+        .lines()
+        .find_map(|line| line.strip_prefix("Safety number "))
+        .expect("number for comparison outside the broker");
+    assert_eq!(number.split_whitespace().count(), 8);
+    assert!(
+        number
+            .split_whitespace()
+            .all(|part| part.len() == 5 && part.bytes().all(|b| b.is_ascii_digit()))
+    );
     assert_eq!(created.size_buckets, rtk_proto::DEFAULT_SIZE_BUCKETS);
     completed(
         rtk::<ops::SpacePolicySetPadding>(

@@ -371,7 +371,41 @@ fn halt(ctx: &mut crate::endpoint::Ctx<'_>, partner: Option<OrgId>) -> Result<()
     ctx.tx.put(kind::SINGLETON, STATUS, &status)
 }
 
-/// What the watch over the own org's log last found.
+/// A pinned checkpoint restores KT contact without claiming a full principal audit.
+pub(crate) fn checkpoint_received(ctx: &crate::endpoint::Ctx<'_>) -> Result<()> {
+    let mut current = status(ctx)?;
+    if current.state == MonitorState::Stale {
+        current.state = MonitorState::Unchecked;
+        current.at = ctx.now;
+        ctx.tx.put(kind::SINGLETON, STATUS, &current)?;
+    }
+    Ok(())
+}
+
+/// The direct monitor may have reached the deployment quorum but not
+/// the subset named by this space. A peer's copy cannot make up the difference.
+pub(crate) fn isolated(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+) -> Result<bool> {
+    let state = status(ctx)?.state;
+    if matches!(state, MonitorState::Stale | MonitorState::Contradicted) {
+        return Ok(true);
+    }
+    let marks = crate::facts::stored_marks(ctx.tx)?;
+    if state == MonitorState::Alert && marks.kt_at.is_none() {
+        return Ok(true);
+    }
+    if record.group.witness_keys.is_empty()
+        || (state == MonitorState::Unchecked && marks.kt_witnesses == 0)
+    {
+        return Ok(false);
+    }
+    let kt = crate::label_state::space_kt(ctx, &record.policy, &record.group, &marks)?;
+    Ok(!kt.fresh(ctx.now) || kt.independent_witnesses < kt.required_witnesses)
+}
+
+/// What the watch over the own org’s log last found.
 fn status(ctx: &crate::endpoint::Ctx<'_>) -> Result<TransparencyStatus> {
     Ok(ctx
         .tx
@@ -985,6 +1019,7 @@ impl Endpoint {
             let mut marks = crate::facts::stored_marks(ctx.tx)?;
             marks.kt_at = None;
             marks.kt_witnesses = 0;
+            marks.observed.clear();
             crate::facts::put_marks(ctx.tx, &marks)?;
             let mut status = status(ctx)?;
             if !matches!(
@@ -1108,6 +1143,7 @@ impl Endpoint {
                     .saturating_sub(rtk_types::defaults::KT_MAX_STALENESS.as_millis()),
             ));
             marks.kt_witnesses = fresh.counted() as u64;
+            marks.observed = fresh.observations().to_vec();
             crate::facts::put_marks(ctx.tx, &marks)?;
             ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;

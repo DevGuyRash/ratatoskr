@@ -870,15 +870,22 @@ fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_
     }
 }
 
-fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerification {
+fn comparison_view(
+    comparison: &rtk_kt::VerificationState,
+) -> (rtk_api::dto::VerificationView, Option<rtk_types::Timestamp>) {
     use rtk_api::dto::VerificationView as View;
     use rtk_kt::VerificationState;
-    let (state, verified_at) = match &info.verification {
+    match comparison {
         VerificationState::Verified { at } => (View::Verified, Some(*at)),
         VerificationState::Unchecked => (View::Unchecked, None),
         VerificationState::Stale { last_verified } => (View::Stale, *last_verified),
         VerificationState::Contradicted { .. } => (View::Contradicted, None),
-    };
+    }
+}
+
+fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerification {
+    use rtk_api::dto::VerificationView as View;
+    let (state, verified_at) = comparison_view(&info.verification);
     // Every kind of conflicting evidence stops a space, not a comparison's alone, and none of it
     // may look like an offline or stale state (§7.7).
     let (state, verified_at) = if info.state == rtk_sdk::SpaceState::Contradicted {
@@ -935,6 +942,7 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
         member_classes: info.member_classes.iter().map(|row| rtk_api::dto::MemberClassView {
+            comparison: row.comparison.as_ref().map(|state| comparison_view(state).0),
             principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,
             declared_enforcement: row.declared_enforcement, declared_wake_tier: row.declared_wake_tier,
         }).collect(),

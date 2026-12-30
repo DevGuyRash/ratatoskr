@@ -154,6 +154,7 @@ crates/rtkd-core/src/ops/integration.rs 1
 crates/rtkd-core/src/ops/link.rs 2
 crates/rtkd-core/src/ops/mod.rs 1
 crates/rtkd-core/src/ops/notification.rs 2
+crates/rtkd-core/src/ops/recovery.rs 1
 crates/rtkd-core/src/ops/reminder.rs 1
 crates/rtkd-core/src/ops/secret.rs 4
 crates/rtkd-core/src/ops/space.rs 3

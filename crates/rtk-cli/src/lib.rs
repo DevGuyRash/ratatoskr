@@ -1160,6 +1160,14 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
                 .or_else(|| result.get("contacts").and_then(|_| backup_contents(result)));
             // Under a long answer, where a terminal ends.
             let below = identity_note(result)
+                .or_else(|| {
+                    if value["operation"] != OperationId::Checkpoint.as_str() {
+                        return None;
+                    }
+                    let result: rtk_api::dto::CheckpointResult = serde_json::from_value(result.clone()).ok()?;
+                    let head = result.checkpoint.decode().ok()?.statement;
+                    Some(format!("Compare space {} at epoch {} over a separate trusted channel.\nSafety number {}", head.space, head.epoch, head.safety_number().ok()?))
+                })
                 .or_else(|| invitation_note(result).map(str::to_owned))
                 .or_else(|| {
                     [

@@ -1563,6 +1563,8 @@ pub struct SpacePosition {
 /// Membership establishes reach at the endpoint, never at a gateway delegate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberClasses {
+    /// This device's comparison with the listed peer. Absent on our own row.
+    pub comparison: Option<rtk_kt::VerificationState>,
     pub principal: PrincipalId,
     pub device: DeviceId,
     pub endpoint_reach: rtk_types::ReachClass,
@@ -1591,9 +1593,15 @@ pub(crate) fn declared_classes(
     )
 }
 
-fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberClasses> {
+fn member_classes(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    epoch: u64,
+    member: &DeviceCertificate,
+) -> Result<MemberClasses> {
     let declaration = declared_classes(ctx, member.principal, member.device, &member.device_key)?;
     Ok(MemberClasses {
+        comparison: crate::verification::member_view(ctx, space, epoch, member.device)?,
         principal: member.principal,
         device: member.device,
         endpoint_reach: rtk_types::ReachClass::R3,
@@ -2765,6 +2773,22 @@ pub(crate) fn controller_label(policy: &SpacePolicy) -> String {
 pub(crate) const WITHOUT_SEPARATION: &str =
     "Members may hold administrative rights without controller separation.";
 
+fn pin_witnesses(
+    policy: &mut SpacePolicy,
+    group: &mut GroupPolicy,
+    pins: &rtk_kt::WitnessPolicy,
+) -> Result<()> {
+    if !pins.is_member_operated() {
+        group.witness_keys = pins
+            .witnesses
+            .iter()
+            .map(|w| rtk_crypto::VerifyingKey::from_bytes(&w.public_key.to_bytes()))
+            .collect::<std::result::Result<_, _>>()?;
+        policy.witness_k = u64::from(pins.k);
+    }
+    Ok(())
+}
+
 /// The policy a new space starts with, from its template and who creates it alone.
 fn initial_policy(
     template: TemplateDocument,
@@ -2896,7 +2920,9 @@ pub(crate) fn plan_edited_space(
         space.as_bytes(),
         &seed,
     )?;
-    let (policy, group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    let (mut policy, mut group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    let pins = &ctx.inner.trust.kt.witnesses;
+    pin_witnesses(&mut policy, &mut group, pins)?;
     let statement = Signed::sign(
         PolicyStatement {
             generation: Generation(1),
@@ -3059,7 +3085,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         ctx,
         record.space,
         &record.policy,
-        &record.group.history,
+        &record.group,
         &roster,
         epoch,
     )?;
@@ -3139,7 +3165,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     Ok(SpaceInfo {
         member_classes: roster
             .iter()
-            .map(|member| member_classes(ctx, member))
+            .map(|member| member_classes(ctx, space, epoch, member))
             .collect::<Result<_>>()?,
         name: record.shown_name(),
         space,
@@ -3192,11 +3218,13 @@ pub(crate) fn earned_label(
     ctx: &Ctx<'_>,
     space: SpaceId,
     policy: &SpacePolicy,
-    history: &rtk_mls::HistoryPolicy,
+    group: &GroupPolicy,
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
-    let (input, declarations) = label_inputs(ctx, space, policy, roster, epoch)?;
+    let declarations = crate::egress::declarations(ctx, space)?;
+    let input =
+        crate::label_state::inputs(ctx, space, policy, group, roster, epoch, &declarations)?;
     let generations = input
         .roster
         .iter()
@@ -3214,8 +3242,14 @@ pub(crate) fn earned_label(
         &generations,
         ctx.now,
     );
-    let facts =
-        crate::runtime_facts::facts(ctx, &declarations, policy, history, &input, &inventory)?;
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        &declarations,
+        policy,
+        &group.history,
+        &input,
+        &inventory,
+    )?;
     let mut decision = rtk_labels::labels::evaluate(&input, ctx.now);
     rtk_labels::combinations::apply_reductions(&mut decision, &facts);
     crate::label_state::history(ctx.tx, space)?.qualify_current(
@@ -3236,7 +3270,15 @@ pub(crate) fn label_inputs(
     Vec<rtk_labels::inventory::SequencedDeclaration>,
 )> {
     let declarations = crate::egress::declarations(ctx, space)?;
-    let input = crate::label_state::inputs(ctx, space, policy, roster, epoch, &declarations)?;
+    let input = crate::label_state::inputs(
+        ctx,
+        space,
+        policy,
+        &load(ctx.tx, space)?.group,
+        roster,
+        epoch,
+        &declarations,
+    )?;
     Ok((input, declarations))
 }
 
@@ -4926,6 +4968,14 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     }
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
+    // Check before taking permission. Retrying the same offer after the
+    // witnesses return must not need another consent (§7.6).
+    if record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+        && !record.group.witness_keys.is_empty()
+        && crate::transparency::isolated(ctx, &record)?
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     if record.pending_commit.is_some() {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
@@ -6414,7 +6464,16 @@ fn recovery_policy(
 ) -> Result<(SpacePolicy, GroupPolicy)> {
     let source = load(ctx.tx, recovery.source)?.policy;
     let (kind, auditor) = recovery_kind(&source, &template, &recovery.participants, creator);
-    let (mut policy, group) = initial_policy(template, kind, creator, capability_root, auditor)?;
+    let (mut policy, mut group) =
+        initial_policy(template, kind, creator, capability_root, auditor)?;
+    let founding = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, creator)?;
+    let previous = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, source.creator)?;
+    if founding.partner() == previous.partner() {
+        group.witness_keys = load(ctx.tx, recovery.source)?.group.witness_keys;
+        policy.witness_k = source.witness_k;
+    } else {
+        pin_witnesses(&mut policy, &mut group, &founding.kt.witnesses)?;
+    }
     policy.name = source.name;
     policy.recovery = Some(recovery);
     Ok((policy, group))

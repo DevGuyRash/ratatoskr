@@ -4144,6 +4144,14 @@
             "approvals_on_e3": {
               "type": "boolean"
             },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
             "community_reporting": {
               "default": false,
               "type": "boolean"
@@ -4907,6 +4915,14 @@
             },
             "approvals_on_e3": {
               "type": "boolean"
+            },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
             },
             "community_reporting": {
               "default": false,
@@ -5994,6 +6010,14 @@
             },
             "approvals_on_e3": {
               "type": "boolean"
+            },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
             },
             "community_reporting": {
               "default": false,
@@ -7226,6 +7250,14 @@
             },
             "approvals_on_e3": {
               "type": "boolean"
+            },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
             },
             "community_reporting": {
               "default": false,
@@ -18488,6 +18520,14 @@
             },
             "approvals_on_e3": {
               "type": "boolean"
+            },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
             },
             "community_reporting": {
               "default": false,
