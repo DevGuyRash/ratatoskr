@@ -146,16 +146,29 @@ pub enum Response {
     },
 }
 impl Response {
+    fn bounded(&self) -> bool {
+        match self {
+            Self::Audio(frames) => frames.len() <= MAX_PLAYBACK_FRAMES,
+            Self::Video(frames) => {
+                frames.len() < crate::machine::MAX_PARTICIPANTS
+                    && frames
+                        .iter()
+                        .all(|frame| frame.pixels.len() == crate::video::PIXELS)
+            }
+            _ => true,
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        if matches!(self, Self::Audio(frames) if frames.len() > MAX_PLAYBACK_FRAMES) {
+        if !self.bounded() {
             return Err(Error::Malformed);
         }
         rtk_codec::to_vec(self).map_err(|_| Error::Malformed)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let response =
+        let response: Self =
             rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?;
-        if matches!(&response, Self::Audio(frames) if frames.len() > MAX_PLAYBACK_FRAMES) {
+        if !response.bounded() {
             return Err(Error::Malformed);
         }
         Ok(response)

@@ -490,7 +490,7 @@ fn describe(
     use rtk_kt::OperatorRole;
     let effects = rtk_labels::labels::OperatorStatementEffects {
         statements: vec![format!(
-            "{:?} {} operator statement {} ({})",
+            "{:?} {} operator statement {} ({}). Media forwarder declared: {}. Call metadata retention: {:?}",
             BrokerId::from_key(&signer),
             statement.operator,
             statement
@@ -498,7 +498,9 @@ fn describe(
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
-            if logged { "logged" } else { "unlogged" }
+            if logged { "logged" } else { "unlogged" },
+            statement.roles.contains(&OperatorRole::MediaForwarder),
+            statement.call_metadata_retention,
         )],
         declares_release_signer: statement.roles.contains(&OperatorRole::ReleaseSigner),
         declares_enrollment_service: statement.roles.contains(&OperatorRole::EnrollmentService),

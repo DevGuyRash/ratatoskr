@@ -21,6 +21,8 @@ The daemon's optional `calls` feature (on by default; `rtkd --no-default-feature
 | `call.mute` of another device, `call.set_speaking_mode` | `space:admin` moderation, done once the sequencer accepted it. |
 | `call.record` | Propose recording; see below. |
 | `call.media_status` | The call, whether this endpoint has a connection to the forwarder and still hears it, whether its voice is `sending`, `muted`, `held` or `absent`, and the generation `call.set_speaking_mode` compares against. |
+| `call.video_write`, `call.video_read` | Queue and drain RGB332 pictures in visible mode. |
+| `call.speech_read` | Drain PCM16 for a named hosted speech provider in the device's current signed destination list. |
 | `call.audio_write`, `call.audio_read` | Queue one to ten 960-sample PCM16 capture frames and check the voice state. Read drains the bounded playback queue. |
 
 Install `rtk-calls-media` and `rtk-forwarder` beside `rtkd`, or name their directory with `calls.component_directory`. Two settings have no default, and `call.start` and `call.join` answer `target-unavailable` with the reason until they are set. `calls.measured_downlink_bps` is the operator's measured usable downlink: B4 derives the participant cap from a measurement. `calls.bind_ip` is the address of this host that the forwarder and media sockets bind and that a started call announces, so it must be one the other members reach; loopback serves calls between daemons on one host only, and a join whose address cannot reach the call's forwarder is refused. A join whose announced cap exceeds the joining endpoint's own measurement is `overloaded`; the speaking mode never changes to admit anyone. Changes take effect after a restart. On Windows both programs end in `.exe`.

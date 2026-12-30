@@ -189,8 +189,9 @@ async fn an_operator_cannot_raise_a_label_by_omitting_a_previously_declared_host
                 .unwrap()
                 .operator_statements
                 .iter()
-                .any(|statement| statement.contains("unlogged")),
-            "a signature is not release-log inclusion"
+                .any(|statement| statement.contains("unlogged")
+                    && statement.contains("Call metadata retention: \"none\"")),
+            "show signed retention without claiming release-log inclusion"
         );
     }
     let mut destination = rtk_labels::inventory::Destination {

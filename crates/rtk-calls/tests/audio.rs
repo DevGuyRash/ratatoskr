@@ -45,6 +45,12 @@ proptest! {
         }
     }
     #[test]
+    fn only_a_whole_picture_is_accepted(length in 0usize..10369) {
+        let mut input = vec![3];
+        input.resize(1 + length, 7);
+        prop_assert_eq!(Command::decode(&input).is_ok(), length == 96 * 54);
+    }
+    #[test]
     fn hostile_audio_ipc_is_bounded(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
         let mut input = vec![2];
         input.extend_from_slice(&bytes);
