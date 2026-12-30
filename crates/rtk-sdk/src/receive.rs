@@ -1942,10 +1942,13 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             follow_chain(ctx, &annotation, &header, before)?;
             // What a signed header states holds for every member, whoever may read the body.
+            // An own delivery settled through the outbox already recorded it and advanced the cursor.
             let device = header.statement.sender_device;
             if (header.statement.claimed_state_change.is_some()
                 || header.statement.kind == rtk_types::Kind::Request
                 || crate::request_close::burns_with_request(&header.statement))
+                && (device != ctx.inner.device
+                    || space::load(ctx.tx, message.space)?.cursor < message.seq)
                 && let Some(sender) = facts::principal_of(ctx.tx, device)?
                 && sender_signed(ctx, &header, sender, device, before)?
             {
@@ -2392,7 +2395,7 @@ fn settle_own(
 /// This device's own entry was sequenced, and its local effect is refused here as at every other
 /// member. Every member took the item, so it stays in this device's sender chain (§8.6, §9.1):
 /// the chain is appended, never stepped back, the entry fails with the refusal, and the cursor
-/// moves past it. If its header closed the space, it is closed here too, whatever the body was.
+/// moves past it. Its checked header still counts for space and request closure.
 fn refuse_own(
     ctx: &mut Ctx<'_>,
     mut entry: outbox::OutboxEntry,
@@ -2406,6 +2409,7 @@ fn refuse_own(
     outbox::store(ctx.tx, &entry)?;
     let me = ctx.principal()?;
     crate::space_close::apply(ctx, annotation, header, me)?;
+    crate::request_close::record(ctx, annotation, header, me)?;
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(seq);
     space::store(ctx.tx, &record)

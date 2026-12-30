@@ -947,7 +947,22 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
         },
     );
     common::consent::submits(&bob, &b, exception).await;
+    // An unreadable decision sorts before the valid exception. Keep it for repair.
+    let db = rusqlite::Connection::open(&bob.db).unwrap();
+    db.execute(
+        "INSERT INTO sdk_records(kind,key,value) VALUES ('derivative-decisions',zeroblob(32),x'ff')",
+        [],
+    )
+    .unwrap();
     assert!(bob.endpoint.publish_derivative_decisions().await.unwrap());
+    let kept: bool = db
+        .query_row(
+            "SELECT value=x'ff' FROM sdk_records WHERE kind='derivative-decisions' AND key=zeroblob(32)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(kept);
     says("after the exception").await;
     assert_eq!(quotes(closed[0], excerpt).await, Ok(()));
     assert_eq!(

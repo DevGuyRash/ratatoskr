@@ -1065,7 +1065,7 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
                 return Err(Outcome::PolicyInputStale.into());
             }
             if let Some(step) = requests.get(&seq) {
-                crate::request_close::again(ctx, space, seq, *step)?;
+                crate::request_close::again(ctx, space, seq, step)?;
             }
             // What follows no longer waits for it.
             close(ctx.tx, space, seq)?;
@@ -1094,7 +1094,7 @@ fn judge_again(
     for position in positions {
         judge_position(ctx, space, position)?;
         if let Some(step) = requests.get(&Seq(position)) {
-            crate::request_close::again(ctx, space, Seq(position), *step)?;
+            crate::request_close::again(ctx, space, Seq(position), step)?;
         }
     }
     Ok(())

@@ -250,7 +250,7 @@ pub async fn recorded(
             rtk_proto::OutcomeStatus::Unknown => {}
         }
     }
-    let Ok(attempts) = runner.known_attempts(space, request).await else {
+    let Ok(attempts) = runner.possibly_sent_attempts(space, request).await else {
         return unknown;
     };
     if attempts.is_empty() || !attempts.iter().all(|id| failed.contains(id)) {
