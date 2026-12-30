@@ -28,7 +28,7 @@ pub fn register_diagnostics() {
 /// Private local HTTP only. This header never enters a broker or federation request.
 pub const LOCAL_STORY: &str = "x-rtk-local-story";
 pub fn local_header(headers: &mut http::HeaderMap) {
-    if let Some(id) = rtk_crypto::log::Context::current().story()
+    if let Some(id) = rtk_crypto::log::Context::current().local_story()
         && let Ok(value) = id.wire().parse()
     {
         headers.insert(LOCAL_STORY, value);

@@ -357,7 +357,9 @@ impl AgentState {
             Ok(name) => Some(name),
             Err(error) => {
                 rtk_env::log::failure(rtk_env::log::Step::Agent, &Outcome::Failed);
-                rtk_env::log::development_detail(rtk_env::log::Step::Agent, || error.to_string());
+                rtk_env::log::development_detail(rtk_env::log::Step::Agent, || {
+                    rtk_env::log::causes(&error)
+                });
                 None
             }
         };
@@ -432,7 +434,9 @@ impl AgentState {
 fn finished(directory: &FsPath) {
     if let Err(error) = unmark(directory) {
         rtk_env::log::failure(rtk_env::log::Step::Agent, &Outcome::Failed);
-        rtk_env::log::development_detail(rtk_env::log::Step::Agent, || error.to_string());
+        rtk_env::log::development_detail(rtk_env::log::Step::Agent, || {
+            rtk_env::log::causes(&error)
+        });
     }
 }
 

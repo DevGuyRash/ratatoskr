@@ -1,4 +1,35 @@
 //! Bind §17.5 private files to the shared §9.3 diagnostics. No credential material crosses here.
+//! The development wrapper has no generic Display or Debug implementation for credentials.
+//! ```compile_fail
+//! fn reject(effect_key: rtk_crypto::EffectKey) {
+//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || effect_key);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(private_key: rtk_crypto::SigningKey) {
+//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || private_key);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(passphrase: rtk_crypto::Passphrase) {
+//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || passphrase);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(secret_key: rtk_crypto::AeadKey) {
+//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || secret_key);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(secret_value: zeroize::Zeroizing<Vec<u8>>) {
+//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || secret_value);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(token: zeroize::Zeroizing<String>) {
+//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || token);
+//! }
+//! ```
 pub use rtk_env::log::*;
 use std::path::PathBuf;
 #[cfg(unix)]
@@ -25,6 +56,9 @@ pub const PRIVATE: Files = Files {
     directory: |p| crate::private_fs::directory(p),
     #[cfg(not(any(unix, windows)))]
     directory: |_| Err(std::io::ErrorKind::Unsupported.into()),
+    #[cfg(windows)]
+    create: crate::private_fs::create_segment,
+    #[cfg(not(windows))]
     create: |p| crate::private_fs::create(p),
     open: |p| crate::private_fs::open(p),
 };

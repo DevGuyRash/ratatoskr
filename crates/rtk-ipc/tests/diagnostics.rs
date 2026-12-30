@@ -42,3 +42,14 @@ async fn two_interleaved_operations_restore_their_context() {
     assert_eq!(observed, (Some(a), Some(b)));
     assert!(current().is_none());
 }
+
+proptest::proptest! {
+    #[test]
+    fn request_framing_never_exceeds_the_payload_limit(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..256)) {
+        let runtime=tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut input=bytes.as_slice();
+        if let Ok((_,frame))=runtime.block_on(read_call(&mut input,64)){
+            proptest::prop_assert!(frame.len()<=64);
+        }
+    }
+}

@@ -62,6 +62,7 @@ pub enum Program {
 pub enum Step {
     Process,
     Api,
+    Tool,
     Client,
     Ipc,
     Network,
@@ -216,11 +217,12 @@ impl Context {
         CURRENT.get()
     }
     pub fn story(self) -> Option<Story> {
-        if self.quiet {
-            None
-        } else {
-            self.story.or_else(|| LOG.get().map(|l| l.root))
-        }
+        if self.quiet { None } else { self.local_story() }
+    }
+    /// A private transport may pass an ID to correlate pre-delivery setup even when
+    /// the observations that follow it are suppressed.
+    pub fn local_story(self) -> Option<Story> {
+        self.story.or_else(|| LOG.get().map(|l| l.root))
     }
     /// Only the launcher may use this, strictly before the first secret-dependent step.
     pub fn cell_preparation() -> Self {
@@ -287,7 +289,7 @@ struct Logger {
 }
 enum Command {
     Write(Box<Record>),
-    Flush(SyncSender<()>),
+    Flush(Box<Record>, SyncSender<()>),
 }
 static LOG: OnceLock<Logger> = OnceLock::new();
 
@@ -370,6 +372,31 @@ pub fn link(request: Option<RequestId>, attempt: Option<AttemptId>, message: Opt
         r.attempt = attempt;
         r.message = message
     });
+}
+
+/// For a reviewed source outside credential handling. Bound causal chains too,
+/// including a third-party error that returns itself as its source.
+pub fn causes(error: &(dyn std::error::Error + 'static)) -> String {
+    #[cfg(feature = "dev-logs")]
+    {
+        let mut message = error.to_string();
+        let mut source = error.source();
+        for _ in 0..8 {
+            let Some(cause) = source else { break };
+            if message.len() >= 2048 {
+                break;
+            }
+            message.push_str(" <- ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        message
+    }
+    #[cfg(not(feature = "dev-logs"))]
+    {
+        let _ = error;
+        String::new()
+    }
 }
 
 /// Only reviewed non-credential sources. The ordinary implementation neither calls nor
@@ -557,24 +584,35 @@ pub fn start(program: Program, directory: Option<PathBuf>, files: Files) {
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if !Context::current().quiet && std::thread::current().name() != Some("rtk-diagnostics") {
-            emit(Step::Process, Event::Panic, Level::Error, |r| {
+            flush(Event::Panic, Level::Error, |r| {
                 r.line = info.location().map_or(0, |l| l.line())
             });
-            flush();
         }
         old(info);
     }));
     emit(Step::Process, Event::Start, Level::Info, |_| {});
 }
 
-fn flush() {
+// The terminal record and the sync acknowledgement travel together. Even if ordinary
+// events have filled the queue it cannot sync successfully without the last record.
+fn flush(event: Event, level: Level, fields: impl FnOnce(&mut Record)) {
     let Some(log) = LOG.get() else { return };
+    if Context::current().quiet {
+        return;
+    }
+    let mut record = log.record(Step::Process, event, level);
+    fields(&mut record);
     let (reply, rx) = mpsc::sync_channel(1);
+    let mut command = Command::Flush(Box::new(record), reply);
     let until = Instant::now() + Duration::from_millis(500);
     while Instant::now() < until {
-        if log.sender.try_send(Command::Flush(reply.clone())).is_ok() {
-            let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
-            break;
+        match log.sender.try_send(command) {
+            Ok(()) => {
+                let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+                return;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return,
+            Err(mpsc::TrySendError::Full(pending)) => command = pending,
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -583,10 +621,9 @@ fn flush() {
 /// Call before process::exit, which does not run destructors.
 pub fn exit(success: bool) {
     let level = if success { Level::Info } else { Level::Error };
-    emit(Step::Process, Event::Exit, level, |r| {
+    flush(Event::Exit, level, |r| {
         if !success {
-            r.outcome = Some(Outcome::Failed.diagnostic_name())
+            r.outcome = Some(Outcome::Failed.diagnostic_name());
         }
     });
-    flush();
 }

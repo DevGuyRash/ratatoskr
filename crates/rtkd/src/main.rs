@@ -2342,7 +2342,7 @@ async fn run(
         .join("authority/enrollment-broker.toml")
         .try_exists()
         .unwrap_or_else(|error| {
-            log::development_detail(Step::Enrollment, || error.to_string());
+            log::development_detail(Step::Enrollment, || rtk_env::log::causes(&error));
             log::failure(Step::Enrollment, &Outcome::Failed);
             false
         });

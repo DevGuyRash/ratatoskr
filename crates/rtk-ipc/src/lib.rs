@@ -77,7 +77,10 @@ pub fn current_user_id() -> u32 {
 
 #[cfg(unix)]
 pub async fn connect_stream(path: impl AsRef<Path>) -> Result<LocalStream, IpcError> {
-    Ok(LocalStream::connect(path).await?)
+    rtk_crypto::log::observe(rtk_crypto::log::Step::Ipc, None, async {
+        Ok(LocalStream::connect(path).await?)
+    })
+    .await
 }
 
 #[cfg(unix)]
@@ -281,7 +284,7 @@ pub async fn write_call<W: AsyncWrite + Unpin>(
     limit: usize,
 ) -> Result<(), IpcError> {
     if payload.len() <= limit.min(MAX_FRAME_SIZE)
-        && let Some(id) = rtk_crypto::log::Context::current().story()
+        && let Some(id) = rtk_crypto::log::Context::current().local_story()
     {
         writer.write_all(&u32::MAX.to_be_bytes()).await?;
         writer.write_all(id.wire().as_bytes()).await?;
@@ -985,33 +988,40 @@ pub async fn connect_with_server_uid(
     token: &ClientToken,
     expected_server_uid: u32,
 ) -> Result<AuthenticatedStream, IpcError> {
-    let stream = connect_stream(path).await?;
-    let peer = peer_credentials(&stream)?;
-    if peer.uid != expected_server_uid {
-        return Err(IpcError::PeerUidMismatch {
-            expected: expected_server_uid,
-            actual: peer.uid,
-        });
-    }
-    let token_id = token.id();
-    let mut stream = stream;
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let frame = auth_frame(token);
-        write_frame(&mut stream, &frame, AUTH_FRAME_BYTES).await?;
-        let response = read_frame(&mut stream, AUTH_RESPONSE_MAX_BYTES).await?;
-        if response != AUTH_OK {
-            return Err(IpcError::TokenRejected);
-        }
-        Ok::<(), IpcError>(())
-    })
+    rtk_crypto::log::observe(
+        rtk_crypto::log::Step::Authentication,
+        Some(HANDSHAKE_TIMEOUT),
+        async {
+            let stream = connect_stream(path).await?;
+            let peer = peer_credentials(&stream)?;
+            if peer.uid != expected_server_uid {
+                return Err(IpcError::PeerUidMismatch {
+                    expected: expected_server_uid,
+                    actual: peer.uid,
+                });
+            }
+            let token_id = token.id();
+            let mut stream = stream;
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                let frame = auth_frame(token);
+                write_frame(&mut stream, &frame, AUTH_FRAME_BYTES).await?;
+                let response = read_frame(&mut stream, AUTH_RESPONSE_MAX_BYTES).await?;
+                if response != AUTH_OK {
+                    return Err(IpcError::TokenRejected);
+                }
+                Ok::<(), IpcError>(())
+            })
+            .await
+            .map_err(|_| IpcError::HandshakeTimedOut)??;
+            Ok(AuthenticatedStream {
+                stream,
+                peer,
+                token_id,
+                lease: None,
+            })
+        },
+    )
     .await
-    .map_err(|_| IpcError::HandshakeTimedOut)??;
-    Ok(AuthenticatedStream {
-        stream,
-        peer,
-        token_id,
-        lease: None,
-    })
 }
 
 #[cfg(any(unix, windows))]

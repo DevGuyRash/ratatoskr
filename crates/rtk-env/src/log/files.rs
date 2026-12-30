@@ -82,6 +82,7 @@ impl Writer {
             let path = dir.join(format!("events-{time}-{}.jsonl", std::process::id()));
             match (self.files.create)(&path) {
                 Ok(file) => {
+                    #[cfg(not(windows))]
                     file.try_lock().map_err(io::Error::other)?;
                     self.created = time;
                     self.bytes = 0;
@@ -142,7 +143,10 @@ pub(super) fn run(files: Files, rx: Receiver<Command>) {
                     log.lost.fetch_add(1, Relaxed);
                 }
             }
-            Ok(Command::Flush(reply)) => {
+            Ok(Command::Flush(record, reply)) => {
+                if writer.write(&record).is_err() {
+                    log.lost.fetch_add(1, Relaxed);
+                }
                 if let Some(f) = &writer.active
                     && f.sync_data().is_err()
                 {

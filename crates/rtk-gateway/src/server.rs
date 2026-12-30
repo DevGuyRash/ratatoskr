@@ -422,6 +422,21 @@ impl Gateway {
         auth: &Authenticated,
         request: api::Request,
     ) -> Result<serde_json::Value> {
+        use rtk_sdk::services::env::log::{self, Context, Step};
+        api::operation_context(request.operation(), Context::incoming(None))
+            .scope(log::observe(
+                Step::Gateway,
+                None,
+                self.execute_inner(auth, request),
+            ))
+            .await
+    }
+
+    async fn execute_inner(
+        &self,
+        auth: &Authenticated,
+        request: api::Request,
+    ) -> Result<serde_json::Value> {
         if !matches!(&request, api::Request::SecretUse(_)) {
             self.custodian.conformance().await?;
         }
