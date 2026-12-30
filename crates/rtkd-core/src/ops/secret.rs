@@ -1040,6 +1040,7 @@ async fn plan_record(
         metadata,
         principal,
         recipients,
+        current.map(|record| &record.policy),
         slot,
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
@@ -1529,6 +1530,7 @@ fn policy_from_input(
     input: &rtk_api::dto::SecretMetadataInput,
     principal: rtk_types::PrincipalId,
     recipients: Vec<Recipient>,
+    previous: Option<&UsePolicy>,
     slot: &Slot,
     t_cell: bool,
 ) -> Result<UsePolicy> {
@@ -1543,6 +1545,18 @@ fn policy_from_input(
     let handle = slot.handle;
     let uses = use_clauses(&input.policy, Some(slot.generation))?;
     let budget = match &input.policy.budget {
+        rtk_api::dto::SecretBudgetInput::Carry {} => {
+            let old = previous.filter(|p| p.budget.mode == BudgetMode::Partitioned
+                && p.recipients.len() == recipients.len()
+                && p.recipients.iter().all(|r| recipients.contains(r)))
+                .ok_or_else(|| Error::refused(Outcome::PolicyDenied,
+                    "carry requires a partitioned rotation with the same recipients and custodians"))?;
+            let mut budget = old.budget.clone();
+            // The entire previous allocation fits under the unchanged ceiling,
+            // including spends made while this proposal awaits confirmation.
+            budget.carry = Some(budget.slices.iter().map(|s| (s.id, s.size)).collect());
+            budget
+        }
         rtk_api::dto::SecretBudgetInput::None {} => BudgetPolicy {
             mode: BudgetMode::None,
             count: None,
@@ -1610,7 +1624,7 @@ fn policy_from_input(
             }
         }
     }
-    let policy = UsePolicy {
+    Ok(UsePolicy {
         handle,
         lineage: slot.lineage,
         creator: principal,
@@ -1642,8 +1656,7 @@ fn policy_from_input(
         q_l: input.policy.q_l,
         carry_key: None,
         revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
-    };
-    Ok(policy)
+    })
 }
 
 /// A veiled use (§7.11 "veiled uses"): the operator-provisioned executable the creator names by
@@ -2162,6 +2175,9 @@ pub fn render_activation(
     text.push_str("If it is for another of your devices, compare the key with what `rtk custodian get` shows there.\n");
     text.push_str("This deadline includes the space's retention ceiling measured from proposal creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
+    if policy.budget.carry.is_some() {
+        text.push_str("Keep the previous use limits. Earlier uses and transfers still count.\n");
+    }
     if policy.acknowledgments.accept_unevidenced_recovery {
         let shown = policy
             .acknowledgments

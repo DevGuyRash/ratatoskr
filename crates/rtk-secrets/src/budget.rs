@@ -36,8 +36,46 @@ pub struct BudgetPolicy {
     /// only the creator decides it. `None` resets the count. `Some(basis)` carries it and names,
     /// for every slice of a partitioned budget, the spend (uses plus relayed allowance) the new
     /// count accounts for; an uncounted carry names none. Sequenced counts never carry.
+    #[serde(
+        serialize_with = "serialize_carry",
+        deserialize_with = "deserialize_carry"
+    )]
     pub carry: Option<BTreeMap<SliceId, u64>>,
 }
+// JSON object keys cannot be byte arrays. Render ordered pairs for
+// confirmation and explanation while preserving the signed RCE map.
+fn serialize_carry<S: serde::Serializer>(
+    carry: &Option<BTreeMap<SliceId, u64>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        carry
+            .as_ref()
+            .map(|m| m.iter().collect::<Vec<_>>())
+            .serialize(serializer)
+    } else {
+        carry.serialize(serializer)
+    }
+}
+
+fn deserialize_carry<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<BTreeMap<SliceId, u64>>, D::Error> {
+    if !deserializer.is_human_readable() {
+        return Deserialize::deserialize(deserializer);
+    }
+    Option::<Vec<(SliceId, u64)>>::deserialize(deserializer)?
+        .map(|pairs| {
+            let len = pairs.len();
+            let map: BTreeMap<_, _> = pairs.into_iter().collect();
+            if map.len() != len {
+                return Err(serde::de::Error::custom("duplicate carry slice"));
+            }
+            Ok(map)
+        })
+        .transpose()
+}
+
 impl BudgetPolicy {
     pub fn validate(&self, custodians: &BTreeSet<CustodianId>) -> Result<()> {
         if custodians.is_empty() {

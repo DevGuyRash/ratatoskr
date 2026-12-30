@@ -591,6 +591,8 @@ If either response is lost, keep the original attempt. The custodian can return 
 
 Give `secret put` the same handle in `rotates`. Generating or exchanging a new independent value adds a term to the recovery sum. At the live value limit, retire the old credential at the issuer or include `accept-unevidenced-recovery` in the policy acknowledgments. Check the current recovery sum and live count on the confirming device before accepting this exception. A changed sum requires a new decision.
 
+To keep the same partitioned limit across rotations, set `policy.budget` to `{"mode":"carry"}`. Keep the same recipients and custodian keys. Each custodian deducts prior uses and transfers from its original slice, including spending while approval was pending. An explicit new allocation starts fresh. Sequenced counts cannot carry across policy digests.
+
 ## Ending a shared credential
 
 Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.

@@ -344,6 +344,8 @@ pub struct SecretUseRate {
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SecretBudgetInput {
+    /// Keep the previous partitioned allocation and debit all prior spending.
+    Carry {},
     None {},
     Sequenced {
         uses: u64,
@@ -364,6 +366,7 @@ impl<'de> Deserialize<'de> for SecretBudgetInput {
             deny_unknown_fields
         )]
         enum Fields {
+            Carry {},
             None {},
             Sequenced {
                 uses: u64,

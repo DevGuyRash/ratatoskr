@@ -2365,6 +2365,7 @@ async fn rotated_key(backend: common::Backend, interrupt: bool) {
             Some(handle),
             |metadata| {
                 jwt_signing(metadata);
+                metadata["policy"]["budget"] = serde_json::json!({"mode":"carry"});
                 metadata["policy"]["acknowledgments"]
                     .as_array_mut()
                     .unwrap()
@@ -2380,6 +2381,18 @@ async fn rotated_key(backend: common::Backend, interrupt: bool) {
             .await,
     );
     assert_ne!(public_key(&fixture, handle).await, second);
+    let _ = sign_jwt(&fixture, handle).await;
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert_eq!(
+        view.handle.decode().unwrap().budget_remaining(),
+        Some(0),
+        "one use each in v2 and v3 consumes the shared two-use slice"
+    );
     fixture.stop().await;
 }
 #[cfg(target_os = "linux")]

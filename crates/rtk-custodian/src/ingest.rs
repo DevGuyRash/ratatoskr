@@ -1460,7 +1460,12 @@ fn creation_handle(
                 enforcement: rtk_types::EnforcementClass::X1,
             })
             .collect(),
-        state.remaining_count(None),
+        policy
+            .budget
+            .carry
+            .is_none()
+            .then(|| state.remaining_count(None))
+            .flatten(),
         policy.expires,
         labels,
     )
