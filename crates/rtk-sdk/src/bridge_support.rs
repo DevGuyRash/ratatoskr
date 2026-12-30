@@ -922,7 +922,7 @@ fn bridge_permission(
     let accepted = pair_of(ctx, space)?
         .filter(|pair| pair.accepted)
         .map(|pair| pair.registration);
-    Ok(move |id, candidate: Option<&BridgeCandidate>| {
+    Ok(move |id: Option<_>, candidate: Option<&BridgeCandidate>| {
         if decision.withdrawn {
             return false;
         }

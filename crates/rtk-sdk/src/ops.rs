@@ -249,6 +249,8 @@ pub(crate) fn install_notices(
             sender: notice.author,
             sender_certificate: None,
             mls: Vec::new(),
+            bundled: Vec::new(),
+            joined: 0,
             status: MessageStatus::HistoryOnly,
             received_at: ctx.now,
             superseded_by: None,
