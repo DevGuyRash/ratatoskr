@@ -191,6 +191,7 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
         "endpoint.feeds",
         Box::new(move |client: &Client| {
             let query = FeedQuery {
+                control_after: None,
                 nonce: nonce(),
                 device: client.id.device,
                 spaces: vec![space],
