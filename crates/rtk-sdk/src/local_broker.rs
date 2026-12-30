@@ -531,7 +531,9 @@ pub(crate) fn project_rights(
                     {
                         let right = rtk_policy::Right::new(format!("spend:{ledger}"))?;
                         if let Some(end) =
-                            record.policy.runs_out(*principal, right.as_str(), ctx.now)
+                            record
+                                .policy
+                                .runs_out(*principal, &[right.as_str()], ctx.now)
                         {
                             expires
                                 .entry(*principal)
