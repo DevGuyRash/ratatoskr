@@ -639,6 +639,8 @@ pub struct RateLimits {
     pub feeds: Rate,
     /// Session establishments, per device.
     pub sessions: Rate,
+    /// Reaction updates across spaces, per principal and per org (§6.9).
+    pub reactions: Rate,
     /// Push pings, per device.
     pub pings: Rate,
     /// Link fetches, per address.
@@ -669,6 +671,7 @@ impl Default for RateLimits {
             space_searches: Rate::new(600, 60_000),
             feeds: Rate::new(600, 60_000),
             sessions: Rate::new(30, 60_000),
+            reactions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
             link_fetches: Rate::new(120, 60_000),
             link_creations: Rate::new(60, 3_600_000),

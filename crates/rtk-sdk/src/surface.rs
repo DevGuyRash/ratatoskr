@@ -176,6 +176,7 @@ impl Endpoint {
             reply_to: held.body.reply_to,
             reply: None,
             mentions: Vec::new(),
+            links: held.body.refs.iter().map(crate::native_locator).collect(),
             refs: held.body.refs.iter().map(artifact).collect::<Result<_>>()?,
             attachments: attachments(held.body.attachments),
             supersedes: None,
@@ -219,6 +220,7 @@ impl Endpoint {
             reply_to: message.reply_to,
             reply: None,
             mentions: Vec::new(),
+            links: message.refs.iter().map(crate::native_locator).collect(),
             refs: message.refs.iter().map(artifact).collect::<Result<_>>()?,
             attachments: message
                 .attachments
@@ -400,6 +402,7 @@ pub(crate) fn held_view(
             .zip(view.reply_meta)
             .map(|(state, meta)| reply(state, meta)),
         mentions,
+        links: view.refs.iter().map(crate::native_locator).collect(),
         refs: view.refs.iter().map(artifact).collect::<Result<_>>()?,
         attachments: attachments(view.attachments),
         supersedes,
@@ -466,6 +469,7 @@ fn withheld(
         reply: None,
         mentions: Vec::new(),
         refs: Vec::new(),
+        links: Vec::new(),
         attachments: Vec::new(),
         supersedes: None,
         superseded_by: None,

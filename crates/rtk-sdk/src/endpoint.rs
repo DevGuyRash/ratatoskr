@@ -142,6 +142,8 @@ pub(crate) struct Inner {
     pub verified_egress: Mutex<VerifiedEgressCache>,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
+    /// A reader needs a burn head that covers a quoted reply (§6.7).
+    pub quote_sync: tokio::sync::Notify,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
     /// One speculative MLS application opening at a time per group.
@@ -784,6 +786,7 @@ impl Endpoint {
                 read_to_end: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
+                quote_sync: Default::default(),
                 evidence_locks: Default::default(),
                 openings: Default::default(),
                 #[cfg(feature = "test-support")]

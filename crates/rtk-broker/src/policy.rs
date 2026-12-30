@@ -164,6 +164,9 @@ pub struct SpacePolicy {
     /// Whether the space allows webhooks (§17.3). Where it does not, no role grants one.
     #[serde(default = "allowed", skip_serializing_if = "is_allowed")]
     pub webhooks: bool,
+    /// Fixed at creation when the members choose one public thread ID (§24 T30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_thread: Option<rtk_types::ThreadId>,
     /// The space's own policy says Listed, and the space is Unlisted here only until its card can
     /// carry an admission key (§13.9). What is said in a transparent space from then on is meant
     /// for everyone, and becomes readable with the card.
@@ -243,6 +246,7 @@ impl SpacePolicy {
             max_hops: crate::config::DEFAULT_MAX_HOPS,
             budgets: BTreeMap::new(),
             webhooks: true,
+            only_thread: None,
             awaiting_card: false,
             expires: BTreeMap::new(),
             wake_limits: BTreeMap::new(),
@@ -637,7 +641,10 @@ impl SpacePolicy {
         }
         let held = current.rights_at(principal, at);
         // Whether the space is transparent is fixed with its MLS group (§6.2).
-        if self.lock != current.lock || self.confidentiality != current.confidentiality {
+        if self.lock != current.lock
+            || self.confidentiality != current.confidentiality
+            || self.only_thread != current.only_thread
+        {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         // An editor of named roles may bring the rights enforced here in line with them, and

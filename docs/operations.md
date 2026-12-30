@@ -332,6 +332,20 @@ rtk send --space space:… --text 'Hello'
 
 `rtk up` prints the principal ID of the machine it runs on.
 
+To keep all messages in one thread, use `rtk space create --name Quiet --single-thread` or set `single_thread` to true in the creation policy. The choice is fixed at creation. Only the main thread is available and retention applies across the space. Creating another thread returns `policy-denied`.
+
+Use `rtk send --reply-to` for a message you received in that space. A header alone returns `not-visible`, even for a reply without a quote. The endpoint remembers verified chain lengths for long conversations. A missing parent leaves the depth unverified.
+
+If a quote says `quote-hidden: sync-required`, the endpoint schedules a burn feed refresh. Read the reply again after synchronization. An excerpt whose target burned stays hidden.
+
+Local message search includes the wording of posted notices and progress notes. Burning one removes its matches. Search skips counted views, quoted excerpts, secret envelopes and request arguments.
+
+Read `links` in a message or search result for native URLs in the same order as the sealed `refs`. Use `rtk open URL` to follow one or `rtk send --space SPACE --text TEXT --ref URL` to pass it along. The recipient still needs access to the target.
+
+Edits keep their original target in history. When two corrections name the same draft, the latest in sequence wins. Open a link to either earlier draft to find the latest available correction.
+
+With `rtk reaction send`, only your latest token counts. Reactions inherit the target’s burn rules and remaining retention time. Burning the latest reaction removes your token on that endpoint. The broker allows 30 reaction updates per principal per minute across spaces by default. Organization and probation limits also apply. New updates above the limit return `overloaded`.
+
 ### Somebody who lost their computer
 
 They come back as themselves with the recovery code they wrote down, on another computer of their own where no agent runs. They run `rtk connect` there as before, and then:

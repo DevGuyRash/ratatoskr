@@ -428,6 +428,9 @@ fn judge_item(
     boundary: Boundary,
 ) -> std::result::Result<Judged, Rejection> {
     let header = &opened.header().statement;
+    record
+        .check_thread(header.thread, &opened.body().payload)
+        .map_err(at_step(3))?;
     if crate::state_control::hides_what_it_takes(header, &opened.body().payload) {
         return Err(Rejection::Step(3, Outcome::HeaderMismatch));
     }

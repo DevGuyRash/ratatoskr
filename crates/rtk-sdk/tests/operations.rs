@@ -24,7 +24,7 @@ async fn auto_reply(
     endpoint.send(compose).await
 }
 
-async fn truncated_reply_depth_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+async fn long_reply_depth_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -70,20 +70,10 @@ where
         let meta = bob.endpoint.body(message).await.unwrap().reply_meta;
         if depth == 0 {
             assert_eq!(meta, None);
-        } else if depth <= 64 {
-            let meta = meta.unwrap();
-            assert_eq!(meta.depth, depth);
-            assert!(meta.depth_verified);
         } else {
             let meta = meta.unwrap();
-            assert!(
-                !meta.depth_verified,
-                "a truncated walk cannot certify depth {depth}"
-            );
-            assert!(
-                meta.depth >= 8,
-                "retain the lower bound used by the automatic-reply cap"
-            );
+            assert_eq!(meta.depth, depth);
+            assert!(meta.depth_verified, "held ancestors at depth {depth}");
         }
         target = Some(message);
     }
@@ -91,26 +81,26 @@ where
         auto_reply(&bob.endpoint, target.unwrap(), thread, "do not loop")
             .await
             .is_err(),
-        "an unverified exact depth must not bypass the known lower bound"
+        "a verified long chain must still stop automatic replies"
     );
     a.close().await;
     b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_truncated_reply_depth_is_unverified_on_sqlite() {
+async fn a_complete_long_reply_depth_is_verified_on_sqlite() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    truncated_reply_depth_case(&pki, &broker).await;
+    long_reply_depth_case(&pki, &broker).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_truncated_reply_depth_is_unverified_on_postgresql() {
+async fn a_complete_long_reply_depth_is_verified_on_postgresql() {
     let pki = common::system_pki();
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    truncated_reply_depth_case(&pki, &broker).await;
+    long_reply_depth_case(&pki, &broker).await;
 }
 
 async fn metadata_only_locators_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
@@ -198,6 +188,21 @@ where
             } else {
                 rtk_sdk::HistoryStatus::Withheld
             }
+        );
+        assert_eq!(
+            bob.endpoint
+                .reply(target, thread, "answer".into(), None)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotVisible
+        );
+        assert_eq!(
+            auto_reply(&bob.endpoint, target, thread, "automatic")
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotVisible
         );
         for locator in [
             locator.clone(),
@@ -748,20 +753,28 @@ async fn replies_resolve_at_the_recipient_with_checked_quotes_and_the_replied_to
         .await
         .unwrap();
     let quoting = p.delivered(&p.bob, id, &p.alice).await;
-    // Without a fresh burn-feed head reaching the reply, the excerpt stays hidden (§6.7).
+    p.broker.burn_sync_page(
+        p.space,
+        Ok(rtk_broker::burn_feed::Page {
+            query: rtk_broker::burn_feed::Query {
+                space: p.space,
+                after: 0,
+                nonce: [0; 32],
+            },
+            entries: vec![],
+            head: p.pki.burn_head(p.space, quoting.seq),
+        }),
+    );
+    // Reading the hidden excerpt schedules the replay without a manual refresh.
     assert_eq!(
         p.alice.endpoint.reply_state(quoting).await.unwrap(),
         ReplyState::Resolved(Some(Quoted::Hidden(Outcome::QuoteHiddenSyncRequired)))
     );
-    p.alice
-        .endpoint
-        .apply_burn_feed(p.space, Vec::new(), p.pki.burn_head(p.space, quoting.seq))
-        .await
-        .unwrap();
-    assert_eq!(
-        p.alice.endpoint.reply_state(quoting).await.unwrap(),
-        ReplyState::Resolved(Some(Quoted::Verified("quick brown".into())))
-    );
+    eventually(&p.alice.endpoint, || async {
+        p.alice.endpoint.reply_state(quoting).await.unwrap()
+            == ReplyState::Resolved(Some(Quoted::Verified("quick brown".into())))
+    })
+    .await;
     assert!(
         p.alice
             .endpoint
@@ -912,6 +925,51 @@ async fn a_reply_to_a_message_the_recipient_never_saw_renders_target_unavailable
         .await
         .unwrap();
     c.close().await;
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_of_stale_versions_share_one_sequence_order() {
+    let p = Pair::direct(189).await;
+    let root = p.text(&p.alice, &p.bob, "original").await;
+    let mut versions = vec![root];
+    for (parent, text) in [(0, "first"), (0, "second"), (1, "last")] {
+        let id = p
+            .alice
+            .endpoint
+            .edit(versions[parent], p.thread, text.into())
+            .await
+            .unwrap();
+        let current = p.delivered(&p.alice, id, &p.bob).await;
+        for prior in &versions {
+            let link = p.alice.endpoint.create_locator(*prior).await.unwrap();
+            assert_eq!(
+                p.bob.endpoint.resolve_locator(link).await.unwrap(),
+                LocatorResolution::Superseded {
+                    original: *prior,
+                    latest: current
+                }
+            );
+            assert!(
+                p.bob
+                    .endpoint
+                    .superseded_by(*prior)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        versions.push(current);
+    }
+    p.bob.endpoint.burn_local(versions[3]).await.unwrap();
+    let link = p.alice.endpoint.create_locator(versions[1]).await.unwrap();
+    assert_eq!(
+        p.bob.endpoint.resolve_locator(link).await.unwrap(),
+        LocatorResolution::Superseded {
+            original: versions[1],
+            latest: versions[2]
+        }
+    );
     p.close().await;
 }
 
@@ -1278,6 +1336,69 @@ async fn locators_carry_no_content_resolve_only_for_members_and_survive_rotation
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reactions_inherit_deadlines_and_burning_the_latest_clears_the_count() {
+    use rtk_types::BurnTrigger;
+    let p = Pair::direct(193).await;
+    let mut compose = Compose::new(
+        p.space,
+        p.thread,
+        Payload::Text(TextPayload {
+            text: "temporary".into(),
+            supersedes: None,
+        }),
+    );
+    let reads = BurnTrigger::AfterNReads { n: 3 };
+    let after = DurationMs::from_hours(1);
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([reads, BurnTrigger::AfterDuration { after }]),
+        hide_until_floor: false,
+    });
+    let id = p.alice.endpoint.send(compose).await.unwrap();
+    let target = p.delivered(&p.alice, id, &p.bob).await;
+    let at = p
+        .alice
+        .endpoint
+        .history_entry(target)
+        .await
+        .unwrap()
+        .unwrap()
+        .at
+        .saturating_add(after);
+    let mut copies = Vec::new();
+    for _ in 0..2 {
+        let id = p
+            .bob
+            .endpoint
+            .react(target, p.thread, ReactionToken::Seen)
+            .await
+            .unwrap();
+        let sent = p.delivered(&p.bob, id, &p.alice).await;
+        let trace = p.alice.endpoint.message_trace(sent).await.unwrap();
+        assert!(trace.burn.triggers.triggers().contains(&reads));
+        assert!(
+            trace
+                .burn
+                .triggers
+                .triggers()
+                .contains(&BurnTrigger::AtTime { at })
+        );
+        copies.push(sent);
+    }
+    for (copy, count) in copies.into_iter().zip([1, 0]) {
+        p.alice.endpoint.burn_local(copy).await.unwrap();
+        assert_eq!(
+            p.alice
+                .endpoint
+                .reactions(target, ReactionToken::Seen)
+                .await
+                .unwrap(),
+            count
+        );
+    }
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mentions_reactions_and_approvals_carry_no_authority() {
     let p = Pair::direct(193).await;
     let stranger = PrincipalId::from_bytes([0x42; 16]);
@@ -1417,6 +1538,14 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
     let notice = p.delivered(&p.alice, id, &p.bob).await;
     let pinned = p.bob.endpoint.notices(p.space).await.unwrap();
     assert_eq!(pinned.len(), 1);
+    assert_eq!(
+        p.bob
+            .endpoint
+            .search(p.space, "frozen".into(), 10)
+            .await
+            .unwrap(),
+        vec![notice]
+    );
     assert_eq!(pinned[0].text, "deploys frozen");
     assert_eq!(
         p.bob
@@ -1436,6 +1565,16 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
         .unwrap();
     p.delivered(&p.alice, id, &p.bob).await;
     assert!(p.bob.endpoint.notices(p.space).await.unwrap().is_empty());
+
+    p.bob.endpoint.burn_local(notice).await.unwrap();
+    assert!(
+        p.bob
+            .endpoint
+            .search(p.space, "frozen".into(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Reminders are local; one that came due while the endpoint was away fires late.
     let soon = p

@@ -13,6 +13,9 @@ use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, RetentionClass, Tim
 /// quote is not among them: a reply goes on without an excerpt that ended.
 pub(crate) fn direct(tx: &Tx<'_>, compose: &Compose) -> Result<BTreeSet<MessageRef>> {
     let mut sources = compose.derived_from.clone();
+    if let Payload::Reaction(reaction) = &compose.payload {
+        sources.insert(reaction.target);
+    }
     let copied = compose.attachments.iter();
     sources.extend(copied.filter_map(|attachment| attachment.source));
     // A foreign parent contributes signed ancestry and sealed constraints,
@@ -28,7 +31,7 @@ pub(crate) fn direct(tx: &Tx<'_>, compose: &Compose) -> Result<BTreeSet<MessageR
 pub(crate) fn compose(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
-    compose: &Compose,
+    compose: &mut Compose,
     burn: &mut HeaderBurnClass,
 ) -> Result<MessageLineage> {
     let mut sources = direct(ctx.tx, compose)?;
@@ -83,7 +86,12 @@ pub(crate) fn compose(
         }
         burn.triggers = BurnClass::new(triggers);
         let envelope = record.policy.envelope()?;
-        if envelope.retention.floor() < retention.floor() {
+        if matches!(compose.payload, Payload::Reaction(_)) {
+            compose.retention = Some(rtk_retention::policy::tighten_retention(
+                compose.retention.unwrap_or(retention),
+                retention,
+            )?);
+        } else if envelope.retention.floor() < retention.floor() {
             return Err(Outcome::BurnConflictsRetentionFloor.into());
         }
     }
@@ -181,6 +189,12 @@ pub(crate) fn check(
         return Err(Outcome::HeaderMismatch.into());
     }
     let header = &opened.header().statement;
+    if let Payload::Reaction(reaction) = &body.payload
+        && (reaction.target.space != header.space
+            || !body.lineage.derived_from.contains(&reaction.target))
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     // One in the clear names no other space, so it cannot repeat what a source says of one.
     let clear =
         crate::transparent::travels(&crate::space::load(ctx.tx, header.space)?, &header.kind)?;

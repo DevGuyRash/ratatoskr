@@ -389,6 +389,7 @@ pub(super) async fn content(
             .chain(secret)
             .chain(content)
             .chain(attachments)
+            .chain(view.links)
             .chain(reply)
             .chain(superseded)
             .collect::<Vec<_>>()

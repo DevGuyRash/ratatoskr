@@ -4557,6 +4557,10 @@
               "default": false,
               "type": "boolean"
             },
+            "single_thread": {
+              "default": false,
+              "type": "boolean"
+            },
             "swarm_budget": {
               "default": null,
               "format": "uint32",
@@ -5326,6 +5330,10 @@
               "type": "boolean"
             },
             "respond_only_when_addressed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "single_thread": {
               "default": false,
               "type": "boolean"
             },
@@ -6421,6 +6429,10 @@
               "type": "boolean"
             },
             "respond_only_when_addressed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "single_thread": {
               "default": false,
               "type": "boolean"
             },
@@ -7661,6 +7673,10 @@
               "type": "boolean"
             },
             "respond_only_when_addressed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "single_thread": {
               "default": false,
               "type": "boolean"
             },
@@ -18982,6 +18998,10 @@
               "type": "boolean"
             },
             "respond_only_when_addressed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "single_thread": {
               "default": false,
               "type": "boolean"
             },

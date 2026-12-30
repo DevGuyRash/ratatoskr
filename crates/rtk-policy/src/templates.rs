@@ -249,6 +249,9 @@ pub struct TemplatePolicy {
     /// delivery webhook is its transport, and not the space's to refuse.
     #[serde(default = "allowed", skip_serializing_if = "is_allowed")]
     pub webhooks_allowed: bool,
+    /// Only the main thread, with space-wide policy (§24 T30).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_thread: bool,
     pub discoverability: Discoverability,
     pub confidentiality: Confidentiality,
     pub join_mode: rtk_proto::JoinMode,
@@ -334,6 +337,7 @@ impl Default for TemplatePolicy {
             checkpoint_before: BTreeSet::new(),
             notify_allowed: true,
             webhooks_allowed: true,
+            single_thread: false,
             discoverability: Discoverability::Private,
             confidentiality: Confidentiality::Sealed,
             join_mode: rtk_proto::JoinMode::InviteOnly,

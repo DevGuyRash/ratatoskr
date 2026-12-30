@@ -28,6 +28,8 @@ on_both! {
     listing_a_space_publishes_nothing_said_before => listing;
     search_answers_only_who_may_read => search_access;
     a_long_search_continues_where_it_stopped => paging;
+    single_thread_policy_rejects_a_second_header_thread => single_thread;
+    reactions_have_a_default_limit_even_when_coalesced => reaction_limit;
     edits_and_reactions_follow_their_post => standing;
     a_burn_takes_a_post_out_of_everything => burns;
     the_operators_moderator_hides_a_post_from_the_public => moderation;
@@ -649,6 +651,81 @@ async fn paging(env: Env) {
     }
     assert_eq!(seen, expected, "every match once, newest first");
     assert_eq!(search.before, None, "and then it ends");
+    alice.close().await;
+    broker.stop().await;
+}
+
+async fn single_thread(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = serde_json::to_value(SpacePolicy::new_private(id.principal)).unwrap();
+    policy["only_thread"] = serde_json::json!(rtk_types::ThreadId::from_bytes([3; 16]));
+    let created = alice
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy: serde_json::from_value(policy).unwrap(),
+            retention: None,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
+    // A membership update has a public thread ID too.
+    let mut change = commit(&id, space, 0, rtk_types::Generation(1), &[], &[]);
+    let mut header = change.header.statement;
+    header.thread = rtk_types::ThreadId::from_bytes([4; 16]);
+    change.header = Signed::sign(header, &id.key).unwrap();
+    change.mls = mls_private(space, 0, 3, &change.header.aad().unwrap(), b"commit");
+    assert_eq!(refused(&alice.call(&change).await), Outcome::PolicyDenied);
+    let body = b"test";
+    let changed = altered_header(&id, space, &Spec::text(), body, |header| {
+        header.thread = rtk_types::ThreadId::from_bytes([4; 16]);
+    });
+    assert_eq!(
+        refusal(&mut alice, &message_with(changed, space, 0, body)).await,
+        Outcome::PolicyDenied
+    );
+    let sent = message(&id, space, 0, &Spec::text(), body);
+    open_or_refusal::<SendAccepted>(&alice.call(&sent).await).unwrap();
+    alice.close().await;
+    broker.stop().await;
+}
+
+async fn reaction_limit(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let [alice_id, bob_id] = std::array::from_fn(|_| env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    let target = post(&mut alice, forum, text("count once")).await;
+    let update = || {
+        clear_message(
+            &bob_id,
+            forum,
+            1,
+            &Spec::text(),
+            reaction(target, ReactionToken::Thanks),
+        )
+    };
+    let first = update();
+    let accepted = reference(&open_or_refusal(&bob.call(&first).await).unwrap());
+    for _ in 1..30 {
+        post(&mut bob, forum, reaction(target, ReactionToken::Thanks)).await;
+    }
+    assert_eq!(refusal(&mut bob, &update()).await, Outcome::Overloaded);
+    assert_eq!(
+        reference(&open_or_refusal(&bob.call(&first).await).unwrap()),
+        accepted
+    );
+    post(&mut bob, forum, text("ordinary message")).await;
+    bob.close().await;
     alice.close().await;
     broker.stop().await;
 }

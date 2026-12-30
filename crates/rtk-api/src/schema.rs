@@ -538,6 +538,8 @@ struct TemplatePolicySchema {
     pub notify_allowed: bool,
     #[schemars(default = "default_webhooks_allowed")]
     pub webhooks_allowed: bool,
+    #[schemars(default)]
+    pub single_thread: bool,
     pub discoverability: Via<Discoverability>,
     pub confidentiality: Via<Confidentiality>,
     pub join_mode: Via<rtk_proto::JoinMode>,

@@ -864,6 +864,19 @@ pub(crate) fn direct_peer(record: &SpaceRecord, me: PrincipalId) -> Option<Princ
 }
 
 impl SpaceRecord {
+    /// In a single-thread space no message can introduce a second partition,
+    /// even by announcing it inside the main thread (§24 T30).
+    pub(crate) fn check_thread(&self, thread: ThreadId, payload: &Payload) -> Result<()> {
+        if self.policy.policy.single_thread
+            && (thread != self.main_thread
+                || matches!(payload, Payload::Control(ControlPayload::Domain { name, .. })
+                    if name == THREAD_CONTROL || name == RETAINED_THREAD_CONTROL))
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(())
+    }
+
     /// Both peers see the sequenced join time, even when Welcomes arrive out of order.
     pub(crate) fn direct_order(&self) -> (Option<Timestamp>, SpaceId) {
         (self.paired_at, self.space)

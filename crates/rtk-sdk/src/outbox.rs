@@ -984,6 +984,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
 pub(crate) fn check_mechanisms(
     ctx: &mut Ctx<'_>,
     record: &space::SpaceRecord,
+    thread: ThreadId,
     payload: &Payload,
     refs: &[Locator],
 ) -> Result<()> {
@@ -998,6 +999,7 @@ pub(crate) fn check_mechanisms(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    record.check_thread(thread, payload)?;
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
         && name == crate::reputation::SHARED_CONTROL
     {
@@ -1083,7 +1085,7 @@ pub(crate) fn made_of(tx: &Tx<'_>, id: OutboxId) -> Result<BTreeSet<MessageRef>>
 pub(crate) fn inherited_burn(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
-    compose: &Compose,
+    compose: &mut Compose,
 ) -> Result<(HeaderBurnClass, rtk_proto::MessageLineage)> {
     let mut burn_class = chosen_burn(ctx, record, compose)?;
     if matches!(compose.payload, Payload::Text(_))
@@ -1197,7 +1199,13 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
-    check_mechanisms(ctx, &record, &compose.payload, &compose.refs)?;
+    check_mechanisms(
+        ctx,
+        &record,
+        compose.thread,
+        &compose.payload,
+        &compose.refs,
+    )?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
     if !record.policy.posts(
         ctx.principal()?,
@@ -1210,7 +1218,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if record.policy.is_guest(ctx.principal()?) {
         crate::join_link::guest_says(&compose.payload)?;
     }
-    let (mut burn_class, lineage) = inherited_burn(ctx, &record, &compose)?;
+    let (mut burn_class, lineage) = inherited_burn(ctx, &record, &mut compose)?;
     let made_of = crate::lineage::direct(ctx.tx, &compose)?;
     let mut envelope = if crate::state_control::lasts(&compose.payload) {
         let envelope = record.policy.envelope()?;
@@ -2594,32 +2602,35 @@ pub(crate) fn for_release(
             }
         }
         match verdict(
-            check_mechanisms(ctx, &record, &body.payload, &body.refs).and_then(|()| {
-                // Both a live send and a signed courier export must still
-                // satisfy the parent's current boundary and restrictions.
-                if let Some(origin) = ctx
-                    .tx
-                    .get::<SpaceId>(crate::ops::FOREIGN_PARENT, &entry.id.0)?
-                {
-                    let request = entry
-                        .meta
-                        .parent_request
-                        .ok_or(Outcome::DependencyMissing)?;
-                    let held = crate::ops::parent_record(ctx, entry.space, request)?;
-                    if held.space != origin
-                        || crate::receive::waiting_at_cursor(ctx.tx, origin)?
-                        || rtk_codec::to_vec(&crate::safety::constraints(ctx, origin, request)?)?
-                            != body.lineage.parent_constraints
+            check_mechanisms(ctx, &record, entry.meta.thread, &body.payload, &body.refs).and_then(
+                |()| {
+                    // Both a live send and a signed courier export must still
+                    // satisfy the parent's current boundary and restrictions.
+                    if let Some(origin) = ctx
+                        .tx
+                        .get::<SpaceId>(crate::ops::FOREIGN_PARENT, &entry.id.0)?
                     {
-                        return Err(Outcome::PolicyInputStale.into());
+                        let request = entry
+                            .meta
+                            .parent_request
+                            .ok_or(Outcome::DependencyMissing)?;
+                        let held = crate::ops::parent_record(ctx, entry.space, request)?;
+                        if held.space != origin
+                            || crate::receive::waiting_at_cursor(ctx.tx, origin)?
+                            || rtk_codec::to_vec(&crate::safety::constraints(
+                                ctx, origin, request,
+                            )?)? != body.lineage.parent_constraints
+                        {
+                            return Err(Outcome::PolicyInputStale.into());
+                        }
+                        parent_proof = Some(Box::new(rtk_proto::ParentProof {
+                            header: held.header,
+                            annotation: held.annotation,
+                        }));
                     }
-                    parent_proof = Some(Box::new(rtk_proto::ParentProof {
-                        header: held.header,
-                        annotation: held.annotation,
-                    }));
-                }
-                send_audit(ctx, entry.space, &body.payload)
-            }),
+                    send_audit(ctx, entry.space, &body.payload)
+                },
+            ),
         )? {
             Ok(event) => audit = event,
             Err(outcome) => refusal = Some(outcome),

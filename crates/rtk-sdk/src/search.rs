@@ -22,7 +22,16 @@ pub(crate) fn index(tx: &Tx<'_>, message: MessageRef, body: &SealedBody) -> Resu
     if let Some((original, _)) = crate::reshare::open(tx, body)? {
         return index(tx, message, &original);
     }
-    if let Some(text) = rtk_delivery::readable_text(&body.payload)? {
+    // Local history also includes readable typed prose (§6.9). Do not widen
+    // the set of public posts searchable at a transparent broker.
+    let text = match &body.payload {
+        rtk_proto::Payload::Notice(notice) if crate::ops::notice_posted(tx, message)? => {
+            Some(notice.text.clone())
+        }
+        rtk_proto::Payload::Progress(progress) => Some(progress.note.clone()),
+        payload => rtk_delivery::readable_text(payload)?,
+    };
+    if let Some(text) = text {
         let terms = terms(&text);
         for term in &terms {
             tx.put(POSTING, &key(term, message), &message)?;
@@ -41,7 +50,7 @@ pub(crate) fn remove(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
     tx.delete(REVERSE, &at)
 }
 impl Endpoint {
-    /// Case-insensitive whole-word intersection in local text/external-message history.
+    /// Case-insensitive whole-word intersection in local readable history.
     /// Quoted excerpts, secret envelopes, keys and request arguments are not indexed.
     pub async fn search(
         &self,

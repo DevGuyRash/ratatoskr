@@ -461,6 +461,11 @@ pub(crate) fn initial_policy(
     }
     policy.confidentiality = record.policy.policy.confidentiality;
     policy.webhooks = record.policy.policy.webhooks_allowed;
+    policy.only_thread = record
+        .policy
+        .policy
+        .single_thread
+        .then_some(record.main_thread);
     policy.generation = record.policy.generation;
     Ok(policy)
 }

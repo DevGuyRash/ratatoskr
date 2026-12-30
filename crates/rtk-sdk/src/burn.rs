@@ -134,8 +134,19 @@ pub(crate) fn derived(
     }
     tx.delete(kind::NOTICE, &key)?;
     tx.delete(kind::TOOK_EFFECT, &key)?;
+    tx.delete(crate::ops::VERIFIED_DEPTH, &key)?;
     tx.delete_prefix(kind::MENTION_RESULT, &key)?;
     tx.delete_prefix(kind::REACTION, &key)?;
+    if let Some(rtk_proto::Payload::Reaction(reaction)) = body.map(|b| &b.payload) {
+        let mut slot = seq_key(reaction.target.space, reaction.target.seq);
+        slot.extend_from_slice(record.sender.as_bytes());
+        if tx
+            .get::<(rtk_types::Seq, rtk_proto::ReactionToken)>(kind::REACTION, &slot)?
+            .is_some_and(|(seq, _)| seq == message.seq)
+        {
+            tx.delete(kind::REACTION, &slot)?;
+        }
+    }
     tx.delete(kind::CO_DEVICES, &key)?;
     if record.status == MessageStatus::Own {
         crate::outbox::forget_body(tx, header.idempotency_key)?;
@@ -371,6 +382,6 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
             .scan::<crate::ops::MentionResult>(kind::MENTION_RESULT, &key)?
             .is_empty()
         || !tx
-            .scan::<rtk_proto::ReactionToken>(kind::REACTION, &key)?
+            .scan::<(rtk_types::Seq, rtk_proto::ReactionToken)>(kind::REACTION, &key)?
             .is_empty())
 }

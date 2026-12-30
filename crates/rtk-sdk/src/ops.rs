@@ -702,6 +702,18 @@ pub(crate) fn apply_sequenced(
     {
         return Ok(Some(Outcome::PolicyDenied));
     }
+    // Only cache a structural count proved here. An author's higher claim
+    // applies to that reply alone and cannot certify the ancestry of another.
+    if let Some(parent) = body.reply_to {
+        let depth = derived_depth(ctx.tx, 0, Some(parent))?;
+        if depth.verified {
+            ctx.tx.put(
+                VERIFIED_DEPTH,
+                &seq_key(message.space, message.seq),
+                &depth.depth,
+            )?;
+        }
+    }
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, body)?;
     if own && !history_only {
@@ -714,9 +726,6 @@ pub(crate) fn apply_sequenced(
     }
     crate::reshare::record(ctx, annotation, header, body)?;
     crate::attachment::record(ctx, message, body)?;
-    if !header.statement.burn_class.is_per_principal() {
-        crate::search::index(ctx.tx, message, body)?;
-    }
     crate::burn::track_quote(ctx.tx, message, body)?;
     if own && !history_only {
         crate::mention::record_sent(ctx, record, &header.statement, &body.mentions, message)?;
@@ -1286,12 +1295,25 @@ pub(crate) fn apply_sequenced(
                 && held.header.statement.kind == Kind::Text
                 && target.seq < message.seq
             {
-                held.superseded_by = Some(
-                    held.superseded_by
-                        .map_or(message.seq, |s| s.max(message.seq)),
-                );
+                // Concurrent edits can name any earlier version. Append to the
+                // sequenced tail, keeping the signed target in the body (§6.10).
+                let root = edit_root(ctx.tx, *target)?;
+                let key = seq_key(record.space, root);
+                if let Some(tail) = ctx.tx.get::<Seq>(EDIT_TAIL, &key)? {
+                    if tail >= message.seq {
+                        return Ok(None);
+                    }
+                    held =
+                        ctx.tx
+                            .require(kind::MESSAGE, &seq_key(record.space, tail), "edit tail")?;
+                }
+                let previous = held.reference().seq;
+                held.superseded_by = Some(message.seq);
                 ctx.tx
-                    .put(kind::MESSAGE, &seq_key(target.space, target.seq), &held)?;
+                    .put(kind::MESSAGE, &seq_key(record.space, previous), &held)?;
+                ctx.tx
+                    .put(EDIT_ROOT, &seq_key(record.space, message.seq), &root)?;
+                ctx.tx.put(EDIT_TAIL, &key, &message.seq)?;
             }
         }
         Payload::Request(request) => {
@@ -1345,7 +1367,16 @@ pub(crate) fn apply_sequenced(
             // Reactions coalesce per principal and carry no authority (§6.9).
             let mut key = seq_key(reaction.target.space, reaction.target.seq);
             key.extend_from_slice(sender.as_bytes());
-            ctx.tx.put(kind::REACTION, &key, &reaction.token)?;
+            if receive::message(ctx.tx, reaction.target.space, reaction.target.seq)?
+                .is_none_or(|held| held.status != MessageStatus::Burned)
+                && ctx
+                    .tx
+                    .get::<(Seq, ReactionToken)>(kind::REACTION, &key)?
+                    .is_none_or(|(seq, _)| seq < message.seq)
+            {
+                ctx.tx
+                    .put(kind::REACTION, &key, &(message.seq, reaction.token))?;
+            }
         }
         Payload::Notice(notice) => {
             let allowed = may_post(&record.policy, sender, notice, at);
@@ -1395,6 +1426,9 @@ pub(crate) fn apply_sequenced(
             )?;
         }
         _ => {}
+    }
+    if !header.statement.burn_class.is_per_principal() {
+        crate::search::index(ctx.tx, message, body)?;
     }
     Ok(None)
 }
@@ -1516,11 +1550,23 @@ pub(crate) fn reply_meta(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> R
     })
 }
 
+pub(crate) const VERIFIED_DEPTH: &str = "reply-verified-depth";
+
 fn derived_depth(
     tx: &Tx<'_>,
     claimed: u32,
     parent: Option<MessageRef>,
 ) -> Result<rtk_wake::ReplyDepth> {
+    if let Some(target) = parent
+        && let Some(depth) = tx.get::<u32>(VERIFIED_DEPTH, &seq_key(target.space, target.seq))?
+        && receive::message(tx, target.space, target.seq)?
+            .is_some_and(|held| held.reference() == target && held.has_content())
+    {
+        return Ok(rtk_wake::ReplyDepth {
+            depth: claimed.max(depth.saturating_add(1)),
+            verified: true,
+        });
+    }
     rtk_wake::reply_depth(claimed, parent, |target| {
         let Some(held) = receive::message(tx, target.space, target.seq)? else {
             return Ok(None);
@@ -1626,7 +1672,7 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
         ..
     }) = &compose.payload
     {
-        return prepare_edit(ctx, *original, compose.automatic);
+        return prepare_edit(ctx, *original, compose);
     }
     let Some(target) = compose.reply_to else {
         return if compose.automatic.is_some() {
@@ -1643,6 +1689,9 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
         .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
     if held.status == MessageStatus::Burned {
         return Err(Outcome::TargetBurned.into());
+    }
+    if !held.has_content() {
+        return Err(Outcome::NotVisible.into());
     }
     let chain = chain_of(ctx.tx, target)?;
     let automatic = match compose.automatic {
@@ -1671,6 +1720,15 @@ fn chain_of(tx: &Tx<'_>, message: MessageRef) -> Result<rtk_wake::ReplyDepth> {
     }
 }
 
+const EDIT_ROOT: &str = "edit-root";
+const EDIT_TAIL: &str = "edit-tail";
+
+fn edit_root(tx: &Tx<'_>, message: MessageRef) -> Result<Seq> {
+    Ok(tx
+        .get(EDIT_ROOT, &seq_key(message.space, message.seq))?
+        .unwrap_or(message.seq))
+}
+
 /// The message at `seq` and the edits that replaced it, oldest first.
 fn versions(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Vec<receive::MessageRecord>> {
     /// More edits in a row than this are not followed.
@@ -1693,10 +1751,15 @@ fn versions(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Vec<receive::Messag
 /// answers them, and two agents that edit what they said in turn stop like two that reply. As
 /// for a reply, `automatic` is what its sender says, and one that a person asked for is not
 /// stopped.
-fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef, automatic: Option<bool>) -> Result<u32> {
+fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef, compose: &Compose) -> Result<u32> {
+    let automatic = compose.automatic;
     let body = receive::message_body(ctx.tx, original.space, original.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let answers = crate::store::stored_body(&body)?.reply_to;
+    // Editing an existing reply may preserve a since-burned target, never add a new one.
+    if answers != compose.reply_to || original.space != compose.space {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let mine = versions(ctx.tx, original.space, original.seq)?;
     let mut depth = 0;
     let mut heard: Vec<_> = answers.into_iter().collect();
@@ -2799,10 +2862,10 @@ impl Endpoint {
     /// How many principals reacted to `target` with `token`.
     pub async fn reactions(&self, target: MessageRef, token: ReactionToken) -> Result<usize> {
         self.run(move |ctx| {
-            let all: Vec<(Vec<u8>, ReactionToken)> = ctx
+            let all = ctx
                 .tx
-                .scan(kind::REACTION, &seq_key(target.space, target.seq))?;
-            Ok(all.into_iter().filter(|(_, t)| *t == token).count())
+                .scan::<(Seq, ReactionToken)>(kind::REACTION, &seq_key(target.space, target.seq))?;
+            Ok(all.into_iter().filter(|(_, (_, t))| *t == token).count())
         })
         .await
     }
@@ -3404,7 +3467,6 @@ pub(crate) fn took_effect(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
 }
 
 /// Whether this message posted a notice its author had the right to post (§14.7).
-#[cfg(feature = "surface")]
 pub(crate) fn notice_posted(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
     Ok(tx
         .get::<NoticeRecord>(kind::NOTICE, &seq_key(message.space, message.seq))?
@@ -3692,6 +3754,17 @@ const MAX_EDIT_CHAIN: usize = 10_000;
 /// chain). None when no later version is valid.
 fn latest_version(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Option<MessageRef>> {
     let space = held.reference().space;
+    if held.superseded_by.is_none() {
+        return Ok(None);
+    }
+    let root = edit_root(ctx.tx, held.reference())?;
+    if let Some(seq) = ctx.tx.get::<Seq>(EDIT_TAIL, &seq_key(space, root))?
+        && let Some(tail) = receive::message(ctx.tx, space, seq)?
+        && tail.has_content()
+        && crate::dispatch::retention_gate(ctx, tail.reference())?.is_ok()
+    {
+        return Ok(Some(tail.reference()));
+    }
     let mut latest = None;
     let mut next = held.superseded_by;
     for _ in 0..MAX_EDIT_CHAIN {
@@ -3826,6 +3899,9 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
             ReplyState::TargetUnavailable(None)
         }
         Ok(rtk_retention::derivatives::QuoteRendering::Hidden(outcome)) => {
+            if outcome == Outcome::QuoteHiddenSyncRequired {
+                crate::burn_sync::schedule(ctx, reply.space)?;
+            }
             if target_held.is_some() {
                 ReplyState::Resolved(Some(Quoted::Hidden(outcome)))
             } else {

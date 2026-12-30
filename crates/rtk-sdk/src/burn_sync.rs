@@ -444,7 +444,57 @@ enum Coverage {
     Closed,
 }
 
+const QUOTE_SYNC: &str = "quote-burn-sync";
+
+pub(crate) fn schedule(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !ctx.tx.exists(QUOTE_SYNC, space.as_bytes())? {
+        ctx.tx.put(QUOTE_SYNC, space.as_bytes(), &space)?;
+        ctx.inner.quote_sync.notify_one();
+    }
+    Ok(())
+}
+
 impl BrokerClient {
+    /// Read through the session command queue so the driver can receive the answer.
+    /// One pending refresh per space survives an offline read and a restart.
+    pub(crate) async fn refresh_quotes(&self) {
+        let mut status = self.status();
+        loop {
+            if status
+                .wait_for(crate::client::ClientStatus::in_session)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let pending = self
+                .endpoint
+                .run(|ctx| {
+                    let rows = ctx.tx.scan::<SpaceId>(QUOTE_SYNC, &[])?;
+                    let mut spaces = Vec::new();
+                    for (key, space) in rows {
+                        ctx.tx.delete(QUOTE_SYNC, &key)?;
+                        if crate::space::find(ctx.tx, space)?
+                            .is_some_and(|record| record.is_followed())
+                        {
+                            spaces.push(space);
+                        }
+                    }
+                    Ok(spaces)
+                })
+                .await;
+            if let Ok(spaces) = pending
+                && !spaces.is_empty()
+            {
+                let _ = self.synchronize_burns_in(spaces).await;
+            }
+            tokio::select! {
+                () = self.endpoint.inner.quote_sync.notified() => {}
+                result = status.changed() => if result.is_err() { return; }
+            }
+        }
+    }
+
     /// Replay the burn feeds of the spaces the own broker sequences. Those of a partner's are read
     /// with the rest of what its broker says ([`Self::follow_partners`]).
     pub async fn synchronize_burns(&self) -> Result<()> {

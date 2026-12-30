@@ -558,6 +558,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 reply: None,
                                 mentions: vec![],
                                 refs: args.refs,
+                                links: vec![],
                                 attachments: vec![],
                                 supersedes: None,
                                 superseded_by: None,

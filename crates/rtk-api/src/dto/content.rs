@@ -51,6 +51,9 @@ pub struct MessageView {
         description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
     )]
     pub refs: Vec<Rce<rtk_proto::Locator>>,
+    /// Native links for the sealed refs, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
     pub attachments: Vec<AttachmentInfo>,
     /// The earlier text of the same author that this one replaces (an edit, §6.10). Absent where
     /// this endpoint does not hold that text as this author's own.

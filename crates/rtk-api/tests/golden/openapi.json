@@ -13956,6 +13956,13 @@
           "kind": {
             "$ref": "#/components/schemas/Kind"
           },
+          "links": {
+            "description": "Native links for the sealed refs, in the same order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "mentions": {
             "items": {
               "$ref": "#/components/schemas/MentionView"
@@ -35863,6 +35870,10 @@
             "type": "boolean"
           },
           "respond_only_when_addressed": {
+            "default": false,
+            "type": "boolean"
+          },
+          "single_thread": {
             "default": false,
             "type": "boolean"
           },

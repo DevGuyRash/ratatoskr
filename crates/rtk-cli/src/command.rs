@@ -946,6 +946,9 @@ pub struct SpaceCreateArgs {
     /// controller keys, as on one machine. Everybody reads that before joining.
     #[arg(long, conflicts_with = "args")]
     pub without_separation: bool,
+    /// Keep all messages in the main thread with space-wide retention.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub single_thread: bool,
     /// The complete JSON request instead; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
@@ -2298,7 +2301,10 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
     let refs = args
         .refs
         .iter()
-        .map(|value| parse_value(value))
+        .map(|value| match rtk_sdk::parse_locator(value) {
+            Ok(locator) => Rce::new(&locator).map_err(|_| SurfaceError::Malformed),
+            Err(_) => parse_value(value),
+        })
         .collect::<Result<Vec<Rce<rtk_proto::Locator>>, _>>()?;
     let generated_idempotency_key = args.idempotency_key.is_none().then(generated_request_id);
     let idempotency_key = args
@@ -2423,10 +2429,11 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
     };
     let mut policy = TemplateDocument::builtin(template).policy;
     let (confidentiality, discoverability) = (policy.confidentiality, policy.discoverability);
-    let policy = args.without_separation.then(|| {
+    if args.without_separation {
         policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
-        policy
-    });
+    }
+    policy.single_thread = args.single_thread;
+    let policy = (args.without_separation || args.single_thread).then_some(policy);
     let request = SpaceCreateRequest {
         name,
         template: template.id().parse().map_err(|_| SurfaceError::Malformed)?,

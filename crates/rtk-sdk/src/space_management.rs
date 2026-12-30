@@ -230,8 +230,9 @@ fn lowered_from(
 
 /// Only groups label a lowered separation floor (§25 F1). Policy shape still
 /// requires every covered right and two keys. Product checks are independent.
-fn check_floor_change(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
-    if next.lowered_from != lowered_from(now, next)
+fn check_policy_change(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
+    if now.policy.single_thread != next.policy.single_thread
+        || next.lowered_from != lowered_from(now, next)
         || (now.kind != SpaceKind::Group && next.lowered_from.is_some())
     {
         return Err(Outcome::PolicyDenied.into());
@@ -751,7 +752,7 @@ impl Endpoint {
             }
             next.lowered_from = lowered_from(&record.policy, &next);
             policy_shape(ctx, &next, &group)?;
-            check_floor_change(&record.policy, &next)?;
+            check_policy_change(&record.policy, &next)?;
             crate::auto_admit::choose(ctx, &record, &next, stated)?;
             next.envelope()?
                 .validate_default(&next.default_burn, ctx.now)?;
@@ -1302,6 +1303,9 @@ pub(crate) fn record_shared_thread(
     original: rtk_types::MessageRef,
     copy: rtk_types::MessageRef,
 ) -> Result<()> {
+    if space::load(tx, space)?.policy.policy.single_thread {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let key = space::thread_key(space, announcement.thread);
     if tx.exists(crate::store::kind::THREAD, &key)? {
         return Ok(());
@@ -1406,7 +1410,7 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
         return Err(Outcome::Malformed.into());
     }
     policy_shape(ctx, &change.policy, &change.group)?;
-    check_floor_change(&record.policy, &change.policy)?;
+    check_policy_change(&record.policy, &change.policy)?;
     space::check_policy(ctx, space, &change.policy, &change.statement.statement)
 }
 

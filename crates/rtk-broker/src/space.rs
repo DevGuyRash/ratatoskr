@@ -2693,6 +2693,18 @@ where
             if retry {
                 self.recheck_acceptance(&mut tx, caller, lease).await?;
             }
+            if prior.is_none()
+                && let Some(only) = self.policy.only_thread
+            {
+                let thread = match input {
+                    Accepting::Preview => only,
+                    Accepting::Message(header) => header.thread,
+                    Accepting::Membership(commit, _) => commit.header.statement.thread,
+                };
+                if thread != only {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+            }
             let journals = &self.shared.journals;
             // With no outstanding repair or enrollment call, the fenced
             // lookups below already have everything they need.
@@ -2939,6 +2951,17 @@ where
             .transpose()?
             .unwrap_or(Some(Timestamp::UNIX_EPOCH));
         let mut retention_next = self.retention_deadline(&header, now)?;
+        if header.kind == Kind::Reaction
+            && !self.shared.limiter.allow_identity(
+                "reaction.send",
+                &caller,
+                self.shared.rates.reactions,
+                &self.shared.rates,
+                now,
+            )
+        {
+            return Err(BrokerError::refused(Outcome::Overloaded));
+        }
         if let Some(limit) = policy_decision.per_minute {
             crate::metadata::debit(&mut txn, caller.principal, now, limit).await?;
         }

@@ -247,7 +247,63 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                 })
                 .await,
         );
-        let native = rtk_sdk::native_locator(&located.locator.decode().unwrap());
+        // Use exactly what a reader receives, without decoding protocol artifacts.
+        let query = format!("linkeditem{kind:?}");
+        let sent = daemon
+            .call::<ops::MessageSend>(&MessageSendRequest {
+                space,
+                thread: None,
+                text: query.clone(),
+                idempotency_key: rtk_types::RequestId::from_bytes(match kind {
+                    LocatorKind::Message => [98; 16],
+                    LocatorKind::Thread => [99; 16],
+                    _ => [100; 16],
+                }),
+                reply_to: None,
+                automatic: None,
+                quote: None,
+                mentions: vec![],
+                role_mentions: vec![],
+                refs: vec![located.locator],
+                attachments: vec![],
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: vec![],
+                retention: None,
+                burn: None,
+                derivative_policy: None,
+            })
+            .await;
+        assert!(matches!(
+            sent.reply,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
+        ));
+        let native = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let found = completed(
+                    daemon
+                        .call::<ops::MessageSearch>(&SearchRequest {
+                            space: Some(space),
+                            query: query.clone(),
+                            page: support::page(Some(space), 10),
+                        })
+                        .await,
+                );
+                if let Some(message) = found.items.first() {
+                    break serde_json::to_value(message).unwrap()["links"][0]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(native.starts_with("ratatoskr:loc/"));
         for url in [native, located.url.unwrap()] {
             let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
                 .env_clear()
@@ -908,4 +964,58 @@ fn local_commands_have_no_api_argument_schema() {
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("no API argument schema"));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_thread_creation_keeps_retention_space_wide() {
+    use rtk_api::dto::ThreadCreateRequest;
+    use support::{Daemon, completed, outcome, page};
+    let mut daemon = Daemon::start().await;
+    daemon.up().await;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .env_clear()
+        .envs(rtkd_core::process::child_environment())
+        .env("RTK_API_TOKEN", daemon.authorization.as_str())
+        .args(["--json", "--state-dir"])
+        .arg(daemon.state.path())
+        .args([
+            "space",
+            "create",
+            "--name",
+            "quiet",
+            "--without-separation",
+            "--single-thread",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let created = &value["reply"]["result"];
+    assert_eq!(created["template_policy"]["single_thread"], true);
+    let space = serde_json::from_value(created["space"].clone()).unwrap();
+    for retention in [
+        None,
+        rtk_types::RetentionClass::new(
+            rtk_types::DurationMs::ZERO,
+            Some(rtk_types::DurationMs::from_hours(1)),
+        ),
+    ] {
+        outcome(
+            daemon
+                .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                    space,
+                    title: "extra".into(),
+                    retention,
+                    default_burn: None,
+                })
+                .await,
+            rtk_types::Outcome::PolicyDenied,
+        );
+    }
+    let threads = completed(daemon.call::<ops::ThreadList>(&page(Some(space), 10)).await);
+    assert_eq!(threads.items.len(), 1);
+    assert_eq!(threads.items[0].title, "main");
+    daemon.stop();
 }
