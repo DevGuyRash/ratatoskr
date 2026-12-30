@@ -1569,6 +1569,7 @@ async fn rejected_replay(
             nonce,
             head,
             at: pki.now(),
+            gaps: Default::default(),
             claims: Default::default(),
         },
         key,
