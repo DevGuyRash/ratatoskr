@@ -47,6 +47,8 @@ pub struct Bridge<T> {
     pub(crate) kt: Option<rtk_sdk::KtSource>,
     /// Where a provider that takes no files fetches them from this bridge.
     pub(crate) media: Option<String>,
+    /// What people call the workspace, where that is not its ID.
+    pub(crate) workspace: Option<String>,
 }
 
 /// What serving one space's admission handoffs did.
@@ -96,12 +98,33 @@ impl<T> Bridge<T> {
             milestones,
             kt: None,
             media: None,
+            workspace: None,
         }
     }
     /// Read attachers' key-transparency lookups from `kt` when the ones held are stale.
     pub fn with_kt(mut self, kt: Option<rtk_sdk::KtSource>) -> Self {
         self.kt = kt;
         self
+    }
+    /// Name the workspace as people know it, beside its ID.
+    pub fn with_workspace_name(mut self, name: Option<String>) -> Self {
+        self.workspace = name;
+        self
+    }
+    /// `destination` under the name of the workspace, repository, mailbox or number that content
+    /// really reaches (PRD §17.6 "content here reaches Slack workspace ⟨name⟩"). Whoever attaches a
+    /// bridge knows its platform alone; the bridge knows the rest.
+    fn in_workspace(
+        &self,
+        mut destination: rtk_labels::inventory::Destination,
+    ) -> Result<rtk_labels::inventory::Destination> {
+        let id = &self.provision.local.namespace;
+        destination.name = match &self.workspace {
+            Some(name) if name != id => format!("{name} ({id})"),
+            _ => id.clone(),
+        };
+        destination.id = destination.expected_id().map_err(mapped)?;
+        Ok(destination)
     }
     pub fn identities(&self) -> Identities {
         Identities::new(self.store.clone())
@@ -402,6 +425,7 @@ impl<T> Bridge<T> {
         destination: rtk_labels::inventory::Destination,
     ) -> Result<()> {
         let config = registration.config();
+        let destination = self.in_workspace(destination)?;
         let info = self
             .endpoint
             .space_info(config.space)
@@ -698,7 +722,7 @@ impl<T> Bridge<T> {
         let rtk_types::KeyCustody::OperatedBy(operator) = certificate.key_custody else {
             return Ok(());
         };
-        let mut destination = Destination {
+        let destination = self.in_workspace(Destination {
             id: DestinationId([0; 16]),
             name: self.provision.platform.display_name().into(),
             kind: DestinationKind::Bridge {
@@ -710,8 +734,7 @@ impl<T> Bridge<T> {
                 // Not in the bridge's own configuration, so it does not claim to know it.
                 infrastructure: None,
             },
-        };
-        destination.id = destination.expected_id().map_err(mapped)?;
+        })?;
         self.endpoint
             .prepare_join_egress(EgressDeclaration {
                 space,

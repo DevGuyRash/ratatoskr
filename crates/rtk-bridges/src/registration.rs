@@ -411,6 +411,14 @@ impl Registration {
             .await?
             .unwrap_or(false))
     }
+    /// The registration `config` that a space may have been told of before it was kept here, so that
+    /// it can be removed.
+    pub async fn resume(config: Config, store: BridgeStore) -> Result<Self> {
+        if !matches!(config.mode, Mode::Notify { .. }) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Self::persisted(config, store).await
+    }
     async fn persisted(config: Config, store: BridgeStore) -> Result<Self> {
         let reg = Self {
             trace: None,

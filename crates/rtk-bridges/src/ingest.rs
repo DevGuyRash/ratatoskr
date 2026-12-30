@@ -1429,7 +1429,7 @@ impl Ingest {
             None => {
                 let digest = rtk_crypto::sha256(&event.mime);
                 // A mailbox that its server numbered anew yields the same mail under another UID.
-                let first = key("mail-taken", &(&event.source, digest))?;
+                let first = crate::store::key("mail-taken", &(&event.source, digest))?;
                 let id = event.id;
                 let id = self
                     .store

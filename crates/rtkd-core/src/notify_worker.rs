@@ -159,6 +159,7 @@ async fn run<G: Gate + 'static>(
             // A slow sink may span ticks. Never scan its cursor or flight twice concurrently.
             if record.owner != runtime.principal()
                 || record.removed
+                || record.unfinished
                 || active.values().any(|running| *running == id)
             {
                 continue;

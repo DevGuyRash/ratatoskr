@@ -324,6 +324,7 @@ impl Request {
             Self::TwilioMessage { sid } => {
                 atom(sid, 128)?;
             }
+            Self::Repository => {}
             Self::TelegramFile { file_id } => {
                 atom(file_id, 256)?;
             }

@@ -439,7 +439,8 @@ impl Running {
                     .reply,
             )
             .declared_destinations
-            .contains("via mirror bridge")
+            // The workspace itself, which only the bridge's operator knows (PRD §17.6).
+            .contains(&format!("\"{}\" via mirror bridge", terms.workspace))
         })
         .await;
         // Publishing a standing opt-in waits for the same audience review as a message.

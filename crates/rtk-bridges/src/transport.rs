@@ -778,7 +778,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
             && matches!(&read, Err(crate::Error(Outcome::PolicyInputStale)))
         {
             note!(
-                Change,
+                Info,
                 Step::Bridge,
                 "the mailbox was numbered anew and is read from its start"
             );

@@ -57,6 +57,9 @@ pub struct BridgeConfig {
     /// The platform workspace, repository or mailbox account the bridge serves. Voice: the ID of the
     /// provider's Call Control application, which serves this bridge alone.
     pub workspace: String,
+    /// What people call that workspace, shown beside its ID to every member of a bridged space.
+    #[serde(default)]
+    pub workspace_name: Option<String>,
     /// The conversation on the platform that attachments of this bridge mirror. Voice: the number
     /// of the telephone that may join, as `+15550100`.
     pub target: String,
@@ -141,7 +144,14 @@ impl BridgeConfig {
         let config: Self =
             toml::from_str(text).map_err(|_| Error::malformed("bridge configuration"))?;
         config.operator_party()?;
-        if config.spaces.len() > 64 || config.workspace.is_empty() || config.target.is_empty() {
+        let named = |name: &String| {
+            (1..=128).contains(&name.trim().len()) && !name.chars().any(char::is_control)
+        };
+        if config.spaces.len() > 64
+            || config.workspace.is_empty()
+            || config.target.is_empty()
+            || !config.workspace_name.as_ref().is_none_or(named)
+        {
             return Err(Error::malformed("bridge configuration"));
         }
         Ok(config)
@@ -752,7 +762,8 @@ pub(crate) async fn assemble<G: Gate + 'static>(
             crate::ops::notify::milestones()?,
         )
         .with_kt(runtime.kt_reader().await.ok())
-        .with_media(media),
+        .with_media(media)
+        .with_workspace_name(role.config.workspace_name.clone()),
     );
     Ok(Assembled {
         runtime,
