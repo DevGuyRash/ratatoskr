@@ -286,24 +286,16 @@ async fn explain(
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     let target = input.target.clone();
-    let evidence = if let rtk_api::dto::ExplainTarget::Request(request) = &target {
-        let message = endpoint
-            .request_trace_message(*request)
-            .await
-            .map_err(domain)?;
-        // Check caller visibility before fetching a space's execution evidence. The local
-        // attempt log belongs to the executor; every reader needs the journal's current head,
-        // including readers who cached an earlier attempt without its eventual outcome.
-        endpoint.message_trace(message).await.map_err(domain)?;
-        Some(read_execution_evidence(&runtime, message.space, *request).await?)
-    } else {
-        None
-    };
-    let mut missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
-        endpoint.message_trace(*message).await.map_err(domain)?;
-        super::security::synchronize(&runtime, &[message.space]).await
-    } else {
-        Vec::new()
+    let mut missing = Vec::new();
+    let evidence = match &target {
+        rtk_api::dto::ExplainTarget::Request(_) | rtk_api::dto::ExplainTarget::Message(_) => {
+            match runtime.sequencer().await {
+                Ok(client) => Some(client),
+                Err(error) if offline(&error) => None,
+                Err(error) => return Err(error),
+            }
+        }
+        _ => None,
     };
     let mut value = match &target {
         rtk_api::dto::ExplainTarget::Key(id) => {
@@ -756,55 +748,6 @@ fn offline(error: &Error) -> bool {
     )
 }
 
-#[derive(Default)]
-struct ExecutionEvidence {
-    cached: bool,
-    attempts: Vec<rtk_proto::Signed<rtk_proto::AttemptRecord>>,
-    outcomes: std::collections::BTreeMap<
-        rtk_types::AttemptId,
-        rtk_proto::Signed<rtk_proto::OutcomeRecord>,
-    >,
-}
-
-/// Refresh the SDK's authenticated evidence, then read its verified request records
-/// (PRD §10.3, §19, §21.1). Each refresh is O(space history) and writes recovered
-/// attempts, outcomes, approval consumption and the completeness proof to local state.
-async fn read_execution_evidence(
-    runtime: &EndpointRuntime,
-    space: rtk_types::SpaceId,
-    request: rtk_types::RequestId,
-) -> Result<ExecutionEvidence> {
-    let endpoint = runtime.endpoint();
-    let cached = match async {
-        runtime
-            .sequencer()
-            .await?
-            .synchronize_evidence(space)
-            .await
-            .map_err(domain)
-    }
-    .await
-    {
-        Ok(_) => false,
-        Err(error) if offline(&error) => true,
-        Err(error) => return Err(error),
-    };
-    let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
-    Ok(ExecutionEvidence {
-        cached,
-        attempts: runner
-            .attempt_records(space, request)
-            .await
-            .map_err(domain)?,
-        outcomes: runner
-            .outcome_records(space, request)
-            .await
-            .map_err(domain)?
-            .into_iter()
-            .map(|record| (record.statement.attempt_id, record))
-            .collect(),
-    })
-}
 pub(super) fn delivered(at: rtk_types::Timestamp) -> rtk_api::dto::TraceStep {
     rtk_api::dto::TraceStep {
         stage: rtk_api::dto::TraceStage::Delivered,
@@ -985,7 +928,7 @@ async fn explain_endpoint(
     operation: OperationId,
     input: rtk_api::dto::ExplainRequest,
     endpoint: &rtk_sdk::Endpoint,
-    evidence: Option<ExecutionEvidence>,
+    evidence: Option<Arc<rtk_sdk::BrokerClient>>,
 ) -> Result<Value> {
     if operation != OperationId::Explain {
         return Err(Error::malformed("explain operation"));
@@ -1160,11 +1103,6 @@ async fn explain_endpoint(
         _ => return Err(Error::refused(Outcome::NotFound, "explain target")),
     };
     let trace = endpoint.message_trace(message).await.map_err(domain)?;
-    let ExecutionEvidence {
-        cached,
-        attempts: attempt_records,
-        outcomes: outcome_records,
-    } = evidence.unwrap_or_default();
     let entry = &trace.entry;
     let mut lifecycle = vec![rtk_api::dto::TraceStep {
         stage: rtk_api::dto::TraceStage::Sequenced,
@@ -1265,14 +1203,39 @@ async fn explain_endpoint(
             outcome: None,
         });
     }
-    let assembled = endpoint
-        .explain_message(
-            message,
-            matches!(input.target, rtk_api::dto::ExplainTarget::Wake(_)),
-            request_target,
-        )
-        .await
-        .map_err(domain)?;
+    let wake = matches!(input.target, rtk_api::dto::ExplainTarget::Wake(_));
+    let mut cached = matches!(
+        input.target,
+        rtk_api::dto::ExplainTarget::Message(_) | rtk_api::dto::ExplainTarget::Request(_)
+    ) && evidence.is_none();
+    let live = endpoint.diagnose_message(message, wake, request_target, evidence.as_deref());
+    let answer = if evidence.is_some() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), live)
+            .await
+            .map_err(|_| Error::refused(Outcome::TimedOut, "evidence journal"))
+            .and_then(|answer| answer.map_err(domain))
+    } else {
+        live.await.map_err(domain)
+    };
+    let rtk_sdk::MessageExplanation {
+        report: assembled,
+        attempts: attempt_records,
+        outcomes: outcome_records,
+        evidence_gap,
+    } = match answer {
+        Ok(answer) => answer,
+        Err(error)
+            if evidence.is_some()
+                && (offline(&error) || error.outcome() == Outcome::Overloaded) =>
+        {
+            cached = true;
+            endpoint
+                .diagnose_message(message, wake, request_target, None)
+                .await
+                .map_err(domain)?
+        }
+        Err(error) => return Err(error),
+    };
     let mermaid = if input.diagram {
         Some(rtk_explain::diagram::mermaid(&assembled).map_err(domain)?)
     } else {
@@ -1286,24 +1249,15 @@ async fn explain_endpoint(
     } else {
         (None, None)
     };
-    if let Some(request) = request_target {
-        for effect in endpoint
-            .unknown_effects(Some(message.space))
-            .await
-            .map_err(domain)?
-            .effects
-        {
-            if effect.request == request && effect.evidence_gap {
-                denials.push(rtk_api::dto::DenialTrace {
-                    retry_after: None,
-                    outcome: Outcome::OutcomeUnknown {
-                        reason: Some(rtk_types::UnknownReason::EvidenceGap),
-                    },
-                    published_reason: None,
-                    meaning: None,
-                });
-            }
-        }
+    if evidence_gap {
+        denials.push(rtk_api::dto::DenialTrace {
+            retry_after: None,
+            outcome: Outcome::OutcomeUnknown {
+                reason: Some(rtk_types::UnknownReason::EvidenceGap),
+            },
+            published_reason: None,
+            meaning: None,
+        });
     }
     let settled = if let Some(request) = request_target {
         endpoint
@@ -1325,7 +1279,7 @@ async fn explain_endpoint(
         })
         .collect::<Result<Vec<_>>>()?;
     let outcomes = outcome_records
-        .values()
+        .iter()
         .map(|record| {
             rtk_api::dto::Rce::new(&record.statement)
                 .map_err(|_| Error::malformed("outcome record"))
@@ -1347,7 +1301,14 @@ async fn explain_endpoint(
                     missing.push("role binding authority entry".into());
                 }
                 if cached {
-                    missing.push("current attempt and outcome journal".into());
+                    missing.push(
+                        if request_target.is_some() {
+                            "current attempt and outcome journal"
+                        } else {
+                            "current disclosure evidence journal"
+                        }
+                        .into(),
+                    );
                 }
                 missing
             },

@@ -2565,13 +2565,18 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
         assert!(observed.entries.iter().any(|entry| matches!(
             rtk_broker::endpoint_evidence::evidence_event(entry).unwrap(), Some(rtk_proto::EvidenceEvent::Attempt(attempt)) if attempt.record().statement.request_id == request
         )), "native journal has no request attempt");
+        // A recovery already in progress must still own its challenge and cursor
+        // after independent live explanations, even if they finish concurrently.
+        team.alice
+            .endpoint
+            .begin_evidence_replay(team.space)
+            .await
+            .unwrap();
         for api in [&a, &b] {
             let input = ExplainRequest {
                 target: ExplainTarget::Request(request),
                 diagram: true,
             };
-            // Each call opens its own local API connection. Poll all three together so
-            // their on-demand replays contend for this endpoint's one space cursor.
             let explanations = tokio::join!(
                 api.call::<ops::Explain>(&input),
                 api.call::<ops::Explain>(&input),
@@ -2628,6 +2633,14 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
                 );
             }
         }
+        let cursor = team
+            .alice
+            .endpoint
+            .replay_evidence(team.space, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(cursor.position, 0);
+        team.a.synchronize_evidence(team.space).await.unwrap();
         let request_message = team.alice.endpoint.sent_ref(id).await.unwrap();
         let locator = team
             .bob

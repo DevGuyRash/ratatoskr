@@ -367,12 +367,12 @@ impl Db {
     /// state included. A storage `outcome-unknown` may have committed; checkpoint-pending proves
     /// it did. Callers reload durable state and retry only through their idempotency contract.
     pub(crate) fn txn<T>(&self, apply: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
-        self.transaction(false, apply)
+        self.transaction(None, apply)
     }
 
     pub(crate) fn transaction<T>(
         &self,
-        preview: bool,
+        preview: Option<crate::endpoint::Preview>,
         apply: impl FnOnce(&Tx<'_>) -> Result<T>,
     ) -> Result<T> {
         // EndpointStore truncates the WAL after committing. SQLite serializes writes but
@@ -384,7 +384,7 @@ impl Db {
             match apply(&Tx {
                 tx,
                 lookup: &lookup,
-                looking: preview,
+                looking: preview.is_some(),
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -393,7 +393,9 @@ impl Db {
                 }
             }
         };
-        let result = if preview {
+        let result = if matches!(preview, Some(crate::endpoint::Preview::Evidence)) {
+            self.store.simulate(run)
+        } else if preview.is_some() {
             self.store.inspect(run)
         } else {
             self.store.with_txn(run)

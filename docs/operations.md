@@ -632,3 +632,7 @@ During a custodian key rotation the daemon hands over unopened local envelopes, 
 ## Explaining an object
 
 Use `rtk explain disclosure` with the ledger ID to check a disclosure. A reader needs the matching message record or coverage of the entire thread range, including intervening sequence positions. A gap may hide another message in that thread. The listing skips those entries and a direct lookup answers `not-found`. Holders of `inspect:disclosure` can inspect the entry across a gap.
+
+Message and request explanations check live evidence in a transaction that rolls back. Asking for the trace leaves an ongoing recovery at its own cursor. If the journal is offline, takes more than 30 seconds, or exceeds the 64 MiB staging budget, check `unknown` before relying on local results. An absent attempt does not establish that nothing happened.
+
+A recipient refusal stays uniform. Use `rtk explain consent` to inspect a separately published rule for current contact. It cannot establish why a recipient declined an earlier action.

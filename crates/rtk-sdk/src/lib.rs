@@ -141,7 +141,7 @@ mod device_history;
 mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
-pub use diagnostics::{MessageTrace, RoleObservation};
+pub use diagnostics::{MessageExplanation, MessageTrace, RoleObservation};
 mod directory;
 pub use directory::{CardEdit, Listing, PrincipalDisclosure, SpaceCard};
 mod dispatch;
