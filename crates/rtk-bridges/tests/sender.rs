@@ -718,3 +718,27 @@ async fn notify_cannot_outlive_the_destination_visible_to_other_members() {
     assert!(!report.delivered);
     assert_eq!(s.fake.count(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_failures_preserve_the_cursor_and_the_already_queued_notice() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(immediate(), true).await;
+    let sender = s.sender(clock());
+    sender.pass(&s.registration, &s.aliases).await.unwrap();
+    let before = s.registration.cursor().await.unwrap();
+    s.peer_says("try again").await;
+    for cut in ["locator.create", "bridge.message_facts"] {
+        rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);
+        let pass = sender.pass(&s.registration, &s.aliases).await;
+        rtk_env::failpoints::remove(cut);
+        assert!(pass.is_err(), "{cut}: {pass:?}");
+        if cut == "locator.create" {
+            assert_eq!(s.registration.cursor().await.unwrap(), before);
+        } else {
+            assert_eq!(s.registration.pending().await.unwrap().len(), 1);
+        }
+        assert_eq!(s.fake.count(), 0);
+    }
+    assert!(sender.pass(&s.registration, &s.aliases).await.unwrap().delivered);
+    assert_eq!(s.fake.count(), 1);
+}

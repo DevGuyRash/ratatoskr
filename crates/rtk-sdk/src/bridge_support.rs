@@ -100,6 +100,7 @@ impl Endpoint {
     /// Facts about a message this endpoint holds, after the retention gate: a burned or hidden
     /// message returns the gate's typed outcome and no notice or post may follow it.
     pub async fn message_facts(&self, message: MessageRef) -> Result<MessageFacts> {
+        rtk_env::failpoint!("bridge.message_facts")?;
         self.run_changed(move |ctx| message_facts(ctx, message))
             .await
     }
