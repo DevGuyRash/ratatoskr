@@ -707,6 +707,7 @@ fn fill(source: &Layout, partial: &Path, layout: &Layout, witnessed: Option<&Pat
     if let Some(witnessed) = witnessed {
         copy(witnessed, &partial.join(WITNESSED), &|_| false)?;
     }
+    super::journals::follow_witnesses(&Layout::new(partial)?)?;
     let witnessing = partial.join("broker/witnessing.rce");
     if witnessing.try_exists()? {
         let mut value: rtk_broker::witnessing::JournalWitnessing =

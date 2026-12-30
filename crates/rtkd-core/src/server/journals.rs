@@ -7,6 +7,7 @@ use rtk_broker::{
     config::{JournalConfig, ObjectStoreConfig},
     witnessing::JournalWitnessing,
 };
+use rtk_sdk::provision::Connection;
 use rtk_types::{HasOutcome, Outcome};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -111,11 +112,24 @@ impl Journals {
         replace_private(broker, CREDENTIALS, &store.credentials)
     }
 
-    pub(super) fn backup_limit(&self) -> Option<u64> {
-        match self {
-            Self::Local => None,
-            Self::ObjectStore(store) => Some(store.config.backup_retention_days()),
+    /// The lock in the store has to outlast every backup, so somebody has to say how long they stay.
+    pub(super) fn check_backups(&self, declared: Option<u64>) -> Result<()> {
+        if declared.is_some_and(|days| days > rtk_kt::StorageDeclaration::MAX_DAYS) {
+            return Err(Error::malformed("backup retention in days"));
         }
+        let Self::ObjectStore(store) = self else {
+            return Ok(());
+        };
+        let limit = store.config.backup_retention_days();
+        if declared.is_none_or(|days| days > limit) {
+            return Err(Error::Explained {
+                outcome: Outcome::Malformed,
+                reason: format!(
+                    "With journals in an object store, declare --backup-retention-days (at most {limit} for this lock)."
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn configuration(&self) -> Result<String> {
@@ -138,6 +152,67 @@ impl Journals {
         }
         Ok(text)
     }
+}
+
+/// Move the journals of the stopped server in `layout` into the object store that `file` describes,
+/// as `init --journals` would have put them there (§19, §25 C3). `days` is the declared retention
+/// of backups, when the server has not declared it yet or another one holds from now on. Returns
+/// how many entries of the authority and of the evidence journal the store now holds.
+///
+/// `broker.toml` changes last, in one step. Before that the server stands on its own journals, and
+/// the command can be repeated.
+pub async fn move_journals(layout: &Layout, file: &Path, days: Option<u64>) -> Result<[u64; 2]> {
+    layout.require()?;
+    if !matches!(layout.standing()?, super::Standing::Whole) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is a copy of a server or one that moved away: only the server itself can move its journals",
+        ));
+    }
+    let _lock = layout.lock()?;
+    layout.require_own_broker()?;
+    let _held = rtk_broker::place::hold(&layout.operator())?
+        .ok_or_else(|| Error::refused(Outcome::PolicyDenied, super::copies::RUNNING))?;
+    let journals = Journals::read(Some(file))?;
+    let text = std::fs::read_to_string(layout.broker_configuration())?;
+    let from = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
+    if from.journal.object_store.is_some() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the journals of this server are in an object store already",
+        ));
+    }
+    let days = days.or(from.operator.backup_retention_days);
+    journals.check_backups(days)?;
+    let text = moved(&text, &journals, from.operator.backup_retention_days, days)?;
+    let to = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
+    journals.store(&layout.broker())?;
+    let counts = rtk_broker::move_journals(&from, &to)
+        .await
+        .map_err(|error| explained("the journals stay where they were", &error))?;
+    rtk_env::failpoint!("server.journals.copied").map_err(domain)?;
+    replace(&layout.broker(), "broker.toml", text.as_bytes())?;
+    Ok(counts)
+}
+
+/// The broker's configuration with its journals in the store.
+fn moved(
+    text: &str,
+    journals: &Journals,
+    declared: Option<u64>,
+    days: Option<u64>,
+) -> Result<String> {
+    let own = Journals::Local.configuration()?;
+    let old = super::backups(declared);
+    if text.matches(&own).count() != 1 || text.matches(&old).count() != 1 {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "broker.toml was rearranged: bring the two journal tables and backup_retention_days back to how `rtkd server init` wrote them and repeat this",
+        ));
+    }
+    Ok(text
+        .replace(&own, &journals.configuration()?)
+        .replace(&old, &super::backups(days)))
 }
 
 /// Replace a secret of the server whole, readable by its account only.
@@ -175,6 +250,65 @@ impl Layout {
             self.root.join(WITNESSED).join("heads.rce"),
         )
     }
+}
+
+/// Name the file about the witnesses in the text of a broker's configuration that has none yet.
+pub(super) fn name_witnessing(text: &str) -> Result<String> {
+    let lines: Vec<_> = SECTIONS
+        .into_iter()
+        .filter(|line| text.contains(line))
+        .collect();
+    let line = lines.first().copied().unwrap_or_default();
+    if lines.len() != 1
+        || text.matches(line).count() != 1
+        || text.lines().any(|line| line.trim() == "[journal]")
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "broker.toml was rearranged: add `witnessing = \"witnessing.rce\"` under [journal] yourself and repeat this",
+        ));
+    }
+    Ok(text.replace(
+        line,
+        &format!("[journal]\nwitnessing = \"{WITNESSING}\"\n\n{line}"),
+    ))
+}
+
+/// Bring a backup up to the witnesses whose heads lie beside it, over the changes that its own
+/// server signed since (§7.6, §19).
+pub(super) fn follow_witnesses(backup: &Layout) -> Result<()> {
+    let held = backup.witnessing()?;
+    let followed = rtk_broker::mirror::followed(
+        &backup.broker(),
+        &backup.root.join(WITNESSED),
+        held.as_ref().map(|held| held.origin.as_str()),
+    );
+    let Some(change) = followed.map_err(|error| {
+        explained(
+            "the signed changes of the witnesses beside the heads",
+            &error,
+        )
+    })?
+    else {
+        return Ok(());
+    };
+    let named = Connection::from_toml(&change.connection).map_err(domain)?;
+    let mut connection = backup.read_connection()?;
+    connection.kt.witnesses = named.kt.witnesses;
+    connection.witness_routes = named.witness_routes;
+    if held.is_none() {
+        let text = std::fs::read_to_string(backup.broker_configuration())?;
+        let text = name_witnessing(&text)?;
+        replace(&backup.broker(), "broker.toml", text.as_bytes())?;
+    }
+    replace(
+        &backup.broker(),
+        WITNESSING,
+        &rtk_codec::to_vec(&change.to).map_err(domain)?,
+    )?;
+    let text = connection.to_toml().map_err(domain)?;
+    crate::connection::write(&backup.operator(), &connection)?;
+    replace(&backup.root, super::CONNECTION, text.as_bytes())
 }
 
 /// The name and the file of the log that takes the place of the one in `old`. The audit log goes on
@@ -234,6 +368,10 @@ pub fn copy_heads(layout: &Layout, target: &Path) -> Result<()> {
     // first and put down last, and the audit log's between the two, as the broker writes them.
     let anchors =
         [heads.clone(), heads.with_extension("audit.rce")].map(|file| (std::fs::read(&file), file));
+    let changes = heads.with_file_name(rtk_broker::mirror::CHANGES);
+    if changes.try_exists()? {
+        replace(&target, name(&changes)?, &std::fs::read(&changes)?)?;
+    }
     for log in [
         heads.with_extension("log.db"),
         heads.with_extension("audit.db"),

@@ -78,6 +78,7 @@ pub mod identity_admission;
 mod ingest_hook;
 mod introduction;
 mod journal;
+mod journal_move;
 mod keys;
 mod kt;
 mod lanes;
@@ -130,6 +131,7 @@ pub type DeviceAddress = (rtk_types::PrincipalId, rtk_types::DeviceId);
 pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{Acceptance, RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
+pub use journal_move::move_journals;
 pub use keys::{BrokerKeys, export_journal_key};
 pub use kt::{KtLog, logged_principals};
 pub use launch::{

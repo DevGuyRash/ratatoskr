@@ -571,16 +571,26 @@ A server can go on after its disk or its whole machine is gone, if you decided s
 sudo -u ratatoskr rtkd server init --journals /srv/ratatoskr/journals.toml --backup-retention-days 30 …      # and the rest as in step 1
 ```
 
-Replace 30 with your actual upper bound. The object lock must cover at least seven more days. This is decided once: journals do not move into a store later. `init` copies the credential to `broker/object-store.credentials`; remove the file you made. To change the credential, write a new file with mode 0600 and rename it over that one. No restart is needed.
+Replace 30 with your actual upper bound. The object lock must cover at least seven more days. For a server that already runs, see [below](#move-the-journals-of-an-existing-server). `init` copies the credential to `broker/object-store.credentials`; remove the file you made. To change the credential, write a new file with mode 0600 and rename it over that one. No restart is needed.
 
 Then [add two independent witnesses](#add-independent-witnesses). The store is somebody else's computer. It cannot change or invent anything without being noticed, but it could leave out the newest entries, and only what the witnesses signed shows that.
+
+#### Move the journals of an existing server
+
+Write `journals.toml` as above and stop the server. Then:
+
+```sh
+sudo -u ratatoskr rtkd server journals --dir /srv/ratatoskr/server --to /srv/ratatoskr/journals.toml --backup-retention-days 30
+```
+
+It copies every entry, reads all of them back from the store and only then changes `broker.toml`. If it stops halfway, the server still stands on its own journals: start it or repeat the command. A store that holds another server's journals is refused. Start the server, add witnesses if it has none, and make a new backup at once. A backup from before the move does not know the store. After that you can delete `broker/authority.db` and `broker/evidence.db`.
 
 **Keep these four things, none of them on the server's disk:**
 
 | What | How | How often |
 |---|---|---|
 | The journals | The server writes them to the store | By itself |
-| A backup | `rtkd server backup --dir DIR --to PLACE` | Often: messages since the last one are lost. Also after you change the witnesses or the organization's root |
+| A backup | `rtkd server backup --dir DIR --to PLACE` | Often: messages since the last one are lost |
 | What the witnesses signed last | `rtkd server heads --dir DIR --to PLACE`, which replaces the earlier copy | Every few minutes, with a timer |
 | The witnesses | They run elsewhere | |
 
@@ -591,6 +601,8 @@ rtkd server restore --from BACKUP --witnessed HEADS --dir /srv/ratatoskr/server
 rtkd server resume --dir /srv/ratatoskr/server --original-is-gone
 rtkd server run --dir /srv/ratatoskr/server
 ```
+
+A backup from before you changed the witnesses is brought up to them: the server signs each change and keeps it beside the heads, so copy those again after a change. A backup from before the organization's root was rotated follows the signed rotation from the journal. The new root's own files are not in it. If the operator's daemon held them, install them again with `rtkd org-root install`.
 
 `resume` first reads the journals from the store. If they do not show that nothing is missing, it says what is wrong, for example that the store gave back an older object, and the directory stays a copy. Repeat it when you have a later copy of the heads or the store is whole again. Until then `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml` lets members read. **Do not run that to try a backup out while the server lives:** a copy whose journals turn out to be complete takes the server's place. `rtkd server run` refuses a copy for this reason. The address in the connection file has to lead to the new machine.
 
@@ -614,9 +626,9 @@ rtk confirm PROPOSAL                                                         # s
 
 Acknowledging a space loss leaves its queued messages on the device. If only the server reported the loss, unread messages it still holds can arrive even after acknowledgment. If the device itself saw a longer history, it withholds new messages from others until the original record is back. A longer log alone cannot establish that the missing messages came back. If the device saw only the signed length, it has no copy to compare. Start a new conversation.
 
-**Spaces that the server closes by itself.** `resume` and the broker's log name each space with a missing or conflicting history and the first position the server cannot account for. A deletion names a particular message. If the backup holds a different message at that number, the server preserves it and closes the space. Members can read what survived. The space refuses new messages, webhook registrations and incoming events. Existing registrations can be verified, rotated or removed. The server signs no log length for this space, so a feed refresh gives no new credit for reading to the end. What was decided in it after the backup still counts: who was removed stays out, and what was deleted for everybody is deleted, also on the devices of members who were away. A device can fetch receipts and close statements even for a deletion it learned of before the loss. A message due for deletion at the end of a request stays hidden until the missing messages are back because the journals do not show how the request ended. All other spaces go on. Look for a newer backup **before accepting writes in any space**. Restore it into another directory. The space opens when the backup and journals account for its history. If the server has already accepted writes, switching backups can lose them or put different messages at the same number. Preserve both copies and check what members received before switching. Members of a space that stays closed can continue in a new space. A device that never saw what is missing shows in `rtk space recovery SPACE` that the server lost messages, and keeps what is sent there waiting. That is no contradiction.
+**Spaces that the server closes by itself.** `resume` and the broker's log name each space with a missing or conflicting history and the first position the server cannot account for. A deletion names a particular message. If the backup holds a different message at that number, the server preserves it and closes the space. Members can read what survived. The space refuses new messages, webhook registrations and incoming events. Existing registrations can be verified, rotated or removed. The server signs no log length for this space, so a feed refresh gives no new credit for reading to the end. What was decided in it after the backup still counts: who was removed stays out, and what was deleted for everybody is deleted, also on the devices of members who were away. A device can fetch receipts and close statements even for a deletion it learned of before the loss. A person can still delete a message there that stands before the gap, and one that expires is deleted too: members read both in the server’s signed list of deletions. Sending again what the server had taken before the backup gets the answer it had. The policy cannot change, because a part of each change is a sealed message, and the space takes none. All other spaces go on. Look for a newer backup **before accepting writes in any space**. Restore it into another directory. The space opens when the backup and journals account for its history. If the server has already accepted writes, switching backups can lose them or put different messages at the same number. Preserve both copies and check what members received before switching. Members of a space that stays closed can continue in a new space. A device that never saw what is missing shows in `rtk space recovery SPACE` that the server lost messages, and keeps what is sent there waiting. That is no contradiction.
 
-A message that was sent after the backup and deleted for everybody leaves no such gap. The journals hold the deletion with its proof and its place, and a restored server gives out the same notice again. The same holds for the notice of a secret that was ended, of a request that was ended by force, and, where members take turns, of who may send next. A change of the policy that a person makes is also sent as a message, and that message is lost, so the server closes the space. By default, though, the device that asked for the deletion changes the keys of the space right after it. That change is a message like any other: where it was sent after the backup too, it is lost, and that device reports the loss.
+A message that was sent after the backup and deleted for everybody leaves no such gap. The journals hold the deletion with its proof and its place, and a restored server gives out the same notice again. The same holds for the receipts that a deletion follows from, and for the notice of a secret that was ended, of a request that was ended by force, and, where members take turns, of who may send next. A change of the policy that a person makes is also sent as a message, and that message is lost, so the server closes the space. By default, though, the device that asked for the deletion changes the keys of the space right after it. That change is a message like any other: where it was sent after the backup too, it is lost, and that device reports the loss.
 
 **If an earlier build already shows `contradicted`**, check `rtk space recovery SPACE`. Older builds could record `burn head regression` after a restore. Updating does not clear that verdict, and the same warning can also mean the server’s signed time went backwards. Preserve the evidence, check the restore with the operator and compare records with the other members over a separate channel. Follow the contradiction guidance in the report and continue in a new space with the members you trust. Acknowledging a broker loss cannot clear a contradiction.
 

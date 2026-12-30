@@ -91,6 +91,20 @@ pub enum Step {
         #[arg(long)]
         to: PathBuf,
     },
+    /// Move the journals of a stopped server from its own disk into an object store, so that it can
+    /// come back after the disk is lost. Every entry is checked in the store before the server
+    /// uses it. Repeat the command if it was interrupted.
+    Journals {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The file with the [journal.object_store] tables, as for `init --journals`.
+        #[arg(long)]
+        to: PathBuf,
+        /// How many days after deletion can a message remain in backups? Needed unless broker.toml
+        /// says it. The store's lock must last seven days longer.
+        #[arg(long)]
+        backup_retention_days: Option<u64>,
+    },
     /// Check the complete sealed journals held for a partner and optionally export them.
     Mirror {
         #[arg(long)]
@@ -195,7 +209,7 @@ pub struct InitArgs {
     member_addresses: Vec<IpAddr>,
     /// Keep the journals in an object store, so that the server can come back after its disk is
     /// lost: a file with the [journal.object_store] tables, which name the file with the store's
-    /// credential. This can't be changed later.
+    /// credential. `rtkd server journals` does it later.
     #[arg(long, value_name = "FILE")]
     journals: Option<PathBuf>,
     /// Which layer encrypts stored metadata? Choose volume, storage-layer or none.
@@ -321,6 +335,21 @@ pub async fn run(step: Step) -> Result<()> {
             println!(
                 "Copied what the witnesses signed last to {}. It is public, and it is of use only while it is kept apart from the server's disk.",
                 to.display()
+            );
+            Ok(())
+        }
+        Step::Journals {
+            dir,
+            to,
+            backup_retention_days,
+        } => {
+            let layout = Layout::new(&dir)?;
+            let [authority, evidence] =
+                server::move_journals(&layout, &to, backup_retention_days).await?;
+            println!(
+                "The store holds the server's journals now: {authority} entries about people and rights, {evidence} about actions. The server uses them from its next start. {} is a copy of the store's credential: remove the file you made it from. Make a new backup (rtkd server backup) once the server runs: one from before does not know the store. The old journals in {} are not used any more and can be deleted after that.",
+                layout.broker().join("object-store.credentials").display(),
+                layout.broker().display(),
             );
             Ok(())
         }

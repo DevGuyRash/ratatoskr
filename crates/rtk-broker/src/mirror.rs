@@ -6,6 +6,7 @@ use crate::{
     wire::{decode, encode},
 };
 use rtk_crypto::{AeadNonce, KeyClass, OsRng, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 use rtk_proto::{BrokerId, EntryHash, JournalEntry, JournalHead, Scope, Signed, Statement};
 use rtk_types::{Outcome, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1285,8 +1286,7 @@ pub async fn continue_log(config: &crate::BrokerConfig, to: &str) -> BrokerResul
 /// Called under the stopped server's restore lock only after the ordinary restore
 /// checks succeed. Persist before switching origins, so a retry after a crash is safe.
 pub fn record_succession(state: &Path, from: &str, to: &str) -> BrokerResult<()> {
-    let seed = crate::keys::read_seed(&state.join("broker.seed")).map_err(|_| invalid())?;
-    let keys = BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)?;
+    let keys = own_keys(state)?;
     let mut history = steps(state)?;
     let step = Signed::sign(
         Succession {
@@ -1307,6 +1307,86 @@ pub fn record_succession(state: &Path, from: &str, to: &str) -> BrokerResult<()>
     }
     history.push(step);
     crate::witnessing::persist(&state.join(STEPS), &encode(&history)?)
+}
+
+/// One change of the witnesses, or of the log they sign, as this server's operator made it (§7.6,
+/// §19). It is kept beside the heads and outside every backup, so that a backup from before it can
+/// follow to the heads that are signed today.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WitnessChange {
+    /// The log before. None before the first witnesses.
+    pub from: Option<String>,
+    pub to: crate::witnessing::JournalWitnessing,
+    /// The connection file from then on, which names the same witnesses to members.
+    pub connection: String,
+}
+impl Statement for WitnessChange {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.broker.witness-change/1", KeyClass::Broker)
+    }
+}
+/// The file of these changes, beside the heads.
+pub const CHANGES: &str = "witness-changes.rce";
+
+pub(crate) fn own_keys(state: &Path) -> BrokerResult<BrokerKeys> {
+    let seed = crate::keys::read_seed(&state.join("broker.seed")).map_err(|_| invalid())?;
+    BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)
+}
+
+fn changes(beside: &Path) -> BrokerResult<Vec<Signed<WitnessChange>>> {
+    let path = beside.join(CHANGES);
+    if !path.try_exists().map_err(|_| invalid())? {
+        return Ok(Vec::new());
+    }
+    decode(&crate::launch::read(&path)?)
+}
+
+/// Sign `change` with the key of the server in `state` and keep it in `beside`. Call it before the
+/// change takes effect: one that never did leads nowhere, because no heads were signed for it.
+pub fn record_change(state: &Path, beside: &Path, change: WitnessChange) -> BrokerResult<()> {
+    let mut history = changes(beside)?;
+    if let Some(last) = history.last()
+        && encode(&last.statement)? == encode(&change)?
+    {
+        return Ok(());
+    }
+    history.push(Signed::sign(change, own_keys(state)?.signing())?);
+    crate::witnessing::persist(&beside.join(CHANGES), &encode(&history)?)
+}
+
+/// The last change that leads from the log `origin` to one whose heads lie in `beside`. Each was
+/// signed by the server in `state` itself, so whoever keeps the heads cannot name other witnesses.
+pub fn followed(
+    state: &Path,
+    beside: &Path,
+    origin: Option<&str>,
+) -> BrokerResult<Option<WitnessChange>> {
+    let history = changes(beside)?;
+    if history.is_empty() {
+        return Ok(None);
+    }
+    let key = own_keys(state)?.verifying_key();
+    let mut at = origin.map(str::to_owned);
+    let mut found = None;
+    let mut rest = history.as_slice();
+    // The last one of several from the same log: the others were given up before they began.
+    while let Some(next) = rest.iter().rposition(|step| step.statement.from == at) {
+        let change = rest[next].verify(&key)?;
+        let heads = change.to.retained_heads.file_name().unwrap_or_default();
+        if beside.join(heads).try_exists().map_err(|_| invalid())? {
+            found = Some(change.clone());
+        }
+        at = Some(change.to.origin.clone());
+        rest = &rest[next + 1..];
+    }
+    note!(
+        Info,
+        Step::Broker,
+        "followed the signed changes of the witnesses",
+        changes = history.len(),
+        followed = found.is_some()
+    );
+    Ok(found)
 }
 
 #[cfg(test)]

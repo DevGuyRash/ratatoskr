@@ -106,7 +106,18 @@ pub async fn resume_with(
         let (origin, heads) = journals::next_log(&witnessing)?;
         rtk_broker::mirror::record_succession(&layout.broker(), &witnessing.origin, &origin)
             .map_err(domain)?;
-        (witnessing.origin, witnessing.retained_heads) = (origin, heads);
+        let from = Some(std::mem::replace(&mut witnessing.origin, origin));
+        witnessing.retained_heads = heads;
+        rtk_broker::mirror::record_change(
+            &layout.broker(),
+            &layout.root.join(super::upkeep::WITNESSED),
+            rtk_broker::mirror::WitnessChange {
+                from,
+                to: witnessing.clone(),
+                connection: std::fs::read_to_string(layout.connection())?,
+            },
+        )
+        .map_err(domain)?;
         replace(
             &layout.broker(),
             journals::WITNESSING,
