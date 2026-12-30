@@ -871,10 +871,29 @@ fn retire(
     ended.into_iter().collect()
 }
 
+#[cfg(feature = "test-support")]
+impl Endpoint {
+    /// Fill the normal grant reservation with unrelated, live revocations for a capacity test.
+    pub async fn fill_grant_reservation(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| {
+            let mut record = space::load(ctx.tx, space)?;
+            let until = ctx.now.saturating_add(LONGEST_TOKEN);
+            for n in record.policy.reserved()..MAX_REVOKED {
+                record
+                    .policy
+                    .revoked
+                    .insert((n as u64).to_be_bytes().to_vec(), until);
+            }
+            space::store(ctx.tx, &record)
+        })
+        .await
+    }
+}
+
 /// End what shares the capability of `late`, a grant that was revoked before it came, as if it had come
 /// before that. Its first identifier stays revoked, so that nothing made of that capability counts later
-/// either. That takes room only where no grant of it is held, and is refused like another grant if there
-/// is none.
+/// either. Each revoked attenuation can identify at most one root. Its slot outside the grant
+/// budget covers that root too. A full grant budget must never turn a tightening into a no-op.
 fn retire_with(
     policy: &mut SpacePolicy,
     late: &GrantIssuance,
@@ -894,7 +913,14 @@ fn retire_with(
     let known = (policy.all_revoked()).any(|(id, held)| id == first && *held >= until);
     if until > at && !known {
         if !policy.revoked.contains_key(first) && policy.reserved() >= MAX_REVOKED {
-            return Err(Outcome::Overloaded.into());
+            // Keep the matching reservation at least as long as the extra identifier, including
+            // when a grant was dated ahead of the sequencer within the clock tolerance.
+            for (id, expires) in policy.unsequenced.values_mut().flatten() {
+                if late.revocation.contains(id) {
+                    *expires = (*expires).max(until);
+                    break;
+                }
+            }
         }
         policy.revoked.insert(first.clone(), until);
         ended.push((first.clone(), until));
@@ -1626,6 +1652,14 @@ pub(crate) fn apply_grant_issuance(
     grants.retain(|held| first_expiry(&held.statement) > at);
     if record.policy.revokes(issuance) {
         let ended = retire_with(&mut record.policy, issuance, at)?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Policy,
+            "prior revocation ends a late grant and its siblings",
+            space,
+            seq
+        );
+        crate::dispatch::realign_windows(ctx, &record)?;
         remember_revoked(ctx, (space, seq), ended.into_iter())?;
         return space::store(ctx.tx, &record);
     }
@@ -1658,7 +1692,13 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
     record.policy = policy.clone();
     if policy.roles.len() > MAX_ROLES
         || policy.grants.len() > MAX_GRANTS
-        || policy.reserved() > MAX_REVOKED
+        || policy.reserved()
+            > MAX_REVOKED
+                + policy
+                    .unsequenced
+                    .values()
+                    .map(BTreeMap::len)
+                    .sum::<usize>()
         || policy
             .unsequenced
             .values()

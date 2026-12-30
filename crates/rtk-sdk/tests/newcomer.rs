@@ -10709,6 +10709,25 @@ async fn a_revocation_ends_what_comes_after_it_and_what_shares_its_capability() 
     let _ = t.bob_sends(GRANT, grant, |_| (), |_| ()).await;
     held(0).await;
 
+    // A late grant can reveal the common root even after all ordinary slots filled.
+    let earlier = rtk_types::Timestamp::from_millis(minted.as_millis() - 10_000);
+    let late = grants_andon_part(&t, bob, &dave, Some((earlier, 7))).await;
+    let ids = grant_in(&late).statement.revocation;
+    t.bob_revokes(vec![ids[1].clone()]).await.unwrap();
+    t.caught_up(&all).await;
+    for member in all {
+        member
+            .endpoint
+            .fill_grant_reservation(t.space)
+            .await
+            .unwrap();
+    }
+    t.bob_sends(GRANT, late, |_| (), |_| ()).await.unwrap();
+    held(0).await;
+    for member in all {
+        let policy = member.endpoint.managed_policy(t.space).await.unwrap();
+        assert!(policy.revoked.contains_key(&ids[0]));
+    }
     let (erin, e) = person(&t, 13_924, &all).await;
     t.admit(&erin).await;
     t.confirmed(&erin).await;
