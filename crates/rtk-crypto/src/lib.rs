@@ -52,6 +52,7 @@
 #![forbid(unsafe_code)]
 
 mod aead;
+mod device_file;
 mod effect;
 mod error;
 mod franking;

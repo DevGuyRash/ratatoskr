@@ -1,7 +1,7 @@
 //! Platform-held device file wrapping keys (§4.4, §4.11, §22.8) and the independent
 //! TPM generation (§4.6). Only the encrypted credential and public selectors live on disk.
-use crate::{Error, Result};
-use rtk_crypto::Passphrase;
+use super::{Error, Result};
+use crate::Passphrase;
 use std::{
     io::{Read, Write},
     process::{Command, Stdio},
@@ -9,7 +9,9 @@ use std::{
 use zeroize::Zeroizing;
 
 fn unavailable() -> Error {
-    Error::absent("device key provider unavailable: check the account, keystore and platform tools")
+    Error::ProviderUnavailable(
+        "device key provider unavailable: check the account, keystore and platform tools",
+    )
 }
 
 fn run(command: &mut Command, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
@@ -50,7 +52,7 @@ fn run(command: &mut Command, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 
 pub(super) fn keyring(name: &str) -> Result<Passphrase> {
     if name.is_empty() || name.len() > 128 || name.starts_with('-') {
-        return Err(Error::malformed("device keyring item name"));
+        return Err(Error::DeviceSource("device keyring item name"));
     }
     #[cfg(target_os = "linux")]
     let bytes = run(
@@ -81,7 +83,7 @@ pub(super) fn keyring(name: &str) -> Result<Passphrase> {
 #[cfg(target_os = "linux")]
 pub(super) mod tpm {
     use super::*;
-    use rtk_crypto::{OsRng, StateCounter};
+    use crate::{OsRng, StateCounter};
     use std::{io, path::Path};
 
     pub(crate) struct Nv(String);
@@ -93,7 +95,7 @@ pub(super) mod tpm {
                 return Ok(None);
             }
             let mut value = String::new();
-            rtk_crypto::private_fs::open(path)?
+            crate::private_fs::open(path)?
                 .take(16)
                 .read_to_string(&mut value)?;
             let index = value.trim_end();
@@ -101,7 +103,7 @@ pub(super) mod tpm {
                 || !index.starts_with("0x01")
                 || !index[4..].bytes().all(|b| b.is_ascii_hexdigit())
             {
-                return Err(Error::malformed(
+                return Err(Error::DeviceSource(
                     "expected a TPM NV handle such as 0x01500001",
                 ));
             }
@@ -166,7 +168,7 @@ pub(super) mod tpm {
         command.arg(name);
         if sealed {
             let mut blob = Vec::new();
-            rtk_crypto::private_fs::open(&path)?
+            crate::private_fs::open(&path)?
                 .take(16385)
                 .read_to_end(&mut blob)?;
             if blob.len() > 16384 {
@@ -190,10 +192,10 @@ pub(super) mod tpm {
         if blob.is_empty() {
             return Err(unavailable());
         }
-        let mut file = rtk_crypto::private_fs::create(&path)?;
+        let mut file = crate::private_fs::create(&path)?;
         file.write_all(&blob)?;
         file.sync_all()?;
-        rtk_crypto::private_fs::sync_directory(dir)?;
+        crate::private_fs::sync_directory(dir)?;
         Ok(Some(phrase))
     }
 }

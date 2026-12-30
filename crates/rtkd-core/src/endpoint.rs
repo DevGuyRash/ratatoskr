@@ -7,9 +7,7 @@
 #![cfg(any(unix, windows))]
 
 use crate::{Error, Result};
-use rtk_crypto::{
-    ComputePool, FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, OsRng, SigningKey, Unlock,
-};
+use rtk_crypto::{ComputePool, FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey};
 use rtk_env::Clock;
 use rtk_identity::{
     EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
@@ -2623,128 +2621,12 @@ const KEY_STORE: &str = "this installation's key store";
 const BROKER_KEYS: &str = "the keys of this installation's own broker";
 const RECORDS: &str = "this installation's records";
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod platform;
-
-fn device_passphrase() -> Result<Option<rtk_crypto::Passphrase>> {
-    use std::io::Read;
-    let Some(path) = std::env::var_os("RTK_DEVICE_PASSPHRASE_FILE") else {
-        return Ok(None);
-    };
-    let invalid = || Error::denied("expected one nonempty device passphrase in a private file");
-    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(4097));
-    rtk_crypto::private_fs::open(path)?
-        .take(4097)
-        .read_to_end(&mut bytes)?;
-    let line = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-    let line = line
-        .strip_suffix("\r\n")
-        .or_else(|| line.strip_suffix('\n'))
-        .unwrap_or(line);
-    if bytes.len() > 4096 || line.trim().is_empty() || line.contains(['\n', '\r', '\0']) {
-        return Err(invalid());
-    }
-    Ok(Some(rtk_crypto::Passphrase::new(line.to_owned())))
-}
-
-fn with_device_unlock<T>(
-    key_dir: &Path,
-    exists: bool,
-    #[cfg(target_os = "linux")] counter: Option<&platform::tpm::Nv>,
-    apply: impl FnOnce(Unlock<'_>) -> Result<T>,
-) -> Result<T> {
-    let passphrase = device_passphrase()?;
-    let ring = std::env::var_os("RTK_DEVICE_KEYRING");
-    #[cfg(target_os = "linux")]
-    if (counter.is_some() || key_dir.join("device.cred").try_exists()?)
-        && (passphrase.is_some() || ring.is_some())
-    {
-        return Err(Error::denied("TPM device keys require the original TPM"));
-    }
-    if let Some(name) = ring {
-        if passphrase.is_some() {
-            return Err(Error::denied("select one device unlock source"));
-        }
-        let name = name
-            .to_str()
-            .ok_or_else(|| Error::malformed("device keyring item name"))?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return apply(Unlock::Passphrase(&platform::keyring(name)?));
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = name;
-            return Err(Error::absent(
-                "device keyring lookup requires Linux or macOS",
-            ));
-        }
-    }
-    if let Some(phrase) = &passphrase {
-        if !exists {
-            eprintln!("{}", rtk_crypto::WEAK_PASSPHRASE_WARNING);
-        }
-        return apply(Unlock::Passphrase(phrase));
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(phrase) = platform::tpm::unlock(key_dir, exists, counter)? {
-        return apply(Unlock::Passphrase(&phrase));
-    }
-    let path = key_dir.join("machine.key");
-    if exists && !path.try_exists()? {
-        return Err(Error::refused(
-            Outcome::NotFound,
-            "device unlock missing: supply the original passphrase file, keyring or machine key",
-        ));
-    }
-    #[cfg(windows)]
-    let load = MachineKey::load_or_create_protected;
-    #[cfg(not(windows))]
-    let load = MachineKey::load_or_create;
-    let key = load(&path).map_err(opening("this machine's key"))?;
-    apply(Unlock::MachineKey(&key))
-}
-
-pub(crate) fn rebind_device(dir: &Path, machine: &MachineId) -> Result<()> {
-    with_device_unlock(
-        dir,
-        true,
-        #[cfg(target_os = "linux")]
-        platform::tpm::Nv::load(dir)?.as_ref(),
-        |unlock| {
-            FileKeyStore::rebind(&dir.join("keys.rce"), unlock, machine).map_err(opening(KEY_STORE))
-        },
-    )
-}
-
 pub(crate) fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
     let key_dir = state_dir.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&key_dir)?;
-    let machine = MachineId::detect().map_err(opening("this machine's identity"))?;
-    let key_file = key_dir.join("keys.rce");
-    let exists = key_file.try_exists()?;
-    #[cfg(target_os = "linux")]
-    let counter = platform::tpm::Nv::load(&key_dir)?;
-    let store = with_device_unlock(
-        &key_dir,
-        exists,
-        #[cfg(target_os = "linux")]
-        counter.as_ref(),
-        |unlock| {
-            if exists {
-                FileKeyStore::open(&key_file, unlock, &machine)
-            } else {
-                FileKeyStore::create(&key_file, unlock, Default::default(), &machine)
-            }
-            .map_err(opening(KEY_STORE))
-        },
-    )?;
-    #[cfg(target_os = "linux")]
-    let store = match counter {
-        Some(counter) => store
-            .with_counter(counter)
-            .map_err(opening("device TPM counter"))?,
-        None => store,
-    };
-    Ok(Arc::new(store))
+    FileKeyStore::open_device(&key_dir.join("keys.rce"))
+        .map(Arc::new)
+        .map_err(opening(KEY_STORE))
 }
 
 async fn open_endpoint(

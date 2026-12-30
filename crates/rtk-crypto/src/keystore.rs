@@ -16,6 +16,12 @@ use crate::{CryptoError, SigningKey, X25519Secret};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum KeyStoreError {
+    #[error("{0}")]
+    DeviceSource(&'static str),
+    #[error("{0}")]
+    ProviderUnavailable(&'static str),
+    #[error("device unlock missing: supply the original passphrase file, keyring or machine key")]
+    MissingUnlock,
     /// The key file was made on another machine. `rtk` refuses to run and offers
     /// `rtk enroll --new-device` (§4.4).
     #[error("machine binding does not match this machine")]
@@ -94,6 +100,9 @@ impl HasOutcome for KeyStoreError {
             KeyStoreError::MachineBindingMismatch | KeyStoreError::InsecurePermissions { .. } => {
                 Outcome::PolicyDenied
             }
+            KeyStoreError::MissingUnlock => Outcome::NotFound,
+            KeyStoreError::DeviceSource(_) => Outcome::PolicyDenied,
+            KeyStoreError::ProviderUnavailable(_) => Outcome::CapabilityAbsent,
             KeyStoreError::UnlockFailed => Outcome::DecryptFailed,
             KeyStoreError::MachineIdUnavailable | KeyStoreError::PlatformUnsupported => {
                 Outcome::CapabilityAbsent

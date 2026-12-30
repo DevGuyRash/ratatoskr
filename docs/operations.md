@@ -8,6 +8,8 @@ Three roles take part. The **operator** runs the server and decides who belongs 
 
 ## Protect device keys on disk
 
+These settings apply to `rtkd` and `rtk-gateway`. For the gateway use `endpoint-keys` wherever this section says `endpoint`, starting with `rtk-gateway declare`. Its separate custodian has its own key store.
+
 On Linux with `/dev/tpmrm0`, a new endpoint by default uses `/usr/bin/systemd-creds` to seal a random wrapping secret to TPM 2.0. It keeps only the encrypted credential in `endpoint/device.cred`. Check the service account can use the TPM before enrollment. Losing access to the original TPM or its policy can prevent unlocking, including after moving a server backup. Keep recovery material separately.
 
 For independent rollback detection, have the administrator allocate and initialize a dedicated TPM NV counter for each endpoint before enrollment. Give the service account access through the resource manager and use index authorization with empty auth for read and increment. Protect owner authorization and restrict device access. Put the hexadecimal index handle on one line in the owner-only file `endpoint/tpm-counter` inside the private endpoint directory. Install `tpm2_nvread` and `tpm2_nvincrement` under `/usr/bin`. Never share or reset an index. The encrypted credential binds its name to the index. Startup checks it even if the whole state directory came from an older snapshot. Without this index the local generation check uses the encrypted file counter and broker and peer evidence.

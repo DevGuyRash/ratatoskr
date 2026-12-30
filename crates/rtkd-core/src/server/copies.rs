@@ -758,7 +758,15 @@ pub(super) fn bind_keys(directory: &Path, machine: &rtk_crypto::MachineId) -> Re
     if directory.file_name().is_some_and(|name| name == "endpoint")
         && directory.join("keys.rce").try_exists()?
     {
-        crate::endpoint::rebind_device(directory, machine)?;
+        rtk_crypto::FileKeyStore::rebind_device(&directory.join("keys.rce"), machine)
+            .map_err(domain)?;
+    } else if directory
+        .file_name()
+        .is_some_and(|name| name == "endpoint-keys")
+        && directory.join("keys").try_exists()?
+    {
+        rtk_crypto::FileKeyStore::rebind_device(&directory.join("keys"), machine)
+            .map_err(domain)?;
     } else if unlock.try_exists()? {
         let unlock = rtk_crypto::MachineKey::load_or_create(&unlock).map_err(domain)?;
         // A daemon and its custodian name theirs `keys.rce`, a gateway's custodian `keys`.

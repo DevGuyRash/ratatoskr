@@ -53,9 +53,12 @@ impl Installation {
                 .map_err(|_| Error::from(Outcome::Malformed))?,
         )?);
         let path = config.state.join("endpoint-keys");
-        let keys = pool
-            .submit(move || crate::custodian::keystore(&path))?
-            .await??;
+        crate::custodian::secure_dir(&path)?;
+        let keys: Arc<dyn KeyStore> = Arc::new(
+            pool.submit(move || crypto::FileKeyStore::open_device(&path.join("keys")))?
+                .await?
+                .map_err(|error| Error::new(error.outcome(), "gateway device unlock"))?,
+        );
         let endpoint = trust
             .endpoint(&config.state, keys.clone(), pool.clone(), clock.clone())
             .await?;
