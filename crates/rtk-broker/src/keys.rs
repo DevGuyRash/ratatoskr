@@ -157,18 +157,31 @@ impl BrokerKeys {
     pub(crate) fn retain_member_projection(&self, directory: &Path) -> BrokerResult<()> {
         let path = directory.join("member-feed.key");
         let failed = |_| BrokerError::Failed("missing or changed member feed projection");
-        if !path.exists() {
-            let mut file = rtk_crypto::private_fs::create(&path).map_err(failed)?;
-            file.write_all(self.member_journal.as_slice())
-                .and_then(|()| file.sync_all())
+        if !path.try_exists().map_err(failed)? {
+            let mut file = tempfile::Builder::new()
+                .make_in(directory, |path| rtk_crypto::private_fs::create(path))
                 .map_err(failed)?;
+            rtk_env::failpoint!("succession.before_feed_write")
+                .map_err(|_| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+            file.write_all(self.member_journal.as_slice())
+                .and_then(|()| file.as_file().sync_all())
+                .map_err(failed)?;
+            // Another space may publish the same key concurrently. Never
+            // overwrite a different one. Check the winner below in either case.
+            if let Err(error) = file.persist_noclobber(&path)
+                && error.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(failed(error.error));
+            }
+            rtk_env::failpoint!("succession.after_feed_publish")
+                .map_err(|_| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
         }
         if read_seed(&path).map_err(failed)? != self.member_journal {
             return Err(BrokerError::Failed(
                 "missing or changed member feed projection",
             ));
         }
-        Ok(())
+        rtk_crypto::private_fs::sync_directory(directory).map_err(failed)
     }
 
     pub(crate) fn recover_member_projection(&mut self, directory: &Path) -> BrokerResult<()> {

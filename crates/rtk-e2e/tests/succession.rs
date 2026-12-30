@@ -1688,6 +1688,20 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .unwrap();
     a.client.flush();
     a.client.wait_accepted(change, sdk::WAIT).await.unwrap();
+    // Publication can stop on either side of the atomic name change.
+    // A retry must find either no file or the complete projection.
+    if env.backend == Backend::Sqlite {
+        for (point, published) in [
+            ("succession.before_feed_write", false),
+            ("succession.after_feed_publish", true),
+        ] {
+            failpoints::set(point, Action::Error);
+            let result = owner.publish_managed_policy(&a.client, space).await;
+            failpoints::remove(point);
+            assert!(result.is_err(), "{point}");
+            assert_eq!(env.path("first/member-feed.key").exists(), published);
+        }
+    }
     owner
         .publish_managed_policy(&a.client, space)
         .await
