@@ -1798,6 +1798,23 @@ async fn a_declared_causal_dependency_is_checked_again_at_the_tool_boundary() {
         .request_trace_message(request)
         .await
         .unwrap();
+    let unknown = rtk_types::MessageRef {
+        space: rtk_types::SpaceId::from_bytes([173; 16]),
+        ..source
+    };
+    assert_eq!(
+        member
+            .endpoint
+            .wait_for(
+                executing,
+                vec![unknown],
+                pki.now().saturating_add(DurationMs::from_mins(1))
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::DependencyMissing
+    );
     assert!(
         member
             .endpoint

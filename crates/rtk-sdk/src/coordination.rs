@@ -534,7 +534,7 @@ impl Endpoint {
                 return Err(Outcome::DependencyMissing.into());
             }
             for reference in &dependencies {
-                crate::space::load(ctx.tx, reference.space)?;
+                crate::space::find(ctx.tx, reference.space)?.ok_or(Outcome::DependencyMissing)?;
                 if reference.seq.0 == 0
                     || *reference == message
                     || (reference.space == message.space && reference.seq >= message.seq)

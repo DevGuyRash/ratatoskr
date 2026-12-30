@@ -577,6 +577,8 @@ Three things concern whoever runs the installation:
 
 Set `targets` to a single principal for a request with a matching target constraint. A subscriber audience or a list of multiple principals cannot establish one target. A wake names whom to notify and grants no authority.
 
+For `rtk wait-for`, an unknown space or message yields `dependency-missing`. A burned dependency yields `dependency-burned`.
+
 ## Look up a request after a lost reply
 
 Use `rtk request get --args` with the same `space` and `request`. Before the sequencer answers, the status can be `durably-queued` and the request has no message reference. At its deadline a silent request reports `timed-out (state unknown)`. Use `rtk explain request` for the lifecycle and any uncertain effect. Check again for a late result. Retrying with the original idempotency key keeps the same request.
