@@ -15,7 +15,7 @@ use rtk_delivery::{NotifyAuthorization, OutboundKind};
 use rtk_proto::{AuthorityEvent, RegistrationKind};
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, Endpoint};
 use rtk_types::{
-    DurationMs, Generation, Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
+    Generation, Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
 };
 use rtk_webhooks::workers::Workers;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -23,10 +23,6 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 const WAIT: Duration = Duration::from_secs(30);
 /// Most activity rows one pass will absorb; the cursor resumes where it stopped.
 const SCAN_LIMIT: usize = 256;
-/// Backoff after a definite refusal: doubles from this to [`MAX_BACKOFF`].
-const MIN_BACKOFF: DurationMs = DurationMs::from_secs(30);
-const MAX_BACKOFF: DurationMs = DurationMs::from_hours(1);
-
 /// What one pass did for one registration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pass {
@@ -65,7 +61,6 @@ impl BoundaryChecks for NoticeBoundary {
             .check_notify_registration(config.space, config.platform.name().into())
             .await
             .map_err(mapped)?;
-        self.endpoint.message_facts(message).await.map_err(mapped)?;
         let status: rtk_broker::wire::NotifyStatus = self
             .client
             .request(
@@ -80,7 +75,22 @@ impl BoundaryChecks for NoticeBoundary {
         if status.removed {
             return Err(Outcome::PolicyDenied.into());
         }
-        Ok(())
+        self.endpoint
+            .authorize_egress_destination(config.space, registration.destination()?.id)
+            .await
+            .map_err(mapped)?;
+        let flight = registration
+            .flight()
+            .await?
+            .filter(|f| f.source == message)
+            .ok_or(Error(Outcome::TargetMismatch))?;
+        self.endpoint
+            .check_notice_sources(
+                flight.ids(),
+                registration.config().mode.summary_interval().is_some(),
+            )
+            .await
+            .map_err(mapped)
     }
 }
 
@@ -176,13 +186,19 @@ impl<T: PlatformTransport> Sender<T> {
         opt_ins: crate::notice::OptIns,
     ) -> Option<Event> {
         match kind {
-            Kind::Text | Kind::External => Some(if mentioned && opt_ins.mention {
+            Kind::Text
+            | Kind::External
+            | Kind::Result
+            | Kind::Progress
+            | Kind::Notice
+            | Kind::DefectReport => Some(if mentioned && opt_ins.mention {
                 Event::Mention
             } else if replied && opt_ins.reply {
                 Event::Reply
             } else {
                 Event::NewMessage
             }),
+            Kind::Secret => Some(Event::Secret),
             Kind::Request => Some(Event::Request),
             Kind::ApprovalRequest => Some(Event::DecisionPending),
             _ => None,
@@ -192,7 +208,7 @@ impl<T: PlatformTransport> Sender<T> {
     async fn authorization(
         &self,
         registration: &Registration,
-        message: MessageRef,
+        messages: &BTreeSet<MessageRef>,
         event: Event,
         opt_ins: crate::notice::OptIns,
     ) -> NotifyAuthorization {
@@ -207,9 +223,11 @@ impl<T: PlatformTransport> Sender<T> {
             event_opted_in: opt_ins.allows(event),
             burn: self
                 .endpoint
-                .message_facts(message)
+                .check_notice_sources(
+                    messages,
+                    registration.config().mode.summary_interval().is_some(),
+                )
                 .await
-                .map(|_| ())
                 .map_err(|e| rtk_types::HasOutcome::outcome(&e)),
         }
     }
@@ -231,34 +249,29 @@ impl<T: PlatformTransport> Sender<T> {
             .deliverable_after(space, cursor, SCAN_LIMIT)
             .await
             .map_err(mapped)?;
-        let roster = self
-            .endpoint
-            .space_info(space)
-            .await
-            .map_err(mapped)?
-            .members;
-        let grown = match registration.roster().await? {
-            Some(known) => roster.difference(&known).any(|member| *member != me),
-            None => false,
-        };
         let mut observed = 0;
         let mut high = cursor;
-        let mut announced = false;
         for row in rows {
             let message = row.message;
             let candidate = if row.commit {
-                (grown && !announced).then_some((Event::NewMember, None, false))
-            } else if row.author == me {
+                (row.joined > 0).then_some((Event::NewMember, None, false))
+            } else if row.author == me
+                || (row.kind == Kind::Request
+                    && !row.view_limited
+                    && config.mode.summary_interval().is_some())
+            {
+                // Periodic summaries count open work at the interval boundary.
                 None
             } else if row.kind == Kind::Control {
                 self.asks_for_decision(space, message, me)
                     .await?
                     .then_some((Event::DecisionPending, Some(row.author), false))
             } else {
-                let (mentioned, replied) = match self.endpoint.inbox_entry(message).await {
-                    Ok(Some(entry)) => (entry.mentioned, entry.replied_to),
-                    _ => (false, false),
-                };
+                let (mentioned, replied) =
+                    match self.endpoint.inbox_entry(message).await.map_err(mapped)? {
+                        Some(entry) => (entry.mentioned, entry.replied_to),
+                        None => (false, false),
+                    };
                 Self::event_for(&row.kind, mentioned, replied, opt_ins).map(|event| {
                     if row.view_limited {
                         (Event::NewMessage, None, true)
@@ -269,7 +282,16 @@ impl<T: PlatformTransport> Sender<T> {
             };
             if let Some((event, sender, limited)) = candidate {
                 match self
-                    .absorb(registration, message, event, sender, limited, opt_ins, now)
+                    .absorb(
+                        registration,
+                        message,
+                        event,
+                        sender,
+                        limited,
+                        opt_ins,
+                        now,
+                        row.joined.max(1),
+                    )
                     .await?
                 {
                     // Save the handled prefix and let pass resume or flush the existing batch.
@@ -277,15 +299,8 @@ impl<T: PlatformTransport> Sender<T> {
                     Accumulation::Added => observed += 1,
                     Accumulation::Unchanged => {}
                 }
-                announced |= row.commit;
             }
             high = high.max(message.seq);
-        }
-        if grown && !announced {
-            // Growth with no commit row left to attribute it to: keep the roster unchanged
-            // so the next commit row reports it.
-        } else {
-            registration.set_roster(roster).await?;
         }
         if high > cursor {
             registration.set_cursor(high).await?;
@@ -330,13 +345,14 @@ impl<T: PlatformTransport> Sender<T> {
         view_limited: bool,
         opt_ins: crate::notice::OptIns,
         now: Timestamp,
+        count: u64,
     ) -> Result<Accumulation> {
-        let Some(locator) = self.locator_for(registration, message, event).await else {
+        let Some(locator) = self.locator_for(registration, message, event).await? else {
             // Burned or hidden before it could be reported: nothing is sent about it.
             return Ok(Accumulation::Unchanged);
         };
         let authorization = self
-            .authorization(registration, message, event, opt_ins)
+            .authorization(registration, &BTreeSet::from([message]), event, opt_ins)
             .await;
         let activity = Activity {
             message,
@@ -346,14 +362,18 @@ impl<T: PlatformTransport> Sender<T> {
             per_principal_burn: view_limited,
         };
         match registration
-            .try_accumulate(activity, &authorization, now)
+            .try_accumulate(activity, &authorization, now, count)
             .await
         {
             // Space policy forbids notify, the event is not opted in, or the recipient's
             // digest choice excludes it: no notice, not a fault.
-            Err(Error(Outcome::PolicyDenied | Outcome::DeclinedByRecipientPolicy)) => {
-                Ok(Accumulation::Unchanged)
-            }
+            Err(Error(
+                Outcome::PolicyDenied
+                | Outcome::DeclinedByRecipientPolicy
+                | Outcome::TargetBurned
+                | Outcome::BurnedBeforeDelivery
+                | Outcome::NotVisible,
+            )) => Ok(Accumulation::Unchanged),
             result => result,
         }
     }
@@ -363,16 +383,36 @@ impl<T: PlatformTransport> Sender<T> {
         registration: &Registration,
         message: MessageRef,
         event: Event,
-    ) -> Option<Locator> {
+    ) -> Result<Option<Locator>> {
         let text = if event == Event::NewMember {
             self.endpoint
                 .create_space_locator(registration.config().space)
                 .await
         } else {
             self.endpoint.create_locator(message).await
+        };
+        match text.map_err(mapped) {
+            Ok(text) => Locator::parse(text).map(Some).map_err(mapped),
+            Err(Error(Outcome::NotVisible)) => {
+                // A burn ahead of the log can hide the locator temporarily. The
+                // outbound gate distinguishes that case from a final refusal.
+                if self
+                    .endpoint
+                    .eligible_notice_sources(
+                        vec![message],
+                        registration.config().mode.summary_interval().is_some(),
+                    )
+                    .await
+                    .map_err(mapped)?
+                    .contains(&message)
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                Ok(None)
+            }
+            Err(Error(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery)) => Ok(None),
+            Err(error) => Err(error),
         }
-        .ok()?;
-        Locator::parse(text).ok()
     }
 
     async fn flush(
@@ -382,15 +422,29 @@ impl<T: PlatformTransport> Sender<T> {
         now: Timestamp,
         mut report: Pass,
     ) -> Result<Pass> {
-        let mut eligible = BTreeSet::new();
-        for message in registration.pending().await? {
-            if self.endpoint.message_facts(message).await.is_ok() {
-                eligible.insert(message);
-            }
-        }
+        let eligible = self
+            .endpoint
+            .eligible_notice_sources(
+                registration.pending().await?,
+                registration.config().mode.summary_interval().is_some(),
+            )
+            .await
+            .map_err(mapped)?;
         let Some(batch) = registration.digest(aliases, &eligible, now).await? else {
             return Ok(report);
         };
+        if now.saturating_since(batch.started) >= rtk_types::defaults::RETRY_HORIZON {
+            // Only a proven unsent batch reaches flush. Never retire an uncertain flight here.
+            registration.acknowledge_digest(batch, now).await?;
+            registration
+                .set_retry(Retry {
+                    last: Some(Outcome::TimedOut),
+                    ..Retry::default()
+                })
+                .await?;
+            report.deferred = Some(Outcome::TimedOut);
+            return Ok(report);
+        }
         let request = fresh_request();
         registration.begin_flight(&batch, request, now).await?;
         let outcome = self
@@ -408,7 +462,7 @@ impl<T: PlatformTransport> Sender<T> {
         let Mode::Notify { opt_ins, .. } = registration.config().mode else {
             unreachable!("checked by pass")
         };
-        self.authorization(registration, batch.source, batch.notice.event(), opt_ins)
+        self.authorization(registration, batch.ids(), batch.notice.event(), opt_ins)
             .await
     }
 
@@ -426,7 +480,7 @@ impl<T: PlatformTransport> Sender<T> {
             batch.notice.clone(),
             batch.source,
             &authorization,
-            now,
+            batch.started,
         )?
         .carried_in(self.carrier);
         delivery
@@ -501,9 +555,9 @@ impl<T: PlatformTransport> Sender<T> {
             if standing == rtk_sdk::EffectStanding::Done {
                 self.delivered(registration, now, &mut report).await?;
             } else {
-                registration.finish_flight(false, now).await?;
                 self.back_off(registration, Outcome::Failed, now, &mut report)
                     .await?;
+                registration.finish_flight(false, now).await?;
             }
             return Ok(report);
         }
@@ -559,7 +613,6 @@ impl<T: PlatformTransport> Sender<T> {
                 self.delivered(registration, now, report).await?;
             }
             Ok(EffectOutcome::FailedDefinite { response, .. }) => {
-                registration.finish_flight(false, now).await?;
                 // Our own gates and the custody layer refuse with the typed outcome's
                 // exact string; any other body is a platform rejection.
                 let outcome = std::str::from_utf8(&response.body)
@@ -567,6 +620,7 @@ impl<T: PlatformTransport> Sender<T> {
                     .and_then(|body| body.parse::<Outcome>().ok())
                     .unwrap_or(Outcome::Failed);
                 self.back_off(registration, outcome, now, report).await?;
+                registration.finish_flight(false, now).await?;
             }
             Ok(EffectOutcome::Abandoned) => {
                 // A reconciler resolved it as not done and gave up: release the flight and
@@ -597,14 +651,23 @@ impl<T: PlatformTransport> Sender<T> {
     ) -> Result<()> {
         let previous = registration.retry().await?;
         let failures = previous.failures.saturating_add(1);
-        let delay = MIN_BACKOFF
-            .as_millis()
-            .saturating_mul(1u64 << failures.min(7).saturating_sub(1))
-            .min(MAX_BACKOFF.as_millis());
+        let started = registration
+            .flight()
+            .await?
+            .ok_or(Error(Outcome::NotFound))?
+            .started;
+        let policy = rtk_delivery::RetryPolicy::webhook(u32::MAX, u32::MAX).map_err(mapped)?;
+        let until =
+            match rtk_delivery::retry_after(policy, failures, now, started, &mut rtk_crypto::OsRng)
+                .map_err(mapped)?
+            {
+                rtk_delivery::RetryDecision::RetryAt(due) => due,
+                _ => started.saturating_add(policy.horizon),
+            };
         registration
             .set_retry(Retry {
                 failures,
-                until: now.saturating_add(DurationMs::from_millis(delay)),
+                until,
                 last: Some(outcome.clone()),
             })
             .await?;

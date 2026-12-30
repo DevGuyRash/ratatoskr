@@ -1046,7 +1046,7 @@ catalogue! {
     BridgeProposals: "bridge.proposals", 1, PageRequest => Page<BridgeProposalView>, Read, false, "List operations platform users proposed that wait for the caller's confirmation.";
     ContactSet: "contact.set", 1, ContactRequest => ContactView, Write, false, "Name a principal in the caller's own contact list, or forget the name.";
     ContactList: "contact.list", 1, PageRequest => Page<ContactView>, Read, false, "List the caller's own names for principals.";
-    NotifyAdd: "notify.add", 4, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
+    NotifyAdd: "notify.add", 4, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications. Mention and reply events are derived from sealed content.";
     NotifyRemove: "notify.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a notification registration journal-first.";
     NotifyList: "notify.list", 2, PageRequest => Page<NotifyView>, Read, false, "List the caller's notification registrations.";
     GatewayInstall: "gateway.install", 1, Empty => GatewayInstallView, Registration, false, "Install or update the gateway from its pinned release channel; a release that fails verification is never written.";

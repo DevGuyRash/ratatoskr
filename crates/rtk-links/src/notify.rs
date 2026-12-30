@@ -4,12 +4,14 @@ use rtk_types::{Outcome, PrincipalId, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const SECRET_PLACEHOLDER: &str = "A sealed secret was shared here. Open it in a native client,";
 pub const MAX_NOTICE_BYTES: usize = 512;
 pub const DERIVED_EVENTS_NOTICE: &str = "Mention and reply events are derived from sealed content.";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Event {
     NewMessage,
+    Secret,
     NewMember,
     Request,
     DecisionPending,
@@ -28,6 +30,7 @@ impl Serialize for Event {
 impl Event {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Secret => "secret",
             Self::NewMessage => "new-message",
             Self::NewMember => "new-member",
             Self::Request => "request",
@@ -142,13 +145,20 @@ pub struct Notice(Fields);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Fields {
-    event: Event,
-    space_alias: String,
-    count: CountBucket,
-    locator: Locator,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sender_alias: Option<String>,
+#[serde(untagged)]
+enum Fields {
+    Secret {
+        placeholder: String,
+        locator: Locator,
+    },
+    Activity {
+        event: Event,
+        space_alias: String,
+        count: CountBucket,
+        locator: Locator,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sender_alias: Option<String>,
+    },
 }
 impl Notice {
     #[allow(clippy::too_many_arguments)]
@@ -167,17 +177,28 @@ impl Notice {
                 "notice opt-in",
             ));
         }
-        let value = Self(Fields {
-            event,
-            space_alias: aliases.spaces.get(&space).ok_or(Error::denied())?.clone(),
-            count: CountBucket::of(count)?,
-            locator,
-            sender_alias: if opt.sender_alias {
-                sender.and_then(|p| aliases.contacts.get(&p)).cloned()
-            } else {
-                None
-            },
-        });
+        // §17.6's secret exception discloses neither aliases nor a count.
+        let value = if event == Event::Secret {
+            if count != 1 {
+                return Err(Error::malformed());
+            }
+            Self(Fields::Secret {
+                placeholder: SECRET_PLACEHOLDER.into(),
+                locator,
+            })
+        } else {
+            Self(Fields::Activity {
+                event,
+                space_alias: aliases.spaces.get(&space).ok_or(Error::denied())?.clone(),
+                count: CountBucket::of(count)?,
+                locator,
+                sender_alias: if opt.sender_alias {
+                    sender.and_then(|p| aliases.contacts.get(&p)).cloned()
+                } else {
+                    None
+                },
+            })
+        };
         value.bytes()?;
         Ok(value)
     }
@@ -189,13 +210,24 @@ impl Notice {
         Ok(bytes)
     }
     pub fn event(&self) -> Event {
-        self.0.event
+        match &self.0 {
+            Fields::Activity { event, .. } => *event,
+            Fields::Secret { .. } => Event::Secret,
+        }
     }
     pub fn has_sender_alias(&self) -> bool {
-        self.0.sender_alias.is_some()
+        matches!(
+            &self.0,
+            Fields::Activity {
+                sender_alias: Some(_),
+                ..
+            }
+        )
     }
     pub fn locator(&self) -> &Locator {
-        &self.0.locator
+        match &self.0 {
+            Fields::Activity { locator, .. } | Fields::Secret { locator, .. } => locator,
+        }
     }
 }
 
@@ -206,9 +238,25 @@ pub fn validate(bytes: &[u8]) -> Result<(Event, bool)> {
         return Err(Error::malformed());
     }
     let fields: Fields = serde_json::from_slice(bytes).map_err(|_| Error::malformed())?;
-    check_alias(&fields.space_alias)?;
-    if let Some(sender) = &fields.sender_alias {
-        check_alias(sender)?;
+    match &fields {
+        Fields::Secret { placeholder, .. } if placeholder != SECRET_PLACEHOLDER => {
+            return Err(Error::malformed());
+        }
+        Fields::Secret { .. } => {}
+        Fields::Activity {
+            event: Event::Secret,
+            ..
+        } => return Err(Error::malformed()),
+        Fields::Activity {
+            space_alias,
+            sender_alias,
+            ..
+        } => {
+            check_alias(space_alias)?;
+            if let Some(sender) = sender_alias {
+                check_alias(sender)?;
+            }
+        }
     }
     // Accept exactly the bytes the endpoint freezes, including omission
     // of absent fields. Never forward arbitrary padding or alternate forms.

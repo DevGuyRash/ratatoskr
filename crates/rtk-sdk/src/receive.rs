@@ -89,6 +89,9 @@ pub(crate) struct MessageRecord {
     pub superseded_by: Option<Seq>,
     /// For a refused message, the pipeline step that refused it (§6.4), kept for explain.
     pub refused_at: Option<u8>,
+    /// New principals, counted against the roster immediately before this commit (§17.6).
+    #[serde(default)]
+    pub joined: u64,
     /// Sender's live named roles before applying this position (§12.2, §21.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles: Option<Vec<(String, rtk_types::Generation)>>,
@@ -287,6 +290,7 @@ fn deny(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: Some(step),
+            joined: 0,
             roles: policy
                 .map(|policy| sender_roles(policy, sender, annotation.statement.delivered_at)),
         },
@@ -2241,6 +2245,7 @@ fn header_only(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: None,
+            joined: 0,
             roles: None,
         },
     )?;
@@ -2407,6 +2412,7 @@ fn settle_own(
                         received_at: ctx.now,
                         superseded_by: None,
                         refused_at: None,
+                        joined: 0,
                         roles: space::find(ctx.tx, message.space)?
                             .map(|record| sender_roles(&record.policy, principal, at)),
                     },
@@ -2490,7 +2496,7 @@ pub(crate) fn accept_entry(
     };
     match &entry.kind {
         EntryKind::Commit(_) => {
-            space::commit_accepted(ctx, &entry, &annotation, &header)?;
+            let joined = space::commit_accepted(ctx, &entry, &annotation, &header)?;
             ctx.tx.put(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),
@@ -2505,6 +2511,7 @@ pub(crate) fn accept_entry(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    joined,
                     roles: None,
                 },
             )?;
@@ -2534,6 +2541,7 @@ pub(crate) fn accept_entry(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    joined: 0,
                     roles: Some(sender_roles(
                         &record.policy,
                         identity.certificate.statement.principal,
@@ -2718,7 +2726,7 @@ fn with_savepoint<T>(tx: &Tx<'_>, apply: impl FnOnce() -> Result<T>) -> Result<T
 
 enum Decrypted {
     Application(Box<(Zeroizing<Vec<u8>>, Vec<u8>, DeviceCertificate)>),
-    Commit(Box<rtk_mls::CommitSummary>),
+    Commit(Box<rtk_mls::CommitSummary>, u64),
     Readmitted,
 }
 
@@ -2799,13 +2807,21 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
+                    let before = group.info(p, v)?.members;
+                    let joined = summary
+                        .adds
+                        .iter()
+                        .map(|a| a.certificate.principal)
+                        .filter(|id| !before.iter().any(|m| m.principal == *id))
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len() as u64;
                     let consents = space::process_commit(
                         tx,
                         (now, at),
                         &inner.trust,
                         (record, label),
                         header.statement.policy_generation,
-                        &group.info(p, v)?.members,
+                        &before,
                         &summary,
                     )?;
                     if record.state == SpaceState::Active && space::readmits(&summary, inner.device)
@@ -2813,7 +2829,7 @@ fn foreign_delivery(
                         return Ok(Decrypted::Readmitted);
                     }
                     group.merge(p, *staged, &consents, v, |_| Ok(()))?;
-                    Ok(Decrypted::Commit(Box::new(summary)))
+                    Ok(Decrypted::Commit(Box::new(summary), joined))
                 }
             }
         })
@@ -2822,7 +2838,7 @@ fn foreign_delivery(
     let (plaintext, aad, sender) = match processed {
         Ok(Decrypted::Application(parts)) => *parts,
         Ok(Decrypted::Readmitted) => return Ok(Processed::Readmitted),
-        Ok(Decrypted::Commit(summary)) => {
+        Ok(Decrypted::Commit(summary, joined)) => {
             space::record_commit(
                 ctx,
                 space_id,
@@ -2844,6 +2860,7 @@ fn foreign_delivery(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    joined,
                     roles: None,
                 },
             )?;
@@ -3185,6 +3202,7 @@ fn take_opened(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: None,
+            joined: 0,
             roles: (!history_only).then(|| {
                 sender_roles(
                     &record.policy,

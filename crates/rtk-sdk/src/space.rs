@@ -5813,10 +5813,10 @@ pub(crate) fn commit_accepted(
     entry: &outbox::OutboxEntry,
     annotation: &rtk_proto::SignedAnnotation,
     header: &rtk_proto::SignedHeader,
-) -> Result<()> {
+) -> Result<u64> {
     let seq = annotation.statement.seq;
     let outbox::EntryKind::Commit(purpose) = &entry.kind else {
-        return Ok(());
+        return Ok(0);
     };
     let mut record = load(ctx.tx, entry.space)?;
     let identity = ctx.identity()?;
@@ -5832,6 +5832,14 @@ pub(crate) fn commit_accepted(
     let space = entry.space;
     let roster_before = roster(ctx, space)?;
     let before: BTreeSet<DeviceId> = roster_before.iter().map(|m| m.device).collect();
+    let joined = match &**purpose {
+        CommitPurpose::Add { candidate, .. }
+            if !roster_before.iter().any(|m| m.principal == *candidate) =>
+        {
+            1
+        }
+        _ => 0,
+    };
     let held_growth = record.membership_generation > record.acknowledged_generation;
     let at = annotation.statement.delivered_at;
     with_mls(ctx, |p, v| {
@@ -5992,7 +6000,7 @@ pub(crate) fn commit_accepted(
         crate::reputation::pass_on(ctx, space)?;
         crate::availability::pass_on(ctx, space)?;
     }
-    Ok(())
+    Ok(joined)
 }
 
 /// The broker refused this device's commit: discard the pending commit; the operation fails.

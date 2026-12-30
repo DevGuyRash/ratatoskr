@@ -64651,7 +64651,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Register the caller's fixed-schema platform notifications.",
+        "summary": "Register the caller's fixed-schema platform notifications. Mention and reply events are derived from sealed content.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.notify.add/4",
         "x-rtk-outcome-families": [

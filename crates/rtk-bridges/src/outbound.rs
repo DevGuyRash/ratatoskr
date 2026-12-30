@@ -23,7 +23,7 @@ use rtk_webhooks::workers::Workers;
 use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::Arc};
 
-pub const SECRET_PLACEHOLDER: &str = "A sealed secret was shared here. Open it in a native client,";
+pub use crate::notice::SECRET_PLACEHOLDER;
 pub const WITHHELD_PLACEHOLDER: &str = "a message you cannot see here; open it in a native client,";
 #[cfg(feature = "custodian-http")]
 use rtk_custodian::adapter::platform::MAX_FILE as MAX_PLATFORM_FILE;

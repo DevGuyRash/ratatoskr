@@ -26,6 +26,8 @@ pub struct MessageFacts {
     /// An MLS membership commit: it has no content to export or burn, and reports only that
     /// the roster changed.
     pub commit: bool,
+    /// Distinct principals who joined at this commit (§17.6).
+    pub joined: u64,
     pub at: Timestamp,
 }
 
@@ -62,30 +64,99 @@ fn outbound_gate(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
     }
 }
 
+fn message_facts(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<MessageFacts> {
+    let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+        .filter(|held| held.reference() == message)
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    let commit = held.status == crate::receive::MessageStatus::Commit;
+    if !commit {
+        outbound_gate(ctx, message)?;
+    }
+    Ok(MessageFacts {
+        message,
+        author: held.sender,
+        thread: held.header.statement.thread,
+        kind: held.header.statement.kind.clone(),
+        view_limited: held.header.statement.burn_class.is_per_principal(),
+        burn: held.header.statement.burn_class.triggers.clone(),
+        commit,
+        joined: held.joined,
+        at: held.annotation.statement.delivered_at,
+    })
+}
+
+fn notice_source(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef, summary: bool) -> Result<()> {
+    let facts = message_facts(ctx, message)?;
+    if summary && facts.kind == Kind::Request && !facts.view_limited {
+        let held = crate::receive::held(ctx.tx, message)?;
+        let id = held.header.statement.request_id;
+        let Some(request) = crate::request::load(ctx.tx, message.space, id)? else {
+            return Err(Outcome::NotVisible.into());
+        };
+        // Cancellation can close an unclaimed request without a result or a burn.
+        if request.message() != message
+            || request.result.is_some()
+            || request.deadline <= ctx.now
+            || crate::request_close::closed_at(ctx.tx, message.space, id)?.is_some()
+            || crate::request_lifecycle::load(ctx, &request)?
+                .closed_at()
+                .is_some()
+            || crate::safety::asked_before(ctx, message)?
+        {
+            return Err(Outcome::NotVisible.into());
+        }
+    }
+    Ok(())
+}
+
 impl Endpoint {
+    /// Authorize every contribution against one snapshot, including the current
+    /// standing of each request reported as open in a periodic summary (§17.6).
+    pub async fn check_notice_sources(
+        &self,
+        messages: &BTreeSet<MessageRef>,
+        summary: bool,
+    ) -> Result<()> {
+        let messages = messages.clone();
+        self.run_changed(move |ctx| {
+            for message in messages {
+                notice_source(ctx, message, summary)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Filter a pending digest. Only a final refusal removes a contribution.
+    pub async fn eligible_notice_sources(
+        &self,
+        messages: Vec<MessageRef>,
+        summary: bool,
+    ) -> Result<BTreeSet<MessageRef>> {
+        rtk_env::failpoint!("bridge.message_facts")?;
+        self.run_changed(move |ctx| {
+            let mut eligible = BTreeSet::new();
+            for message in messages {
+                match notice_source(ctx, message, summary) {
+                    Ok(()) => {
+                        eligible.insert(message);
+                    }
+                    Err(SdkError::Outcome(
+                        Outcome::TargetBurned | Outcome::BurnedBeforeDelivery | Outcome::NotVisible,
+                    )) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(eligible)
+        })
+        .await
+    }
+
     /// Facts about a message this endpoint holds, after the retention gate: a burned or hidden
     /// message returns the gate's typed outcome and no notice or post may follow it.
     pub async fn message_facts(&self, message: MessageRef) -> Result<MessageFacts> {
-        self.run_changed(move |ctx| {
-            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
-                .filter(|held| held.reference() == message)
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let commit = held.status == crate::receive::MessageStatus::Commit;
-            if !commit {
-                outbound_gate(ctx, message)?;
-            }
-            Ok(MessageFacts {
-                message,
-                author: held.sender,
-                thread: held.header.statement.thread,
-                kind: held.header.statement.kind.clone(),
-                view_limited: held.header.statement.burn_class.is_per_principal(),
-                burn: held.header.statement.burn_class.triggers.clone(),
-                commit,
-                at: held.annotation.statement.delivered_at,
-            })
-        })
-        .await
+        self.run_changed(move |ctx| message_facts(ctx, message))
+            .await
     }
 
     /// The content a bridge may export, after the retention gate. A view-limited message is
@@ -104,6 +175,7 @@ impl Endpoint {
                 view_limited: held.header.statement.burn_class.is_per_principal(),
                 burn: held.header.statement.burn_class.triggers.clone(),
                 commit: false,
+                joined: 0,
                 at: held.annotation.statement.delivered_at,
             };
             if facts.view_limited {
@@ -174,6 +246,7 @@ impl Endpoint {
                             kind: record.header.statement.kind.clone(),
                             view_limited: record.header.statement.burn_class.is_per_principal(),
                             burn: record.header.statement.burn_class.triggers.clone(),
+                            joined: record.joined,
                             commit: record.status == crate::receive::MessageStatus::Commit,
                             at: record.annotation.statement.delivered_at,
                         }),

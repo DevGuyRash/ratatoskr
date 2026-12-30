@@ -20,9 +20,17 @@ pub struct Activity {
 #[derive(Default, Serialize, Deserialize)]
 struct Pending {
     since: Option<Timestamp>,
-    items: Vec<Activity>,
+    items: Vec<Item>,
+}
+#[derive(Serialize, Deserialize)]
+struct Item {
+    activity: Activity,
+    count: u64,
+    started: Option<Timestamp>,
+    ready: bool,
 }
 pub struct Batch {
+    pub(crate) started: Timestamp,
     pub notice: Notice,
     pub source: MessageRef,
     ids: BTreeSet<MessageRef>,
@@ -48,8 +56,8 @@ impl Flight {
         &self.ids
     }
 }
-/// Backoff after a definite refusal. The pending activity is kept; the next notice is built
-/// from whatever is pending when the delay ends.
+/// Backoff for a registration. A refused batch keeps its original attempt time
+/// and is retried separately from new arrivals.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retry {
     pub failures: u32,
@@ -69,7 +77,7 @@ impl Registration {
         authorization: &rtk_delivery::NotifyAuthorization,
         now: Timestamp,
     ) -> Result<()> {
-        match self.try_accumulate(activity, authorization, now).await? {
+        match self.try_accumulate(activity, authorization, now, 1).await? {
             Accumulation::Full => Err(Outcome::Overloaded.into()),
             _ => Ok(()),
         }
@@ -81,6 +89,7 @@ impl Registration {
         mut activity: Activity,
         authorization: &rtk_delivery::NotifyAuthorization,
         now: Timestamp,
+        count: u64,
     ) -> Result<Accumulation> {
         let _admit = self.admit(now).await?;
         let Mode::Notify {
@@ -107,14 +116,22 @@ impl Registration {
         self.store
             .transaction(move |tx| {
                 let mut p: Pending = get(tx, &k)?.unwrap_or_default();
-                if p.items.iter().any(|v| v.message == activity.message) {
+                if p.items
+                    .iter()
+                    .any(|v| v.activity.message == activity.message)
+                {
                     return Ok(Accumulation::Unchanged);
                 }
                 if p.items.len() >= 1024 {
                     return Ok(Accumulation::Full);
                 }
                 p.since.get_or_insert(now);
-                p.items.push(activity);
+                p.items.push(Item {
+                    activity,
+                    count,
+                    started: None,
+                    ready: false,
+                });
                 put(tx, &k, &p)?;
                 Ok(Accumulation::Added)
             })
@@ -130,7 +147,9 @@ impl Registration {
     ) -> Result<Option<Batch>> {
         let _admit = self.admit(now).await?;
         let Mode::Notify {
-            cadence, opt_ins, ..
+            cadence,
+            opt_ins,
+            choice,
         } = self.config.mode
         else {
             return Err(Outcome::PolicyDenied.into());
@@ -143,62 +162,74 @@ impl Registration {
                 let mut pending: Pending = get(tx, &k)?.unwrap_or_default();
                 pending
                     .items
-                    .retain(|item| eligible.contains(&item.message));
-                if pending.items.is_empty() {
+                    .retain(|item| eligible.contains(&item.activity.message));
+                if pending
+                    .since
+                    .is_some_and(|since| now.saturating_since(since) >= cadence.interval())
+                {
+                    for item in &mut pending.items {
+                        item.ready = true;
+                    }
+                }
+                if pending.items.iter().all(|item| item.ready) {
                     pending.since = None;
                 }
                 put(tx, &k, &pending)?;
                 Ok(pending)
             })
             .await?;
-        let Some(since) = p.since else {
+        let Some(first) = p.items.first().filter(|item| item.ready) else {
             return Ok(None);
         };
-        if now
-            .checked_since(since)
-            .is_none_or(|age| age < cadence.interval())
-        {
-            return Ok(None);
-        }
-        let items: Vec<_> = p.items.iter().collect();
+        // A summary uses one closed-schema notice per category. A view-limited
+        // item may only contribute to new-message. Other choices keep each locator.
+        let summary = choice == DigestChoice::Summary;
+        let category = |item: &Item| match item.activity.event {
+            Event::NewMessage | Event::Mention | Event::Reply
+                if summary && !item.activity.per_principal_burn =>
+            {
+                Event::Digest
+            }
+            event => event,
+        };
+        let event = category(first);
+        let started = first.started;
+        let items: Vec<_> = p
+            .items
+            .iter()
+            .filter(|item| item.ready && item.started == started && category(item) == event)
+            .take(if summary && event != Event::Secret {
+                p.items.len()
+            } else {
+                1
+            })
+            .collect();
         let Some(last) = items.last() else {
             return Ok(None);
-        };
-        // View-limited activity can expose only new-message, even inside a summary.
-        let event = if items.iter().any(|v| v.per_principal_burn) {
-            Event::NewMessage
-        } else if items.len() == 1 && cadence == crate::registration::Cadence::Immediate {
-            last.event
-        } else {
-            Event::Digest
         };
         let notice = Notice::build(
             aliases,
             self.config.space,
             event,
-            items.len() as u64,
-            last.locator.clone(),
-            if items.len() == 1 && cadence == crate::registration::Cadence::Immediate {
-                last.sender
-            } else {
-                None
-            },
+            items.iter().map(|item| item.count).sum(),
+            last.activity.locator.clone(),
+            if !summary { last.activity.sender } else { None },
             opt_ins,
         )
         .map_err(crate::error::mapped)?;
         Ok(Some(Batch {
+            started: started.unwrap_or(now),
             notice,
-            source: last.message,
-            ids: items.into_iter().map(|a| a.message).collect(),
+            source: last.activity.message,
+            ids: items.into_iter().map(|a| a.activity.message).collect(),
         }))
     }
-    pub async fn acknowledge_digest(&self, batch: Batch, now: Timestamp) -> Result<()> {
+    pub async fn acknowledge_digest(&self, batch: Batch, _now: Timestamp) -> Result<()> {
         let k = key("digest", &self.config.id)?;
         self.store
             .transaction(move |tx| {
                 let mut p: Pending = get(tx, &k)?.unwrap_or_default();
-                p.items.retain(|a| !batch.ids.contains(&a.message));
-                p.since = (!p.items.is_empty()).then_some(now);
+                p.items.retain(|a| !batch.ids.contains(&a.activity.message));
                 put(tx, &k, &p)
             })
             .await
@@ -210,7 +241,7 @@ impl Registration {
     pub async fn pending(&self) -> Result<Vec<MessageRef>> {
         let k = key("digest", &self.config.id)?;
         let p: Pending = self.store.get(k).await?.unwrap_or_default();
-        Ok(p.items.iter().map(|a| a.message).collect())
+        Ok(p.items.iter().map(|a| a.activity.message).collect())
     }
     pub async fn flight(&self) -> Result<Option<Flight>> {
         Ok(self
@@ -226,18 +257,27 @@ impl Registration {
         request: RequestId,
         now: Timestamp,
     ) -> Result<()> {
+        let _admit = self.admit(now).await?;
         let k = key("notify-flight", &self.config.id)?;
+        let digest = key("digest", &self.config.id)?;
         let flight = Flight {
             request,
             source: batch.source,
             ids: batch.ids.clone(),
-            started: now,
+            started: batch.started,
         };
         self.store
             .transaction(move |tx| {
                 if get::<Option<Flight>>(tx, &k)?.flatten().is_some() {
                     return Err(Outcome::CasConflict.into());
                 }
+                let mut pending: Pending = get(tx, &digest)?.unwrap_or_default();
+                for item in &mut pending.items {
+                    if flight.ids.contains(&item.activity.message) {
+                        item.started.get_or_insert(flight.started);
+                    }
+                }
+                put(tx, &digest, &pending)?;
                 put(tx, &k, &Some(flight))
             })
             .await
@@ -259,8 +299,8 @@ impl Registration {
                     history.drain(..history.len().saturating_sub(128));
                     put(tx, &history_key, &history)?;
                     let mut p: Pending = get(tx, &digest_key)?.unwrap_or_default();
-                    p.items.retain(|a| !flight.ids.contains(&a.message));
-                    p.since = (!p.items.is_empty()).then_some(now);
+                    p.items
+                        .retain(|a| !flight.ids.contains(&a.activity.message));
                     put(tx, &digest_key, &p)?;
                 }
                 put(tx, &flight_key, &None::<Flight>)
@@ -299,15 +339,6 @@ impl Registration {
     pub async fn set_cursor(&self, seq: rtk_types::Seq) -> Result<()> {
         self.store
             .put(key("notify-cursor", &self.config.id)?, seq)
-            .await
-    }
-    /// Principals last seen in the space; growth is a `new-member` event.
-    pub async fn roster(&self) -> Result<Option<BTreeSet<PrincipalId>>> {
-        self.store.get(key("notify-roster", &self.config.id)?).await
-    }
-    pub async fn set_roster(&self, members: BTreeSet<PrincipalId>) -> Result<()> {
-        self.store
-            .put(key("notify-roster", &self.config.id)?, members)
             .await
     }
 }

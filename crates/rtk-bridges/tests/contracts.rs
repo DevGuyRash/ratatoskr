@@ -392,8 +392,13 @@ proptest::proptest! {
         if let Ok((event,has_sender))=rtk_bridges::notice::validate(&bytes){
             proptest::prop_assert!(bytes.len()<=512);
             let data:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
-            proptest::prop_assert_eq!(data.as_object().unwrap().len(),4+usize::from(has_sender));
-            proptest::prop_assert_eq!(&data["event"],event.as_str());
+            if event.as_str() == "secret" {
+                proptest::prop_assert_eq!(data.as_object().unwrap().len(),2);
+                proptest::prop_assert_eq!(&data["placeholder"], rtk_bridges::outbound::SECRET_PLACEHOLDER);
+            } else {
+                proptest::prop_assert_eq!(data.as_object().unwrap().len(),4+usize::from(has_sender));
+                proptest::prop_assert_eq!(&data["event"],event.as_str());
+            }
         }
     }
 }

@@ -306,3 +306,29 @@ fn invitation_lifetime_uses_the_ticket_default_and_ceiling() {
         }
     }
 }
+
+#[test]
+fn notify_add_discloses_each_sealed_content_opt_in_before_contacting_the_daemon() {
+    let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
+    let dir = tempfile::tempdir().unwrap();
+    for (mentions, replies) in [(true, false), (false, true), (false, false)] {
+        let args = serde_json::json!({
+            "platform":"email", "destinations":[{"space":"space:aaaaaaaaaaaaaaaaaaaaaaaaaa", "space_alias":"team"}],
+            "mentions":mentions, "replies":replies, "sender_alias":false,
+            "choice":"every-message", "cadence":"immediate", "credential":null,
+            "target":"owner@example.test"
+        });
+        let output = Command::new(&binary)
+            .arg("--state-dir")
+            .arg(dir.path())
+            .args(["--json", "notify", "add", "--args", &args.to_string()])
+            .output()
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["operation"], "notify.add");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).contains("derived from sealed content"),
+            mentions || replies
+        );
+    }
+}

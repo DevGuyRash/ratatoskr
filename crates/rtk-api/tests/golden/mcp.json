@@ -29813,7 +29813,7 @@
   },
   {
     "name": "notify_add",
-    "description": "Register the caller's fixed-schema platform notifications.",
+    "description": "Register the caller's fixed-schema platform notifications. Mention and reply events are derived from sealed content.",
     "inputSchema": {
       "$defs": {
         "DigestCadence": {

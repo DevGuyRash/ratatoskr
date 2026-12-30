@@ -798,3 +798,50 @@ async fn signed_mail() {
     );
     assert_eq!(messages[count]["trust"], "BridgeAsserted");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_mail_reply_waits_for_reconciliation_without_sending_again() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::on(Arc::new(rtk_env::SystemClock), Platform::Email).await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "posted once").await;
+    s.fake.lose_next_reply();
+    let first = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert!(
+        matches!(first.deferred, Some(Outcome::OutcomeUnknown { .. })),
+        "{first:?}"
+    );
+    assert_eq!(s.mails().len(), 1);
+    assert!(s.mails()[0].2.contains("posted once"));
+    let carrier = s.bridge_carrier();
+    let endpoint = &s.member.endpoint;
+    let unknown = endpoint.unknown_effects(Some(carrier)).await.unwrap();
+    assert_eq!(unknown.effects.len(), 1);
+    let request = unknown.effects[0].request;
+    s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(s.mails().len(), 1);
+    let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
+    runner
+        .reconcile(
+            &s.m,
+            carrier,
+            request,
+            rtk_proto::Resolution::ConfirmedDone,
+            "mail server confirmed receipt".into(),
+        )
+        .await
+        .unwrap();
+    let settled = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(settled.posted, 1, "{settled:?}");
+    assert!(
+        endpoint
+            .unknown_effects(Some(carrier))
+            .await
+            .unwrap()
+            .effects
+            .is_empty()
+    );
+    assert_eq!(runner.duplicates(carrier, request).await.unwrap(), 0);
+    assert_eq!(s.mails().len(), 1);
+}

@@ -2844,6 +2844,7 @@ impl Endpoint {
     /// `ratatoskr:loc/<key-id>.<sealed>` (see [`web_locator`] for the web form). It carries no
     /// content and no authority. A typed request's message makes a `request` locator.
     pub async fn create_locator(&self, message: MessageRef) -> Result<String> {
+        rtk_env::failpoint!("locator.create")?;
         self.run_changed(move |ctx| {
             let held = receive::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message)

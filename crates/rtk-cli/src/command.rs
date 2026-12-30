@@ -3975,7 +3975,20 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Webhook { command } => generic(operation, command.request().1).map(Some),
         Command::Bridge { command } => command.invocation().map(Some),
         Command::Contact { command } => generic(operation, command.request().1).map(Some),
-        Command::Notify { command } => generic(operation, command.request().1).map(Some),
+        Command::Notify { command } => {
+            let invocation = generic(operation, command.request().1)?;
+            if operation == OperationId::NotifyAdd
+                && let Ok(rtk_api::Request::NotifyAdd(input)) =
+                    operation.spec().decode_request(&invocation.arguments)
+                && (input.mentions || input.replies)
+            {
+                eprintln!(
+                    "The platform will learn about the events you selected. {}",
+                    rtk_links::notify::DERIVED_EVENTS_NOTICE
+                );
+            }
+            Ok(Some(invocation))
+        }
         Command::Gateway { command } => generic(operation, command.request().1).map(Some),
         Command::Call { command } => generic(operation, command.request().1).map(Some),
         Command::Bundle { command } => bundle_invocation(command).map(Some),

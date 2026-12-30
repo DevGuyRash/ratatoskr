@@ -57,6 +57,17 @@ pub enum Mode {
     RelaySealed,
 }
 impl Mode {
+    pub(crate) fn summary_interval(&self) -> Option<rtk_types::DurationMs> {
+        match self {
+            Self::Notify {
+                choice: DigestChoice::Summary,
+                cadence,
+                ..
+            } if *cadence != Cadence::Immediate => Some(cadence.interval()),
+            _ => None,
+        }
+    }
+
     pub fn wire(&self) -> BridgeMode {
         match self {
             Self::Notify { .. } => BridgeMode::Notify,
@@ -606,6 +617,7 @@ impl Registration {
                     "new-member",
                     "request",
                     "decision-pending",
+                    "secret",
                     "digest",
                 ]
                 .into_iter()
