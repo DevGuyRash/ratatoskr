@@ -233,7 +233,8 @@ async fn commit_reveal_and_floor_use_durable_machine_state() {
         },
         CoordinationCommand::Commit {
             round,
-            digest: rtk_delivery::commit(b"answer", &[7; 32]),
+            // Independent RCE byte-string framing: lengths six and thirty-two.
+            digest: rtk_crypto::sha256(&[b"\x06answer\x20".as_slice(), &[7; 32]].concat()),
         },
     ] {
         completed(

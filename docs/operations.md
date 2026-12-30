@@ -585,6 +585,10 @@ Use `rtk request get --args` with the same `space` and `request`. Before the seq
 
 The request explanation lists inherited constraints and the latest claiming device’s current declaration. X0 means advisory with no bound on constraints, budget or taint enforcement. An unknown declaration establishes no bound either. Message explanations show the sender’s declaration separately. Lineage records provenance and supplies no security guarantee.
 
+## Open a commitment from another client
+
+For a commit–reveal round, compute SHA-256 over two consecutive RCE byte strings. Write the byte length of the answer as minimal unsigned LEB128, the exact answer bytes, the single length byte `20` in hexadecimal and the 32 nonce bytes. The compatibility test `commit_reveal_and_floor_use_durable_machine_state` in `rtk-e2e/tests/delivery_coordination.rs` opens the answer `answer` using a nonce of 32 bytes each equal to 7.
+
 ## Cancel a workflow step
 
 Use `rtk request cancel` on the step to stop it, its child requests and steps that depend on it. This also reaches steps submitted independently before you created the workflow. Compensation steps remain available for undoing work. Use `safety.get` for each affected request to distinguish a requested stop from a confirmed stop.
