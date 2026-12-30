@@ -3829,7 +3829,6 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
     ctx.tx
         .put(kind::BURN, &seq_key(notice.space, notice.seq), notice)?;
     crate::ops::forget_inherited(ctx.tx, notice.space, notice.seq)?;
-    crate::attachment::global_burn(ctx.tx, notice.space, notice.seq)?;
     let target = MessageRef {
         space: notice.space,
         seq: notice.seq,
