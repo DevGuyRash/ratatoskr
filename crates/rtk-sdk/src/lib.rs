@@ -197,7 +197,7 @@ pub use contact::{
 };
 mod join_link;
 pub use introduction::Introduction;
-pub use space_archive::{ArchivedMessage, SpaceArchive};
+pub use space_archive::{ArchivedMessage, SpaceArchive, archive_warning};
 mod keys;
 mod label_state;
 mod ledger_retention;

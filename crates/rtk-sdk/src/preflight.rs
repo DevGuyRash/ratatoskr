@@ -287,11 +287,18 @@ fn send_in(
     // Only the public roster is needed to display the cached label. This
     // preview neither signs nor dispatches while startup comparison is pending.
     let roster = crate::space::shown_roster(ctx, space)?;
-    let open_paths = crate::space::earned_label(ctx, space, &record.policy, &roster, info.epoch)?
-        .open_paths
-        .into_iter()
-        .map(|path| path.description)
-        .collect();
+    let open_paths = crate::space::earned_label(
+        ctx,
+        space,
+        &record.policy,
+        &record.group.history,
+        &roster,
+        info.epoch,
+    )?
+    .open_paths
+    .into_iter()
+    .map(|path| path.description)
+    .collect();
     let membership_grew = record.membership_generation > record.acknowledged_generation;
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
     if !human
@@ -592,6 +599,7 @@ fn evaluate_in(
         ctx,
         &declarations,
         &record.policy,
+        &record.group.history,
         &labels,
         &actual_inventory.plaintext,
     )?;

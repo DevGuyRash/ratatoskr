@@ -92,27 +92,40 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
         .collect();
 
     // Bob is the declared custodian of what Alice's space keeps for a week.
-    let created = a
-        .call::<ops::SpaceCreate>(&SpaceCreateRequest {
-            name: "archived".into(),
-            template: "template.team".parse().unwrap(),
-            confidentiality: rtk_types::Confidentiality::Sealed,
-            discoverability: rtk_types::Discoverability::Private,
-            required_capabilities: vec![],
-            required_proven: Vec::new(),
-            keep_little: false,
-            default_burn: None,
-            retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))),
-            policy: None,
-            profile: Default::default(),
-            history_policy: HistoryPolicy::Archive,
-            archive_custodians: vec![bob.principal()],
-            witnesses: None,
-            kt_max_staleness: None,
-            verified_within: None,
+    let request = SpaceCreateRequest {
+        name: "archived".into(),
+        template: "template.team".parse().unwrap(),
+        confidentiality: rtk_types::Confidentiality::Sealed,
+        discoverability: rtk_types::Discoverability::Private,
+        required_capabilities: vec![],
+        required_proven: Vec::new(),
+        keep_little: false,
+        default_burn: None,
+        retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))),
+        policy: None,
+        profile: Default::default(),
+        history_policy: HistoryPolicy::Archive,
+        archive_custodians: vec![bob.principal()],
+        witnesses: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let preview = api::completed(
+        a.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Space(request.clone()),
+            cached_only: true,
         })
-        .await;
-    let space = api::completed(created).space;
+        .await,
+    );
+    assert!(
+        preview
+            .open_paths
+            .iter()
+            .any(|line| line.contains("forward secrecy"))
+    );
+    let created = api::completed(a.call::<ops::SpaceCreate>(&request).await);
+    assert!(created.label_text.contains("forward secrecy"));
+    let space = created.space;
     admit(&alice, &bob, space).await;
 
     let kept = say(&alice, space, "kept for later members", |_| {}).await;
@@ -161,12 +174,19 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
 
     // Carol joins afterwards. She can decrypt none of it herself and asks nobody by hand.
     admit(&alice, &carol, space).await;
+    let joined = api::completed(c.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    assert!(joined.label_text.contains("forward secrecy"));
     assert!(carol.endpoint().body(kept).await.is_err());
     let view = eventually(async || {
         let view = read(&c, space, None, 16).await;
         view.complete.then_some(view)
     })
     .await;
+    assert!(
+        serde_json::to_string(&view)
+            .unwrap()
+            .contains("forward secrecy")
+    );
     assert_eq!(texts(&view), eligible);
     assert!(!view.custodian);
     assert_eq!(view.messages[0].author, alice.principal());
@@ -207,5 +227,67 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
         api.close().await;
     }
     drop((alice, bob, carol, client));
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_archive_upkeep_obeys_send_time_policy_and_preserves_history_on_default_changes() {
+    let fixture = governance::Fixture::new().await;
+    let owner = &fixture.members[0];
+    let space = fixture.space;
+    let api = api::Api::start(fixture.dirs[0].path(), owner.clone()).await;
+    let sdk = owner.endpoint();
+    let before = say(owner, space, "before opt-in", |_| {}).await;
+    let retention =
+        |days| RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(days))).unwrap();
+    for days in [7, 2] {
+        let update: SpaceUpdateRequest = serde_json::from_value(serde_json::json!({
+            "space": space,
+            "if_generation": sdk.space_info(space).await.unwrap().policy_generation,
+            "history_policy": HistoryPolicy::Archive,
+            "archive_custodians": [owner.principal()],
+            "retention": retention(days)
+        }))
+        .unwrap();
+        api::completed(api.call::<ops::SpaceUpdate>(&update).await);
+        if days == 7 {
+            say(owner, space, "too short when sent", |compose| {
+                compose.retention = Some(retention(3));
+            })
+            .await;
+        }
+    }
+    say(owner, space, "eligible now", |_| {}).await;
+    assert!(sdk.body(before).await.is_ok());
+    sdk.maintain_archives().await.unwrap();
+    assert_eq!(texts(&read(&api, space, None, 16).await), ["eligible now"]);
+
+    let mut envelope = EnvelopeRequest {
+        space,
+        if_generation: sdk.space_info(space).await.unwrap().policy_generation,
+        retention: retention(2),
+        allowed_triggers: vec![BurnTriggerKind::AfterDuration],
+        default_burn: Some(BurnTrigger::AfterDuration {
+            after: DurationMs::from_days(1),
+        }),
+        compact_tombstones: false,
+        force_mls_update: false,
+        reporting: true,
+        auditor: None,
+    };
+    let changed = api::completed(api.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
+    say(owner, space, "sent with a burn trigger", |_| {}).await;
+    sdk.maintain_archives().await.unwrap();
+    assert_eq!(texts(&read(&api, space, None, 16).await), ["eligible now"]);
+    envelope.if_generation = changed.generation;
+    envelope.default_burn = None;
+    api::completed(api.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
+    say(owner, space, "after removal", |_| {}).await;
+    sdk.maintain_archives().await.unwrap();
+    assert_eq!(
+        texts(&read(&api, space, None, 16).await),
+        ["eligible now", "after removal"]
+    );
+    api.close().await;
     fixture.close().await;
 }

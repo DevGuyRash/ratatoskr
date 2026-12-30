@@ -374,6 +374,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **Burn tests awaiting execution.** Run the day boundary in `rtk-sdk/tests/notices.rs`, dispute resolution in `rtk-e2e/tests/delivery_coordination.rs` and the ignored `three_thousand_burned_positions_hold_nothing_up` in `rtkd-core/tests/ops_offline_burns.rs`.
 - **Compaction is refused** after a changed device key, because `compaction.rs` checks against current keys. Nothing is lost, and the space goes on.
 - **Readers do not see when a message was written** that arrives late, because it was written offline or was on its way when its machine stopped. The same signed message is sent again when its device comes back. They see the time the broker put it in order. No message carries another date; one would belong in the sealed body (`rtk-proto/src/body.rs`).
+- **Archive encryption** (PRD §7.9 and §22.3). The detailed per-message rule applies to archives. Each message has its own authenticated ciphertext and wrapped key so one message can be erased independently. Attachments use streaming encryption. The broker holds no archive key store to back up.
 - **One archive for each custodian device** (PRD §7.9). `archive.rotate` rotates that of the device it runs on.
 - **Padding sizes are set after a space is made,** not when it is created.
 - **A listed public space from an older broker** has no recorded start, so nobody outside sees anything until it is listed again. A device that returns to a space that became public is asked first, and no test covers it.

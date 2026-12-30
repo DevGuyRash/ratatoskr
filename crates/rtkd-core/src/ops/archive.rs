@@ -36,6 +36,7 @@ async fn read(input: ArchiveReadRequest, sdk: &rtk_sdk::Endpoint) -> Result<Arch
     let more = messages.len() > limit;
     messages.truncate(limit);
     Ok(ArchiveView {
+        notices: archive.notices,
         custodians: archive.custodians,
         retention: archive.retention,
         custodian: archive.custodian,

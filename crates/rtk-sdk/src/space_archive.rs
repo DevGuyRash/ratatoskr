@@ -247,6 +247,7 @@ pub struct ArchivedMessage {
 /// This endpoint's archive of a space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceArchive {
+    pub notices: Vec<String>,
     pub custodians: Vec<PrincipalId>,
     pub retention: DurationMs,
     /// Whether this endpoint's principal is a declared custodian.
@@ -274,6 +275,45 @@ fn archive_id(space: SpaceId) -> Result<ArchiveId> {
     Ok(ArchiveId(id))
 }
 
+/// An archive key lives on each declared custodian device. Only an
+/// operated device identifies a third party that holds that key (§4.6).
+pub(crate) fn operator<'a>(
+    history: &HistoryPolicy,
+    device: &'a rtk_proto::DeviceCertificate,
+) -> Option<&'a rtk_types::OperatingParty> {
+    if let HistoryPolicy::Archive { custodians, .. } = history
+        && custodians.contains(&device.principal)
+        && let rtk_types::KeyCustody::OperatedBy(party) = &device.key_custody
+    {
+        return Some(party);
+    }
+    None
+}
+
+pub(crate) const WARNING: &str = "An archive weakens forward secrecy. Later members can read archived messages. Past messages stay protected only if every recipient deletes the keys. After a compromise, an update or removal protects future messages only once the attacker loses device access.";
+
+/// The warning shown before choosing an archive and when joining (§7.3).
+pub fn archive_warning(history: &HistoryPolicy) -> Option<&'static str> {
+    history.weaker_forward_secrecy().then_some(WARNING)
+}
+
+pub(crate) fn notices<'a>(
+    history: &HistoryPolicy,
+    roster: impl IntoIterator<Item = &'a rtk_proto::DeviceCertificate>,
+) -> Vec<String> {
+    let operators = roster
+        .into_iter()
+        .filter_map(|device| operator(history, device))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|party| format!("{party} can read archived content."));
+    archive_warning(history)
+        .map(str::to_owned)
+        .into_iter()
+        .chain(operators)
+        .collect()
+}
+
 fn policy(record: &SpaceRecord) -> Option<(Vec<PrincipalId>, DurationMs)> {
     match &record.group.history {
         HistoryPolicy::Archive {
@@ -282,6 +322,74 @@ fn policy(record: &SpaceRecord) -> Option<(Vec<PrincipalId>, DurationMs)> {
         } => Some((custodians.iter().copied().collect(), *retention)),
         _ => None,
     }
+}
+
+/// Closed periods end at the sequenced policy control (or its group commit).
+/// A later ceiling can only restrict an earlier period. The open period
+/// uses the live group policy. Default triggers apply to future sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Period {
+    history: Option<DurationMs>,
+    limit: Option<DurationMs>,
+}
+pub(crate) type Periods = BTreeMap<Seq, Period>;
+const PERIODS: &str = "archive-periods";
+
+pub(crate) fn periods(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Periods> {
+    Ok(tx.get(PERIODS, space.as_bytes())?.unwrap_or_default())
+}
+
+pub(crate) fn install(tx: &crate::store::Tx<'_>, space: SpaceId, periods: &Periods) -> Result<()> {
+    tx.put(PERIODS, space.as_bytes(), periods)?;
+    archive::restrict(tx, space, periods)
+}
+
+pub(crate) fn changed(
+    record: &SpaceRecord,
+    tx: &crate::store::Tx<'_>,
+    seq: Seq,
+    next: &space::SpacePolicy,
+    history: &HistoryPolicy,
+) -> Result<()> {
+    let limit = next.retention_ceiling.filter(|&ceiling| {
+        record
+            .policy
+            .retention_ceiling
+            .is_none_or(|old| ceiling < old)
+    });
+    if limit.is_none() && history == &record.group.history {
+        return Ok(());
+    }
+    let mut closed = periods(tx, record.space)?;
+    if let Some(limit) = limit {
+        for period in closed.values_mut() {
+            period.limit = Some(period.limit.map_or(limit, |old| old.min(limit)));
+        }
+    }
+    closed.insert(
+        seq,
+        Period {
+            history: policy(record).map(|(_, retention)| retention),
+            limit,
+        },
+    );
+    install(tx, record.space, &closed)
+}
+
+pub(crate) fn permitted(periods: &Periods, seq: Seq, retention: DurationMs) -> bool {
+    periods
+        .range(seq..)
+        .next()
+        .and_then(|(_, p)| p.limit)
+        .is_none_or(|limit| retention <= limit)
+}
+
+fn at_send(periods: &Periods, seq: Seq, current: DurationMs) -> Option<DurationMs> {
+    let retention = periods
+        .range(seq..)
+        .next()
+        .map_or(Some(current), |(_, p)| p.history)?;
+    permitted(periods, seq, retention).then_some(retention)
 }
 
 /// Note a message the space sequenced, at its position in its sender's chain.
@@ -442,6 +550,12 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
     let mut state = state(ctx, record)?;
     let started = !state.disclosed;
     if started {
+        let hosts = crate::label_state::host_parties(ctx, space, &record.policy)?;
+        let host_operated = operator(
+            &record.group.history,
+            &ctx.identity()?.certificate.statement,
+        )
+        .is_some_and(|party| hosts.contains(party));
         // The space reads in its ledger who archives it before anything is archived (§7.10).
         crate::derivation::disclose_locally(
             ctx,
@@ -449,7 +563,7 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
                 space,
                 path: DisclosurePath::Archive,
                 recipient_class: RecipientClass::Custodian,
-                host_operated: false,
+                host_operated,
                 expiry: None,
                 operation: "archive",
             },
@@ -470,12 +584,16 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
         STEP,
     )?;
     let full = page.len() == STEP;
+    let periods = periods(ctx.tx, space)?;
     for (_, held) in page {
         let reference = held.reference();
         if reference.seq > record.cursor {
             break;
         }
         state.through = reference.seq;
+        let Some(retention) = at_send(&periods, reference.seq, retention) else {
+            continue;
+        };
         let header = &held.header.statement;
         let expires = held
             .annotation
@@ -516,7 +634,7 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
 /// Delete what may no longer be kept, and rotate the epoch that lost an entry a day ago or more.
 /// It runs in a space this device left too, and in one that has no archive any more: a copy never
 /// outlives the retention it was archived under (§7.9).
-fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: Option<DurationMs>) -> Result<bool> {
+fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
     let space = record.space;
     let archive = archive_id(space)?;
     let Some(epoch) = epoch_number(ctx, archive)? else {
@@ -538,7 +656,14 @@ fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: Option<DurationMs>)
             let shortened = crate::space_management::message_envelope(ctx.tx, record, header)?
                 .retention
                 .ceiling()
-                .is_some_and(|ceiling| retention.is_some_and(|retention| ceiling < retention));
+                .is_some_and(|ceiling| {
+                    entry
+                        .annotation
+                        .statement
+                        .delivered_at
+                        .saturating_add(ceiling)
+                        < entry.expires
+                });
             if entry.expires <= ctx.now || shortened {
                 erase(ctx, archive, at)?;
             }
@@ -1020,6 +1145,8 @@ fn import(
 ) -> Result<()> {
     let archive = archive_id(record.space)?;
     let source = message.annotation.statement.message_ref();
+    let retention = at_send(&periods(ctx.tx, record.space)?, source.seq, retention)
+        .ok_or(Outcome::PolicyDenied)?;
     let header = &message.header.statement;
     let expires = message
         .annotation
@@ -1100,7 +1227,7 @@ impl Endpoint {
                         let record = space::load(ctx.tx, space)?;
                         let held = policy(&record);
                         if matches!(step, Step::Sweep) {
-                            return sweep(ctx, &record, held.map(|(_, retention)| retention));
+                            return sweep(ctx, &record);
                         }
                         let Some((custodians, retention)) = held else {
                             return Ok(false);
@@ -1156,6 +1283,7 @@ impl Endpoint {
             let waiting = unanswered(ctx, &record, &custodians)?;
             let unanswered: BTreeSet<PrincipalId> = waiting.iter().map(|(_, p)| *p).collect();
             Ok(SpaceArchive {
+                notices: notices(&record.group.history, &space::roster(ctx, space)?),
                 custodian: custodians.contains(&me),
                 epoch: epoch_number(ctx, archive_id(space)?)?,
                 complete: record.state == SpaceState::Active && unanswered.is_empty(),

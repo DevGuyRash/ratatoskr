@@ -368,6 +368,12 @@ When you link another computer, keep a computer already in the conversation onli
 
 Closing introductions with `rtk consent broker-filter` keeps out strangers. A member of a space you share can still invite you into a group. After a refusal, their daemon names an existing shared space to the server that already holds its roster. The server checks both memberships. The proposed group stays sealed, and your own admission rules still apply. Without a verifiable shared roster the sender gets `declined-by-recipient-policy`.
 
+**An archive weakens forward secrecy.** Later members can read archived messages. Deleting a message key protects the past only when every recipient has deleted all copies. After a compromise, an update or removal protects future messages only once the attacker loses access to the device.
+
+If a declared custodian uses a device operated by an organization, the space label and `rtk archive read` name that organization. Principal-held keys do not give the principal’s home organization access.
+
+An archive starts with opt-in. Shortening its retention cannot admit messages that were ineligible when sent. A new default burn trigger applies to future messages. Lowering the ceiling below an archived message’s lifetime deletes its wrapped key on compliant devices, even if the restriction is later lifted.
+
 `rtk archive read` shows what a space's custodians archived, including messages sent before you joined or while a restored device was away. It says `complete` once every custodian that could have more has answered; until then `unanswered` names those still to answer, and `owed` counts the messages nobody has accounted for. `omitted` counts what the custodians say is not archived, such as controls and messages with a burn class. A custodian runs `rtk archive rotate` to destroy the key its burned entries were wrapped to.
 
 `rtk backup create --with-history --output-dir DIR` writes a backup that your recovery code opens. It holds contacts, verification state, the consent manifest and, with `--with-history`, the newest 1024 messages of every space you read in (`--space` for one), up to 16 MiB. Each such space shows that your device keeps a user backup. Before the file is written, and again on restore, the command lists by space how many messages it holds and why it holds no more. The answer says what opens the backup. With `--passphrase-file FILE` that passphrase opens it as well, or alone where this device knows no code of yours, as after a plain `rtk up`.

@@ -193,7 +193,12 @@ fn source_bytes(
     // The source is this endpoint's own record of a message it validated: its body is read, and
     // opened against the commitment it was validated under, as the storage returns it.
     let (bytes, body) = crate::receive::held_opened(ctx.tx, &held)?;
-    if !eligible(&held.header.statement, &body, plan.retention) {
+    if !crate::space_archive::permitted(
+        &crate::space_archive::periods(ctx.tx, reference.space)?,
+        reference.seq,
+        plan.retention,
+    ) || !eligible(&held.header.statement, &body, plan.retention)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok((held, bytes))
@@ -286,15 +291,21 @@ impl Endpoint {
             return Err(Outcome::Malformed.into());
         }
         let checked = plan.clone();
-        self.run(move |ctx| {
+        let host_operated = self.run(move |ctx| {
             validate(ctx, &checked)?;
             for source in &checked.sources {
                 source_bytes(ctx, &checked, *source)?;
             }
-            Ok(())
+            let record = crate::space::load(ctx.tx, checked.space)?;
+            let hosts = crate::label_state::host_parties(ctx, checked.space, &record.policy)?;
+            Ok(crate::space::roster(ctx, checked.space)?.iter().any(|device| {
+                checked.custodians.iter().any(|c| c.statement.device == device.device)
+                    && matches!(&device.key_custody, rtk_types::KeyCustody::OperatedBy(party) if hosts.contains(party))
+            }))
         })
         .await?;
         Ok(ArchiveSystem {
+            host_operated,
             endpoint: self.clone(),
             target: format!(
                 "ratatoskr:archive/{}",
@@ -393,7 +404,13 @@ impl Endpoint {
                 if !package.plan.sources.contains(&source) || source.space != package.plan.space {
                     return Err(Outcome::TargetMismatch.into());
                 }
-                if ctx.tx.exists(ERASED, &at)?
+                if entry.expires <= ctx.now
+                    || !crate::space_archive::permitted(
+                        &crate::space_archive::periods(ctx.tx, source.space)?,
+                        source.seq,
+                        package.plan.retention,
+                    )
+                    || ctx.tx.exists(ERASED, &at)?
                     || crate::facts::withdrawn(ctx, source.space, source.seq)?
                 {
                     continue;
@@ -643,6 +660,7 @@ fn package(
     )?)
 }
 pub struct ArchiveSystem {
+    host_operated: bool,
     endpoint: Endpoint,
     plan: ArchivePlan,
     target: String,
@@ -664,7 +682,7 @@ impl ExternalSystem for ArchiveSystem {
             object: DisclosedObject::Space,
             path: DisclosurePath::Archive,
             recipient_class: RecipientClass::Custodian,
-            host_operated: false,
+            host_operated: self.host_operated,
             expiry: None,
         })
     }
@@ -754,6 +772,43 @@ impl ExternalSystem for ArchiveSystem {
         }
     }
 }
+/// Erase affected wrappings in the policy transaction, including manually
+/// approved packages and copies imported by later members.
+pub(crate) fn restrict(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    periods: &crate::space_archive::Periods,
+) -> Result<()> {
+    let mut after = None;
+    loop {
+        let page = tx.scan_after::<(ArchiveId, MessageRef)>(
+            SOURCE,
+            space.as_bytes(),
+            after.as_deref(),
+            64,
+        )?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (key, (archive, source)) in page {
+            let at = entry_key(archive, source);
+            if let Some(entry) = tx.get::<ArchivedCiphertext>(ENTRY, &at)?
+                && !crate::space_archive::permitted(
+                    periods,
+                    source.seq,
+                    entry
+                        .expires
+                        .saturating_since(entry.annotation.statement.delivered_at),
+                )
+            {
+                tx.delete(ENTRY, &at)?;
+                erase_mark(tx, archive, &at)?;
+            }
+            after = Some(key);
+        }
+    }
+}
+
 pub(crate) fn burn(tx: &Tx<'_>, source: MessageRef) -> Result<()> {
     let prefix = seq_key(source.space, source.seq);
     let mut after = None;
