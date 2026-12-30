@@ -850,3 +850,50 @@ async fn regression_a_second_device_cannot_hide_a_wake() {
     }
     shared.broker.shutdown().await;
 }
+
+/// PRD §4.9: the clients of a server that runs beside them pin its TLS key and the one that comes
+/// after it, so the first can be replaced without any of them being told, and no third passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_of_the_local_broker_follow_it_to_its_next_tls_key() {
+    let pki = common::system_pki();
+    let dir = tempfile::tempdir().unwrap();
+    let port = rtk_testkit::free_port();
+    let anchor = TrustAnchor {
+        org: pki.org,
+        root: pki.root.verifying_key(),
+        authorities: vec![pki.authority_cert.clone()],
+        namespace: None,
+        probationary: false,
+        generation: 0,
+        signers: None,
+    };
+    let start = async || {
+        rtk_sdk::local_broker::prepare(dir.path(), anchor.clone(), port).unwrap();
+        let config = rtk_broker::BrokerConfig::load(&dir.path().join("broker.toml")).unwrap();
+        rtk_broker::launch(&config, false).await.unwrap()
+    };
+    let certificate = || std::fs::read(dir.path().join("tls.der")).unwrap();
+
+    let broker = start().await;
+    let mut client = rtk_sdk::local_broker::connector(dir.path(), port, pki.clock.clone()).unwrap();
+    client.connect().await.unwrap();
+    broker.shutdown().await;
+    let first = certificate();
+
+    std::fs::remove_file(dir.path().join("tls-key.pem")).unwrap();
+    let broker = start().await;
+    assert_ne!(certificate(), first, "the retired key is not served again");
+    client
+        .connect()
+        .await
+        .expect("a client from before accepts the key that follows");
+    broker.shutdown().await;
+
+    std::fs::remove_file(dir.path().join("tls-key.pem")).unwrap();
+    let broker = start().await;
+    assert!(
+        client.connect().await.is_err(),
+        "a key it never heard of is not accepted"
+    );
+    broker.shutdown().await;
+}

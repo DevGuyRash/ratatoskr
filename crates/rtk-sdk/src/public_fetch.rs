@@ -109,7 +109,7 @@ use {
     rtk_kt::{self as kt, CheckpointNote, SignedOperatorStatement},
     rtk_net::{Destination, Origin, oblivious as o},
     rtk_proto::Signed,
-    rtk_types::{Timestamp, defaults},
+    rtk_types::Timestamp,
     serde::{Deserialize, Serialize},
 };
 

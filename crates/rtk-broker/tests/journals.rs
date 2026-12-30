@@ -4256,3 +4256,60 @@ async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
 #[cfg(target_os = "linux")]
 #[path = "support/personal.rs"]
 mod personal_starts;
+
+/// PRD §22.2: the record of a deployment describes the server it runs on as it runs now, and holds
+/// no credential.
+#[tokio::test]
+async fn a_deployment_describes_the_postgresql_server_it_runs_on() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let config = write_config(&env, &env.path("broker"), "");
+    let config = rtk_broker::BrokerConfig::load(&config).unwrap();
+    let admin = env.pg.as_ref().unwrap().cluster.connect("postgres").await;
+    admin
+        .batch_execute("ALTER SYSTEM SET archive_command = 'copy --password=marker'")
+        .await
+        .unwrap();
+    for limit in ["7MB", "9MB"] {
+        admin
+            .batch_execute(&format!("ALTER SYSTEM SET work_mem = '{limit}'"))
+            .await
+            .unwrap();
+        admin
+            .batch_execute("SELECT pg_reload_conf()")
+            .await
+            .unwrap();
+        let kib = limit.trim_end_matches("MB").parse::<u32>().unwrap() * 1024;
+        // The server takes a new configuration when it gets to it.
+        let servers = tokio::time::timeout(WAIT, async {
+            loop {
+                let servers = config.describe_postgres().await.unwrap();
+                if servers
+                    .iter()
+                    .all(|found| found.server.settings["work_mem"] == kib.to_string())
+                {
+                    break servers;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the record follows the server's settings");
+        let uses = servers
+            .iter()
+            .flat_map(|found| found.used_for.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            uses,
+            ["journal.authority", "journal.evidence", "store"].into()
+        );
+        let said: String = admin
+            .query_one("SELECT current_setting('server_version')", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(servers.iter().all(|found| found.server.version == said));
+        assert!(!format!("{servers:?}").contains("marker"));
+    }
+}

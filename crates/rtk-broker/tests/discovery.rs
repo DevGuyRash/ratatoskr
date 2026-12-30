@@ -1627,6 +1627,29 @@ async fn statement_inclusion(env: Env) {
             rtk_kt::verify_consistency(&old, head, &reply.body).unwrap();
         }
         previous = Some(head.clone());
+        // A monitor that saw only the first terms reads what was said since, with proofs (§3.8).
+        let reply = https
+            .request(
+                "GET",
+                "/v1/operator-statement/earlier?after=0",
+                Vec::new(),
+                &[],
+            )
+            .await;
+        assert_eq!(reply.status, 200);
+        let earlier: Vec<rtk_broker::OperatorEntry> = rtk_codec::from_slice(&reply.body).unwrap();
+        assert_eq!(earlier.len() as u64, index.saturating_sub(1));
+        for entry in earlier {
+            let said = entry.statement.unwrap();
+            assert_eq!(said.statement.client_ip_retention, "9 days");
+            rtk_kt::verify_inclusion(
+                head,
+                entry.log_index,
+                &said.statement.digest().unwrap(),
+                &entry.inclusion_proof,
+            )
+            .unwrap();
+        }
         process.stop().await;
     }
     let operator = rtk_broker::config::BrokerConfig::load(&config)

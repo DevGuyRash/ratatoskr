@@ -3818,9 +3818,10 @@ where
                 rtk_webhooks::registration::Kind::Egress
             }
             .right();
+            // A partner's member may too: its own endpoint serves the registration, so all this
+            // broker holds is that it exists and whose it is (§18.7).
             let authority = crate::context::authority(shared);
             if !crate::policy::holds(&rights, right)
-                || session.origin.is_some()
                 || caller.probationary
                 || authority
                     .registration_removed(input.space, input.registration)

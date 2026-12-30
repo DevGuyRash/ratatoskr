@@ -13,7 +13,7 @@ use rtk_identity::{
     EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
 };
 use rtk_mls::ApprovedProfiles;
-use rtk_policy::{OperationRegistry, SpaceTemplate, TemplateDocument};
+use rtk_policy::{OperationRegistry, SpaceTemplate};
 use rtk_proto::{PrincipalCredential, PrincipalKind, Signed};
 use rtk_sdk::{Endpoint, EndpointConfig, Identity, SpaceInfo, SpaceKind, TrustAnchors};
 use rtk_store::EndpointStore;

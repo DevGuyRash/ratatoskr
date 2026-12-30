@@ -1412,6 +1412,7 @@
         "items": [
           {
             "name": "Builders",
+            "fetch_protection": "user-set",
             "principal": null,
             "declared_disclosure": null,
             "declared_wake_tier": null,

@@ -85,14 +85,18 @@ impl SpaceTemplate {
                  unless created transparent. MLS cost grows with the number of readers: a very \
                  large readership is better served by a listed transparent space with a feed."
             }
-            Self::Paste => "A sealed note-to-self space for pastes. Nobody else can join. What you share from it leaves by a link: use `rtk paste` for one paste.",
+            Self::Paste => {
+                "A sealed note-to-self space for pastes. Nobody else can join. What you share from \
+                 it leaves by a link: use `rtk paste` for one paste."
+            }
         }
     }
 
     /// Built-in template policy before caller edits.
     pub fn policy(self) -> TemplatePolicy {
         let mut policy = match self {
-            Self::Direct | Self::Solo => TemplatePolicy {
+            // A paste is a note to oneself that leaves by a link (§13.10).
+            Self::Direct | Self::Solo | Self::Paste => TemplatePolicy {
                 discoverability: Discoverability::Private,
                 confidentiality: Confidentiality::Sealed,
                 join_mode: rtk_proto::JoinMode::InviteOnly,

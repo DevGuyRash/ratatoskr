@@ -122,7 +122,7 @@ mod tenure;
 mod unproven;
 pub mod wire;
 
-pub use broker::{Broker, BrokerBuilder, OperatorInclusion};
+pub use broker::{Broker, BrokerBuilder, OperatorEntry, OperatorInclusion};
 pub use config::BrokerConfig;
 pub use context::Caller;
 /// Device identifiers are local to the enrolling principal (§4.4).
@@ -139,7 +139,7 @@ pub use launch::{
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
 pub use object_store::object_store_credentials;
-pub use operator::OperatorRelease;
+pub use operator::{OperatorRelease, earlier_entries};
 pub use peer_trust::{LogSource, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;

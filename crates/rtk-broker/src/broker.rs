@@ -89,6 +89,22 @@ pub struct OperatorInclusion {
     pub inclusion_proof: Vec<u8>,
 }
 
+/// An earlier entry of the log a broker's statements are in (§3.8), for a monitor that was away
+/// while it was added.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OperatorEntry {
+    pub log_index: u64,
+    /// What the log committed to: the digest, for a statement.
+    #[serde(with = "serde_bytes")]
+    pub leaf: Vec<u8>,
+    /// Its inclusion proof under the checkpoint of the statement in force.
+    #[serde(with = "serde_bytes")]
+    pub inclusion_proof: Vec<u8>,
+    /// The broker's statement there. `None` where it says that the entry is not one of its own, or
+    /// no longer has it.
+    pub statement: Option<SignedOperatorStatement>,
+}
+
 impl<P, J> BrokerBuilder<P, J>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -201,6 +217,7 @@ where
         self.inclusion = Some(crate::OperatorRelease {
             inclusion,
             consistency: Default::default(),
+            earlier: Vec::new(),
         });
         self
     }
@@ -517,7 +534,7 @@ where
         let operator = crate::operator::Publication::open(
             &self.state_dir,
             &self.keys,
-            statement.statement.digest()?,
+            &statement,
             self.inclusion,
             publisher.is_some(),
             self.clock.now(),

@@ -425,6 +425,10 @@ For a sequencer that changes address on the local network, configure [LAN discov
 
 Stop `rtkd server run` with Ctrl-C or through your service manager and start it again. Members reconnect by themselves, and what they wrote meanwhile arrives afterwards. To upgrade, stop it, make a backup, replace `rtk` and `rtkd` and start it. Upgrade the server before the members' machines. A backup from before the upgrade lets members read and no more, so it is no way back. Until the first signed release a new version may refuse the server's data: read its release notes first.
 
+### Replace the local server's TLS key
+
+A daemon that runs its own server on this machine keeps two TLS keys in `broker` in its state directory. Its clients accept both. If the first one may have been read by somebody else, stop the daemon, delete `broker/tls-key.pem` and start it again. The second key takes over and a new one is made to follow it. A server set up with `rtkd server init` uses `rtkd server certificate` instead.
+
 ### What runs out
 
 Most things renew themselves while the daemon of whoever holds them runs now and then. These need a person:
@@ -624,6 +628,10 @@ Before the first start of a new cluster, create one private file with `(umask 07
 Provision the operator’s initial log entry once. For Raft you can do this before the election by starting only the first broker with the shared stores, `cluster.seed`, the operator’s `bootstrap_kt` file and the single coordinator. Stop it, remove the bootstrap setting and configure the cluster before starting the nodes. The nodes replay one ordered log from the authority journal. They refuse admissions if they cannot verify it. Different histories from older development builds cannot be joined. Set up a new cluster with empty stores and fresh pins in that case.
 
 To move the operator after a node stops, stop its daemon, install the surviving node’s connection file with `rtk connect` after checking its fingerprint, then restart the same daemon with its existing state. The endpoint and broker key change. The organization, log key and VRF stay pinned. Allow the old leases to expire and Raft to elect a leader. A partition without a majority cannot grant a new Raft lease. If an enrollment was interrupted, repeat it with the original invitation on the original device.
+
+### Record the PostgreSQL servers you run on
+
+`rtkd broker --config broker.toml --describe-postgres` starts nothing. It prints the version and settings of each PostgreSQL server the configuration names, as it runs at that moment. Keep the output with the deployment's records and make a new one after changing the server. Settings that can hold a password, such as `primary_conninfo` and `archive_command`, are named without their value. The inventory of a release describes the server its tests ran on, never yours.
 
 ### Several brokers over one PostgreSQL database
 

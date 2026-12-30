@@ -658,7 +658,8 @@ behind_proxy: false,
             ),
             Limits::default(),
             |notice| {
-                assert_eq!(notice.text(), "The host sees the fetch IP.");
+                assert!(notice.text().starts_with("The host sees the fetch IP."));
+                assert!(notice.text().contains("user-set"));
                 notices += 1;
                 Ok(notice.displayed())
             },

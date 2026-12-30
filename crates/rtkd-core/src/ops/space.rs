@@ -55,12 +55,20 @@ pub(super) async fn dispatch(
                 })
                 .collect::<Result<Vec<_>>>()?;
             for document in crate::templates::installed(endpoint.state_directory()).await? {
-                endpoint
+                // One that no longer stands, as after its root's rotation, does not hide the rest.
+                match endpoint
                     .endpoint()
                     .check_template_publisher(document.clone())
                     .await
-                    .map_err(domain)?;
-                items.push(template_view(&document, verified)?);
+                {
+                    Ok(()) => items.push(template_view(&document, verified)?),
+                    Err(error) => rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Policy,
+                        "installed space template left out of the list",
+                        outcome = error.outcome()
+                    ),
+                }
             }
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
@@ -483,7 +491,11 @@ fn template_view(
         description: match template.publisher {
             rtk_policy::TemplatePublisher::Release => template.template.description().to_owned(),
             rtk_policy::TemplatePublisher::Org(org) => {
-                format!("Published by {org}. Based on {}.", template.template.id())
+                format!(
+                    "Published by {org}. Based on {}: {}",
+                    template.template.id(),
+                    template.template.description()
+                )
             }
         },
         publisher: match template.publisher {

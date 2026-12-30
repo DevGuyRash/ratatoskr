@@ -1679,6 +1679,10 @@ pub struct DirectorySearchRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CardResult {
     pub name: String,
+    /// How this read hid the reader from the host: `direct-fetch`, `user-set` for a relay entered by
+    /// hand, or the condition under which a relay of a signed list does.
+    #[serde(default)]
+    pub fetch_protection: String,
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub principal: Option<PrincipalId>,
     pub declared_disclosure: Option<CardDisclosure>,

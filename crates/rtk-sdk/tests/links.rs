@@ -2966,7 +2966,7 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
 
 /// A community space of Alice's with its card in the directory.
 async fn listed_community(world: &World) -> SpaceId {
-    let space = bare_space_of(world, world.pki.template(SpaceTemplate::Community)).await;
+    let space = bare_space_of(world, SpaceTemplate::Community).await;
     let endpoint = &world.alice.endpoint;
     common::eventually(endpoint, || async {
         endpoint
@@ -3865,7 +3865,7 @@ async fn a_space_card_is_edited_by_policy_and_survives_a_new_admission_key() {
 async fn community_only_lists_after_the_signed_join_key_is_available() {
     let world = world().await;
     let endpoint = &world.alice.endpoint;
-    let space = bare_space_of(&world, world.pki.template(SpaceTemplate::Community)).await;
+    let space = bare_space_of(&world, SpaceTemplate::Community).await;
     let info = endpoint.space_info(space).await.unwrap();
     assert_eq!(info.discoverability, rtk_types::Discoverability::Listed);
     assert_eq!(info.confidentiality, rtk_types::Confidentiality::Sealed);
@@ -3988,7 +3988,7 @@ async fn a_handle_made_during_the_upkeep_of_the_admission_key_names_the_only_key
     for moment in 0..16 {
         let world = world().await;
         let endpoint = &world.alice.endpoint;
-        let space = bare_space_of(&world, world.pki.unlisted()).await;
+        let space = bare_space_from(&world, world.pki.unlisted()).await;
         let mut changes = endpoint.changes();
         let upkeep = async {
             // Each step of the making changes something, and then something else falls in between.
@@ -4022,7 +4022,7 @@ async fn a_handle_made_during_the_upkeep_of_the_admission_key_names_the_only_key
 async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_and_never_a_box() {
     let world = world().await;
     // A handle exists only while its space is unlisted or listed (§13.9).
-    let space = bare_space_of(&world, world.pki.unlisted()).await;
+    let space = bare_space_from(&world, world.pki.unlisted()).await;
     let endpoint = &world.alice.endpoint;
     // The first handle of a space publishes its admission key (§13.9); a second finds it.
     world.client.ensure_admission_key(space).await.unwrap();
@@ -4123,7 +4123,7 @@ async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_verb_is_refused_on_a_level_that_does_not_offer_it_with_the_policys_own_outcome() {
     let world = world().await;
-    let space = bare_space_of(&world, world.pki.unlisted()).await;
+    let space = bare_space_from(&world, world.pki.unlisted()).await;
     let endpoint = &world.alice.endpoint;
     let receiver = endpoint.publish_admission_receiver(space).await.unwrap();
     world.client.wait_accepted(receiver, WAIT).await.unwrap();

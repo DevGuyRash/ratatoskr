@@ -184,6 +184,7 @@ pub(super) async fn run(
         gates.clone(),
         &Default::default(),
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )?;
     let decode = |delivery: &Delivery| {
         Request::decode(&delivery.bound_request(&mirror, "team")?.body)
@@ -352,6 +353,7 @@ pub(super) async fn run(
             checks,
             projections,
             later,
+            rtk_types::defaults::CONSENT_FRESHNESS,
         )?;
         let Request::Post { text, files, .. } = decode(&delivery)? else {
             return Err(Error::Malformed);

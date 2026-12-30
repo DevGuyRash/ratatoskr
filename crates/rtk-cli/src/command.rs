@@ -5798,14 +5798,19 @@ where
         if operation == OperationId::DirectorySearch
             && let Ok(body) = &result
             && let Ok(value) = serde_json::from_slice::<Value>(body)
-            && value["reply"]["reason"] == rtk_net::fetch::DIRECT_FETCH_DISCLOSURE
+            && let Some(disclosure) = [
+                rtk_net::fetch::DIRECT_FETCH_DISCLOSURE,
+                rtk_net::fetch::USER_SET_DISCLOSURE,
+            ]
+            .into_iter()
+            .find(|text| value["reply"]["reason"] == *text)
             && let Ok(mut search) =
                 serde_json::from_slice::<DirectorySearchRequest>(&invocation.arguments)
             && !search.direct_fetch_disclosed
         {
             search.direct_fetch_disclosed = true;
             if let Ok(encoded) = serde_json::to_vec(&search) {
-                eprintln!("{}", rtk_net::fetch::DIRECT_FETCH_DISCLOSURE);
+                eprintln!("{disclosure}");
                 invocation.arguments = encoded;
                 continue;
             }
