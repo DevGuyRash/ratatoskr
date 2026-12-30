@@ -782,8 +782,7 @@ async fn a_returning_device_waits_for_the_record(backend: Backend) {
     author.flush();
     reader.close().await;
     author.close().await;
-    let pki = world.pki.clone();
-    world.guest.restore(&pki, &snapshot).await;
+    world.guest.restore(&world.pki, &snapshot).await;
     // It learns here that it was restored, and nobody answers it.
     let reader = world.connects(&world.guest).await;
     sdk::eventually(&world.guest.endpoint, || async {
