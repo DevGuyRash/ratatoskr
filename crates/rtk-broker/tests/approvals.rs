@@ -87,6 +87,11 @@ async fn consume_once(env: Env) {
         .frames(vec![Frame::wrap(20, &appends[winners[0]]).unwrap()])
         .await;
     assert!(retry[0].open::<AttemptAck>().unwrap().deduplicated);
+    let first = replies[winners[0]].open::<AttemptAck>().unwrap();
+    let committed = serde_json::to_value(first).unwrap();
+    let repeated = serde_json::to_value(retry[0].open::<AttemptAck>().unwrap()).unwrap();
+    assert!(!committed["commit"].is_null(), "missing broker signature");
+    assert_eq!(committed["commit"], repeated["commit"]);
     assert_eq!(
         env.query_count(Db::Evidence, "SELECT count(*) FROM journal_entries", &[])
             .await,
