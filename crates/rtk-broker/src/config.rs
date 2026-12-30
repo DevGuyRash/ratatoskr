@@ -29,6 +29,7 @@ pub struct BrokerConfig {
     /// The primary store.
     pub store: StoreConfig,
     /// The authority and execution-evidence journals.
+    #[serde(default)]
     pub journal: JournalConfig,
     /// The sequencer lease coordinator.
     #[serde(default)]
@@ -114,6 +115,25 @@ impl BrokerConfig {
         {
             return Err(BrokerError::Config(
                 "the OHTTP gateway role must be declared".into(),
+            ));
+        }
+        let JournalConfig {
+            authority,
+            evidence,
+            object_store,
+            ..
+        } = &self.journal;
+        if matches!(self.store, StoreConfig::Postgres { .. })
+            && authority.is_none()
+            && evidence.is_none()
+            && object_store.is_none()
+        {
+            return Err(BrokerError::Config(
+                "a broker on PostgreSQL keeps its journals in a second PostgreSQL cluster that \
+                 shares nothing with the first: name one database there in [journal.authority] and \
+                 another in [journal.evidence]. An object store in [journal.object_store] is the \
+                 alternative"
+                    .into(),
             ));
         }
         match self.journal.targets()? {
@@ -325,7 +345,7 @@ pub enum StoreConfig {
 }
 
 /// The two journals: either both in one object store, or each in the store named for it.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JournalConfig {
     /// The authority journal (§19), unless an object store holds both.

@@ -1,4 +1,5 @@
-//! Move the journals of an existing server into an object store (PRD §19, §25 C3).
+//! Move the journals of an existing server into an independent store (PRD §19, §25 C3): an object
+//! store, or for a server on PostgreSQL a second cluster.
 //!
 //! The entries keep their generations, order and hashes, so the heads that witnesses signed before
 //! still name them. The caller switches the configuration afterwards: until then the server's own
@@ -19,10 +20,16 @@ use std::sync::Arc;
 /// How much is read at once.
 const PAGE: (usize, usize) = (256, 1024 * 1024);
 
-/// Copy both journals of the stopped server that `from` describes into the store that `to` names,
-/// and compare every head. Returns how many entries each now holds. The store has to be empty, or
-/// to hold what an earlier attempt brought there.
+/// Copy both journals of the stopped server that `from` describes into the stores that `to` names,
+/// and compare every head. Returns how many entries each now holds. The stores have to be empty, or
+/// to hold what an earlier attempt brought there. Of several brokers over one database, all have to
+/// be stopped: this one sees only its own.
 pub async fn move_journals(from: &BrokerConfig, to: &BrokerConfig) -> BrokerResult<[u64; 2]> {
+    if from.state.dir != to.state.dir || from.store != to.store {
+        return Err(BrokerError::Config(
+            "the two configurations may differ in nothing but their journals".into(),
+        ));
+    }
     let _held = crate::launch::hold(&from.state.dir).await?;
     from.check_primary_layout().await?;
     let standing = place::standing(&from.state.dir)
@@ -32,31 +39,86 @@ pub async fn move_journals(from: &BrokerConfig, to: &BrokerConfig) -> BrokerResu
             "only the server itself can move its journals, not a copy of it".into(),
         ));
     }
-    let (
+    match from.journal.targets()? {
         JournalTargets::Separate {
             authority: JournalTarget::Sqlite { path: authority },
             evidence: JournalTarget::Sqlite { path: evidence },
-        },
-        JournalTargets::ObjectStore(store),
-    ) = (from.journal.targets()?, to.journal.targets()?)
-    else {
-        return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+        } => {
+            let [authority, evidence] =
+                crate::launch::sqlite_journals(from, authority, evidence, None, &mut None).await?;
+            into(from, to, [authority?, evidence?]).await
+        }
+        #[cfg(feature = "postgres")]
+        JournalTargets::Separate {
+            authority: authority @ JournalTarget::Postgres { .. },
+            evidence: evidence @ JournalTarget::Postgres { .. },
+        } => {
+            let old = clusters(from, [authority, evidence]).await?;
+            into(from, to, old).await
+        }
+        _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
+    }
+}
+
+/// Open the stores that `to` names, which have to be independent of the primary.
+async fn into(
+    from: &BrokerConfig,
+    to: &BrokerConfig,
+    old: [impl JournalStore; 2],
+) -> BrokerResult<[u64; 2]> {
+    match to.journal.targets()? {
+        JournalTargets::ObjectStore(store) => {
+            let clock = Arc::new(rtk_env::SystemClock);
+            let [authority, evidence] =
+                crate::object_store::journals(to, store, true, clock).await?;
+            copy_all(from, &old, &[authority?, evidence?]).await
+        }
+        #[cfg(feature = "postgres")]
+        JournalTargets::Separate {
+            authority: authority @ JournalTarget::Postgres { .. },
+            evidence: evidence @ JournalTarget::Postgres { .. },
+        } => {
+            let new = clusters(to, [authority, evidence]).await?;
+            if new
+                .iter()
+                .any(|journal| journal.qualification() == rtk_store::Qualification::LocalOnly)
+            {
+                return Err(BrokerError::Config(crate::launch::NOT_INDEPENDENT.into()));
+            }
+            copy_all(from, &old, &new).await
+        }
+        _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
+    }
+}
+
+/// Both journals of a server on PostgreSQL, whose own cluster their independence is judged against.
+#[cfg(feature = "postgres")]
+async fn clusters(
+    config: &BrokerConfig,
+    targets: [&JournalTarget; 2],
+) -> BrokerResult<[rtk_store_pg::PostgresJournalStore; 2]> {
+    let crate::config::StoreConfig::Postgres { conninfo, ca, .. } = &config.store else {
+        return Err(BrokerError::Config(crate::launch::NEEDS_POSTGRES.into()));
     };
+    let pool = crate::pg::pool(conninfo, &config.state_path(ca), 2)?;
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
+    let [authority, evidence] = crate::launch::pg_journals(config, targets, &primary).await?;
+    Ok([authority?, evidence?])
+}
+
+async fn copy_all(
+    from: &BrokerConfig,
+    old: &[impl JournalStore; 2],
+    new: &[impl JournalStore; 2],
+) -> BrokerResult<[u64; 2]> {
     let holder = crate::mirror::own_keys(&from.state.dir)?.broker_id();
-    let [old_authority, old_evidence] =
-        crate::launch::sqlite_journals(from, authority, evidence, None, &mut None).await?;
-    let old = [old_authority?, old_evidence?];
-    let clock = Arc::new(rtk_env::SystemClock);
-    let [new_authority, new_evidence] =
-        crate::object_store::journals(to, store, true, clock).await?;
-    let new = [new_authority?, new_evidence?];
     let recovery = old[1].recovery().await?;
     if recovery.as_ref().is_some_and(|record| !record.whole) {
         return Err(crate::partner_return::unfinished());
     }
     let mut counts = [0; 2];
     // Look at everything before anything is written.
-    for (old, new) in old.iter().zip(&new) {
+    for (old, new) in old.iter().zip(new) {
         let known = old.scopes().await?;
         for scope in new.scopes().await? {
             if !known.contains(&scope) {
@@ -70,7 +132,7 @@ pub async fn move_journals(from: &BrokerConfig, to: &BrokerConfig) -> BrokerResu
             }
         }
     }
-    for ((old, new), count) in old.iter().zip(&new).zip(&mut counts) {
+    for ((old, new), count) in old.iter().zip(new).zip(&mut counts) {
         for scope in old.scopes().await? {
             let head = old.head(scope).await?;
             if !inspect_journal(old, scope, 0, Some(head)).await.complete() {
@@ -97,8 +159,7 @@ pub async fn move_journals(from: &BrokerConfig, to: &BrokerConfig) -> BrokerResu
 
 fn foreign() -> BrokerError {
     BrokerError::Config(
-        "the store already holds journals that are not this server's. Name another bucket or prefix"
-            .into(),
+        "the store already holds journals that are not this server's. Name an empty one".into(),
     )
 }
 

@@ -741,6 +741,44 @@ To move the operator after a node stops, stop its daemon, install the surviving 
 
 `rtkd server` sets up one broker with its databases on its own disk. If you run several brokers over a shared PostgreSQL database and put that database back from a backup, start **every** broker with `rtkd broker --config FILE --restored`. Each one knows only what was started on its own machine.
 
+**The journals belong in a second PostgreSQL cluster** that shares no host, storage, credentials, etcd or backup repository with the first. An object store is the alternative. Create two databases there and name them in the configuration of every broker:
+
+```toml
+[store]
+backend = "postgres"
+conninfo = "host=db1,db2,db3 dbname=ratatoskr user=broker target_session_attrs=read-write"
+ca = "primary-ca.pem"
+
+[journal.authority]
+backend = "postgres"
+conninfo = "host=journal1,journal2,journal3 dbname=authority user=journal target_session_attrs=read-write"
+ca = "journal-ca.pem"
+
+[journal.evidence]
+backend = "postgres"
+conninfo = "host=journal1,journal2,journal3 dbname=evidence user=journal target_session_attrs=read-write"
+ca = "journal-ca.pem"
+```
+
+The broker compares the identities of the two clusters and reads whether commits wait for a quorum. If the journals are in the primary's own cluster, or commits there wait for nobody, it serves and warns at each start: after a restore of the database such journals prove nothing, and work with outside effects stays closed. It cannot see whether two clusters share a disk, a password or a backup repository. That is yours to keep apart.
+
+**Each of the two clusters** (PRD §25 C3): three PostgreSQL 17 or 18 nodes in three failure domains, one primary and two synchronous standbys, with data checksums.
+
+- *Patroni 4 or newer* over three etcd members: `synchronous_mode: quorum`, `synchronous_mode_strict: true` and `synchronous_node_count: 1` in the dynamic configuration, `synchronous_commit: on` among its PostgreSQL parameters, and `mode: required` in the `watchdog` section of each node. Patroni then keeps `synchronous_standby_names` at `ANY 1 (…)`. In strict mode writes wait while no standby is there. Without it Patroni would let them through unreplicated.
+- *CloudNativePG* on Kubernetes: `instances: 3`, and under `postgresql.synchronous` the values `method: any`, `number: 1` and `dataDurability: required`. The value `preferred` lets commits through without a standby and does not qualify.
+- *A managed service* qualifies only if it acknowledges a commit after a second failure domain has it on disk and never falls back to asynchronous replication. The broker reads `synchronous_standby_names`, so a service that replicates in another way is treated as not independent.
+- Set `transaction_timeout` on the broker's role, above the longest replay you expect at a start. Archive the WAL of each cluster to a repository of its own, for example with pgBackRest.
+
+This layout was put together from the documentation ([sources](notes/transparency-retention-operations.md#postgresql-clusters-for-the-primary-and-the-journals)). No failover of a real deployment has been tried with it.
+
+**To move the journals of an existing server there,** write a second configuration that differs only in the journal tables. Stop every broker of the database, then run on one of them:
+
+```sh
+rtk-broker --move-journals new.toml broker.toml
+```
+
+It copies every entry, reads all of them back and compares the heads. It changes no configuration. If it stops halfway, repeat it or start the brokers as before. Afterwards start **every** broker with the new configuration, and make a new backup. One that still used the old journals would write decisions that the others never see. The command also moves journals into an object store. It refuses stores that hold another server's journals, that are not independent, or that have gone on since.
+
 ## Compare a space with another member
 
 When a log checkpoint and other members are available, `rtk checkpoint` also queues a sealed request for their views. Check `rtk space get SPACE_ID` for replies. A request can be delayed by the network or by a peer limiting repeated requests. Group members also exchange copies over their shared direct conversation when every device in it belongs to the group.

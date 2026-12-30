@@ -436,6 +436,35 @@ fn standing(config: &BrokerConfig, restored: bool) -> BrokerResult<Option<place:
     }
 }
 
+pub(crate) const NEEDS_POSTGRES: &str = "a SQLite primary keeps both journals in SQLite or in an \
+     object store: PostgreSQL journals need a PostgreSQL primary, whose cluster their independence \
+     is judged against";
+
+/// Why journals beside a PostgreSQL primary prove nothing after a restore (§19, §25 C3).
+#[cfg(feature = "postgres")]
+pub(crate) const NOT_INDEPENDENT: &str = "the journals need a second PostgreSQL cluster, never the \
+     one that holds the primary, with synchronous_commit = on and synchronous_standby_names = \
+     'ANY 1 (...)', or an object store";
+
+/// A server on PostgreSQL whose journals no restore could rely on still serves, as one on SQLite
+/// does. Its operator learns that at each start and not first from a restore.
+#[cfg(feature = "postgres")]
+fn warn_dependent<J: rtk_store::JournalStore>(journals: &[BrokerResult<J>; 2]) {
+    use rtk_env::log::{Step, note};
+    if journals
+        .iter()
+        .flatten()
+        .any(|journal| journal.qualification() == rtk_store::Qualification::LocalOnly)
+    {
+        note!(
+            Warn,
+            Step::Broker,
+            "a restore cannot rely on these journals: they need an object store or a second \
+             PostgreSQL cluster with a synchronous quorum"
+        );
+    }
+}
+
 /// Any database shows that a broker ran here. The log's alone would not do: it is rebuilt from the
 /// authority journal when it is missing.
 fn holds_database(directory: &std::path::Path) -> BrokerResult<bool> {
@@ -503,12 +532,7 @@ async fn launch_stores(
                     )
                     .await
                 }
-                JournalTargets::Separate { .. } => Err(BrokerError::Config(
-                    "a SQLite primary keeps both journals in SQLite or in an object store: \
-                     PostgreSQL journals need a PostgreSQL primary, whose cluster their \
-                     independence is judged against"
-                        .into(),
-                )),
+                JournalTargets::Separate { .. } => Err(BrokerError::Config(NEEDS_POSTGRES.into())),
             }
         }
         #[cfg(feature = "postgres")]
@@ -551,6 +575,7 @@ async fn launch_stores(
                     evidence: e @ JournalTarget::Postgres { .. },
                 } => {
                     let journals = pg_journals(config, [a, e], &primary).await?;
+                    warn_dependent(&journals);
                     start(
                         config, primary, journals, true, restored, enrollment, metadata,
                     )
@@ -561,6 +586,7 @@ async fn launch_stores(
                     evidence: JournalTarget::Sqlite { path: e },
                 } => {
                     let journals = sqlite_journals(config, a, e, records, copied).await?;
+                    warn_dependent(&journals);
                     let restored = copied.is_some();
                     start(
                         config, primary, journals, true, restored, enrollment, metadata,

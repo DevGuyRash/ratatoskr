@@ -419,7 +419,21 @@ impl PgEnv {
 
 /// Start a cluster and turn on TLS 1.3 (the stores refuse plaintext TCP sessions).
 pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
-    let mut cluster = match PgCluster::start().await {
+    pg_env(PgCluster::start().await, &["primary"], ca).await
+}
+
+/// Another cluster, whose commits wait for one of two standbys: an independent journal store.
+pub async fn replicated_pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
+    let nodes = ["primary", "s1", "s2"];
+    pg_env(PgCluster::start_replicated().await, &nodes, ca).await
+}
+
+async fn pg_env(
+    started: Result<PgCluster, rtk_testkit::Skip>,
+    nodes: &[&str],
+    ca: &TestCa,
+) -> Option<PgEnv> {
+    let mut cluster = match started {
         Ok(cluster) => cluster,
         Err(skip) => {
             skip.report();
@@ -427,21 +441,25 @@ pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
         }
     };
     let cert = ca.issue_localhost();
-    let dir = cluster.primary().data_dir().to_owned();
-    cluster.stop("primary").await;
-    std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
-    #[cfg(not(windows))]
-    private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
-    // initdb owns this separate cluster directory and its permissions.
-    #[cfg(windows)]
-    std::fs::write(dir.join("server.key"), cert.key_pem().as_bytes()).unwrap();
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(dir.join("postgresql.conf"))
-        .unwrap()
-        .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\n")
-        .unwrap();
-    cluster.restart("primary").await;
+    for name in nodes.iter().rev() {
+        let dir = cluster.node(name).data_dir().to_owned();
+        cluster.stop(name).await;
+        std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
+        #[cfg(not(windows))]
+        private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
+        // initdb owns this separate cluster directory and its permissions.
+        #[cfg(windows)]
+        std::fs::write(dir.join("server.key"), cert.key_pem().as_bytes()).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("postgresql.conf"))
+            .unwrap()
+            .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\n")
+            .unwrap();
+    }
+    for name in nodes {
+        cluster.restart(name).await;
+    }
     let primary = cluster.create_database().await;
     let authority = cluster.create_database().await;
     let evidence = cluster.create_database().await;
