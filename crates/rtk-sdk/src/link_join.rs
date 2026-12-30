@@ -1017,7 +1017,9 @@ impl BrokerClient {
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
                 // The creator judges this card once, and bars for good whom it does not prove.
                 let claim = rtk_codec::to_vec(&IdentityCard::own_proven(ctx)?)?;
-                let mut submission = TicketSubmission::new(&credential, held.redemption, claim);
+                let mut submission =
+                    TicketSubmission::new(&credential, held.redemption, claim, ctx.rng)
+                        .map_err(mapped)?;
                 if destination(ctx, &held.origin, held.declaration.creator)? != held.partner {
                     return Err(Outcome::TargetMismatch.into());
                 }

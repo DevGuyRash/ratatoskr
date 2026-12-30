@@ -79,6 +79,31 @@ impl CapabilityIssuer {
         ))
     }
 
+    /// Issue a §13.5 ticket for one link. Its private proof stays inside the age box.
+    /// This profile grants no operation rights.
+    pub fn mint_ticket(
+        &self,
+        issuer: rtk_types::PrincipalId,
+        audience: rtk_types::LinkId,
+        expiry: Timestamp,
+        rng: &mut dyn Rng,
+    ) -> Result<CapabilityToken, PolicyError> {
+        let private = PrivateKey::from_bytes(self.seed.as_ref(), Algorithm::Ed25519)
+            .map_err(|_| PolicyError::InvalidToken)?;
+        let bytes = Biscuit::builder()
+            .root_key_id(self.root()?.hint())
+            .code_with_params(
+                "ticket({issuer}, {audience}, {expiry});",
+                ticket_params(issuer, audience, expiry),
+                HashMap::new(),
+            )
+            .map_err(|_| PolicyError::InvalidToken)?
+            .build_with_key_pair(&private, SymbolTable::default(), &next_key(rng)?)
+            .and_then(|token| token.to_vec())
+            .map_err(|_| PolicyError::InvalidToken)?;
+        CapabilityToken::from_bytes(bytes)
+    }
+
     /// Mint a holder-bound token using the caller's injected RNG.
     pub fn mint(
         &self,
@@ -163,6 +188,82 @@ impl CapabilityIssuer {
             .map_err(|_| PolicyError::InvalidToken)?;
         let bytes = biscuit.to_vec().map_err(|_| PolicyError::InvalidToken)?;
         CapabilityToken::from_bytes(bytes)
+    }
+}
+
+fn ticket_params(
+    issuer: rtk_types::PrincipalId,
+    audience: rtk_types::LinkId,
+    expiry: Timestamp,
+) -> HashMap<String, Term> {
+    HashMap::from([
+        ("issuer".into(), Term::Bytes(issuer.as_bytes().to_vec())),
+        ("audience".into(), Term::Bytes(audience.as_bytes().to_vec())),
+        (
+            "expiry".into(),
+            Term::Bytes(expiry.as_millis().to_be_bytes().to_vec()),
+        ),
+    ])
+}
+
+impl CapabilityToken {
+    /// Append the digest of the signed device presentation and remove the append key.
+    pub fn present_ticket(
+        &self,
+        root: CapabilityRoot,
+        proof: [u8; 32],
+        rng: &mut dyn Rng,
+    ) -> Result<Self, PolicyError> {
+        let block = biscuit_auth::BlockBuilder::new()
+            .code_with_params(
+                "redeeming({proof});",
+                HashMap::from([("proof".into(), Term::Bytes(proof.to_vec()))]),
+                HashMap::new(),
+            )
+            .map_err(|_| PolicyError::InvalidToken)?;
+        let bytes = self
+            .parse(root)?
+            .append_with_key(&next_key(rng)?, block)
+            .and_then(|b| b.seal())
+            .and_then(|b| b.to_vec())
+            .map_err(|_| PolicyError::InvalidToken)?;
+        Self::from_bytes(bytes)
+    }
+
+    /// Match the signed row and the one holder block. The row enforces the exact deadline
+    /// at reservation time and separately controls recovery of an already consumed enrollment.
+    pub fn verify_ticket(
+        &self,
+        root: CapabilityRoot,
+        issuer: rtk_types::PrincipalId,
+        audience: rtk_types::LinkId,
+        expiry: Timestamp,
+        proof: [u8; 32],
+    ) -> Result<(), PolicyError> {
+        let biscuit = self.parse(root)?;
+        if biscuit.block_count() != 2 {
+            return Err(PolicyError::InvalidToken);
+        }
+        let mut authorizer = AuthorizerBuilder::new()
+            .code_with_params(
+                "allow if ticket({issuer}, {audience}, {expiry});",
+                ticket_params(issuer, audience, expiry),
+                HashMap::new(),
+            )
+            .map_err(|_| PolicyError::InvalidToken)?
+            .set_limits(limits())
+            .build(&biscuit)
+            .map_err(|_| PolicyError::InvalidToken)?;
+        authorizer
+            .authorize_with_limits(limits())
+            .map_err(|_| PolicyError::PolicyDenied)?;
+        let holders: Vec<(Vec<u8>,)> = authorizer
+            .query_all_with_limits("x($x) <- redeeming($x)", limits())
+            .map_err(|_| PolicyError::InvalidToken)?;
+        if holders != [(proof.to_vec(),)] {
+            return Err(PolicyError::HolderMismatch);
+        }
+        Ok(())
     }
 }
 

@@ -866,6 +866,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap());
         let passphrase = rtk_crypto::Passphrase::new("local ticket factor".into());
         let sealed = ticket::seal_box(
+            &declaration,
             &fragment,
             Some((
                 &passphrase,
@@ -949,13 +950,19 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                        redemption: &Signed<ticket::Redemption>,
                        claim: &Vec<u8>| {
             store.reserve_ticket(
-                tickets::TicketSubmission::new(credential, redemption.clone(), claim.clone()),
+                tickets::TicketSubmission::new(
+                    credential,
+                    redemption.clone(),
+                    claim.clone(),
+                    &mut SeededRng::from_u64(76),
+                )
+                .unwrap(),
                 IpClass::Public,
                 ready_facts(&facts()),
                 compute,
             )
         };
-        let wrong = ticket::TicketCredential::generate(&mut rng);
+        let wrong = ticket::TicketCredential::issue(&declaration, &mut rng).unwrap();
         assert!(reserve(&wrong, &proof, &claim).await.is_err());
         // A join names the KeyPackage it joins with, and an enrollment presents its ticket.
         let mut incomplete = proof.statement.clone();
@@ -977,6 +984,17 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             &mut rng,
         )
         .unwrap();
+        // A valid device signature cannot rebind somebody else's sealed presentation.
+        let mut switched =
+            tickets::TicketSubmission::new(&credential, proof.clone(), claim.clone(), &mut rng)
+                .unwrap();
+        switched.redemption = other.clone();
+        assert!(
+            store
+                .reserve_ticket(switched, IpClass::Public, ready_facts(&facts()), compute)
+                .await
+                .is_err()
+        );
         assert!(reserved(reserve(&credential, &other, &claim).await));
         assert_eq!(
             reserve(&credential, &proof, &claim)
@@ -1282,7 +1300,9 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
     let mut many = spec(62, LinkLevel::L1, LinkVerb::JoinGuest);
     (many.mode, many.uses) = (Some(RetrievalMode::Repeatable), Some(20));
     let (link, _) = activate(many);
+    let declaration = link.declaration().clone();
     let sealed = ticket::seal_box(
+        &declaration,
         &urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap()),
         None,
         linkbox::Provenance {
@@ -1305,7 +1325,8 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         .await
         .unwrap();
     // The box holds the first bytes of that stream, so the test holds the credential too.
-    let credential = ticket::TicketCredential::generate(&mut SeededRng::from_u64(MANY));
+    let credential =
+        ticket::TicketCredential::issue(&declaration, &mut SeededRng::from_u64(MANY)).unwrap();
     let mut redeemed = BTreeSet::new();
     for n in 100..121u8 {
         let key = SigningKey::generate(&mut rng, KeyClass::Device);
@@ -1321,7 +1342,13 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         .unwrap();
         let answer = store
             .reserve_ticket(
-                tickets::TicketSubmission::new(&credential, redemption.clone(), Vec::new()),
+                tickets::TicketSubmission::new(
+                    &credential,
+                    redemption.clone(),
+                    Vec::new(),
+                    &mut rng,
+                )
+                .unwrap(),
                 IpClass::Public,
                 ready_facts(&facts()),
                 compute,

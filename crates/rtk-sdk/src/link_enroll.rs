@@ -491,8 +491,13 @@ impl Endpoint {
                 let credential = std::str::from_utf8(&credential)
                     .map_err(|_| crate::store::corrupt("ticket credential"))?;
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
-                let submission =
-                    TicketSubmission::new(&credential, redeemed.redemption, redeemed.claim);
+                let submission = TicketSubmission::new(
+                    &credential,
+                    redeemed.redemption,
+                    redeemed.claim,
+                    ctx.rng,
+                )
+                .map_err(mapped)?;
                 Ok((
                     held.url,
                     submission.encode().map_err(mapped)?,

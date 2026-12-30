@@ -1805,6 +1805,7 @@ impl CreationSystem<'_> {
                             None => crate::link_join::ticket_content(ctx, &declaration)?,
                         };
                         let ticket = rtk_links::ticket::seal_box(
+                            &declaration,
                             &fragment,
                             options,
                             provenance(&declaration, None),
