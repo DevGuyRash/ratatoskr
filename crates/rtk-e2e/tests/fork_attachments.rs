@@ -57,6 +57,178 @@ fn creation() -> SpaceCreateRequest {
     }
 }
 
+async fn refused_configurations(
+    daemon: &Daemon,
+    space: rtk_types::SpaceId,
+    principal: rtk_types::PrincipalId,
+    original: rtk_types::MessageRef,
+) {
+    use rtk_types::{BurnTrigger, Param, RetentionClass};
+    fn refused<T: std::fmt::Debug>(reply: Reply<T>, expected: &Outcome) {
+        assert!(
+            matches!(&reply, Reply::Reported { outcome, .. } if outcome == expected),
+            "{reply:?}"
+        );
+    }
+    let policy = async || {
+        completed(daemon.call::<ops::SpaceGet>(&SpaceRequest { space }).await).policy_generation
+    };
+    let if_generation = policy().await;
+    // PC-10/11. The second floor is above the default ceiling, so the
+    // default cannot supply a finite limit for acknowledgement-based burn.
+    for (days, allowed, default_burn, expected) in [
+        (
+            1,
+            BurnTriggerKind::ViewOnce,
+            Some(BurnTrigger::ViewOnce),
+            Outcome::BurnConflictsRetentionFloor,
+        ),
+        (
+            100,
+            BurnTriggerKind::AfterAck,
+            None,
+            Outcome::ProhibitedCombination {
+                rule: "PC-11".parse().unwrap(),
+            },
+        ),
+    ] {
+        let reply = daemon
+            .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                space,
+                if_generation,
+                retention: RetentionClass::new(DurationMs::from_days(days), None).unwrap(),
+                allowed_triggers: vec![allowed],
+                default_burn,
+                compact_tombstones: false,
+                force_mls_update: false,
+                reporting: true,
+                auditor: None,
+            })
+            .await
+            .reply;
+        refused(reply, &expected);
+        assert_eq!(policy().await, if_generation);
+    }
+    // PC-09. The issuer must name the bound for the requested rights.
+    let grants = async || {
+        completed(
+            daemon
+                .call::<ops::GrantList>(&PageRequest {
+                    space: Some(space),
+                    ..Default::default()
+                })
+                .await,
+        )
+        .items
+    };
+    let prior = grants().await;
+    for (name, hours, parameter) in [
+        ("spend", 2, Param::CapabilityTokenLifetimeSensitive),
+        ("send", 25, Param::CapabilityTokenLifetime),
+    ] {
+        let reply = daemon
+            .call::<ops::GrantIssue>(&GrantRequest {
+                space,
+                principal,
+                rights: vec![rtk_policy::Right::new(name).unwrap()],
+                expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_hours(hours)),
+                delegable: false,
+                thread: None,
+            })
+            .await
+            .reply;
+        assert!(
+            matches!(reply, Reply::Reported { outcome: Outcome::BoundViolated {parameter: p}, .. } if p == parameter),
+            "{reply:?}"
+        );
+        assert_eq!(grants().await, prior);
+    }
+    // T-PC-04/08/13/81. The same invalid policy must stop before preview,
+    // creation, template application or fork can leave a new space behind.
+    let spaces = async || {
+        completed(daemon.call::<ops::SpaceList>(&PageRequest::default()).await)
+            .items
+            .into_iter()
+            .map(|view| view.space)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = spaces().await;
+    assert!(before.contains(&space));
+    let mut hybrid = creation();
+    hybrid.profile = CryptoProfile::LongTermConfidential;
+    let mut stale = creation();
+    stale.kt_max_staleness = Some(DurationMs::from_hours(48));
+    for (create, expected) in [
+        (hybrid, Outcome::UnsupportedRequirementUnqualified),
+        (
+            stale,
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::KtMaxStaleness,
+            },
+        ),
+    ] {
+        let update = SpaceUpdateRequest {
+            space,
+            if_generation,
+            profile: Some(create.profile),
+            kt_max_staleness: create.kt_max_staleness,
+            confidentiality: None,
+            discoverability: None,
+            retention: None,
+            required_capabilities: None,
+            required_proven: vec![],
+            policy: None,
+            history_policy: None,
+            archive_custodians: None,
+            witnesses: None,
+            verified_within: None,
+            goes_public: false,
+            register_writers: None,
+        };
+        refused(
+            daemon.call::<ops::SpaceUpdate>(&update).await.reply,
+            &expected,
+        );
+        assert_eq!(policy().await, if_generation);
+        let template = TemplateApplyRequest {
+            create: create.clone(),
+        };
+        for action in [
+            PreflightAction::Space(create.clone()),
+            PreflightAction::Template(template.clone()),
+        ] {
+            let reply = daemon
+                .call::<ops::Preflight>(&PreflightRequest {
+                    action,
+                    cached_only: true,
+                })
+                .await
+                .reply;
+            refused(reply, &expected);
+        }
+        let args = serde_json::to_string(&create).unwrap();
+        let (status, envelope) = daemon
+            .cli(&["space", "create", "--args", &args], None)
+            .await;
+        assert!(!status.success());
+        assert_eq!(envelope["reply"]["outcome"], expected.to_string());
+        let reply = daemon.call::<ops::SpaceCreate>(&create).await.reply;
+        refused(reply, &expected);
+        let reply = daemon.call::<ops::TemplateApply>(&template).await.reply;
+        refused(reply, &expected);
+        let reply = daemon
+            .call::<ops::SpaceFork>(&ForkRequest {
+                create,
+                sources: vec![original],
+            })
+            .await
+            .reply;
+        refused(reply, &expected);
+        assert_eq!(spaces().await, before);
+    }
+}
+
 async fn fork_attachments(backend: Backend) {
     let env = Env::new(backend).await.expect("PostgreSQL is required");
     let state = tempfile::tempdir().unwrap();
@@ -320,7 +492,7 @@ async fn fork_attachments(backend: Backend) {
     keys_released(state.path()).await;
 
     let mut daemon = Daemon::resume(state).await;
-    completed(
+    let up = completed(
         daemon
             .call::<ops::Up>(&UpRequest {
                 broker: Some(remote.endpoint.clone()),
@@ -374,78 +546,7 @@ async fn fork_attachments(backend: Backend) {
     assert!(explained.generation.is_some());
     explain.passed();
 
-    // T-PC-04/08/13/81. The same invalid policy must stop before preview,
-    // creation, template application or fork can leave a new space behind.
-    let spaces = async || {
-        completed(daemon.call::<ops::SpaceList>(&PageRequest::default()).await)
-            .items
-            .into_iter()
-            .map(|view| view.space)
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    let before = spaces().await;
-    assert!(before.contains(&source));
-    let mut hybrid = creation();
-    hybrid.profile = CryptoProfile::LongTermConfidential;
-    let mut stale = creation();
-    stale.kt_max_staleness = Some(DurationMs::from_hours(48));
-    for (create, expected) in [
-        (hybrid, Outcome::UnsupportedRequirementUnqualified),
-        (
-            stale,
-            Outcome::BoundViolated {
-                parameter: rtk_types::Param::KtMaxStaleness,
-            },
-        ),
-    ] {
-        let template = TemplateApplyRequest {
-            create: create.clone(),
-        };
-        for action in [
-            PreflightAction::Space(create.clone()),
-            PreflightAction::Template(template.clone()),
-        ] {
-            let reply = daemon
-                .call::<ops::Preflight>(&PreflightRequest {
-                    action,
-                    cached_only: true,
-                })
-                .await
-                .reply;
-            assert!(
-                matches!(reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
-                "{reply:?}"
-            );
-        }
-        let args = serde_json::to_string(&create).unwrap();
-        let (status, envelope) = daemon
-            .cli(&["space", "create", "--args", &args], None)
-            .await;
-        assert!(!status.success());
-        assert_eq!(envelope["reply"]["outcome"], expected.to_string());
-        let reply = daemon.call::<ops::SpaceCreate>(&create).await.reply;
-        assert!(
-            matches!(reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
-            "{reply:?}"
-        );
-        let reply = daemon.call::<ops::TemplateApply>(&template).await.reply;
-        assert!(
-            matches!(reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
-            "{reply:?}"
-        );
-        let reply = daemon
-            .call::<ops::SpaceFork>(&ForkRequest {
-                create,
-                sources: vec![original],
-            })
-            .await
-            .reply;
-        assert!(
-            matches!(reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
-            "{reply:?}"
-        );
-        assert_eq!(spaces().await, before);
-    }
+    refused_configurations(&daemon, source, up.principal, original).await;
     let fork = completed(
         daemon
             .call::<ops::SpaceFork>(&ForkRequest {
