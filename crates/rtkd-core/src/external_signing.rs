@@ -23,6 +23,11 @@ use tokio::{
 #[derive(serde::Deserialize)]
 #[serde(tag = "agent", rename_all = "kebab-case", deny_unknown_fields)]
 enum Selection {
+    Pkcs11 {
+        object: String,
+        public_key: rtk_crypto::VerifyingKey,
+        operator: Option<String>,
+    },
     Ssh {
         public_key: PathBuf,
     },
@@ -46,7 +51,7 @@ fn unavailable() -> Error {
     )
 }
 
-fn public_file(path: &Path) -> Result<String> {
+pub(crate) fn public_file(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut text = String::new();
     std::fs::File::open(path)?
@@ -63,6 +68,27 @@ impl Agent {
         let source: Selection = serde_json::from_str(&public_file(path)?)
             .map_err(|_| Error::malformed("local signer selection"))?;
         let (key, certificate, expires) = match &source {
+            Selection::Pkcs11 {
+                object,
+                public_key,
+                operator,
+            } => {
+                let key = crate::provider::Object::new(object.clone())
+                    .map_err(domain)?
+                    .public_key()
+                    .map_err(domain)?;
+                if key != *public_key {
+                    return Err(Error::denied("provider signing key differs from selection"));
+                }
+                let key = match operator {
+                    None => KeyMaterial::ExternalEd25519(key),
+                    Some(operator) => KeyMaterial::CloudKms {
+                        key,
+                        operator: operator.clone(),
+                    },
+                };
+                (key, None, None)
+            }
             Selection::Ssh { public_key } => {
                 let line = public_file(public_key)?;
                 rtk_crypto::SshPublicKey::from_openssh(&line).map_err(domain)?;
@@ -123,6 +149,7 @@ impl Agent {
     /// belong to the agent. Never include agent diagnostics or stdout in an error.
     async fn sign(&self, bytes: &[u8]) -> Result<String> {
         let mut command = match &self.source {
+            Selection::Pkcs11 { .. } => return Err(unavailable()),
             Selection::Ssh { public_key } => {
                 let mut c = Command::new("ssh-keygen");
                 c.args(["-Y", "sign", "-U", "-f"])
@@ -176,6 +203,19 @@ impl Agent {
         let class = statement.statement_class();
         let closed = statement.closed();
         let bytes = rtk_crypto::signed_bytes(class, &*closed).map_err(domain)?;
+        if let Selection::Pkcs11 {
+            object, public_key, ..
+        } = &self.source
+        {
+            let signature = crate::provider::Object::new(object.clone())
+                .map_err(domain)?
+                .sign(&bytes)
+                .map_err(domain)?;
+            public_key
+                .verify(class, &*closed, &signature)
+                .map_err(domain)?;
+            return Ok(ControllerSignature::Ed25519(signature));
+        }
         let armor = self.sign(&bytes).await?;
         match &self.key {
             KeyMaterial::Ssh(line) => {
@@ -226,14 +266,23 @@ impl Agent {
             controller,
         )
         .map_err(domain)?;
-        let armored = self.sign(&bytes).await?;
-        let external = match &self.key {
-            KeyMaterial::Ssh(_) => AttestationSignature::Sshsig(armored),
-            KeyMaterial::OpenPgp { fingerprint, .. } => AttestationSignature::OpenPgp {
-                signer: fingerprint.clone(),
-                armored,
-            },
-            _ => return Err(unavailable()),
+        let external = match &self.source {
+            Selection::Pkcs11 { object, .. } => AttestationSignature::Ed25519(
+                crate::provider::Object::new(object.clone())
+                    .map_err(domain)?
+                    .sign(&bytes)
+                    .map_err(domain)?,
+            ),
+            Selection::Ssh { .. } => AttestationSignature::Sshsig(self.sign(&bytes).await?),
+            Selection::Openpgp { .. } => {
+                let KeyMaterial::OpenPgp { fingerprint, .. } = &self.key else {
+                    return Err(unavailable());
+                };
+                AttestationSignature::OpenPgp {
+                    signer: fingerprint.clone(),
+                    armored: self.sign(&bytes).await?,
+                }
+            }
         };
         let proof = IdentityAttestation::from_signatures(
             statement.principal,

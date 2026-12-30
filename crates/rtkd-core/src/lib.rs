@@ -77,6 +77,8 @@ pub mod partners;
 mod phone;
 pub mod platform;
 pub mod process;
+#[cfg(any(unix, windows))]
+mod provider;
 #[cfg(any(
     all(any(unix, windows), feature = "notify"),
     all(target_os = "linux", feature = "egress-proxy")

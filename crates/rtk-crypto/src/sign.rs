@@ -86,11 +86,33 @@ pub fn signed_bytes<T: Serialize + ?Sized>(
 ///
 /// The secret half is zeroized on drop and has no `Debug`, `Display` or serialization.
 pub struct SigningKey {
-    inner: ed25519_dalek::SigningKey,
+    inner: SigningMaterial,
     class: KeyClass,
 }
 
+type ExternalSign = dyn Fn(&[u8]) -> Result<Signature, CryptoError> + Send + Sync;
+#[derive(Clone)]
+enum SigningMaterial {
+    Local(ed25519_dalek::SigningKey),
+    Provider(VerifyingKey, std::sync::Arc<ExternalSign>),
+}
+
 impl SigningKey {
+    /// §4.11. A non-exportable offline signing capability supplied by the signing
+    /// desk. Never a device or MLS key. Check every answer against the pinned key.
+    pub fn offline_provider(
+        class: KeyClass,
+        key: VerifyingKey,
+        sign: impl Fn(&[u8]) -> Result<Signature, CryptoError> + Send + Sync + 'static,
+    ) -> Result<Self, CryptoError> {
+        if !matches!(class, KeyClass::OrgRoot | KeyClass::ReleaseSigner) {
+            return Err(CryptoError::UnsupportedAlgorithm);
+        }
+        Ok(Self {
+            inner: SigningMaterial::Provider(key, std::sync::Arc::new(sign)),
+            class,
+        })
+    }
     /// A fresh key of class `class`.
     pub fn generate(rng: &mut dyn Rng, class: KeyClass) -> Self {
         let mut rng = rng;
@@ -103,14 +125,17 @@ impl SigningKey {
     /// Rebuild a key from its 32-byte seed (used by key stores).
     pub(crate) fn from_seed(seed: &[u8; 32], class: KeyClass) -> Self {
         SigningKey {
-            inner: ed25519_dalek::SigningKey::from_bytes(seed),
+            inner: SigningMaterial::Local(ed25519_dalek::SigningKey::from_bytes(seed)),
             class,
         }
     }
 
     /// The 32-byte seed, for key stores that wrap it.
-    pub(crate) fn seed(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.inner.to_bytes())
+    pub(crate) fn seed(&self) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+        match &self.inner {
+            SigningMaterial::Local(key) => Ok(Zeroizing::new(key.to_bytes())),
+            SigningMaterial::Provider(..) => Err(CryptoError::UnsupportedAlgorithm),
+        }
     }
 
     /// This key's class.
@@ -120,7 +145,10 @@ impl SigningKey {
 
     /// The public half.
     pub fn verifying_key(&self) -> VerifyingKey {
-        VerifyingKey(self.inner.verifying_key())
+        match &self.inner {
+            SigningMaterial::Local(key) => VerifyingKey(key.verifying_key()),
+            SigningMaterial::Provider(key, _) => *key,
+        }
     }
 
     /// Sign `value` as a statement of `class`.
@@ -139,7 +167,14 @@ impl SigningKey {
             });
         }
         let message = signed_bytes(class, value)?;
-        Ok(Signature(self.inner.sign(&message)))
+        match &self.inner {
+            SigningMaterial::Local(key) => Ok(Signature(key.sign(&message))),
+            SigningMaterial::Provider(key, sign) => {
+                let signature = sign(&message)?;
+                key.verify_message(&message, &signature)?;
+                Ok(signature)
+            }
+        }
     }
 }
 

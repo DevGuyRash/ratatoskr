@@ -164,3 +164,34 @@ proptest! {
         prop_assert!(rtk_codec::from_slice::<Signature>(&encoded).is_ok());
     }
 }
+
+#[test]
+fn offline_signers_are_pinned_and_cannot_become_device_keys() {
+    let mut rng = SeededRng::from_u64(879);
+    for class in [KeyClass::OrgRoot, KeyClass::ReleaseSigner] {
+        let local = SigningKey::generate(&mut rng, class);
+        let public = local.verifying_key();
+        let statement = StatementClass::new("ratatoskr.offline.test", class);
+        let expected = signed_bytes(statement, &approval()).unwrap();
+        let token = SigningKey::offline_provider(class, public, move |bytes| {
+            assert_eq!(bytes, expected);
+            local.sign(statement, &approval())
+        })
+        .unwrap();
+        let signature = token.sign(statement, &approval()).unwrap();
+        public.verify(statement, &approval(), &signature).unwrap();
+        assert!(token.sign(APPROVAL, &approval()).is_err());
+        let wrong = SigningKey::generate(&mut rng, class);
+        let token = SigningKey::offline_provider(class, public, move |_| {
+            wrong.sign(statement, &approval())
+        })
+        .unwrap();
+        assert_eq!(
+            token.sign(statement, &approval()),
+            Err(CryptoError::VerificationFailed)
+        );
+        assert!(
+            SigningKey::offline_provider(KeyClass::Device, public, move |_| Ok(signature)).is_err()
+        );
+    }
+}
