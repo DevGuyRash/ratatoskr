@@ -347,6 +347,9 @@ pub(crate) fn for_decision(ctx: &Ctx<'_>) -> Result<DecisionRules> {
 // A marker discloses no rule or version, even to the other members. Only
 // this device can associate its outbox ID with the private previous rules.
 pub(crate) const BOUNDARY: &str = "rtk-sdk.consent-boundary";
+const CHANGE: &str = "consent-change";
+const CARRIER: &str = "consent-carrier";
+const RETRY: &str = "consent-retry";
 const BEFORE: &str = "consent-before-sequence";
 const WAITING: &str = "consent-before-publication";
 
@@ -388,36 +391,99 @@ pub(crate) fn sequence_change(ctx: &mut Ctx<'_>) -> Result<()> {
         .into_iter()
         .filter(SpaceRecord::is_operational)
     {
-        let id = crate::outbox::queue(
-            ctx,
-            crate::Compose::new(
-                record.space,
-                record.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: BOUNDARY.into(),
-                    body: Vec::new(),
-                }),
-            ),
+        let space = record.space.as_bytes();
+        let change = ctx
+            .tx
+            .get::<u64>(CHANGE, space)?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        ctx.tx.put(CHANGE, space, &change)?;
+        ctx.tx.put(
+            WAITING,
+            &crate::outbox::entry_key(record.space, change),
+            &before,
         )?;
-        let key = [record.space.as_bytes().as_slice(), &id.0].concat();
-        ctx.tx.put(WAITING, &key, &before)?;
+        queue_marker(ctx, &record, change)?;
     }
     Ok(())
 }
 
-pub(crate) fn sequenced(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    seq: rtk_types::Seq,
-    header: &rtk_proto::PublicHeader,
-) -> Result<()> {
-    if header.sender_device == ctx.inner.device {
-        let key = [space.as_bytes().as_slice(), &header.idempotency_key.0].concat();
-        if let Some(before) = ctx.tx.get::<DecisionRules>(WAITING, &key)? {
-            ctx.tx
-                .put(BEFORE, &crate::store::seq_key(space, seq), &before)?;
-            ctx.tx.delete(WAITING, &key)?;
+// No refusal of this empty control may roll back the user's local restriction.
+fn queue_marker(ctx: &mut Ctx<'_>, record: &SpaceRecord, change: u64) -> Result<()> {
+    let space = record.space.as_bytes();
+    ctx.tx.raw().execute_batch("SAVEPOINT consent_marker")?;
+    let queued = crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            record.space,
+            record.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: BOUNDARY.into(),
+                body: Vec::new(),
+            }),
+        ),
+    );
+    match crate::receive::verdict(queued)? {
+        Ok(id) => {
+            ctx.tx.raw().execute_batch("RELEASE consent_marker")?;
+            ctx.tx.put(CARRIER, &id.0, &change)?;
+            ctx.tx.delete(RETRY, space)
         }
+        Err(_) => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO consent_marker; RELEASE consent_marker")?;
+            ctx.tx.put(
+                RETRY,
+                space,
+                &ctx.now.saturating_add(rtk_types::DurationMs::from_mins(1)),
+            )
+        }
+    }
+}
+
+pub(crate) fn retry_marker(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<()> {
+    let space = record.space.as_bytes();
+    if record.is_operational()
+        && let Some(at) = ctx.tx.get::<rtk_types::Timestamp>(RETRY, space)?
+        && at <= ctx.now
+        && let Some(change) = ctx.tx.get::<u64>(CHANGE, space)?
+    {
+        queue_marker(ctx, record, change)?;
+    }
+    Ok(())
+}
+
+/// Only an authenticated acceptance on this device's own outbox advances the cut.
+/// A later marker also covers every earlier change whose marker failed.
+pub(crate) fn settled(tx: &crate::store::Tx<'_>, entry: &crate::outbox::OutboxEntry) -> Result<()> {
+    use crate::outbox::EntryState;
+    let Some(change) = tx.get::<u64>(CARRIER, &entry.id.0)? else {
+        return Ok(());
+    };
+    let space = entry.space.as_bytes();
+    tx.delete(CARRIER, &entry.id.0)?;
+    if let EntryState::Accepted { seq, .. } = entry.state {
+        let through = crate::outbox::entry_key(entry.space, change);
+        for (key, before) in tx.scan::<DecisionRules>(WAITING, space)? {
+            if key > through {
+                break;
+            }
+            let mut bound = crate::store::seq_key(entry.space, seq);
+            bound.extend_from_slice(&key[space.len()..]);
+            tx.put(BEFORE, &bound, &before)?;
+            tx.delete(WAITING, &key)?;
+        }
+    } else if tx.get::<u64>(CHANGE, space)? == Some(change) {
+        let at = if matches!(entry.state, EntryState::Failed(Outcome::NotAdmitted)) {
+            entry.created_at
+        } else {
+            entry
+                .created_at
+                .saturating_add(rtk_types::DurationMs::from_mins(1))
+        };
+        tx.put(RETRY, space, &at)?;
     }
     Ok(())
 }

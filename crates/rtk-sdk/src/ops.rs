@@ -814,9 +814,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::consent::BOUNDARY => {
-                crate::consent::sequenced(ctx, record.space, message.seq, &header.statement)?;
-            }
+            crate::consent::BOUNDARY if bytes.is_empty() => {}
             crate::governance::LIFT_CONTROL if !history_only => {
                 if !crate::state_control::is_for_all(
                     &header.statement.audience,

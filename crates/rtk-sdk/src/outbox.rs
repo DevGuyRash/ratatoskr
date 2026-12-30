@@ -366,6 +366,9 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
         if !tx.exists(UNANSWERED, &key)? {
             tx.delete(LOST_QUOTE, &entry.id.0)?;
         }
+        if entry.meta.kind == Kind::Control {
+            crate::consent::settled(tx, entry)?;
+        }
         crate::transmission::settled(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
     }
@@ -883,6 +886,9 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
         | ControlPayload::Andon { .. }
         | ControlPayload::Attempt(_) => false,
         ControlPayload::OutcomeDetails { .. } => true,
+        ControlPayload::Domain { name, body } if name == crate::consent::BOUNDARY => {
+            !body.is_empty()
+        }
         #[cfg(feature = "calls")]
         ControlPayload::Domain { name, body } if name == crate::calls::CONTROL => {
             !crate::calls::without_content(name, body)
@@ -2742,6 +2748,7 @@ fn sendable<T>(
             let before_read = if closed(ctx)? { None } else { before_read };
             settle_unanswered(ctx, space.space, before_read)?;
         }
+        crate::consent::retry_marker(ctx, &space)?;
         // Most spaces have nothing to do in most passes. Each step below reads the space's whole
         // record again, so tell those apart first.
         if !rotating
