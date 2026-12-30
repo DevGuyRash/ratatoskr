@@ -359,13 +359,50 @@ where
             deposits::LANDED => {
                 let q = super::verified::<DepositLanded>(request)?;
                 let store = self.member_store(shared, caller, q.space, &restore).await?;
+                // The receiver may have stopped after the old server sequenced
+                // the post. Only its actual entry inside that tenure can land.
+                let a = &q.annotation.statement;
+                let current = signer.key.verifying_key();
+                let sequencer = rtk_retention::integrity::annotation_key(
+                    a.seq,
+                    current,
+                    shared
+                        .audit
+                        .past
+                        .iter()
+                        .filter(|prior| {
+                            prior
+                                .authority
+                                .is_some_and(|head| head.scope == Scope::Space(q.space))
+                        })
+                        .map(|prior| (prior.through, prior.key)),
+                );
+                if sequencer != current {
+                    let row = shared
+                        .journals
+                        .primary
+                        .read_space_from(q.space, a.seq, 1)
+                        .await?
+                        .pop()
+                        .filter(|row| {
+                            row.space == q.space
+                                && row.seq == a.seq
+                                && row.generation == a.generation
+                        })
+                        .ok_or_else(BrokerError::not_found)?;
+                    let record = crate::wire::LogRecord::decode(&row.ciphertext)?;
+                    if record.digest()? != a.header_digest || record.accepted_at() != a.delivered_at
+                    {
+                        return Err(BrokerError::not_found());
+                    }
+                }
                 store
                     .land_deposit(
                         q.task,
                         &caller.certificate.statement,
                         &q.header,
                         q.annotation,
-                        signer,
+                        &sequencer,
                     )
                     .await
                     .map_err(refused)?;

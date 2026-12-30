@@ -23,7 +23,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::endpoint::{Ctx, Endpoint, with_mls};
+use crate::endpoint::{Ctx, Endpoint, with_space_mls};
 use crate::error::{Result, SdkError};
 use crate::receive::verdict;
 use crate::space::{self, SpaceRecord};
@@ -1827,7 +1827,7 @@ fn sign_and_link(
 /// Prepare only the next send. Ordinary transmission must not load or encrypt an entire
 /// offline backlog before the first frame can leave (§5, bounded backpressure).
 pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    if crate::recovery_evidence::require_ready(ctx).is_err() {
+    if crate::succession::require_ready(ctx, space).is_err() {
         return Ok(());
     }
     let mut record = space::load(ctx.tx, space)?;
@@ -2606,7 +2606,7 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
     let EntryState::Prepared { mls, header, .. } = &entry.state else {
         return Ok(());
     };
-    let epoch = with_mls(ctx, |p, v| {
+    let epoch = crate::endpoint::with_space_mls(ctx, entry.space, |p, v| {
         Ok(Group::from_space(entry.space).info(p, v)?.epoch)
     })?;
     let record = space::load(ctx.tx, entry.space)?;
@@ -2659,7 +2659,7 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let header = commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
-    let commit = with_mls(ctx, |p, v| {
+    let commit = with_space_mls(ctx, space, |p, v| {
         Ok(Group::from_space(space).self_update(p, signer, &header, v)?)
     })?;
     let id = queue_commit(ctx, space, header, commit, space::CommitPurpose::Update)?;
@@ -2748,6 +2748,9 @@ pub(crate) struct Retired {
 /// What the session has read and applied. A fresh read may reconcile an
 /// earlier uncertain send, but never a send admitted after that read.
 pub(crate) struct Reading {
+    /// Scope preparation as well as admission. An unrelated connection cannot
+    /// resolve an exhausted send with its own reading of a different space.
+    pub subscribed: Option<BTreeSet<SpaceId>>,
     pub after: Option<SpaceId>,
     pub applied: std::collections::BTreeMap<SpaceId, Seq>,
     pub before_read: std::collections::BTreeMap<SpaceId, u64>,
@@ -2773,9 +2776,9 @@ fn sendable<T>(
     keys: &mut Vec<SpaceId>,
     mut select: impl FnMut(&mut Ctx<'_>, SpaceId, OutboxId) -> Result<Option<T>>,
 ) -> Result<Vec<(T, SendMessage)>> {
-    if crate::recovery_evidence::require_ready(ctx).is_err()
-        || crate::contradiction::device_lost(ctx.tx)?
-    {
+    // Device loss holds every route. Startup comparison is per space below,
+    // so an installed successor can proceed while home is unavailable.
+    if crate::contradiction::device_lost(ctx.tx)? {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -2801,6 +2804,15 @@ fn sendable<T>(
         }
     }
     for space in spaces {
+        if session
+            .and_then(|reading| reading.subscribed.as_ref())
+            .is_some_and(|set| !set.contains(&space.space))
+        {
+            continue;
+        }
+        if crate::succession::require_ready(ctx, space.space).is_err() {
+            continue;
+        }
         // Only the session that resumed this destination may send it.
         let closed =
             |ctx: &Ctx<'_>| -> Result<bool> {
@@ -2977,6 +2989,21 @@ pub(crate) fn withdraw_unsent(ctx: &mut Ctx<'_>, withdrawn: Vec<OutboxEntry>) ->
 pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     for entry in entries(ctx.tx, space)?.into_iter().rev() {
         cancel(ctx, entry)?;
+    }
+    Ok(())
+}
+
+/// A fresh opening ends retries. Its verified inspection excluded any
+/// pending MLS commit. Other sends may have reached the discarded tail.
+pub(crate) fn retire_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    cancel_unsent(ctx, space)?;
+    for mut entry in entries(ctx.tx, space)?.into_iter().rev() {
+        if matches!(entry.kind, EntryKind::Commit(_)) {
+            cancel(ctx, entry)?;
+        } else if entry.waits() {
+            entry.state = EntryState::Failed(Outcome::OutcomeUnknown { reason: None });
+            store(ctx.tx, &entry)?;
+        }
     }
     Ok(())
 }
@@ -3173,7 +3200,7 @@ impl Endpoint {
                 // Redrive intent and admission share the fence: no later pass can discard
                 // the acknowledgment of a send this pass admitted (PRD §10.1).
                 let mut retired = Retired {
-                    ids: crate::transmission::take_redrives(ctx)?,
+                    ids: crate::transmission::take_redrives(ctx, reading.subscribed.as_ref())?,
                     reread: Vec::new(),
                     keys: Vec::new(),
                 };

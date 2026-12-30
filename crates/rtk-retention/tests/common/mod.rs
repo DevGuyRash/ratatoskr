@@ -126,6 +126,7 @@ impl Fixture {
     }
     pub fn context(&self) -> BurnVerification<'_> {
         BurnVerification {
+            prior_sequencers: &[],
             broker_key: &self.broker_public,
             devices: &self.devices,
             annotation: &self.annotation,

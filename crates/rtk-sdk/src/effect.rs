@@ -1356,6 +1356,9 @@ impl EffectRunner {
         resume: Option<&EffectPermit>,
     ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
+        if self.endpoint.retired_destination(space).await?.is_some() {
+            return Err(Outcome::Fenced.into());
+        }
         if let Some(asked) = resume {
             let Some((current, settlement::Question::Open)) =
                 self.question(client, space, request).await?
@@ -2747,6 +2750,15 @@ fn needs_person(
     if crate::rejoin::resync_held(ctx.tx, space)? {
         return Ok(true);
     }
+    inconclusive_replay(ctx, space, request, attempt)
+}
+
+fn inconclusive_replay(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<bool> {
     // A sealed copy is not the journal, nor is what an earlier replay showed: an attempt that the
     // journal just replayed does not hold shows that it lost some or was replaced.
     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
@@ -3806,6 +3818,9 @@ impl<S: ExternalSystem> Run<'_, S> {
                 let mut stored =
                     read_log(ctx, &key)?.ok_or_else(|| crate::store::missing("attempt log"))?;
                 let current = stored.record.as_ref().map(|r| r.statement.attempt_id);
+                if crate::succession::retired(ctx.tx, space)? {
+                    return Err(Outcome::Fenced.into());
+                }
                 if stored.revision != log.revision
                     || current != Some(attempt)
                     || stored.call_started == Some(attempt)

@@ -387,6 +387,13 @@ impl OperationSpec {
         if self.id == IntroductionSend {
             result.push(F::NotVisible);
         }
+        if matches!(self.id, SpaceSuccession | SpaceRecover) {
+            result.extend([F::DependencyMissing, F::HeaderMismatch]);
+        }
+        if self.id == SpaceRecover {
+            // A recovered membership commit and its Welcome go through MLS.
+            result.extend([F::DecryptFailed, F::EpochStale]);
+        }
         if self.id == AttachmentRead {
             result.push(F::HeaderMismatch);
         }
@@ -1099,8 +1106,9 @@ catalogue! {
     ReportPreserve: "report.preserve", 1, MessageRequest => ReportPreserved, Send, false, "Keep a copy of a message that only the space's moderator can open, so that it can be reported after it burns. Includes every file key, even for expired files.";
     ReportList: "report.list", 1, PageRequest => Page<ReportSummary>, Read, false, "List the reports this device received as a moderator.";
     ReportRead: "report.read", 6, MessageRequest => ReportView, Read, false, "Open a received report and verify every message in it.";
+    SpaceSuccession: "space.succession", 1, SuccessionRequest => SuccessionView, Write, false, "Name, check, approve or follow a replacement for a space on the surviving stores.";
     SpaceRecovery: "space.recovery", 2, SpaceRequest => SpaceRecoveryView, Read, false, "Show what stops work in a space, whose evidence says so, and how its members can go on.";
-    SpaceRecover: "space.recover", 1, SpaceRecoverRequest => SpaceRecoverResult, Identity, false, "Take one step of a recovery: acknowledge what happened, or go on in a new space without the member the evidence names.";
+    SpaceRecover: "space.recover", 2, SpaceRecoverRequest => SpaceRecoverResult, Identity, false, "Acknowledge a loss, agree on a fresh destination or recover without the member the evidence names.";
     IntroductionSend: "introduction.send", 4, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
     DirectorySearch: "directory.search", 4, DirectorySearchRequest => Page<CardResult>, Read, false, "Search listed spaces and principals. A verified signature authenticates the publisher, not the declared classes or disclosure.";
     DirectoryCard: "directory.card", 2, ListingRequest => ListingView, Read, false, "Read this principal or space's listing and card. The operator can suppress a listing.";

@@ -188,7 +188,7 @@ async fn in_custody(
                 return Ok(Pass::Open);
             }
             let runner = EffectRunner::new(endpoint.endpoint().clone());
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(effect.space).await?;
             let Some(permit) = runner
                 .open_question(&client, effect.space, effect.request)
                 .await
@@ -247,7 +247,7 @@ async fn shortenings(
         }
         let settled = async {
             let runner = EffectRunner::new(sdk.clone());
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(call.space).await?;
             if let Some(permit) = runner
                 .open_question(&client, call.space, call.request)
                 .await
@@ -312,7 +312,7 @@ async fn extension_calls(
             continue;
         }
         let settled = async {
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(effect.space).await?;
             let (Some(prefix), Some(retention)) = (
                 operation.outcome_lookup.as_deref(),
                 operation.external_retention,
@@ -365,7 +365,13 @@ async fn extension_calls(
 async fn extension_results(endpoint: &EndpointRuntime) -> Result<()> {
     let runner = EffectRunner::new(endpoint.endpoint().clone());
     for (space, request) in runner.pending_extension_results().await.map_err(domain)? {
-        let client = endpoint.sequencer().await?;
+        let client = match endpoint.sequencer_for(space).await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::debug!(%request, outcome = %error.outcome(), "extension result awaits its sequencer");
+                continue;
+            }
+        };
         if let Err(error) = runner
             .finish_extension_result(&client, space, request)
             .await

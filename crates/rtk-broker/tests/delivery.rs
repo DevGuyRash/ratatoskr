@@ -2530,6 +2530,9 @@ async fn attachments(env: Env) {
         env.path("state").join("blobs").join(space).join(blob)
     };
     assert!(stored(blobs[0]).exists());
+    // A damaged expiry file must not stop the sweep. The other
+    // inventory entry still expires, even when visited afterwards.
+    std::fs::create_dir(stored(blobs[1]).join("until")).unwrap();
     let broker = env.start(Start::default()).await;
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while stored(blobs[0]).exists() {
@@ -2970,6 +2973,7 @@ async fn automatic_time_burn(env: Env) {
     rtk_retention::integrity::verify_tombstone(
         &tombstone,
         &rtk_retention::integrity::BurnVerification {
+            prior_sequencers: &[],
             broker_key: &broker.key,
             devices: &devices,
             annotation: &annotation,

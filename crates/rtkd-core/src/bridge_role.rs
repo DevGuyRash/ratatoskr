@@ -747,6 +747,7 @@ pub(crate) async fn assemble<G: Gate + 'static>(
             runtime.bridge_signer()?,
             crate::ops::notify::milestones()?,
         )
+        .with_pair_sessions(runtime.successors.clone())
         .with_kt(runtime.kt_reader().await.ok())
         .with_media(media),
     );

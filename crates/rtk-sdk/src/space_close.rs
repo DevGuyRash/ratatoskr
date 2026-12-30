@@ -172,9 +172,14 @@ pub(crate) fn apply(
     };
     ctx.tx.put(CLOSURE, space.as_bytes(), &closure)?;
     outbox::cancel_space_sends(ctx, space)?;
+    finish(ctx, space)
+}
+
+/// Both a sequenced close and a verified fresh opening end calls and
+/// disable further sends. Only a verified succession can archive a fork.
+pub(crate) fn finish(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let mut record = space::load(ctx.tx, space)?;
-    // A conflict stays visible: closing the space does not settle it (§7.7).
-    if record.state != SpaceState::Contradicted {
+    if record.state != SpaceState::Contradicted || crate::succession::retired(ctx.tx, space)? {
         record.state = SpaceState::Closed;
         space::store(ctx.tx, &record)?;
     }

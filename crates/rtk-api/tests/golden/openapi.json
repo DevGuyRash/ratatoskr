@@ -9426,6 +9426,10 @@
           {
             "description": "The broker: the space needs a new sequencer first (§18.4).",
             "properties": {
+              "broker": {
+                "description": "The ID of the server that signed both records, in lowercase hex.",
+                "type": "string"
+              },
               "generation": {
                 "$ref": "#/components/schemas/Generation"
               },
@@ -9439,6 +9443,7 @@
             },
             "required": [
               "party",
+              "broker",
               "generation",
               "last_before"
             ],
@@ -12239,6 +12244,35 @@
           "code_unreleased",
           "live_devices",
           "lost"
+        ],
+        "type": "object"
+      },
+      "LostFilesView": {
+        "description": "Counts only. The server does not know which messages these files belong to.",
+        "properties": {
+          "guidance": {
+            "description": "What members can do now, in words.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "Files whose content is gone from the server's storage or damaged.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "withheld": {
+            "description": "Files that can no longer be opened from their messages.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "withheld",
+          "missing",
+          "guidance"
         ],
         "type": "object"
       },
@@ -15580,6 +15614,60 @@
         ],
         "type": "object"
       },
+      "PreparedRecovery": {
+        "properties": {
+          "approval_threshold": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "creator": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "guidance": {
+            "type": "string"
+          },
+          "invitation_only": {
+            "type": "boolean"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role_holders": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "members",
+          "roles",
+          "role_holders",
+          "creator",
+          "invitation_only",
+          "approval_threshold",
+          "guidance"
+        ],
+        "type": "object"
+      },
       "PrincipalId": {
         "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
@@ -16430,6 +16518,13 @@
           },
           "source": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "voters": {
+            "description": "The principals whose verified votes appointed this fresh group.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -26732,6 +26827,79 @@
           }
         ]
       },
+      "Reply_SuccessionView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/SuccessionView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SuccessionView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_TemplateView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -30489,6 +30657,26 @@
         ],
         "type": "object"
       },
+      "Response_SuccessionView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_SuccessionView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_TemplateView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -33585,6 +33773,355 @@
         "oneOf": [
           {
             "additionalProperties": false,
+            "description": "Exchange signed installations under the original space ID.",
+            "properties": {
+              "proof": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "decision",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Request permanent exclusion of this device's exact binding vote.",
+            "properties": {
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "retire-vote",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Verify the appointed broker's receipt before voting again.",
+            "properties": {
+              "receipt": {
+                "type": "string"
+              },
+              "step": {
+                "const": "record-retirement",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "receipt"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Sign the continuous history checked here for the chosen operator's inspection.",
+            "properties": {
+              "offer": {
+                "type": "string"
+              },
+              "step": {
+                "const": "history",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "offer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Without agreements, return a draft. With every agreement, review and vote.",
+            "properties": {
+              "agreements": {
+                "default": null,
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "members": {
+                "default": null,
+                "description": "The old members continuing together. Omit for everyone. Both people continue in a direct space.",
+                "items": {
+                  "$ref": "#/components/schemas/PrincipalId"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "offer": {
+                "type": "string"
+              },
+              "reports": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "step": {
+                "const": "appoint",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "offer",
+              "reports"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Check the whole quorum and retain the same appointment on retry.",
+            "properties": {
+              "ballots": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "offer": {
+                "type": "string"
+              },
+              "step": {
+                "const": "certify",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "offer",
+              "ballots"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Ask the original executor for positive evidence. Never repeat the call.",
+            "properties": {
+              "request": {
+                "$ref": "#/components/schemas/RequestId"
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "reconcile",
+                "type": "string"
+              },
+              "work": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space",
+              "request",
+              "work"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Retrieve the quorum certificate kept on this device after a restart.",
+            "properties": {
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "appointed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Review this person's participation in exactly the certified group.",
+            "properties": {
+              "certificate": {
+                "type": "string"
+              },
+              "step": {
+                "const": "agree",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "certificate"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Confirm all the members' separate agreements and prepare their archive.",
+            "properties": {
+              "agreements": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "certificate": {
+                "type": "string"
+              },
+              "step": {
+                "const": "assemble",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "certificate",
+              "agreements"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Issue the agreed group's invitations on the elected organizer's consenting device.",
+            "properties": {
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "invitations",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Sign the agreed opening for the operator after issuing invitations.",
+            "properties": {
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "opening",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Install the operator receipt and open the group on the organizer's device.",
+            "properties": {
+              "receipt": {
+                "type": "string"
+              },
+              "step": {
+                "const": "activate",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "receipt"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Commit the consenting member once. Repeat to retrieve the same Welcome.",
+            "properties": {
+              "offer": {
+                "type": "string"
+              },
+              "step": {
+                "const": "admit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "offer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Join on the device that consented and retire the original space.",
+            "properties": {
+              "receipt": {
+                "type": "string"
+              },
+              "step": {
+                "const": "enter",
+                "type": "string"
+              },
+              "welcome": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "receipt",
+              "welcome"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Answer just this member's invitation with an ordinary signed admission offer.",
+            "properties": {
+              "invitation": {
+                "type": "string"
+              },
+              "step": {
+                "const": "consent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "invitation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Record that the human knows the space is contradicted. It stays stopped.",
             "properties": {
               "space": {
@@ -33771,7 +34308,14 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId",
-            "description": "The new space."
+            "description": "The destination for a move, the original space for reconciliation."
+          },
+          "voters": {
+            "description": "The principals whose verified votes appointed this fresh group.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -33806,6 +34350,28 @@
               "$ref": "#/components/schemas/EvidenceGapView"
             },
             "type": "array"
+          },
+          "lost_files": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LostFilesView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Files of earlier messages that the new server of the space could not take over."
+          },
+          "prepared": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PreparedRecovery"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the members have agreed but the new space is not serving."
           },
           "recovered_from": {
             "anyOf": [
@@ -34463,6 +35029,124 @@
           "space",
           "thread",
           "principal"
+        ],
+        "type": "object"
+      },
+      "SuccessionRequest": {
+        "additionalProperties": false,
+        "description": "Naming, inspecting, approving and following a replacement for an intact direct space or group (PRD §18.4).",
+        "properties": {
+          "approve": {
+            "default": false,
+            "type": "boolean"
+          },
+          "follow": {
+            "default": false,
+            "description": "Carry a quorum to a member that did not vote.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Replace the entire eligible list. Omit to inspect it.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "offers": {
+            "default": [],
+            "description": "Candidate-signed checkpoints and optional votes carried outside the failed service.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "quorum": {
+            "description": "A strict majority of current group administrators, or a higher threshold.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "votes": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "space"
+        ],
+        "type": "object"
+      },
+      "SuccessionView": {
+        "properties": {
+          "current": {
+            "type": "string"
+          },
+          "guidance": {
+            "type": "string"
+          },
+          "offer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "successors": {
+            "items": {
+              "$ref": "#/components/schemas/SuccessorView"
+            },
+            "type": "array"
+          },
+          "vote": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "space",
+          "current",
+          "successors",
+          "guidance"
+        ],
+        "type": "object"
+      },
+      "SuccessorView": {
+        "properties": {
+          "broker": {
+            "type": "string"
+          },
+          "can_take_over": {
+            "type": "boolean"
+          },
+          "ready_for_approval": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "broker",
+          "ready_for_approval",
+          "can_take_over",
+          "reason"
         ],
         "type": "object"
       },
@@ -74600,7 +75284,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.recover/1"
+                          "const": "cli.json.space.recover/2"
                         }
                       }
                     }
@@ -74623,9 +75307,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Take one step of a recovery: acknowledge what happened, or go on in a new space without the member the evidence names.",
+        "summary": "Acknowledge a loss, agree on a fresh destination or recover without the member the evidence names.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.recover/1",
+        "x-rtk-json-capability": "cli.json.space.recover/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -74634,11 +75318,15 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "decrypt-failed",
+          "dependency-missing",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
           "handle-unavailable",
+          "header-mismatch",
           "journal-unavailable",
           "leave-pending",
           "malformed",
@@ -75102,6 +75790,157 @@
           "unknown",
           "unsupported-for-reach-class",
           "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/space.succession": {
+      "post": {
+        "operationId": "space.succession",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuccessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_SuccessionView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "space.succession"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.space.succession/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Name, check, approve or follow a replacement for a space on the surviving stores.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.space.succession/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "dependency-missing",
+          "failed",
+          "fenced",
+          "header-mismatch",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }

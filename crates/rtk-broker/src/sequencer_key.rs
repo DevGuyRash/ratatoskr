@@ -49,6 +49,21 @@ pub(crate) fn secret(dir: &Path, period: u64, create: bool) -> BrokerResult<X255
     Ok(X25519Secret::generate(&mut SeededRng::from_seed(*seed)))
 }
 
+fn periods(root: &Path) -> BrokerResult<Vec<(u64, PathBuf)>> {
+    let mut found = Vec::new();
+    for file in std::fs::read_dir(root).map_err(|_| UNAVAILABLE)? {
+        let file = file.map_err(|_| UNAVAILABLE)?;
+        if let Some(id) = file
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u64>().ok())
+        {
+            found.push((id, file.path()));
+        }
+    }
+    Ok(found)
+}
+
 /// Roll over a week before expiry. The hourly sweep also calls this when
 /// nobody asks for a key. Never replace a damaged or partly written seed.
 pub(crate) fn rotate(dir: &Path, broker: BrokerId, now: Timestamp) -> BrokerResult<X25519Secret> {
@@ -63,18 +78,19 @@ pub(crate) fn rotate(dir: &Path, broker: BrokerId, now: Timestamp) -> BrokerResu
         .map_err(|_| UNAVAILABLE)?;
     lock.lock().map_err(|_| UNAVAILABLE)?;
     let period = slot(now);
-    for file in std::fs::read_dir(&root).map_err(|_| UNAVAILABLE)? {
-        let file = file.map_err(|_| UNAVAILABLE)?;
-        if let Some(id) = file
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u64>().ok())
-        {
-            if id > period {
-                return Err(BrokerError::refused(Outcome::PolicyInputStale));
-            }
+    if periods(&root)?.iter().any(|(id, _)| *id > period) {
+        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+    }
+    // A former server cannot retire its own keys any more (§18.4).
+    for holder in std::fs::read_dir(dir.join("keys")).map_err(|_| UNAVAILABLE)? {
+        for (id, path) in periods(&holder.map_err(|_| UNAVAILABLE)?.path())? {
             if now >= start(id).saturating_add(VALID).saturating_add(TRANSIT) {
-                std::fs::remove_file(file.path()).map_err(|_| UNAVAILABLE)?;
+                match std::fs::remove_file(path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(UNAVAILABLE);
+                    }
+                    _ => {}
+                }
             }
         }
     }

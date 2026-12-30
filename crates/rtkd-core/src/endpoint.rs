@@ -51,6 +51,9 @@ pub struct EndpointRuntime {
     enrolls_as: EnrollAs,
     device: DeviceId,
     release: SigningKey,
+    /// The installation provisions addresses and pins for all its agents.
+    /// Every endpoint still chooses its own spaces and authenticates itself.
+    route_dir: PathBuf,
     state_dir: PathBuf,
     root: rtk_crypto::VerifyingKey,
     /// What this endpoint pins, which the agents of its installation pin too.
@@ -60,6 +63,9 @@ pub struct EndpointRuntime {
     /// The org's root and authority key, where they replaced those it was founded with (§18.6).
     replaced: Option<Arc<crate::org_root::Reissue>>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
+    /// A verified appointment or a dedicated pair, each on its own route.
+    pub(crate) successors:
+        Arc<Mutex<std::collections::BTreeMap<rtk_types::SpaceId, Arc<rtk_sdk::BrokerClient>>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
     /// The source of [`kt_reader`](Self::kt_reader), and the route it was made for.
     kt_reader: Arc<Mutex<Option<(RemoteRoute, rtk_sdk::KtSource)>>>,
@@ -235,6 +241,78 @@ struct BrokerSession {
     /// Publishes the spaces whose first publication failed.
     publications: tokio_util::task::AbortOnDropHandle<()>,
 }
+// Link invalidation, copy burns and attachment deletion follow the space (§8.5,
+// §13.8, §18.4). Only the home session refreshes device and org authority.
+fn maintenance(
+    endpoint: &Endpoint,
+    client: &Arc<rtk_sdk::BrokerClient>,
+    home: bool,
+) -> tokio_util::task::AbortOnDropHandle<()> {
+    let mut changes = endpoint.changes();
+    let worker = Arc::downgrade(client);
+    let follow = endpoint.clone();
+    let mut roots: Option<tokio::time::Instant> = None;
+    let mut requests: Option<tokio::time::Instant> = None;
+    let mut authority: Option<tokio::time::Instant> = None;
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let periodic = tokio::select! {
+                _ = tick.tick() => true,
+                result = changes.changed() => {
+                    if result.is_err() { break; }
+                    false
+                }
+            };
+            let Some(client) = worker.upgrade() else {
+                break;
+            };
+            if let Err(error) = client.enforce_links().await {
+                tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
+            }
+            if let Err(error) = client.drive_deposits().await {
+                tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
+            }
+            if client.connected(std::time::Duration::ZERO).await.is_ok()
+                && let Err(error) = client.burn_copies().await
+            {
+                tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
+            }
+            if periodic && !home && client.connected(std::time::Duration::ZERO).await.is_ok() {
+                crate::identity::maintain_memberships(&follow, &client).await;
+            }
+            if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
+                requests = Some(tokio::time::Instant::now());
+                if let Err(error) = follow.settle_due_burns().await {
+                    tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
+                }
+            }
+            // Whatever starts an effect or lets somebody in needs current authority (§5.1). One
+            // that was read at the start would be too old after five quiet minutes.
+            if authority.is_none_or(|read| read.elapsed() >= AUTHORITY_RETRY)
+                && client.connected(std::time::Duration::ZERO).await.is_ok()
+                && (!home || follow.authority_due().await.unwrap_or(false))
+            {
+                authority = Some(tokio::time::Instant::now());
+                if let Err(error) = client.refresh_authority().await {
+                    tracing::debug!(outcome = %error.outcome(), "current authority was not read");
+                }
+            }
+            // A device that shares no space with whoever changed the org's root learns of it
+            // here (§18.6).
+            if home
+                && roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
+                && client.connected(std::time::Duration::ZERO).await.is_ok()
+            {
+                roots = Some(tokio::time::Instant::now());
+                if let Err(error) = follow.sync_org_roots(&client).await {
+                    tracing::debug!(outcome = %error.outcome(), "the org's root was not read");
+                }
+            }
+        }
+    }))
+}
 impl BrokerSession {
     fn new(
         endpoint: &Endpoint,
@@ -244,63 +322,7 @@ impl BrokerSession {
         remote: Option<RemoteRoute>,
         listed: crate::partners::Listed,
     ) -> Self {
-        let mut changes = endpoint.changes();
-        let worker = Arc::downgrade(&client);
-        let follow = endpoint.clone();
-        let mut roots: Option<tokio::time::Instant> = None;
-        let mut requests: Option<tokio::time::Instant> = None;
-        let mut authority: Option<tokio::time::Instant> = None;
-        let links = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = tick.tick() => {}
-                    result = changes.changed() => if result.is_err() { break; }
-                }
-                let Some(client) = worker.upgrade() else {
-                    break;
-                };
-                if let Err(error) = client.enforce_links().await {
-                    tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
-                }
-                if let Err(error) = client.drive_deposits().await {
-                    tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
-                }
-                if client.connected(std::time::Duration::ZERO).await.is_ok()
-                    && let Err(error) = client.burn_copies().await
-                {
-                    tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
-                }
-                if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
-                    requests = Some(tokio::time::Instant::now());
-                    if let Err(error) = follow.settle_due_burns().await {
-                        tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
-                    }
-                }
-                // Whatever starts an effect or lets somebody in needs current authority (§5.1). One
-                // that was read at the start would be too old after five quiet minutes.
-                if authority.is_none_or(|read| read.elapsed() >= AUTHORITY_RETRY)
-                    && client.connected(std::time::Duration::ZERO).await.is_ok()
-                    && follow.authority_due().await.unwrap_or(false)
-                {
-                    authority = Some(tokio::time::Instant::now());
-                    if let Err(error) = client.refresh_authority().await {
-                        tracing::debug!(outcome = %error.outcome(), "current authority was not read");
-                    }
-                }
-                // A device that shares no space with whoever changed the org's root learns of it
-                // here (§18.6).
-                if roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
-                    && client.connected(std::time::Duration::ZERO).await.is_ok()
-                {
-                    roots = Some(tokio::time::Instant::now());
-                    if let Err(error) = follow.sync_org_roots(&client).await {
-                        tracing::debug!(outcome = %error.outcome(), "the org's root was not read");
-                    }
-                }
-            }
-        });
+        let links = maintenance(endpoint, &client, true);
         let partners = tokio::spawn(with_partners(
             endpoint.clone(),
             Arc::downgrade(&client),
@@ -308,7 +330,7 @@ impl BrokerSession {
         ));
         let publications = tokio::spawn(publish_waiting(endpoint.clone(), Arc::downgrade(&client)));
         Self {
-            links: tokio_util::task::AbortOnDropHandle::new(links),
+            links,
             partners: tokio_util::task::AbortOnDropHandle::new(partners),
             publications: tokio_util::task::AbortOnDropHandle::new(publications),
             client,
@@ -894,6 +916,18 @@ impl EndpointRuntime {
                     .map_err(|_| Error::malformed("principal id"))?,
             ),
         };
+        // Separate provisioning is an operator action at both ends, never a
+        // transport address supplied by a platform account or an invitation.
+        let pair_path = state_dir.join("pair-service.rce");
+        if pair_path.try_exists()? {
+            let pin: rtk_sdk::pair_service::PairService =
+                rtk_codec::from_slice(&std::fs::read(pair_path)?)
+                    .map_err(Error::unreadable("pair service provisioning"))?;
+            let home = load_remote_provision(&state_dir)?.ok_or_else(|| {
+                Error::absent("A dedicated pair needs an independently provisioned home server.")
+            })?;
+            endpoint.provision_pair(home, pin).await.map_err(domain)?;
+        }
         // A client of a standalone broker reaches it as its provisioning says.
         let remote = load_remote_provision(&state_dir)?.map(|provision| RemoteRoute {
             discovery: None,
@@ -913,12 +947,14 @@ impl EndpointRuntime {
             device: endpoint.device(),
             endpoint,
             release,
+            route_dir: state_dir.clone(),
             state_dir,
             root,
             trust: None,
             partners: crate::partners::Listed::AtStart(None),
             replaced: None,
             broker: Arc::new(Mutex::new(session)),
+            successors: Default::default(),
             keystore: None,
             extensions: None,
             #[cfg(feature = "calls")]
@@ -1459,6 +1495,186 @@ impl EndpointRuntime {
         ))
     }
 
+    /// A ballot is useful only where this daemon can reach the new server
+    /// after losing the old one. The address and TLS roots stay provisioned.
+    pub(crate) fn require_succession_route(&self) -> Result<()> {
+        if load_remote_provision(&self.route_dir)?.is_none() {
+            return Err(Error::absent(
+                "An embedded broker cannot be replaced here. Ask the operator to provision a standalone server and its TLS route before naming a successor.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The home authority can be restored separately from the retired
+    /// sequencer (§§5.1, 18.4). This one request never enables subscription
+    /// or transmission for the old space, or adopts a new identity root.
+    pub(crate) async fn refresh_opening_home(
+        &self,
+        destination: rtk_types::SpaceId,
+        candidate: Option<PrincipalId>,
+    ) -> Result<()> {
+        let missing = || {
+            Error::refused(
+                Outcome::PolicyInputStale,
+                "The organizer needs current home authority. Ask the operator to restore the original home service and supply succession-home.rce, then repeat this step with the same agreements.",
+            )
+        };
+        let original = load_remote_provision(&self.route_dir)?.ok_or_else(missing)?;
+        let bytes =
+            std::fs::read(self.route_dir.join("succession-home.rce")).map_err(|_| missing())?;
+        let home = decode_remote_provision(&bytes)?;
+        if home.broker != original.broker || home.anchor != original.anchor {
+            return Err(Error::denied(
+                "Ask the operator for the home service with the original broker and organization keys. The replacement cannot act as home.",
+            ));
+        }
+        let route = provisioned_route(home, None).await?;
+        let connector = routed_connector(&route)?;
+        let directory = match self.kt_source().await {
+            Some(source) => source,
+            None => {
+                let broker = route.origin()?;
+                let network =
+                    route.network(&rtk_net::Destination::parse(&broker).map_err(domain)?)?;
+                rtk_sdk::KtSource { broker, network }
+            }
+        };
+        let client = rtk_sdk::BrokerClient::start_bootstrap(self.endpoint.clone(), connector);
+        let check = async {
+            client.connected(std::time::Duration::from_secs(5)).await?;
+            client
+                .check_opening_home(destination, &directory, candidate)
+                .await
+        }
+        .await;
+        let _ = client.stop().await;
+        check.map_err(|e| match e {
+            rtk_sdk::SdkError::RecoveryStep { outcome, reason } => Error::refused(outcome, reason),
+            e if matches!(e.outcome(), Outcome::PolicyDenied | Outcome::NotAdmitted | Outcome::SignatureInvalid) => Error::refused(e.outcome(),
+                "Home could not confirm the organizer's authority. Ask the operator to verify the original directory, device and revocation journals."),
+            _ => missing(),
+        })
+    }
+
+    async fn successor_route(&self, space: rtk_types::SpaceId) -> Result<RemoteRoute> {
+        let provision = match self.endpoint.pair_service(space).await.map_err(domain)? {
+            Some(pin) => pin.service,
+            None => load_remote_provision(&self.route_dir)?.ok_or_else(|| {
+                Error::absent("The operator must supply the original remote server provision.")
+            })?,
+        };
+        let lan = crate::lan::Lan::load(&self.route_dir)?;
+        provisioned_route(provision, lan.as_ref()).await
+    }
+
+    pub(crate) async fn successor_network(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Result<(String, rtk_net::Network)> {
+        let route = self.successor_route(space).await?;
+        let origin = route.origin()?;
+        let network = route.network(&rtk_net::Destination::parse(&origin).map_err(domain)?)?;
+        Ok((origin, network))
+    }
+
+    /// Only file reads, counted views and burns may follow a retirement.
+    pub(crate) async fn retention_client(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Result<Arc<rtk_sdk::BrokerClient>> {
+        let dest = self
+            .endpoint
+            .retired_destination(space)
+            .await
+            .map_err(domain)?;
+        self.sequencer_for(dest.unwrap_or(space)).await
+    }
+
+    /// The transport for this conversation. A scoped session cannot answer
+    /// home requests or make another space use a replacement key.
+    pub(crate) async fn sequencer_for(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Result<Arc<rtk_sdk::BrokerClient>> {
+        if self
+            .endpoint
+            .uses_space_session(space)
+            .await
+            .map_err(domain)?
+        {
+            if self
+                .endpoint
+                .retired_destination(space)
+                .await
+                .map_err(domain)?
+                .is_some()
+            {
+                return Err(Error::refused(
+                    Outcome::Fenced,
+                    "The old space is closed. Use the agreed new space for messages. Ask the original executor to settle old work with rtk space recover.",
+                ));
+            }
+            let clients = self.successors.lock().await;
+            return clients.get(&space).cloned().ok_or_else(|| {
+                Error::refused(Outcome::TargetUnavailable,"The replacement has not connected yet. Ask the operator to start it at the original address.")
+            });
+        }
+        self.sequencer().await
+    }
+
+    /// Follow a confirmed vote independently of a home connection. A closed
+    /// daemon recovers the same work from its database at startup (§18.4).
+    pub async fn follow_successors(&self, stop: tokio_util::sync::CancellationToken) {
+        let mut changes = self.endpoint.changes();
+        let mut workers = Vec::new();
+        loop {
+            if let Ok(spaces) = self.endpoint.succession_routes().await {
+                for space in spaces {
+                    if self.successors.lock().await.contains_key(&space) {
+                        continue;
+                    }
+                    let connect = async {
+                        let route = self.successor_route(space).await?;
+                        let connector = routed_connector(&route)?;
+                        let client = rtk_sdk::BrokerClient::start_successor(
+                            self.endpoint.clone(),
+                            connector,
+                            space,
+                        );
+                        let client = Arc::new(client);
+                        workers.push(maintenance(&self.endpoint, &client, false));
+                        self.successors.lock().await.insert(space, client);
+                        Ok::<(), Error>(())
+                    };
+                    if let Err(error) = connect.await {
+                        tracing::warn!(%space,outcome=%error.outcome(),"could not open the appointed route");
+                    }
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => break,
+                _ = changes.changed() => {},
+                () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {},
+            }
+        }
+        // A maintenance task can still hold the client across an await.
+        // Release those references before retiring the live sessions.
+        for worker in workers {
+            worker.abort();
+            let _ = worker.await;
+        }
+        let clients = std::mem::take(&mut *self.successors.lock().await);
+        for client in clients.into_values() {
+            match Arc::try_unwrap(client) {
+                Ok(owned) => owned.close().await,
+                Err(shared) => {
+                    let _ = shared.stop().await;
+                }
+            }
+        }
+    }
+
     /// The live authenticated sequencer for domain dispatch and the EffectRunner. Callers
     /// still use the SDK's authorization and journal protocol for every operation.
     pub async fn sequencer(&self) -> Result<Arc<rtk_sdk::BrokerClient>> {
@@ -1883,6 +2099,7 @@ impl EndpointRuntime {
             Self::from_endpoint(endpoint, release, self.root, directory, None).await?;
         runtime.keystore = Some(keystore);
         runtime.installed = self.installed;
+        runtime.route_dir.clone_from(&self.route_dir);
         runtime.trust = Some(self.agent_trust()?);
         runtime.partners = self.partners.clone();
         runtime.save_bootstrap(runtime.endpoint.identity().await.map_err(domain)?)?;
@@ -2178,6 +2395,14 @@ impl EndpointRuntime {
     ) -> Result<()> {
         let mut result = Ok(());
         for space in self.endpoint.spaces().await.map_err(domain)? {
+            if self
+                .endpoint
+                .uses_space_session(space)
+                .await
+                .map_err(domain)?
+            {
+                continue;
+            }
             match self.endpoint.publish_space(client, space).await {
                 // The space exists there, and this device is no member of it any more: it was
                 // removed while it was away. That holds up no other space.

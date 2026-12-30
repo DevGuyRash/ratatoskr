@@ -60,8 +60,13 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::SESSION_CLOSE
                 | core_ops::SEND
                 | "endpoint.register"
+                | crate::endpoint_state::OBSERVE_SPACE
                 | "endpoint.startup"
+                | crate::succession::INSTALLED
+                | crate::succession::FILES
+                | crate::succession::fresh::SETTLE
                 | "endpoint.feeds"
+                | crate::endpoint_feeds::SPACE_FEEDS
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
                 | crate::read_claim::READ_CLAIM
@@ -179,9 +184,11 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
                 | wire::ops::READMITTERS_READ
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | "endpoint.feeds"
+                | crate::endpoint_feeds::SPACE_FEEDS
                 | "endpoint.evidence"
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
+                | crate::succession::FILES
         ),
         caps::EVIDENCE_JOURNAL => op == wire::ops::APPROVAL_CONSUMPTION,
         AUTHORITY_CAP => matches!(
@@ -1151,6 +1158,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    // A space appointment never authorizes enrollment into a new home log.
+    if shared.appointed.is_some() {
+        return Ok(());
+    }
     let Some(service) = &shared.enrollment else {
         return Ok(());
     };
@@ -1189,7 +1200,10 @@ where
 ///   state of which devices and keys exist (the identity authority publishes it, §7.6): the
 ///   certificate must be listed there exactly, whoever admitted it (the device itself, another
 ///   device, the recovery signer, or the org's enrollment service).
-/// - Without an entry, only a certificate the org's identity authority signed itself (org
+/// - An appointed sequencer additionally requires the installed binding and
+///   the live roster certificate for every device, including org enrollments.
+///   Together they attest to an existing admission even without a hosted entry.
+/// - Otherwise, without an entry, only a certificate the org's identity authority signed itself (org
 ///   enrollment of an agent or service, §4.2) authenticates the binding.
 /// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
 ///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
@@ -1208,6 +1222,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    if let Some(space) = shared.appointed {
+        crate::succession::check_member(shared, space, certificate, credential.org).await?;
+    }
+    let appointed = shared.appointed.is_some();
     let kt = shared.kt.clone();
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
@@ -1241,7 +1259,7 @@ where
         {
             return Err(refused());
         }
-        let listed = entry.is_some() || vouched;
+        let listed = entry.is_some() || vouched || appointed;
         let trusted = || trust.as_ref().ok_or_else(refused)?.known(entry.is_some());
         match statement.admitted_by {
             rtk_proto::Admitter::OrgEnrollment(org) => {
@@ -1274,7 +1292,7 @@ where
                     entry.devices.iter().any(|listed| listed.device == admitter)
                 });
                 // The home broker looked at a proxied device in its own log.
-                if own || admitter_removed || vouched {
+                if own || admitter_removed || vouched || appointed {
                     return Ok(());
                 }
                 // A parent or separate human approved the agent. Its key is not a member of the new
@@ -1311,8 +1329,8 @@ where
 
 impl Session {
     /// Revalidate durable authority at the action boundary, even if a post-commit close was
-    /// interrupted. Raw recovery cursor reads may proceed while authority is unavailable,
-    /// but a known revocation always ends the session.
+    /// interrupted. Only a home broker may allow recovery cursor reads while
+    /// authority is unavailable. A known revocation always ends the session.
     pub(crate) async fn current<P, J>(
         &self,
         shared: &Shared<P, J>,
@@ -1328,13 +1346,26 @@ impl Session {
         rtk_env::failpoint!("broker.session_standing")
             .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
         crate::device_sessions::check(shared, self).await?;
+        if shared.appointed.is_some() {
+            crate::succession::check_removal(
+                &shared.journals,
+                self.caller.principal,
+                self.caller.device,
+            )
+            .await
+            .inspect_err(|error| {
+                if error.outcome() == Outcome::NotAdmitted {
+                    self.closer.close(Outcome::NotAdmitted);
+                }
+            })?;
+        }
         match shared.caller_revoked(&self.caller).await {
             Ok(true) => {
                 self.closer.close(Outcome::PolicyDenied);
                 Err(BrokerError::refused(Outcome::PolicyDenied))
             }
             Ok(false) => Ok(()),
-            Err(_) if recovery_read => Ok(()),
+            Err(_) if recovery_read && shared.appointed.is_none() => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -2901,6 +2932,40 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    if let Some(only) = shared.appointed {
+        // A replacement serves this conversation only, including the compound
+        // frames that the ordinary local/remote dispatcher splits by space.
+        let allowed = match (frame.cap.as_str(), frame.op.as_str()) {
+            (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE | wire::ops::PUSH_REGISTER) => true,
+            (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => frame
+                .open::<SessionResume>()?
+                .cursors
+                .iter()
+                .all(|c| c.space == only),
+            (caps::SIGNATURE_BINDING, core_ops::RECEIPTS) => {
+                frame.open::<Receipts>()?.receipts.iter().all(|r| {
+                    matches!(
+                        r.statement.subject(),
+                        rtk_proto::ReceiptSubject::Message(m) if m.space == only
+                    )
+                })
+            }
+            _ => spaces_of(&frame)
+                .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|s| *s == only)),
+        };
+        if !allowed {
+            let archive = shared
+                .archive
+                .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+            if !archive_request(&frame, archive.space) {
+                return Err(BrokerError::refused(Outcome::Fenced));
+            }
+            // The authenticated session already checked the appointed
+            // device. Require continuing membership as well as the source
+            // checks in the ordinary burn, view and blob handlers below.
+            member_of(shared, &session.caller, only).await?;
+        }
+    }
     let mut caller = session.caller.clone();
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
@@ -3081,9 +3146,11 @@ where
         (caps::SIGNATURE_BINDING, crate::endpoint_evidence::EVIDENCE_GAP) => Ok(vec![
             crate::endpoint_evidence::gap(shared, &caller, &frame).await?,
         ]),
-        (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
-            crate::endpoint_feeds::handle(shared, &caller, &frame, held.visibility).await?,
-        ]),
+        (caps::SIGNATURE_BINDING, "endpoint.feeds" | crate::endpoint_feeds::SPACE_FEEDS) => {
+            Ok(vec![
+                crate::endpoint_feeds::handle(shared, &caller, &frame, held.visibility).await?,
+            ])
+        }
         (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame, held.visibility).await?,
         ]),
@@ -3093,7 +3160,36 @@ where
         ) => Ok(vec![
             crate::read_claim::handle(shared, &caller, &frame).await?,
         ]),
-        (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
+        (caps::SIGNATURE_BINDING, crate::succession::fresh::SETTLE) => {
+            let request = wire::decode(&frame.body)?;
+            let proof = crate::succession::switch::settle(shared, &caller, request).await?;
+            Ok(vec![Frame {
+                body: wire::encode(&proof)?,
+                ..frame
+            }])
+        }
+        (caps::SIGNATURE_BINDING, crate::succession::INSTALLED) => {
+            let space = wire::decode(&frame.body)?;
+            member_of(shared, &caller, space).await?;
+            let proof = crate::succession::proof(shared, space).await?;
+            Ok(vec![Frame {
+                body: wire::encode(&proof)?,
+                ..frame
+            }])
+        }
+        (caps::SIGNATURE_BINDING, crate::succession::FILES) => {
+            let space = wire::decode(&frame.body)?;
+            member_of(shared, &caller, space).await?;
+            let lost = crate::succession::lost_files(shared, space).await?;
+            Ok(vec![Frame {
+                body: wire::encode(&lost)?,
+                ..frame
+            }])
+        }
+        (
+            caps::SIGNATURE_BINDING,
+            "endpoint.register" | "endpoint.startup" | crate::endpoint_state::OBSERVE_SPACE,
+        ) => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, wire::ops::BUDGET_SETTLE) => {
@@ -3508,6 +3604,13 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::PUSH_REGISTER) => {
             let register: wire::PushRegister = frame.open()?;
+            // Withdrawal stays available after leaving. Only a current member
+            // can register on this single-space service.
+            if let Some(only) = shared.appointed
+                && !register.token.is_empty()
+            {
+                member_of(shared, &caller, only).await?;
+            }
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
@@ -4832,8 +4935,23 @@ where
     }
 }
 
+/// The only source operations carried by a fresh destination session.
+pub fn archive_request(frame: &Frame, source: SpaceId) -> bool {
+    matches!(
+        (frame.cap.as_str(), frame.op.as_str()),
+        (
+            caps::SIGNATURE_BINDING,
+            "burn.sync" | crate::read_claim::READ_CLAIM
+        ) | (AUTHORITY_CAP, wire::ops::BURN)
+            | (
+                rtk_types::capabilities::FILE_USE,
+                "sequencer.key" | "file.read"
+            )
+    ) && spaces_of(frame).is_some_and(|ids| ids == [source])
+}
+
 /// The spaces a request is about.
-pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
+pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
         (rtk_types::capabilities::FILE_USE, "file.read") => {
             frame
@@ -4844,6 +4962,90 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         }
         (rtk_types::capabilities::FILE_USE, "sequencer.key") => {
             frame.open::<crate::sequencer_key::KeyRequest>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, crate::succession::fresh::SETTLE) => {
+            wire::decode::<Signed<crate::succession::fresh::Settlement>>(&frame.body)
+                .ok()?
+                .statement
+                .destination
+        }
+        (caps::SIGNATURE_BINDING, crate::succession::INSTALLED | crate::succession::FILES) => {
+            wire::decode::<SpaceId>(&frame.body).ok()?
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::CREATE) => {
+            wire::decode::<Signed<rtk_links::wire::CreateRequest>>(&frame.body)
+                .ok()?
+                .statement
+                .record
+                .declaration()
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::POLL) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositPoll>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::FETCH) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositFetch>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::ACCEPT) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositAccept>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::REJECT) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositReject>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::LANDED) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositLanded>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::INVALIDATE) => {
+            wire::decode::<Signed<rtk_links::wire::InvalidateLink>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::INVENTORY) => {
+            wire::decode::<Signed<rtk_links::endpoint::InventoryQuery>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::LIST) => {
+            wire::decode::<Signed<rtk_links::endpoint::LinkListQuery>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        (
+            "link.l0" | "link.l1" | "link.l2" | "link.l3",
+            rtk_links::endpoint::GET | rtk_links::endpoint::REVOKE,
+        ) => {
+            wire::decode::<Signed<rtk_links::endpoint::LinkQuery>>(&frame.body)
+                .ok()?
+                .statement
+                .space
         }
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             frame
@@ -4862,6 +5064,14 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
         ) => crate::read_claim::target(frame)?.space,
         // What an endpoint asks about its spaces it asks each sequencer about its own (§18.1).
+        (caps::SIGNATURE_BINDING, crate::endpoint_state::OBSERVE_SPACE) => {
+            let state: Signed<crate::endpoint_state::DeviceState> =
+                wire::decode(&frame.body).ok()?;
+            let [(space, _)] = state.statement.epochs.as_slice() else {
+                return None;
+            };
+            *space
+        }
         (caps::SIGNATURE_BINDING, "endpoint.startup") => {
             let query: Signed<crate::endpoint_state::StartupQuery> =
                 wire::decode(&frame.body).ok()?;
@@ -4869,7 +5079,7 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             let spaces: Vec<_> = epochs.iter().map(|(space, _)| *space).collect();
             return Some(spaces);
         }
-        (caps::SIGNATURE_BINDING, "endpoint.feeds") => {
+        (caps::SIGNATURE_BINDING, "endpoint.feeds" | crate::endpoint_feeds::SPACE_FEEDS) => {
             let query: Signed<crate::endpoint_feeds::FeedQuery> = wire::decode(&frame.body).ok()?;
             return Some(query.statement.spaces);
         }

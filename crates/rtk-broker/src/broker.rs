@@ -32,6 +32,9 @@ use crate::wire::{TrustAnchor, decode};
 
 /// Everything a broker is built from.
 pub struct BrokerBuilder<P, J> {
+    appointment: Option<crate::succession::Appointment>,
+    storage: Option<PathBuf>,
+    former_seed: Option<PathBuf>,
     primary: P,
     authority: J,
     evidence: J,
@@ -112,6 +115,9 @@ where
         state_dir: PathBuf,
     ) -> Self {
         Self {
+            appointment: None,
+            storage: None,
+            former_seed: None,
             primary,
             authority,
             evidence,
@@ -359,8 +365,32 @@ where
         Ok(self)
     }
 
+    /// Start on the surviving stores of a space after the former server
+    /// was lost (§18.4). This requires exclusive operation of the deployment.
+    pub fn succeed(mut self, appointment: crate::succession::Appointment) -> Self {
+        self.appointment = Some(appointment);
+        self
+    }
+
+    /// A replacement uses its own keys and the surviving audit and blob files.
+    pub fn surviving_files(mut self, root: PathBuf) -> Self {
+        self.storage = Some(root);
+        self
+    }
+
+    /// Where the former server's `broker.seed` is, if not with its other files.
+    pub fn former_seed(mut self, directory: Option<PathBuf>) -> Self {
+        self.former_seed = directory;
+        self
+    }
     /// Repair and check the journals, then serve.
-    pub async fn start(mut self) -> BrokerResult<Broker<P, J>> {
+    pub fn start(self) -> futures::future::BoxFuture<'static, BrokerResult<Broker<P, J>>> {
+        // Keep the layout of journal repair and succession out of every
+        // caller that embeds a broker, including the daemon's startup task.
+        Box::pin(self.start_inner())
+    }
+
+    async fn start_inner(mut self) -> BrokerResult<Broker<P, J>> {
         let durability = self.primary.primary_durability().await?;
         log_durability(durability);
         if let Some(configuration) = &self.witnessing {
@@ -406,6 +436,12 @@ where
         );
         let mut recovery =
             crate::partner_return::Start::read(&journals.primary, &journals.evidence).await?;
+        if self.appointment.is_some() || self.storage.is_some() {
+            if self.restored {
+                return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+            }
+            recovery.require_finished(Some(self.storage.as_deref().unwrap_or(&self.state_dir)))?;
+        }
         let pending = self.state_dir.join(crate::mirror::PENDING);
         let noted = pending
             .try_exists()
@@ -533,9 +569,15 @@ where
             self.keys.kt_vrf(),
             self.restored,
         )?;
-        let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"), &self.keys);
+        let storage = self.storage.as_ref().unwrap_or(&self.state_dir);
+        if self.storage.is_some() {
+            self.keys.recover_member_projection(storage)?;
+        }
+        let files =
+            crate::blob::succession::Files::new(storage, self.former_seed.as_deref(), &self.keys)?;
         if files_restored && report.mode == ServingMode::Serving {
-            report.files = blobs
+            report.files = files
+                .store
                 .reconcile(&journals.primary, backups, file_start, self.clock.now())
                 .await?;
             let mut tx = journals
@@ -546,10 +588,24 @@ where
             tx.commit().await?;
             tracing::warn!(withheld=report.files.withheld, missing=report.files.missing, deferred_until=?report.files.deferred_until,"restore gap in file uses");
         }
-        let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+        let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
             self.witnessing.as_ref(),
-            &self.state_dir,
+            storage,
         )?)?;
+        let (appointed, archive) = crate::succession::start(
+            &journals,
+            &self.leases,
+            &self.keys,
+            self.appointment,
+            self.clock.as_ref(),
+            &mut audit,
+            &files,
+        )
+        .await?;
+        let blobs = files.store;
+        if self.storage.is_some() && appointed.is_none() {
+            return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+        }
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
         let audit_key = self.keys.verifying_key();
@@ -636,6 +692,8 @@ where
             None => None,
         };
         let shared = Arc::new(Shared {
+            appointed,
+            archive,
             operator,
             trace: Default::default(),
             enrollment: self.enrollment,
@@ -1136,6 +1194,14 @@ where
         consistency: Vec<u8>,
     ) -> BrokerResult<()> {
         crate::peer_trust::take(&self.shared, peer, org, checkpoint, consistency).await
+    }
+
+    /// Proof for the members that this broker committed their appointment (§18.4).
+    pub async fn installed(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> BrokerResult<rtk_proto::Signed<crate::succession::Installed>> {
+        Ok(crate::succession::proof(&self.shared, space).await?.1)
     }
 
     /// Its broker ID.

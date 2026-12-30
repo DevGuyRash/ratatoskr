@@ -74,6 +74,17 @@ pub enum TypedDecision {
     /// CER-7c: acknowledging a contradiction.
     AcknowledgeContradiction(ContradictionDecision),
     Reinitialize(crate::ReinitializationDecision),
+    /// Appoint a fresh destination. Each member still has to join separately.
+    FreshAppointment(rtk_broker::succession::fresh::Plan),
+    FreshMembership(rtk_broker::succession::fresh::Plan, u64),
+    /// CER-7c. Appoint a replacement at the verified tip (§18.4).
+    Succession {
+        previous: rtk_proto::BrokerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspected_at: Option<Timestamp>,
+        rule: String,
+        statement: rtk_delivery::SuccessionStatement,
+    },
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
     /// CER-7d: what is recorded about a request whose evidence has a gap.
@@ -171,9 +182,11 @@ impl TypedDecision {
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
             TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
-            TypedDecision::AcknowledgeContradiction(_) | TypedDecision::Reinitialize(_) => {
-                CeremonyClass::AcknowledgeContradiction
-            }
+            TypedDecision::AcknowledgeContradiction(_)
+            | TypedDecision::Reinitialize(_)
+            | TypedDecision::FreshMembership(..)
+            | TypedDecision::FreshAppointment(_)
+            | TypedDecision::Succession { .. } => CeremonyClass::AcknowledgeContradiction,
             TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
                 CeremonyClass::AcknowledgeEvidenceGap
             }
@@ -360,6 +373,24 @@ fn render_disputed(members: &BTreeSet<PrincipalId>) -> String {
     for member in members {
         text.push_str(&format!("This device disagreed with a statement or a change of principal {member}. That proves nothing against them: the broker, another member or this device can be what is wrong.\n"));
     }
+    text
+}
+
+fn binding_vote(statement: &rtk_delivery::SuccessionStatement) -> String {
+    let mut text = String::new();
+    if let Some(choice) = &statement.selection {
+        let voters = choice
+            .voters
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "Attempt {} needs the votes of {voters}. ",
+            choice.attempt
+        ));
+    }
+    text.push_str("Your vote binds you until the named server issues a signed receipt that this decision has never begun and never will. There is no timeout. If that server is lost, recover it or start a separate conversation without claiming to continue this one. Appoint it?\n");
     text
 }
 
@@ -613,6 +644,79 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 "Who asks: {}.\nThey share no space with you, and propose a direct space {} with \
                  you, locked to you and them.\nAccept the introduction?\n",
                 intro.sender, intro.space
+            ));
+        }
+        TypedDecision::FreshAppointment(plan) | TypedDecision::FreshMembership(plan, _) => {
+            let at = plan.statement.anchor.seq.0;
+            let members = plan
+                .members
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(
+                "Replace broker {} with broker {} at generation {}. Continue space {} as fresh space {}.\nI checked the common history through {} (checkpoint {}). The proposed members are {}. Each must agree separately before joining.\n",
+                hex(plan.previous.as_bytes()), hex(plan.statement.new_broker.as_bytes()),
+                plan.statement.generation.0, plan.statement.space, plan.destination, at, hex(&plan.statement.anchor.hash), members
+            ));
+            if let Some(fork) = plan.fork {
+                text.push_str(&format!("The old server signed conflicting records at position {}. Keep both records.\n", fork.0));
+            }
+            if at < plan.end.0 {
+                text.push_str(&format!("Leave out positions {} through {}. Those messages will not appear in the new history.\n", at + 1, plan.end.0));
+            }
+            if !plan.left_out.is_empty() {
+                let omitted = plan
+                    .left_out
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                text.push_str(&format!(
+                    "The members left out ({omitted}) cannot join the recovered group later.\n"
+                ));
+            }
+            text.push_str(&format!("{} will put this group together. Existing budget balances remain with the original journal. No money is reissued.\n",plan.organizer));
+            text.push_str("Only the agreed devices can join. You cannot add a new device or replace a lost one in this group. To include anyone else or use another device, start another group on a working home service and invite people there.\n");
+            text.push_str("The new space starts private, by invitation only. The creator stays the same. The organizer may bring each named device into this group exactly once. This gives no continuing right to invite. No organizer gains rights. The approval threshold, retention, role limits and expiry dates stay in force. The new space drops old grants, export exceptions, automatic admission, public listings, invitations, report recipients and successor lists. Old links and drop boxes stay with the old space.\n");
+            text.push_str("Entering the new space abandons any unanswered membership change or key renewal in the old space.\n");
+            text.push_str("The old server can never take the conversation back. The operator can close the old space and open the agreed destination. Each person needs a new admission. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
+            if let TypedDecision::FreshMembership(_, pending) = decision {
+                let noun = if *pending == 1 { "send" } else { "sends" };
+                text.push_str(&format!("This device has {pending} pending {noun} in the old space. On entry, messages that never left it will be reported as not sent. Delivery of unanswered sends will be reported as unknown. Nothing queued here will move to the new space. "));
+                let eligible = plan
+                    .eligible
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let needed = plan
+                    .statement
+                    .selection
+                    .as_ref()
+                    .ok_or(Outcome::PolicyDenied)?
+                    .voters
+                    .len();
+                text.push_str(&format!("The eligible voters are {eligible}. Appointment requires {needed} votes. Your agreement is separate from a vote. "));
+                text.push_str("Join with exactly these people at this checkpoint? Your approval lasts one hour. Old links and drop boxes do not move. Each item in the archive keeps its original access rules and burn duties.\n");
+            } else {
+                text.push_str(&binding_vote(&plan.statement));
+            }
+        }
+        TypedDecision::Succession {
+            previous,
+            inspected_at,
+            rule,
+            statement,
+        } => {
+            let inspected = match inspected_at {
+                Some(at) => format!("At {} the replacement reported checking the full sequence, both journals and the signed audit record. That inspection expires after five minutes. Installation checks the stores again.", at.rfc3339()),
+                None => "This proposal covers the ordering checkpoint only. No signed inspection of the journals or audit records was supplied.".into(),
+            };
+            text.push_str(&format!(
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). No positions are being discarded. The replacement takes over the files of these messages. If the old server's key or a file is gone by then, it withholds the files concerned and reports how many. {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. {}",
+                hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
+                statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash), binding_vote(statement),
             ));
         }
         TypedDecision::Reinitialize(recovery) => {
@@ -919,6 +1023,14 @@ impl Endpoint {
     /// A pending proposal this endpoint's human must decide, with its rendering and digest.
     pub async fn proposal(&self, id: ProposalId) -> Result<RenderedProposal> {
         self.run(move |ctx| {
+            // A saved ballot remains readable while the home server is gone.
+            // Looking up unrelated growth would require a live roster.
+            let saved = pending(ctx.tx, id)?;
+            if let Some(p) = &saved
+                && p.class != CeremonyClass::DestinationGrowth
+            {
+                return render(p);
+            }
             // A send that a growth pauses leaves nothing behind, so its proposal is made again from
             // the growth itself; that also asks anew once the last time to confirm it lapsed.
             let proposal = match crate::space::pending_growth(ctx, id)? {
@@ -926,7 +1038,7 @@ impl Endpoint {
                     keep(ctx.tx, &proposal)?;
                     proposal
                 }
-                None => pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?,
+                None => saved.ok_or(SdkError::Outcome(Outcome::NotFound))?,
             };
             render(&proposal)
         })

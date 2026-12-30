@@ -1114,8 +1114,20 @@ enum Cause {
 }
 
 fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
-    crate::facts::require_fresh_in(ctx, d.space)?;
-    crate::recovery_evidence::require_ready(ctx)?;
+    crate::succession::require_ready(ctx, d.space)?;
+    // A post to an existing private box only queues an incoming message
+    // (§5.1, §13.8). It exports no content. Its appointed journal checks
+    // the link and its creator again at redemption. New links, disclosures
+    // and secret intake still require current home authority.
+    if d.verb == LinkVerb::Post
+        && d.level == LinkLevel::L1
+        && d.receiver.as_ref().is_some_and(|r| !r.secret)
+        && !crate::succession::moves(ctx.tx, d.space)?.is_empty()
+    {
+        crate::facts::require_appointed_feeds(ctx, d.space)?;
+    } else {
+        crate::facts::require_fresh_in(ctx, d.space)?;
+    }
     if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
         for (seq, digest) in sources {
             let Some(held) = crate::receive::message(ctx.tx, d.space, *seq)?
@@ -2449,9 +2461,17 @@ impl BrokerClient {
     /// message, a tightening by an included author, or the loss of the creator's own
     /// authority. A gap in what this endpoint knows ends nothing. Returns the links ended.
     pub async fn enforce_links(&self) -> Result<Vec<LinkId>> {
+        let scope = self.successor_space;
+        let route = self
+            .endpoint
+            .run(move |ctx| Ok(crate::succession::Route::load(ctx, scope)?.0))
+            .await?;
         let candidates = self.live_links().await?;
         let mut ended = Vec::new();
         for d in candidates {
+            if !route.serves(d.space) {
+                continue;
+            }
             let checked = {
                 let d = d.clone();
                 self.endpoint

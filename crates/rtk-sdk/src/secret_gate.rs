@@ -332,10 +332,10 @@ pub(crate) enum FeedRound {
 
 /// The stored cursors a query for `spaces` continues from: the principal, org and deployment
 /// scopes, and the queried spaces. Cursors of spaces left behind are kept for a rejoin.
-fn queried(cursor: &FeedCursor, spaces: &[SpaceId]) -> bool {
+fn queried(cursor: &FeedCursor, spaces: &[SpaceId], only: Option<SpaceId>) -> bool {
     match cursor.scope {
         rtk_proto::Scope::Space(space) => spaces.contains(&space),
-        _ => true,
+        _ => only.is_none(),
     }
 }
 
@@ -385,10 +385,20 @@ fn cursors_of(at: Option<&Partner>) -> Vec<u8> {
 }
 
 /// The spaces a broker is asked about: it answers for those it sequences (§18.1).
-fn feed_spaces(ctx: &Ctx<'_>, at: Option<&Partner>) -> Result<Vec<SpaceId>> {
+fn feed_spaces(ctx: &Ctx<'_>, at: Option<&Partner>, only: Option<SpaceId>) -> Result<Vec<SpaceId>> {
+    if let Some(space) = only {
+        if at.is_some()
+            || crate::succession::current(ctx.tx, space)?.is_none()
+            || !crate::rejoin::reads_feeds(ctx, &crate::space::load(ctx.tx, space)?)?
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        return Ok(vec![space]);
+    }
     let mut spaces = Vec::new();
     for record in crate::space::all(ctx.tx)? {
-        if crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == at
+        if crate::succession::current(ctx.tx, record.space)?.is_none()
+            && crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == at
             && crate::rejoin::reads_feeds(ctx, &record)?
         {
             spaces.push(record.space);
@@ -397,19 +407,30 @@ fn feed_spaces(ctx: &Ctx<'_>, at: Option<&Partner>) -> Result<Vec<SpaceId>> {
     Ok(spaces)
 }
 
-/// What the next round of the feeds asks for: everything after what was applied of them.
-fn feed_query(
-    ctx: &mut Ctx<'_>,
+fn feed_cursors(
+    ctx: &Ctx<'_>,
     at: Option<&Partner>,
-) -> Result<rtk_broker::endpoint_feeds::FeedQuery> {
-    let spaces = feed_spaces(ctx, at)?;
+    only: Option<SpaceId>,
+    spaces: &[SpaceId],
+) -> Result<Vec<FeedCursor>> {
     let cursors = ctx
         .tx
         .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at))?
         .unwrap_or_default()
         .into_iter()
-        .filter(|cursor| queried(cursor, &spaces))
+        .filter(|cursor| queried(cursor, spaces, only))
         .collect();
+    Ok(cursors)
+}
+
+/// What the next round of the feeds asks for: everything after what was applied of them.
+fn feed_query(
+    ctx: &mut Ctx<'_>,
+    at: Option<&Partner>,
+    only: Option<SpaceId>,
+) -> Result<rtk_broker::endpoint_feeds::FeedQuery> {
+    let spaces = feed_spaces(ctx, at, only)?;
+    let cursors = feed_cursors(ctx, at, only, &spaces)?;
     Ok(rtk_broker::endpoint_feeds::FeedQuery {
         nonce: ctx.random(),
         device: ctx.inner.device,
@@ -422,15 +443,20 @@ fn feed_query(
 pub(crate) async fn ask_feeds(
     endpoint: &Endpoint,
     at: Option<Partner>,
+    only: Option<SpaceId>,
 ) -> Result<(rtk_broker::endpoint_feeds::FeedQuery, rtk_proto::Frame)> {
     endpoint
         .run(move |ctx| {
-            let query = feed_query(ctx, at.as_ref())?;
+            let query = feed_query(ctx, at.as_ref(), only)?;
             let cap = rtk_proto::caps::SIGNATURE_BINDING
                 .parse()
                 .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-            let frame =
-                crate::client::domain_frame(ctx, cap, "endpoint.feeds".into(), query.clone())?;
+            let op = if only.is_some() {
+                rtk_broker::endpoint_feeds::SPACE_FEEDS
+            } else {
+                "endpoint.feeds"
+            };
+            let frame = crate::client::domain_frame(ctx, cap, op.into(), query.clone())?;
             Ok((query, frame))
         })
         .await
@@ -441,6 +467,7 @@ pub(crate) async fn ask_feeds(
 pub(crate) async fn take_feeds(
     endpoint: &Endpoint,
     at: Option<Partner>,
+    only: Option<SpaceId>,
     query: rtk_broker::endpoint_feeds::FeedQuery,
     answer: &rtk_proto::Frame,
 ) -> Result<(FeedRound, bool)> {
@@ -448,14 +475,10 @@ pub(crate) async fn take_feeds(
         rtk_codec::from_slice(&answer.body)?;
     endpoint
         .run(move |ctx| {
-            let round = apply_feed_snapshot(ctx, at.as_ref(), &query, &snapshot)?;
+            let round = apply_feed_snapshot(ctx, at.as_ref(), only, &query, &snapshot, None)?;
             let mut waiting = false;
             for space in &query.spaces {
-                waiting |= crate::burn_sync::unread(ctx.tx, *space)?
-                    || ctx
-                        .tx
-                        .any_with_prefix("native-burn-pending", space.as_bytes())?
-                        && !crate::burn_sync::closed(ctx.tx, *space)?;
+                waiting |= crate::burn_sync::pending(ctx, *space)?;
             }
             Ok((round, waiting))
         })
@@ -535,7 +558,7 @@ impl crate::BrokerClient {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let at = route(ctx, space)?;
-                if !feed_spaces(ctx, at.as_ref())?.contains(&space) {
+                if !feed_spaces(ctx, at.as_ref(), None)?.contains(&space) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let cap = rtk_proto::caps::SIGNATURE_BINDING
@@ -564,7 +587,9 @@ impl crate::BrokerClient {
         })?;
         self.endpoint
             .run(move |ctx| {
-                if route(ctx, space)? != at || !feed_spaces(ctx, at.as_ref())?.contains(&space) {
+                if route(ctx, space)? != at
+                    || !feed_spaces(ctx, at.as_ref(), None)?.contains(&space)
+                {
                     return Err(Outcome::NotAdmitted.into());
                 }
                 Ok(())
@@ -584,14 +609,29 @@ pub(crate) async fn read_feeds_of(
     client: &crate::BrokerClient,
     at: Option<Partner>,
 ) -> Result<bool> {
+    let only = client.successor_space;
+    let stale = |error, reason| match error {
+        SdkError::Outcome(outcome @ Outcome::PolicyInputStale) if only.is_some() => {
+            SdkError::RecoveryStep { outcome, reason }
+        }
+        other => other,
+    };
     for _ in 0..FEED_ROUNDS {
-        let (query, frame) = ask_feeds(endpoint, at).await?;
-        let answer = client.domain(frame).await?;
-        if let (FeedRound::Complete, waiting) = take_feeds(endpoint, at, query, &answer).await? {
+        let (query, frame) = ask_feeds(endpoint, at, only).await.map_err(|e| stale(e,
+            "This device lacks current membership records. Let it finish the replacement session and repeat the refresh."))?;
+        let answer = client.domain(frame).await.map_err(|e| stale(e,
+            "The replacement could not read current authority. Ask its operator to check the original journal and the applied membership."))?;
+        if let (FeedRound::Complete, waiting) =
+            take_feeds(endpoint, at, only, query, &answer).await.map_err(|e| stale(e,
+                "The replacement’s signed answer is behind this device. Ask the operator to compare its journal and clock with the last saved answer."))?
+        {
             return Ok(waiting);
         }
     }
-    Err(Outcome::PolicyInputStale.into())
+    Err(stale(
+        Outcome::PolicyInputStale.into(),
+        "Authority catch-up is incomplete. Keep the replacement connected and repeat the refresh from the saved position.",
+    ))
 }
 
 /// Apply the broker's current authority heads. Returns whether a burn they named still waits for the
@@ -601,6 +641,10 @@ pub(crate) async fn refresh_authority(
     client: &crate::BrokerClient,
 ) -> Result<bool> {
     let waiting = read_feeds_of(endpoint, client, None).await?;
+    if client.successor_space.is_some() {
+        // Device-wide resynchronization requires the home identity authority.
+        return Ok(waiting);
+    }
     // What was read a moment ago is not old: this device's clock is ahead. The news counts all the
     // same, but nothing that needs it current goes on by this clock.
     if endpoint.run(|ctx| crate::facts::read_too_old(ctx)).await? {
@@ -620,16 +664,64 @@ pub(crate) async fn refresh_authority(
     Ok(waiting)
 }
 
+/// A fresh group may need the original home while its source has no
+/// writer. Ask only for non-space scopes. Never advance any space's
+/// cursors, enable the outbox or mark device-wide resync complete.
+pub(crate) async fn read_organizer_home(
+    client: &crate::BrokerClient,
+    dest: SpaceId,
+    agreement: [u8; 32],
+) -> Result<()> {
+    use rtk_broker::endpoint_feeds::{FeedQuery, FeedSnapshot};
+    if client.successor_space.is_some() {
+        return Err(Outcome::Fenced.into());
+    }
+    for _ in 0..FEED_ROUNDS {
+        let (query, frame) = client
+            .endpoint
+            .run(move |ctx| {
+                let query = FeedQuery {
+                    device: ctx.inner.device,
+                    nonce: agreement,
+                    spaces: vec![],
+                    cursors: feed_cursors(ctx, None, None, &[])?,
+                };
+                let cap = rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+                let frame =
+                    crate::client::domain_frame(ctx, cap, "endpoint.feeds".into(), query.clone())?;
+                Ok((query, frame))
+            })
+            .await?;
+        let answer = client.domain(frame).await?;
+        let snapshot: rtk_proto::Signed<FeedSnapshot> = rtk_codec::from_slice(&answer.body)?;
+        let round = client
+            .endpoint
+            .run(move |ctx| apply_feed_snapshot(ctx, None, None, &query, &snapshot, Some(dest)))
+            .await?;
+        if matches!(round, FeedRound::Complete) {
+            return Ok(());
+        }
+    }
+    Err(Outcome::PolicyInputStale.into())
+}
+
 /// Apply one broker-signed feed snapshot and persist its cursors in the same transaction.
 /// Revocations and burns journaled after the cursors are recorded; heads (and with them the
 /// freshness gate) advance only when the snapshot read every scope through its head.
 fn apply_feed_snapshot(
     ctx: &mut crate::endpoint::Ctx<'_>,
     at: Option<&Partner>,
+    only: Option<SpaceId>,
     query: &rtk_broker::endpoint_feeds::FeedQuery,
     snapshot: &rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot>,
+    organizer: Option<SpaceId>,
 ) -> Result<FeedRound> {
-    let sequencer = at.map_or(ctx.inner.trust.broker, |partner| partner.key);
+    let sequencer = match only {
+        Some(space) => crate::succession::current(ctx.tx, space)?.ok_or(Outcome::Fenced)?,
+        None => at.map_or(ctx.inner.trust.broker, |partner| partner.key),
+    };
     let snapshot = rtk_proto::endpoint_feeds::verified(snapshot, query, &sequencer).inspect_err(
         |outcome| {
             if outcome == &Outcome::PolicyDenied {
@@ -650,30 +742,51 @@ fn apply_feed_snapshot(
         .unwrap_or_default();
     // A space came in since, or came back with a fresh leaf. The answer is dated after that and says
     // nothing of it (§4.6 step 5): ask again.
-    if feed_spaces(ctx, at)? != query.spaces {
+    if organizer.is_none() && feed_spaces(ctx, at, only)? != query.spaces {
         return Ok(FeedRound::Raced);
     }
     // Another refresh applied newer cursors since this query was built; ask again from them.
     if stored
         .iter()
-        .filter(|cursor| queried(cursor, &query.spaces))
+        .filter(|cursor| queried(cursor, &query.spaces, only))
         .ne(query.cursors.iter())
     {
         return Ok(FeedRound::Raced);
+    }
+    if only.is_some()
+        && snapshot
+            .cursors
+            .iter()
+            .any(|cursor| !queried(cursor, &query.spaces, only))
+    {
+        return Err(Outcome::SignatureInvalid.into());
     }
     if let Some(feeds) = &snapshot.feeds {
         let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
             rtk_codec::from_slice(&rtk_codec::to_vec(feeds)?)?;
         // Two commands read at the same time, and the later answer was applied first. This one is no
         // step back of the broker's, and what it says is older than what is held: ask again.
-        if crate::facts::overtaken(ctx, &feeds.statement, at)? {
-            return Ok(FeedRound::Raced);
-        }
         let read_at = feeds.statement.revocation_head.map(|(_, at)| at);
-        let both = read_at.is_some() && feeds.statement.burn_head.is_some();
-        crate::facts::apply_scoped_feeds(ctx, feeds, at)?;
-        if at.is_none() && both {
-            crate::rejoin::feeds_read(ctx.tx)?;
+        if let Some(dest) = organizer {
+            let home = snapshot.home.as_ref().ok_or(Outcome::PolicyInputStale)?;
+            crate::succession::record_home(
+                ctx,
+                dest,
+                query.nonce,
+                home,
+                feeds.verify(&sequencer)?,
+            )?;
+        } else if let Some(space) = only {
+            crate::facts::apply_appointed_feeds(ctx, space, feeds.verify(&sequencer)?)?;
+        } else {
+            if crate::facts::overtaken(ctx, &feeds.statement, at)? {
+                return Ok(FeedRound::Raced);
+            }
+            let both = read_at.is_some() && feeds.statement.burn_head.is_some();
+            crate::facts::apply_scoped_feeds(ctx, feeds, at)?;
+            if at.is_none() && both {
+                crate::rejoin::feeds_read(ctx.tx)?;
+            }
         }
         if let Some(at) = read_at {
             for (space, head) in &snapshot.logs {
@@ -699,12 +812,14 @@ fn apply_feed_snapshot(
             burn,
         )?;
     }
-    stored.retain(|cursor| !queried(cursor, &query.spaces));
+    stored.retain(|cursor| !queried(cursor, &query.spaces, only));
     stored.extend(snapshot.cursors.iter().copied());
     stored.sort_by_key(|cursor| cursor.scope);
     ctx.tx.put(FEED_CURSORS, &cursors_of(at), &stored)?;
     if snapshot.feeds.is_some() {
-        crate::receive::retry_waiting(ctx)?;
+        if organizer.is_none() {
+            crate::receive::retry_waiting(ctx)?;
+        }
         Ok(FeedRound::Complete)
     } else {
         Ok(FeedRound::Partial)

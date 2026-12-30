@@ -114,6 +114,7 @@ pub(crate) mod secret_use;
 #[cfg(any(unix, windows))]
 pub mod server;
 pub mod service;
+pub mod succession;
 pub mod supervisor;
 #[cfg(any(unix, windows))]
 pub mod user_service;

@@ -92,6 +92,10 @@ pub struct CreationOptions {
 }
 #[derive(Clone, Debug, Default)]
 pub struct PolicyChange {
+    /// Replace the eligible brokers of a space. An empty set clears the policy.
+    pub successors: Option<BTreeSet<rtk_proto::BrokerId>>,
+    /// Group administrators may choose a threshold above a bare majority.
+    pub succession_quorum: Option<usize>,
     pub labels: Option<rtk_labels::labels::SpaceLabelPolicy>,
     pub policy: Option<TemplatePolicy>,
     pub confidentiality: Option<rtk_types::Confidentiality>,
@@ -143,6 +147,10 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     policy.policy.floor.check()?;
     crate::auto_admit::check_shape(policy)?;
+    if let Some(plan) = &policy.succession {
+        plan.validate(&space::admission_lock(group))
+            .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
+    }
     crate::transparent::check_agreement(policy, group)?;
     // The policy says what newcomers and later members see, and the group does it (§7.3).
     if policy.kind == SpaceKind::Group
@@ -250,7 +258,8 @@ fn listed_join_mode(current: rtk_proto::JoinMode) -> rtk_proto::JoinMode {
 
 /// Whether `author` may change the space from `record` to `next`. Every step into or out of
 /// Listed, and every edit of a listed card, takes `list` (§13.9). A change of that and nothing
-/// else takes no more; any other takes administration of the space.
+/// else takes no more. A direct space's creator may name its eligible successors.
+/// Other changes take administration of the space.
 fn require_author(
     record: &SpaceRecord,
     next: &SpacePolicy,
@@ -272,6 +281,20 @@ fn require_author(
     expected.generation = next.generation;
     expected.policy.discoverability = to;
     expected.card = next.card.clone();
+    // Neither principal has general administrative rights in a direct space.
+    // Its creator can publish the eligible list. Both still have to sign a move.
+    if current.creator == author
+        && matches!(current.kind, SpaceKind::Direct { .. })
+        && next.succession != current.succession
+        && *group == record.group
+    {
+        let mut named = current.clone();
+        named.generation = next.generation;
+        named.succession.clone_from(&next.succession);
+        if named == *next {
+            return Ok(());
+        }
+    }
     let step = to == Listed || (from, to) == (Listed, Unlisted);
     if listing && step && *group == record.group && *next == expected {
         return Ok(());
@@ -547,6 +570,9 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
             if record.state == crate::SpaceState::PendingPublication {
+                if let Some(plan) = &record.policy.recovery {
+                    crate::contradiction::require_consistent_broker(ctx, plan.source)?;
+                }
                 if record.policy.creator != ctx.principal()? {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -592,6 +618,13 @@ impl Endpoint {
         options: PolicyChange,
     ) -> Result<(OutboxId, Generation)> {
         self.run_changed(move |ctx| {
+            if options
+                .successors
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            {
+                crate::succession::require_naming(ctx.tx, space)?;
+            }
             let mut record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
             crate::recovery_evidence::require_ready(ctx)?;
@@ -609,6 +642,32 @@ impl Endpoint {
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if options.succession_quorum.is_some()
+                && (next.kind != SpaceKind::Group
+                    || options.successors.as_ref().is_none_or(BTreeSet::is_empty))
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if let Some(brokers) = options.successors {
+                let group = if !brokers.is_empty() && next.kind == SpaceKind::Group {
+                    let principals = crate::succession::administrators(ctx, &record, ctx.now)?;
+                    let required = options
+                        .succession_quorum
+                        .unwrap_or(principals.len() / 2 + 1);
+                    Some(rtk_broker::succession::AdministratorVote {
+                        principals,
+                        required,
+                    })
+                } else {
+                    None
+                };
+                next.succession = (!brokers.is_empty()).then_some(rtk_broker::succession::Plan {
+                    origin: crate::sequencer::key(ctx, space)?,
+                    brokers,
+                    group,
+                    pair: None,
+                });
+            }
             if let Some(buckets) = options.size_buckets {
                 next.buckets = buckets;
             }
@@ -999,6 +1058,7 @@ impl Endpoint {
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
+                policy.succession = record.policy.succession.clone();
                 let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
                 crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
                 if snapshot.retention == Some(retention) && stored == policy {
@@ -1508,12 +1568,16 @@ pub(crate) fn check_commit(
     }
     Ok(())
 }
+/// A verified MLS key refresh that changed neither the roster nor policy (§18.4).
+pub(crate) const RENEWAL: &str = "space-key-renewal";
+
 pub(crate) fn commit_applied(
     ctx: &Ctx<'_>,
     record: &mut SpaceRecord,
     device: DeviceId,
     seq: rtk_types::Seq,
     group: &GroupPolicy,
+    renewal: bool,
 ) -> Result<()> {
     let key = pending_key(record.space, device);
     if let Some(change) = ctx.tx.get::<Change>(PENDING, &key)?
@@ -1529,6 +1593,14 @@ pub(crate) fn commit_applied(
         record.group = change.group;
         record.policy_statement = change.statement;
         ctx.tx.delete(PENDING, &key)?;
+    } else if renewal && *group == record.group {
+        // Remember this at merge time. A later inspection cannot recover
+        // the verified summary from the ciphertext after epoch erasure.
+        ctx.tx.put(
+            RENEWAL,
+            &crate::store::seq_key(record.space, record.cursor),
+            &(),
+        )?;
     }
     Ok(())
 }
@@ -1756,10 +1828,14 @@ impl Endpoint {
         news: Option<&tokio::sync::mpsc::Sender<crate::departure::Affected>>,
     ) -> Result<()> {
         let limited = news.is_some();
+        let only = client.successor_space;
         let left = self
             .run(move |ctx| {
                 let mut left = Vec::new();
                 for record in space::all(ctx.tx)? {
+                    if !crate::succession::maintains(ctx.tx, only, record.space)? {
+                        continue;
+                    }
                     if let Some(id) = pending_native(ctx.tx, record.space)?
                         && !crate::contact::admits_with(ctx, record.space, id)?
                     {
@@ -1789,7 +1865,12 @@ impl Endpoint {
         let finished = left.into_iter().map(async |(space, id)| {
             let id = match id {
                 Some(id) => id,
-                None => match self.run_changed(move |ctx| resume_order(ctx, space)).await {
+                None => match self.run_changed(move |ctx| {
+                    if !crate::succession::maintains(ctx.tx, only, space)? {
+                        return Ok(None);
+                    }
+                    resume_order(ctx, space)
+                }).await {
                     Ok(Some(id)) => id,
                     Ok(None) => return,
                     Err(error) => {

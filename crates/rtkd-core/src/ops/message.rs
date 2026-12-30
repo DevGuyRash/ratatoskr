@@ -109,7 +109,7 @@ pub(super) async fn draft(
 
     let has_attachments = !attachments.is_empty();
     let blobs = if !preview && has_attachments {
-        Some(runtime.sequencer().await?)
+        Some(runtime.sequencer_for(input.space).await?)
     } else {
         None
     };
@@ -275,11 +275,13 @@ pub(super) async fn dispatch(
                 true => std::time::Duration::from_secs(10),
                 false => std::time::Duration::from_secs(2),
             };
-            let status = endpoint.broker_status().await;
-            let reached = status.is_some_and(|status| status.in_session());
+            let route = endpoint.sequencer_for(space).await;
+            let reached = route
+                .as_ref()
+                .is_ok_and(|client| client.status().borrow().in_session());
             if let Ok(id) = &queued_send
                 && (must_hear || reached)
-                && let Ok(client) = endpoint.sequencer().await
+                && let Ok(client) = route
             {
                 match client.wait_accepted(*id, patience).await {
                     Ok(_) => {
@@ -325,7 +327,7 @@ pub(super) async fn dispatch(
                         .map_err(domain)?
                     {
                         endpoint
-                            .sequencer()
+                            .retention_client(input.message.space)
                             .await?
                             .claim_view(input.message)
                             .await
@@ -402,7 +404,7 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
-            let blobs = endpoint.sequencer().await?;
+            let blobs = endpoint.retention_client(input.message.space).await?;
             attachment_read(input, endpoint.endpoint(), blobs.as_ref()).await
         }
         (OperationId::MessageSearch, Request::MessageSearch(input)) => {
@@ -410,7 +412,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::MessageModerate, Request::MessageModerate(input)) => {
             endpoint
-                .sequencer()
+                .sequencer_for(input.message.space)
                 .await?
                 .moderate_post(input.message, input.hidden)
                 .await
@@ -621,7 +623,7 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::ApprovalRevoke, Request::ApprovalRevoke(input)) => {
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.message.space).await?;
             let stopped = endpoint
                 .endpoint()
                 .revoke_approval(input.message, &client)
@@ -676,7 +678,7 @@ pub(super) async fn dispatch(
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.retention_client(input.message.space).await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
             // Only a verified burn ends a gift. If the answer is lost, the same
             // journal notice drives secret_ends::settle_created on replay.
@@ -816,6 +818,10 @@ async fn reshare(
             .map_err(domain)?;
         messages.push(announcement);
     }
+    let space = messages
+        .first()
+        .ok_or_else(|| Error::malformed("reshare messages"))?
+        .space;
     let queued = endpoint
         .endpoint()
         .reshare(
@@ -837,7 +843,7 @@ async fn reshare(
             Some("the copies are queued; they are sent when the broker is reachable"),
         )
     };
-    let Ok(client) = endpoint.sequencer().await else {
+    let Ok(client) = endpoint.sequencer_for(space).await else {
         return pending();
     };
     client.flush();
@@ -868,11 +874,17 @@ async fn cross_post(
     runtime: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Value> {
+    let source = input
+        .sources
+        .first()
+        .ok_or_else(|| Error::malformed("cross-post sources"))?
+        .space;
+    let client = runtime.sequencer_for(source).await?;
     cross_post_endpoint(
         operation,
         input,
         runtime.endpoint(),
-        runtime.sequencer().await?,
+        client,
         &context.changes,
     )
     .await
@@ -1299,7 +1311,19 @@ async fn search(
         .as_deref()
         .map(|cursor| serde_json::from_str(cursor).map_err(|_| Error::malformed("search cursor")))
         .transpose()?;
-    let selected = input.space.or(input.page.space);
+    // Resolve an explicitly selected archive only. Search cursors and
+    // results continue to name the source and retain its view accounting.
+    let (selected, through) = match input.space.or(input.page.space) {
+        Some(id) => {
+            let (source, through) = endpoint
+                .endpoint()
+                .recovery_prefix(id)
+                .await
+                .map_err(domain)?;
+            (Some(source), through)
+        }
+        None => (None, None),
+    };
     if selected
         .zip(cursor)
         .is_some_and(|(space, cursor)| space != cursor.space)
@@ -1319,7 +1343,7 @@ async fn search(
         let mut after = cursor
             .filter(|cursor| cursor.space == space)
             .map(|cursor| cursor.seq);
-        loop {
+        'pages: loop {
             let found = endpoint
                 .endpoint()
                 .search_after(space, input.query.clone(), after, 256)
@@ -1329,6 +1353,9 @@ async fn search(
                 break;
             }
             for reference in found {
+                if through.is_some_and(|end| reference.seq > end) {
+                    break 'pages;
+                }
                 after = Some(reference.seq);
                 let message = match read(endpoint, reference).await {
                     Ok(message) => message,

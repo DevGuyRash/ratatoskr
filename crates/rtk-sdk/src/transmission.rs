@@ -532,10 +532,19 @@ pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
 }
 
 /// Durable user intent also invalidates an active connection's send de-duplication cache.
-pub(crate) fn take_redrives(ctx: &Ctx<'_>) -> Result<Vec<OutboxId>> {
+pub(crate) fn take_redrives(
+    ctx: &Ctx<'_>,
+    subscribed: Option<&std::collections::BTreeSet<rtk_types::SpaceId>>,
+) -> Result<Vec<OutboxId>> {
     let rows = ctx.tx.scan::<OutboxId>(REDRIVE, &[])?;
     let mut ids = Vec::with_capacity(rows.len());
     for (key, id) in rows {
+        if let Some(spaces) = subscribed
+            && let Some(entry) = crate::outbox::load(ctx.tx, id)?
+            && !spaces.contains(&entry.space)
+        {
+            continue;
+        }
         ctx.tx.delete(REDRIVE, &key)?;
         ids.push(id);
     }

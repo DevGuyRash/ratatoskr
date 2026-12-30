@@ -1644,6 +1644,18 @@ where
     let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
         return not_found();
     };
+    // Process tests can withhold one public lookup without taking down
+    // the home service or changing its directory (§§4.3, 15.4).
+    #[cfg(feature = "test-clock")]
+    if let LookupIdentifier::Principal(id) = &identifier
+        && rtk_env::failpoint!(&format!(
+            "kt.unavailable.{}",
+            data_encoding::HEXLOWER.encode(id.as_bytes())
+        ))
+        .is_err()
+    {
+        return not_found();
+    }
     // A prefix or malformed handle isn't an exact lookup. Only a failure
     // to answer a valid query should report an unavailable log.
     if identifier.alpha().is_err() {

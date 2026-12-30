@@ -274,8 +274,7 @@ pub(crate) mod enabled {
             .into_iter()
             .find(|record| record.owner == runtime.principal() && record.view.registration == id)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
-        let client = runtime.sequencer().await?;
-        let removed = is_removed(&client, &record).await?;
+        let removed = is_removed(&runtime, &record).await?;
         Ok((record.view, removed))
     }
 
@@ -297,12 +296,13 @@ pub(crate) mod enabled {
         Ok(status.removed)
     }
 
-    async fn is_removed(client: &rtk_sdk::BrokerClient, record: &Record) -> Result<bool> {
+    async fn is_removed(runtime: &EndpointRuntime, record: &Record) -> Result<bool> {
         if record.removed {
             return Ok(true);
         }
         for destination in &record.view.destinations {
-            if removed_in_space(client, destination.space, record.view.registration).await? {
+            let client = runtime.sequencer_for(destination.space).await?;
+            if removed_in_space(&client, destination.space, record.view.registration).await? {
                 return Ok(true);
             }
         }
@@ -413,9 +413,9 @@ pub(crate) mod enabled {
                     })
                     .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
                 let record = &records[index];
-                let client = runtime.sequencer().await?;
                 let mut committed = None;
                 for destination in &record.view.destinations {
+                    let client = runtime.sequencer_for(destination.space).await?;
                     let space_store = store(&context, destination.space)?;
                     let registration = Registration::open(space_store.clone(), input.registration)
                         .await
@@ -529,9 +529,9 @@ pub(crate) mod enabled {
         let mut bytes = [0u8; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
         let id = RegistrationId::from_bytes(bytes);
-        let client = runtime.sequencer().await?;
         let identity = endpoint.identity().await.map_err(domain)?;
         for destination in &input.destinations {
+            let client = runtime.sequencer_for(destination.space).await?;
             let info = endpoint
                 .space_info(destination.space)
                 .await
@@ -648,8 +648,7 @@ pub(crate) mod enabled {
             }) {
                 continue;
             }
-            let client = runtime.sequencer().await?;
-            if !is_removed(&client, &record).await? {
+            if !is_removed(runtime, &record).await? {
                 items.push(record.view);
             }
         }

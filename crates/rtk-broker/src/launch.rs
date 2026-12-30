@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::succession::fresh;
+use futures::FutureExt;
 use rtk_env::{Clock, SystemClock};
 use rtk_kt::OperatorStatement;
 use rtk_net::tls::TlsIdentity;
@@ -293,6 +295,8 @@ async fn launch_with(
             restored,
             config.state.progress_dir.as_deref(),
         )?)
+    } else if config.state.successor.is_some() {
+        succession_progress(config)?
     } else {
         None
     };
@@ -304,14 +308,19 @@ async fn launch_with(
     if !config.state.embedded && !statement.storage().qualified() {
         tracing::warn!(target: "rtk_service", "§19 storage: unqualified. Declare volume or storage-layer encryption and a backup retention bound.");
     }
-    let mut launched = launch_stores(
+    let Opened::Service(mut launched) = launch_stores(
         config,
         &mut copied,
-        enrollment,
-        metadata,
         personal.as_ref().map(|p| p.records.as_path()),
+        Job::Serve {
+            enrollment,
+            metadata,
+        },
     )
-    .await?;
+    .await?
+    else {
+        return Err(BrokerError::Failed("expected broker service"));
+    };
     if copied.is_some() && launched.mode() == ServingMode::Serving {
         // Nothing is missing from it, so it is the server.
         if config.state.embedded {
@@ -324,7 +333,7 @@ async fn launch_with(
     launched.copied = copied;
     launched.held = Some(held);
     launched.personal = personal;
-    Ok(launched)
+    Ok(*launched)
 }
 
 fn unusable(error: std::io::Error) -> BrokerError {
@@ -439,14 +448,215 @@ fn holds_database(directory: &std::path::Path) -> BrokerResult<bool> {
     Ok(false)
 }
 
+// Both operator steps use the configured stores and their ordinary opening
+// rules. They never start a listener or run the home broker's services.
+enum Job {
+    Serve {
+        enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+        metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    },
+    Inspect(
+        rtk_types::SpaceId,
+        Option<Box<fresh::Assembly>>,
+        rtk_delivery::VoterSelection,
+    ),
+    Install(Box<crate::succession::Appointment>),
+    Retire(Box<rtk_proto::Signed<crate::succession::RetireVote>>),
+    Open(Box<rtk_proto::Signed<fresh::Opening>>),
+}
+enum Opened {
+    Service(Box<Launched>),
+    Offer(
+        Box<rtk_proto::Signed<crate::succession::Offer>>,
+        Option<rtk_types::SpaceId>,
+    ),
+    Certified(Box<crate::succession::fresh::Inspection>),
+    Installed,
+    Retired(Box<rtk_proto::Signed<rtk_delivery::Retirement>>),
+    Receipt(Box<rtk_proto::Signed<fresh::Receipt>>),
+}
+
+// Changing the configuration to a standalone replacement must not
+// discard observations made when the original server was personal.
+fn succession_progress(config: &BrokerConfig) -> BrokerResult<Option<place::Personal>> {
+    let dir = &config.state.dir;
+    if config.state.progress_dir.is_some()
+        || dir.join("progress-owner").try_exists().map_err(unusable)?
+    {
+        place::check_embedded_machine(dir)?;
+        if !crate::keys::has_seed(dir) {
+            return Err(BrokerError::Config("Restore the original personal broker.seed to check its progress before succession.".into()));
+        }
+        return place::personal(dir, false, config.state.progress_dir.as_deref()).map(Some);
+    }
+    Ok(None)
+}
+
+async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
+    if config.state.successor.is_none() {
+        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+    }
+    let _held = hold(&config.state.dir).await?;
+    config.check_primary_layout().await?;
+    let mut copied = standing(config, false)?;
+    if copied.is_some() {
+        return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+    }
+    tls_identity(config)?;
+    if trust(config)?.is_empty() {
+        return Err(BrokerError::refused(rtk_types::Outcome::NotAdmitted));
+    }
+    let personal = succession_progress(config)?;
+    launch_stores(
+        config,
+        &mut copied,
+        personal.as_ref().map(|p| p.records.as_path()),
+        job,
+    )
+    .await
+}
+
+/// The replacement operator attests to this exact, currently recoverable tip (§18.4).
+pub async fn succession_offer(
+    config: &BrokerConfig,
+    space: rtk_types::SpaceId,
+) -> BrokerResult<rtk_proto::Signed<crate::succession::Offer>> {
+    Ok(succession_status(config, space).await?.0)
+}
+
+/// Return the agreed destination on a second inspection after restart.
+pub async fn succession_status(
+    config: &BrokerConfig,
+    space: rtk_types::SpaceId,
+) -> BrokerResult<(
+    rtk_proto::Signed<crate::succession::Offer>,
+    Option<rtk_types::SpaceId>,
+)> {
+    selected_succession(config, space, Default::default()).await
+}
+
+/// Choose the intended quorum for an intact appointment. An empty
+/// selection uses the first threshold of eligible principals in ID order.
+pub async fn selected_succession(
+    config: &BrokerConfig,
+    space: rtk_types::SpaceId,
+    selection: rtk_delivery::VoterSelection,
+) -> BrokerResult<(
+    rtk_proto::Signed<crate::succession::Offer>,
+    Option<rtk_types::SpaceId>,
+)> {
+    match offline(config, Job::Inspect(space, None, selection)).await? {
+        Opened::Offer(proposal, agreed) => Ok((*proposal, agreed)),
+        _ => Err(BrokerError::Failed("expected succession offer")),
+    }
+}
+
+/// Check a fresh appointment against the original stores (§18.4). This
+/// never changes the holder or authorizes service under either space ID.
+pub async fn check_fresh_appointment(
+    config: &BrokerConfig,
+    certificate: crate::succession::fresh::Certificate,
+) -> BrokerResult<crate::succession::fresh::Inspection> {
+    inspect_assembly(
+        config,
+        fresh::Assembly {
+            certificate,
+            agreements: Vec::new(),
+        },
+    )
+    .await
+}
+
+/// Save only a complete set of agreements to the exact decision. A quorum
+/// certificate alone is for inspection and cannot reserve a roster.
+pub async fn accept_fresh_agreements(
+    config: &BrokerConfig,
+    assembly: fresh::Assembly,
+) -> BrokerResult<fresh::Inspection> {
+    if assembly.agreements.is_empty() {
+        return Err(BrokerError::refused(rtk_types::Outcome::PolicyDenied));
+    }
+    inspect_assembly(config, assembly).await
+}
+
+async fn inspect_assembly(
+    config: &BrokerConfig,
+    assembly: fresh::Assembly,
+) -> BrokerResult<fresh::Inspection> {
+    let space = assembly.certificate.offer.statement.proposal.space;
+    match offline(
+        config,
+        Job::Inspect(space, Some(Box::new(assembly)), Default::default()),
+    )
+    .await?
+    {
+        Opened::Certified(plan) => Ok(*plan),
+        _ => Err(BrokerError::Failed("expected verified appointment")),
+    }
+}
+
+/// Open the certified successor and close its source. Retry with exactly
+/// the same organizer statement after an interruption.
+pub async fn open_successor(
+    config: &BrokerConfig,
+    opening: rtk_proto::Signed<fresh::Opening>,
+) -> BrokerResult<rtk_proto::Signed<fresh::Receipt>> {
+    match offline(config, Job::Open(Box::new(opening))).await? {
+        Opened::Receipt(receipt) => Ok(*receipt),
+        _ => Err(BrokerError::Failed("expected successor receipt")),
+    }
+}
+
+/// Permanently exclude a decision before the signer votes again (§18.4).
+pub async fn retire_vote(
+    config: &BrokerConfig,
+    request: rtk_proto::Signed<crate::succession::RetireVote>,
+) -> BrokerResult<rtk_proto::Signed<rtk_delivery::Retirement>> {
+    match offline(config, Job::Retire(Box::new(request))).await? {
+        Opened::Retired(receipt) => Ok(*receipt),
+        _ => Err(BrokerError::Failed("expected retirement receipt")),
+    }
+}
+
+/// Install both members' decision before the new process serves (§18.4).
+pub async fn take_over(
+    config: &BrokerConfig,
+    decision: crate::succession::Appointment,
+) -> BrokerResult<()> {
+    match offline(config, Job::Install(Box::new(decision))).await? {
+        Opened::Installed => Ok(()),
+        _ => Err(BrokerError::Failed("expected appointment")),
+    }
+}
+
 async fn launch_stores(
     config: &BrokerConfig,
     copied: &mut Option<place::Copied>,
-    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
-    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
     records: Option<&std::path::Path>,
-) -> BrokerResult<Launched> {
-    if enrollment.is_some() && config.server.proxy_ca.is_some() {
+    job: Job,
+) -> BrokerResult<Opened> {
+    // Fail before any transfer, including settings that would otherwise
+    // prevent the configured successor from starting after installation.
+    if config.state.successor.is_some()
+        && (!config.state.bootstrap_kt.is_empty()
+            || config.lease != LeaseConfig::Single
+            || config.state.embedded
+            || config.federation.is_some()
+            || config.journal.witnessing.is_some()
+            || config.journal.witnessed_heads.is_some()
+            || config.operator.inclusion.is_some()
+            || matches!(config.journal.targets()?, JournalTargets::ObjectStore(_)))
+    {
+        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+    }
+    if matches!(
+        &job,
+        Job::Serve {
+            enrollment: Some(_),
+            ..
+        }
+    ) && config.server.proxy_ca.is_some()
+    {
         return Err(BrokerError::Config(
             "device codes require direct TLS".into(),
         ));
@@ -474,10 +684,7 @@ async fn launch_stores(
                         Arc::new(SystemClock),
                     )
                     .await?;
-                    start(
-                        config, primary, authority, evidence, false, restored, enrollment, metadata,
-                    )
-                    .await
+                    open(config, primary, authority, evidence, false, restored, job).await
                 }
                 JournalTargets::Separate {
                     authority: JournalTarget::Sqlite { path: a },
@@ -486,10 +693,7 @@ async fn launch_stores(
                     let [authority, evidence] =
                         sqlite_journals(config, a, e, records, copied).await?;
                     let restored = copied.is_some();
-                    start(
-                        config, primary, authority, evidence, false, restored, enrollment, metadata,
-                    )
-                    .await
+                    open(config, primary, authority, evidence, false, restored, job).await
                 }
                 JournalTargets::Separate { .. } => Err(BrokerError::Config(
                     "a SQLite primary keeps both journals in SQLite or in an object store: \
@@ -518,20 +722,14 @@ async fn launch_stores(
                         Arc::new(SystemClock),
                     )
                     .await?;
-                    start(
-                        config, primary, authority, evidence, true, restored, enrollment, metadata,
-                    )
-                    .await
+                    open(config, primary, authority, evidence, true, restored, job).await
                 }
                 JournalTargets::Separate {
                     authority: a @ JournalTarget::Postgres { .. },
                     evidence: e @ JournalTarget::Postgres { .. },
                 } => {
                     let (authority, evidence) = pg_journals(config, [a, e], &primary).await?;
-                    start(
-                        config, primary, authority, evidence, true, restored, enrollment, metadata,
-                    )
-                    .await
+                    open(config, primary, authority, evidence, true, restored, job).await
                 }
                 JournalTargets::Separate {
                     authority: JournalTarget::Sqlite { path: a },
@@ -540,10 +738,7 @@ async fn launch_stores(
                     let [authority, evidence] =
                         sqlite_journals(config, a, e, records, copied).await?;
                     let restored = copied.is_some();
-                    start(
-                        config, primary, authority, evidence, true, restored, enrollment, metadata,
-                    )
-                    .await
+                    open(config, primary, authority, evidence, true, restored, job).await
                 }
                 JournalTargets::Separate { .. } => Err(BrokerError::Config(
                     "both journals must use the same backend".into(),
@@ -711,6 +906,201 @@ pub(crate) async fn pg_journals(
 }
 
 // The two optional services each come from a different assembler (enrollment, the header policy).
+async fn open<P, J>(
+    config: &BrokerConfig,
+    primary: P,
+    authority: J,
+    evidence: J,
+    postgres: bool,
+    restored: bool,
+    job: Job,
+) -> BrokerResult<Opened>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if restored && config.state.successor.is_some() {
+        return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+    }
+    if let Job::Serve {
+        enrollment,
+        metadata,
+    } = job
+    {
+        return start(
+            config, primary, authority, evidence, postgres, restored, enrollment, metadata,
+        )
+        .await
+        .map(|running| Opened::Service(Box::new(running)));
+    }
+    let recovery = crate::partner_return::Start::read(&primary, &evidence).await?;
+    recovery.require_finished(Some(&config.state.dir))?;
+    let mut keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;
+    keys.recover_member_projection(&config.state.dir)?;
+    let file = config.state.dir.join("audit.db");
+    if !file.is_file() {
+        return Err(BrokerError::Failed("missing original signed audit log"));
+    }
+    let mut audit = crate::audit::AuditStore::open(file)?;
+    let files = crate::blob::succession::Files::new(
+        &config.state.dir,
+        config.state.former_seed.as_deref(),
+        &keys,
+    )?;
+    let compute = Arc::new(rtk_crypto::ComputePool::new(
+        std::num::NonZeroUsize::MIN,
+        std::num::NonZeroUsize::MIN,
+    )?);
+    let journals = crate::journal::Journals::new(
+        primary,
+        authority,
+        evidence,
+        compute,
+        tokio_util::task::TaskTracker::new(),
+    );
+    let (report, pending) = journals
+        .restore(false, false, &recovery, None, SystemClock.now())
+        .await?;
+    if report.mode != ServingMode::Serving || pending.is_some() {
+        return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
+    }
+    recovery
+        .check_start(&journals.primary, &journals.evidence, false)
+        .await?;
+    match job {
+        Job::Inspect(space, submitted, selection) => {
+            let path = config
+                .signing_directory()
+                .join(format!("members-{space}.rce"));
+            let mut prior = fresh::accepted(&path, &keys.verifying_key(), space)?;
+            if let Some(saved) = &prior
+                && crate::succession::was_retired(&journals.primary, &saved.plan.statement).await?
+            {
+                prior = None;
+            }
+            let destination = prior.as_ref().map(|a| a.plan.destination);
+            let (mut offer, policy, devices, signers) = crate::succession::inspect(
+                &journals,
+                space,
+                &keys,
+                SystemClock.now(),
+                &mut audit,
+                submitted.as_deref().map(|a| &a.certificate),
+            )
+            .await?;
+            if let Some(assembly) = submitted {
+                if let Some(first) = assembly.certificate.ballots.first()
+                    && crate::succession::was_retired(
+                        &journals.primary,
+                        &first.vote.statement.decision,
+                    )
+                    .await?
+                {
+                    return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+                }
+                let held = &assembly.certificate.offer.statement;
+                if held.proposal != offer.proposal || held.epoch != offer.epoch {
+                    return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+                }
+                let now = offer.checked_at;
+                let (plan, accepted) = journals
+                    .compute()
+                    .submit(move || -> BrokerResult<_> {
+                        let plan = assembly.certificate.verify(&policy, &devices, &signers)?;
+                        if assembly.agreements.is_empty() {
+                            return Ok((plan, None));
+                        }
+                        if let Some(previous) = prior {
+                            if previous.plan != plan {
+                                return Err(BrokerError::refused(rtk_types::Outcome::CasConflict));
+                            }
+                            if previous.assembly.agreements == assembly.agreements {
+                                // The persisted receipt dates the approvals. A
+                                // reply lost before expiry is still retrievable.
+                                plan.verify_agreements(
+                                    &devices,
+                                    &assembly.agreements,
+                                    previous.at,
+                                )?;
+                                return Ok((plan, None));
+                            }
+                        }
+                        plan.verify_agreements(&devices, &assembly.agreements, now)?;
+                        let record = fresh::Accepted {
+                            plan: plan.clone(),
+                            assembly: *assembly,
+                            at: now,
+                        };
+                        Ok((plan, Some(record)))
+                    })?
+                    .await??;
+                let work = fresh::original_work(&journals.evidence, offer.proposal.evidence, &plan)
+                    .await?;
+                let signed = journals
+                    .compute()
+                    .submit(move || -> BrokerResult<_> {
+                        let signed = rtk_proto::Signed::sign(work, keys.signing())?;
+                        if let Some(record) = accepted {
+                            let receipt = rtk_proto::Signed::sign(record, keys.signing())?;
+                            crate::witnessing::persist(&path, &crate::wire::encode(&receipt)?)?;
+                        }
+                        Ok(signed)
+                    })?
+                    .await??;
+                return Ok(Opened::Certified(Box::new((plan, signed))));
+            }
+            offer.proposal.selection.attempt = selection.attempt;
+            if !selection.voters.is_empty() {
+                offer.proposal.selection.voters = selection.voters;
+            }
+            offer.proposal.statement(&policy, &devices)?;
+            let signed = journals
+                .compute()
+                .submit(move || rtk_proto::Signed::sign(offer, keys.signing()))?
+                .await??;
+            Ok(Opened::Offer(Box::new(signed), destination))
+        }
+        Job::Open(opening) => {
+            let path = config
+                .signing_directory()
+                .join(format!("members-{}.rce", opening.statement.source));
+            let receipt = crate::succession::switch::open(
+                &journals,
+                &keys,
+                &SystemClock,
+                &mut audit,
+                &files,
+                &path,
+                *opening,
+            )
+            .boxed()
+            .await?;
+            Ok(Opened::Receipt(Box::new(receipt)))
+        }
+        Job::Retire(request) => {
+            let receipt = crate::succession::retire_vote(&journals, &keys, *request)
+                .boxed()
+                .await?;
+            Ok(Opened::Retired(Box::new(receipt)))
+        }
+        Job::Install(decision) => {
+            let leases = Leases::single(keys.broker_id());
+            crate::succession::start(
+                &journals,
+                &leases,
+                &keys,
+                Some(*decision),
+                &SystemClock,
+                &mut audit,
+                &files,
+            )
+            .await?;
+            Ok(Opened::Installed)
+        }
+        Job::Serve { .. } => Err(BrokerError::Failed("expected offline action")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start<P, J>(
     config: &BrokerConfig,
@@ -727,7 +1117,8 @@ where
     J: JournalStore + Clone + 'static,
 {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let keys = BrokerKeys::load_or_create(&config.state.dir, KT_KEY_NAME)?;
+    let signing = config.signing_directory();
+    let keys = BrokerKeys::load_or_create(&signing, KT_KEY_NAME)?;
     let holder = keys.broker_id();
     let leases = match &config.lease {
         LeaseConfig::Single => Leases::single(holder),
@@ -870,7 +1261,7 @@ where
         config.server.listen,
         operator_statement(&config.operator),
         push,
-        config.state.dir.clone(),
+        signing,
     )
     .limits(config.limits)
     .rates(config.rate)
@@ -885,6 +1276,13 @@ where
     .enrollment(enrollment)
     .suppressed_cards(config.suppressed_cards.clone())
     .moderators(config.operator.moderators.iter().copied());
+    let broker = if config.state.successor.is_some() {
+        broker
+            .surviving_files(config.state.dir.clone())
+            .former_seed(config.state.former_seed.clone())
+    } else {
+        broker
+    };
     let broker = match metadata {
         Some(extension) => broker.metadata_extension(extension),
         None => broker,

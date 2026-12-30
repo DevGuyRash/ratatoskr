@@ -403,6 +403,15 @@ pub(crate) fn sequenced(
     tx.put(LOG, &seq_key(space, seq), &(sender, position))
 }
 
+/// The sender and chain position noted by the sequenced delivery.
+pub(crate) fn sender_position(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    seq: Seq,
+) -> Result<Option<(DeviceId, u64)>> {
+    tx.get(LOG, &seq_key(space, seq))
+}
+
 /// This device joins `space`, or returns to it, where the senders' chains stand at `heads`: what
 /// lies between them and the heads it knew is owed to it. Called before it takes the new heads.
 pub(crate) fn joined(

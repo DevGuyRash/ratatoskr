@@ -12,17 +12,21 @@ pub struct Anchor {
     pub seq: Seq,
     pub hash: [u8; 32],
 }
+/// A replacement attempt within one generation. Only these principals
+/// may bind or retire this decision. The number is not a priority.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoterSelection {
+    pub voters: BTreeSet<PrincipalId>,
+    pub attempt: u64,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuccessionStatement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<VoterSelection>,
     pub space: SpaceId,
     pub new_broker: BrokerId,
     pub generation: Generation,
     pub anchor: Anchor,
-}
-impl Statement for SuccessionStatement {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sequencer-succession", KeyClass::Device)
-    }
 }
 /// An eligible device's key and the checkpoint it actually verified, supplied from authenticated
 /// roster and checkpoint records. These facts never come from the succession statement itself.
@@ -49,7 +53,8 @@ pub enum SuccessionQuorum {
     },
 }
 impl SuccessionQuorum {
-    fn required(&self) -> Result<(BTreeSet<PrincipalId>, usize)> {
+    /// The distinct eligible principals and the attainable quorum (§18.4).
+    pub fn required(&self) -> Result<(BTreeSet<PrincipalId>, usize)> {
         match self {
             Self::Admins { principals, k }
                 if *k > principals.len() / 2 && *k <= principals.len() =>
@@ -63,7 +68,9 @@ impl SuccessionQuorum {
                 counterpart,
                 represented,
                 bridge,
-            } if counterpart != bridge && represented.is_none_or(|p| p != *bridge) => {
+            } if counterpart != bridge
+                && represented.is_none_or(|p| p != *bridge && p != *counterpart) =>
+            {
                 let mut s = BTreeSet::from([*counterpart]);
                 if let Some(p) = represented {
                     s.insert(*p);
@@ -83,11 +90,34 @@ pub struct SuccessionPolicy {
     pub quorum: SuccessionQuorum,
     pub devices: BTreeMap<DeviceId, SuccessionSigner>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SuccessionVote {
-    pub device: DeviceId,
-    pub statement: Signed<SuccessionStatement>,
+/// The named server has durably excluded this exact decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retirement {
+    pub decision: SuccessionStatement,
+    pub server: VerifyingKey,
 }
+impl Statement for Retirement {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.retired/1", KeyClass::Broker)
+    }
+}
+/// A voter's signature covers the decision and that voter's prior receipt,
+/// including its absence. The decision alone is shared by the whole quorum.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingVote {
+    pub device: DeviceId,
+    pub decision: SuccessionStatement,
+    pub retirement: Option<Signed<Retirement>>,
+}
+
+impl Statement for BindingVote {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.vote/1", KeyClass::Device)
+    }
+}
+
+pub type SuccessionVote = Signed<BindingVote>;
+
 /// Every device signature is checked independently; multiple devices of one principal count once.
 pub fn verify_succession(
     statement: &SuccessionStatement,
@@ -95,6 +125,11 @@ pub fn verify_succession(
     policy: &SuccessionPolicy,
 ) -> Result<()> {
     let (eligible, k) = policy.quorum.required()?;
+    if let Some(selection) = &statement.selection
+        && (selection.voters.len() != k || !selection.voters.is_subset(&eligible))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if statement.space != policy.space
         || Some(statement.generation) != policy.generation.next()
         || !policy.eligible_brokers.contains(&statement.new_broker)
@@ -103,17 +138,38 @@ pub fn verify_succession(
     }
     let mut principals = BTreeSet::new();
     for vote in votes {
-        let Some(signer) = policy.devices.get(&vote.device) else {
+        let Some(signer) = policy.devices.get(&vote.statement.device) else {
             continue;
         };
         if !eligible.contains(&signer.principal)
+            || statement
+                .selection
+                .as_ref()
+                .is_some_and(|s| !s.voters.contains(&signer.principal))
             || signer.verified_anchor != statement.anchor
-            || vote.statement.statement != *statement
+            || vote.statement.decision != *statement
         {
             continue;
         }
-        if vote.statement.verify(&signer.key).is_err() {
+        if vote.verify(&signer.key).is_err() {
             continue;
+        }
+        if let Some(receipt) = &vote.statement.retirement {
+            let retired = &receipt.statement;
+            let old = &retired.decision;
+            if receipt.verify(&retired.server).is_err()
+                || BrokerId::from_key(&retired.server) != old.new_broker
+                || !policy.eligible_brokers.contains(&old.new_broker)
+                || old.space != statement.space
+                || old.generation != statement.generation
+                || old == statement
+                || old
+                    .selection
+                    .as_ref()
+                    .is_none_or(|s| !s.voters.contains(&signer.principal))
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
         }
         principals.insert(signer.principal);
     }

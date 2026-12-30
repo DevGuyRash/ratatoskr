@@ -188,7 +188,7 @@ pub(crate) fn sealing_key(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Sequen
     }
     let key: Option<SequencerKey> = ctx.tx.get(KEY, space.as_bytes())?;
     let current = crate::facts::sequencer_generation(ctx.tx, space)?;
-    let broker = crate::sequencer::id(ctx, space)?;
+    let broker = rtk_proto::BrokerId::from_key(&crate::succession::retention_key(ctx, space)?);
     Ok(key.filter(|k| {
         k.space == space
             && k.broker == broker
@@ -253,9 +253,8 @@ fn read_gate(
     message: MessageRef,
     deadline: Option<Timestamp>,
 ) -> Result<std::result::Result<(), Outcome>> {
-    if let Some(at) = deadline
-        && at <= ctx.clock
-    {
+    crate::succession::retention_route(ctx.tx, message)?;
+    if deadline.is_some_and(|at| at <= ctx.clock) {
         return Ok(Err(Outcome::TargetBurned));
     }
     let space = crate::space::load(ctx.tx, message.space)?;
@@ -634,7 +633,8 @@ impl Endpoint {
             }
             let key = SequencerKey::verify_for_sealing(
                 &signed,
-                &crate::sequencer::key(ctx, space)?,
+                // Files of a retired log stay with whoever keeps that log (§18.4).
+                &crate::succession::retention_key(ctx, space)?,
                 space,
                 generation,
                 last.as_ref(),
@@ -1049,9 +1049,21 @@ impl BlobTransport for crate::BrokerClient {
                 .map_err(|e| SdkError::Outcome(e.outcome()))
             })
             .await?;
-        let chunk: rtk_broker::blob::BlobChunk = self
+        let answer = self
             .request(&request, std::time::Duration::from_secs(10))
-            .await?;
+            .await;
+        let chunk: rtk_broker::blob::BlobChunk = match answer {
+            Err(error)
+                if error.outcome() == Outcome::NotFound
+                    && self.endpoint.lost_files(space).await?.is_some() =>
+            {
+                return Err(SdkError::RecoveryStep {
+                    outcome: Outcome::NotFound,
+                    reason: "This conversation moved to a new server, and not all of its files came along. This one may be lost. Ask whoever shared it to share it again.",
+                });
+            }
+            answer => answer?,
+        };
         if chunk.blob != hash || chunk.index != index {
             return Err(Outcome::HeaderMismatch.into());
         }

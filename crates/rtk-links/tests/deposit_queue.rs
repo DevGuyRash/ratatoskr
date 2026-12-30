@@ -358,7 +358,13 @@ both_backends!(
                 };
                 let annotation = Signed::sign(annotation, broker.key).unwrap();
                 store
-                    .land_deposit(id, &receiver, &header, annotation.clone(), &broker)
+                    .land_deposit(
+                        id,
+                        &receiver,
+                        &header,
+                        annotation.clone(),
+                        &broker.key.verifying_key(),
+                    )
                     .await
                     .map(|()| annotation)
             };

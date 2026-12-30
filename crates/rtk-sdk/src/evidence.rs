@@ -67,6 +67,9 @@ const CURSOR: &str = "evidence-cursor";
 const NONCE: &str = "evidence-challenge";
 const COMPLETE: &str = "evidence-complete";
 const LAST_COMPLETE: &str = "evidence-last-complete";
+// Installed by the same transaction as the sequencer switch. Preserve
+// the prefixes across restarts and subsequent longer journal replays.
+const APPOINTED: &str = "evidence-appointments";
 const PENDING: &str = "evidence-pending";
 pub(crate) const OUTCOME: &str = "recovered-outcome";
 pub(crate) const ATTEMPT: &str = "recovered-attempt";
@@ -182,6 +185,105 @@ fn gap() -> SdkError {
         reason: Some(UnknownReason::EvidenceGap),
     })
 }
+fn appointed(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Vec<JournalHead>> {
+    Ok(tx.get(APPOINTED, space.as_bytes())?.unwrap_or_default())
+}
+
+/// Reject a known rollback before asking for approval. A longer head alone
+/// proves no ancestry. Check that at replay before accepting any events.
+pub(crate) fn check_appointment(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    offered: JournalHead,
+) -> Result<()> {
+    if offered.position == 0 && offered.hash != rtk_proto::EntryHash::GENESIS {
+        return Err(rtk_broker::succession::HistoryGap::Evidence { position: 0 }.into());
+    }
+    let last = tx.get::<EvidenceHead>(LAST_COMPLETE, space.as_bytes())?;
+    for head in last
+        .map(|proof| proof.head)
+        .into_iter()
+        .chain(appointed(tx, space)?)
+    {
+        if offered.position < head.position
+            || offered.generation < head.generation
+            || (offered.position == head.position && offered.hash != head.hash)
+        {
+            return Err(rtk_broker::succession::HistoryGap::Evidence {
+                position: head.position,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn install_appointment(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    mut head: JournalHead,
+    generation: Generation,
+) -> Result<()> {
+    // The incoming lease is already fenced at g+1, even if the journal
+    // received no new entries. Invalidate any unfinished old-key replay.
+    resume_in(tx, space)?;
+    head.generation = generation;
+    let mut heads = appointed(tx, space)?;
+    if let Some(last) = tx.get::<EvidenceHead>(LAST_COMPLETE, space.as_bytes())?
+        && last.head.position < head.position
+    {
+        heads.push(last.head);
+    }
+    heads.push(head);
+    tx.put(APPOINTED, space.as_bytes(), &heads)
+}
+
+/// The staging rows are an authenticated consecutive chain from genesis.
+/// Its length and final signature cannot establish that it contains an
+/// earlier head. Compare the actual row at each retained position.
+fn verify_prefix(ctx: &Ctx<'_>, value: &EvidenceHead) -> Result<()> {
+    let space = value.space;
+    let last = ctx
+        .tx
+        .get::<EvidenceHead>(LAST_COMPLETE, space.as_bytes())?;
+    // Ordinary restore has its own per-attempt evidence-gap procedure.
+    // Succession additionally commits to particular, immutable prefixes.
+    if let Some(old) = last
+        && (old.head.position > value.head.position
+            || old.head.generation > value.head.generation
+            || (old.head.position == value.head.position && old.head.hash != value.head.hash))
+    {
+        return Err(gap());
+    }
+    for head in appointed(ctx.tx, space)? {
+        if head.position > value.head.position || head.generation > value.head.generation {
+            return Err(gap());
+        }
+        let entry = |position| -> Result<JournalEntry> {
+            ctx.tx
+                .get(
+                    PENDING,
+                    &crate::store::seq_key(space, rtk_types::Seq(position)),
+                )?
+                .ok_or_else(gap)
+        };
+        if head.position != 0 {
+            let prior = entry(head.position)?;
+            if prior.hash() != head.hash || prior.generation() > head.generation {
+                return Err(gap());
+            }
+        } else if head.hash != rtk_proto::EntryHash::GENESIS {
+            return Err(gap());
+        }
+        if head.position < value.head.position
+            && entry(head.position + 1)?.generation() < head.generation
+        {
+            return Err(gap());
+        }
+    }
+    Ok(())
+}
+
 /// A restarted process must read the journal again; persisted completeness cannot prove that
 /// no work happened after a whole-machine snapshot.
 pub(crate) fn resume(tx: &crate::store::Tx<'_>) -> Result<()> {
@@ -344,16 +446,7 @@ impl Endpoint {
                 {
                     return Err(gap());
                 }
-                if let Some(old) = ctx
-                    .tx
-                    .get::<EvidenceHead>(LAST_COMPLETE, value.space.as_bytes())?
-                    && (old.head.position > value.head.position
-                        || old.head.generation > value.head.generation
-                        || (old.head.position == value.head.position
-                            && old.head.hash != value.head.hash))
-                {
-                    return Err(gap());
-                }
+                verify_prefix(ctx, value)?;
                 if let Some(witnessed) = witnessed {
                     // A journal is witnessed by the witnesses of its own broker's log.
                     let log = match crate::sequencer::partner(ctx.tx, value.space)? {
@@ -383,7 +476,14 @@ impl Endpoint {
             let next = self
                 .run(move |ctx| {
                     let nonce: Option<[u8; 32]> = ctx.tx.get(NONCE, value.space.as_bytes())?;
-                    if nonce != Some(value.nonce) {
+                    let cursor: JournalHead = ctx
+                        .tx
+                        .get(CURSOR, value.space.as_bytes())?
+                        .ok_or_else(gap)?;
+                    if nonce != Some(value.nonce)
+                        || cursor.position != value.head.position
+                        || cursor.hash != value.head.hash
+                    {
                         return Err(gap());
                     }
                     let page = ctx.tx.scan_after::<JournalEntry>(

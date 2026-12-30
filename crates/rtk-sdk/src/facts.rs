@@ -1139,6 +1139,49 @@ pub(crate) fn forget_partner_marks(tx: &Tx<'_>, org: rtk_types::OrgId) -> Result
     tx.delete(kind::SINGLETON, &kept_at(MARKS, Some(org)))
 }
 
+const APPOINTED_FEEDS: &str = "appointed-space-feeds";
+
+/// These heads cover one space. The snapshot evaluator checked the challenge,
+/// scope and cursors. Never replace home revocations or KT on this authority.
+pub(crate) fn apply_appointed_feeds(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    feeds: &AuthorityFeeds,
+) -> Result<()> {
+    let (Some(revocation), Some(burn)) = (feeds.revocation_head, feeds.burn_head) else {
+        return Err(Outcome::PolicyInputStale.into());
+    };
+    if feeds.kt_head.is_some()
+        || feeds.kt_at.is_some()
+        || !feeds.revoked_tokens.is_empty()
+        || !feeds.tombstones.is_empty()
+        || revocation != burn
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if !revocation
+        .1
+        .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
+    {
+        return Err(SdkError::ClocksApart);
+    }
+    let old = ctx
+        .tx
+        .get::<Marks>(APPOINTED_FEEDS, space.as_bytes())?
+        .unwrap_or_default();
+    advance(old.revocation, revocation)?;
+    advance(old.burn, burn)?;
+    ctx.tx.put(
+        APPOINTED_FEEDS,
+        space.as_bytes(),
+        &Marks {
+            revocation: Some(revocation),
+            burn: Some(burn),
+            ..Default::default()
+        },
+    )
+}
+
 /// [`marks`] as they count in `space` (§18.1). Its revocations and burns are journaled by the broker
 /// that sequences it, so for a partner's space those of that broker stand. The rest is this
 /// endpoint's own: what it revoked itself, and the head of its own org's log. The log of the
@@ -1149,7 +1192,14 @@ pub(crate) fn forget_partner_marks(tx: &Tx<'_>, org: rtk_types::OrgId) -> Result
 /// change undoes that with it.
 pub(crate) fn marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
     let mut marks = marks(ctx.tx)?;
-    if let Some(partner) = crate::sequencer::partner(ctx.tx, space)? {
+    if crate::succession::current(ctx.tx, space)?.is_some() {
+        let read = ctx
+            .tx
+            .get::<Marks>(APPOINTED_FEEDS, space.as_bytes())?
+            .unwrap_or_default();
+        (marks.revocation, marks.burn) = (read.revocation, read.burn);
+        marks.revoked.extend(read.revoked);
+    } else if let Some(partner) = crate::sequencer::partner(ctx.tx, space)? {
         let read = partner_marks(ctx.tx, &partner)?;
         (marks.revocation, marks.burn) = (read.revocation, read.burn);
         marks.revoked.extend(read.revoked);
@@ -1820,6 +1870,16 @@ pub(crate) fn apply_scoped_feeds(
     })
 }
 
+pub(crate) fn check_log_head(previous: Option<KtTreeHead>, kt: KtTreeHead) -> Result<()> {
+    if let Some(old) = previous
+        && (kt.tree_size < old.tree_size
+            || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash))
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    Ok(())
+}
+
 fn apply_heads(
     ctx: &Ctx<'_>,
     signed: Signed<AuthorityFeeds>,
@@ -1882,12 +1942,7 @@ fn apply_heads(
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     if let Some(kt) = feeds.kt_head {
-        if let Some(old) = marks.kt
-            && (kt.tree_size < old.tree_size
-                || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash))
-        {
-            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
-        }
+        check_log_head(marks.kt, kt)?;
         // The broker alone states this head. It does not take the place of one that independent
         // witnesses cosigned while that one counts: the label of a space rests on them (§7.6), and
         // it would fall at every regular read of these feeds.
@@ -2010,6 +2065,31 @@ pub(crate) fn read_too_old(ctx: &Ctx<'_>) -> Result<bool> {
 }
 
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
+    let marks = current_home_feeds(tx, now)?;
+    if crate::rejoin::rejoin_state(tx)?.resync_pending {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(marks)
+}
+
+/// The revocation and burn inputs for this appointment only. The caller
+/// checks readiness and any separate home authority the action requires.
+/// This never clears a device-wide hold.
+pub(crate) fn require_appointed_feeds(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if ctx.tx.exists(kind::SINGLETON, crate::partner::CONFLICT)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if crate::rejoin::restore_unresolved(ctx.tx, space)?
+        || !crate::sequencer::followed(ctx, space)?
+        || !feeds_fresh(&marks_in(ctx, space)?, ctx.now)
+        || crate::burn_sync::pending(ctx, space)?
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(())
+}
+
+fn current_home_feeds(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
     // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
     // Every effect/secret boundary using this common gate stops with the affected spaces.
     if tx.exists(kind::SINGLETON, crate::partner::CONFLICT)? {
@@ -2018,7 +2098,7 @@ pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks
     let marks = marks(tx)?;
     let fresh =
         feeds_fresh(&marks, now) && within(marks.kt_at, now, rtk_types::defaults::KT_MAX_STALENESS);
-    if !fresh || crate::rejoin::rejoin_state(tx)?.resync_pending {
+    if !fresh {
         tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
@@ -2035,7 +2115,8 @@ pub(crate) fn verify_tombstone_with(
     tombstone: &Signed<Tombstone>,
     annotation: Option<&rtk_proto::SignedAnnotation>,
 ) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
-    let sequencer = crate::sequencer::key(ctx, tombstone.statement.signed_header.statement.space)?;
+    let sequencer =
+        crate::succession::retention_key(ctx, tombstone.statement.signed_header.statement.space)?;
     let statement = tombstone.verify(&sequencer)?;
     let space = statement.signed_header.statement.space;
     let Some(record) = crate::space::find(ctx.tx, space)? else {
@@ -2252,8 +2333,19 @@ pub(crate) fn verify_tombstone_with(
             },
         )
         .collect();
+    // The tombstone is new. A retained annotation and any authorizing
+    // state messages still carry the signatures from their original terms.
+    let moves = crate::succession::moves(ctx.tx, space)?;
+    let mut prior: Vec<_> = crate::sequencer::intervals(&moves).collect();
+    if let Some((_, through, _)) = crate::succession::archive(ctx.tx, space)? {
+        if statement.seq > through {
+            return Ok(None);
+        }
+        prior.push((through, crate::sequencer::key(ctx, space)?));
+    }
     let context = rtk_retention::integrity::BurnVerification {
-        broker_key: &crate::sequencer::key(ctx, record.space)?,
+        prior_sequencers: &prior,
+        broker_key: &sequencer,
         devices: &roster,
         annotation: &annotation,
         envelope: &envelope,

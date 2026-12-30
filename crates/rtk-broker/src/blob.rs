@@ -245,8 +245,10 @@ fn binding_key(blob: &BlobName) -> rtk_proto::DedupKey {
 // Inventory tracks expected directories, never the messages using them.
 // A reader who knows a reference can recognize its hash. Combining both sets
 // catches an absent directory and an unknown surviving upload alike.
-type Inventory = std::collections::BTreeSet<[u8; 32]>;
-fn inventory_key() -> rtk_proto::DedupKey {
+// A replacement needs the register itself. An absent directory alone never
+// shows that a file ended rightfully (§18.4).
+pub(crate) type Inventory = std::collections::BTreeSet<[u8; 32]>;
+pub(crate) fn inventory_key() -> rtk_proto::DedupKey {
     state_key("file-inventory", b"")
 }
 fn inventory(bytes: Option<Vec<u8>>) -> BrokerResult<Inventory> {
@@ -289,21 +291,28 @@ pub(crate) fn floors_key() -> rtk_proto::DedupKey {
 }
 
 /// When the uploader ends it, and whether it is a card package, whose end was fixed at its first byte.
+/// A deletion that has begun wrote zero, which ends either kind for good.
 async fn deadline(dir: &Path) -> BrokerResult<(Option<Timestamp>, bool)> {
-    if let Some(cards) = read_optional(&dir.join(CARDS)).await? {
-        return Ok((Some(decode::<CardPackage>(&cards)?.until), true));
-    }
-    let Some(bytes) = read_optional(&dir.join(UNTIL)).await? else {
-        return Ok((None, false));
-    };
-    let value = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| BrokerError::Failed("invalid blob deadline"))?;
-    Ok((
-        Some(Timestamp::from_millis(u64::from_be_bytes(value))),
-        false,
-    ))
+    let until = read_optional(&dir.join(UNTIL))
+        .await?
+        .map(|bytes| {
+            <[u8; 8]>::try_from(bytes)
+                .map(|value| Timestamp::from_millis(u64::from_be_bytes(value)))
+                .map_err(|_| BrokerError::Failed("invalid blob deadline"))
+        })
+        .transpose()?;
+    Ok(match read_optional(&dir.join(CARDS)).await? {
+        Some(cards) => {
+            let fixed = decode::<CardPackage>(&cards)?.until;
+            (Some(until.map_or(fixed, |at| at.min(fixed))), true)
+        }
+        None => (until, false),
+    })
+}
+
+/// Whether a deletion of this directory has begun and may not have finished.
+async fn deleting(dir: &Path) -> BrokerResult<bool> {
+    Ok(deadline(dir).await?.0 == Some(Timestamp::UNIX_EPOCH))
 }
 
 // Until acceptance (including after rollback past the send), the upload
@@ -666,7 +675,8 @@ impl BlobStore {
             let key = binding_key(blob);
             let mut binding = match tx.get(StateTable::Registers, key).await? {
                 Some(bytes) => {
-                    let existing = self.binding(space, key, &bytes)?;
+                    // What a former server retired stays under its key.
+                    let existing = self.binding(space, key, &bytes).map_err(|_| denied())?;
                     let mut allowed = false;
                     for prior in &existing.uses {
                         let Some(source) = prior.message else {
@@ -789,7 +799,11 @@ impl BlobStore {
             .get(StateTable::Registers, binding_key(&get.blob))
             .await?
             .ok_or_else(BrokerError::not_found)?;
-        let binding = self.binding(get.space, binding_key(&get.blob), &bytes)?;
+        // A register that did not move with its space stays sealed under the
+        // former server's key. To a reader that file is gone (§18.4).
+        let binding = self
+            .binding(get.space, binding_key(&get.blob), &bytes)
+            .map_err(|_| BrokerError::not_found())?;
         let usage = binding
             .uses
             .iter()
@@ -863,7 +877,9 @@ impl BlobStore {
         write_atomic(&blob.join(UNTIL), &expire.until.as_millis().to_be_bytes()).await
     }
 
-    /// Delete the blobs that have ended, in every space.
+    /// Delete the blobs that have ended, in every space this broker serves. A
+    /// replacement keeps out of the other spaces on the surviving volume. One
+    /// damaged directory never holds up the rest.
     async fn sweep<P, J>(
         &self,
         shared: &Arc<crate::context::Shared<P, J>>,
@@ -882,11 +898,23 @@ impl BlobStore {
             let Some(id) = directory_id(&space).map(SpaceId::from_bytes) else {
                 continue;
             };
+            if shared.appointed.is_some_and(|own| own != id)
+                && shared.archive.is_none_or(|archive| archive.space != id)
+            {
+                continue;
+            }
             if let Err(error) = self.report_withheld(journals, id, now).await {
                 failure = Some(error);
             }
             let deadlines = self.deadlines(id);
-            for blob in entries(&space).await? {
+            let blobs = match entries(&space).await {
+                Ok(blobs) => blobs,
+                Err(error) => {
+                    failure = Some(error);
+                    continue;
+                }
+            };
+            for blob in blobs {
                 let Some(hash) = directory_id(&blob) else {
                     continue;
                 };
@@ -1070,8 +1098,12 @@ impl BlobStore {
             return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
         }
         journals.require_serving()?;
-        // A durable empty binding permanently retires this reference. A
-        // crash before unlink leaves its directory for the next sweep.
+        // First make the end durable, so that no timer outlives a deletion
+        // which stops half way. Then retire the reference and take it out of
+        // the inventory in this one transaction: another one on the same space
+        // would wait for its row. A crash before unlink leaves the directory
+        // for the next sweep, here or at a successor.
+        write_atomic(&self.path(space, blob).join(UNTIL), &0_u64.to_be_bytes()).await?;
         let mut expected = inventory(
             tx.get_sequenced(StateTable::Registers, inventory_key())
                 .await?,
@@ -1094,6 +1126,8 @@ impl BlobStore {
         if now > end.saturating_add(rtk_types::DurationMs::from_days(1)) {
             tracing::warn!("file removal exceeded 24 hours");
         }
+        rtk_env::failpoint!("blob.after_inventory_delete")
+            .map_err(|_| BrokerError::Failed("blob directory removal interrupted"))?;
         match tokio::fs::remove_dir_all(self.path(space, blob)).await {
             Ok(()) => (),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -1103,11 +1137,15 @@ impl BlobStore {
     }
 }
 
-/// What a restore can disclose without reconstructing a lost association (§19).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a restore or a succession can disclose without naming a file or
+/// reconstructing a lost association (§§18.4, 19).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRecovery {
+    /// Files that no message opens any more.
     pub withheld: u64,
+    /// Files whose bytes are absent or damaged.
     pub missing: u64,
+    /// Until when the withheld bytes are kept.
     pub deferred_until: Option<Timestamp>,
 }
 
@@ -1120,6 +1158,9 @@ fn recovery_key() -> rtk_proto::DedupKey {
 pub(crate) fn burned_at(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
     state_key("file-burned-at", &seq.0.to_be_bytes())
 }
+
+/// When the messages at some positions burned.
+type Burned = std::collections::BTreeMap<rtk_types::Seq, Timestamp>;
 
 impl Binding {
     fn withhold(&mut self, now: Timestamp) {
@@ -1137,14 +1178,30 @@ impl Binding {
         changes: &AttachmentFloors,
         now: Timestamp,
     ) -> BrokerResult<bool> {
+        let mut burned = Burned::new();
+        for seq in self.positions() {
+            if let Some(bytes) = tx
+                .get_sequenced(StateTable::Registers, burned_at(seq))
+                .await?
+            {
+                burned.insert(seq, decode(&bytes)?);
+            }
+        }
+        Ok(self.end(&burned, changes, now))
+    }
+
+    fn positions(&self) -> Vec<rtk_types::Seq> {
+        self.uses
+            .iter()
+            .filter_map(|usage| usage.message.map(|message| message.seq))
+            .collect()
+    }
+
+    fn end(&mut self, burned: &Burned, changes: &AttachmentFloors, now: Timestamp) -> bool {
         let mut changed = false;
         for usage in &mut self.uses {
             if let Some(message) = usage.message {
-                if let Some(bytes) = tx
-                    .get_sequenced(StateTable::Registers, burned_at(message.seq))
-                    .await?
-                {
-                    let at: Timestamp = decode(&bytes)?;
+                if let Some(&at) = burned.get(&message.seq) {
                     usage.end = Some(usage.end.map_or(at, |prior| prior.min(at)));
                 }
                 if usage.end.is_some_and(|at| at <= now) || usage.lifetime(changes).0 <= now {
@@ -1159,7 +1216,7 @@ impl Binding {
         if before > 0 && self.uses.is_empty() && due <= now {
             self.retired = Some(due);
         }
-        Ok(changed || self.uses.len() != before)
+        changed || self.uses.len() != before
     }
 }
 

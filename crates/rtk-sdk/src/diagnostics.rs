@@ -718,7 +718,11 @@ impl Endpoint {
             let damaged = || crate::store::corrupt("budget settlement notice");
             let annotation = notice
                 .annotation
-                .verify(&crate::sequencer::key(ctx, space)?)
+                .verify(&crate::sequencer::key_at(
+                    ctx,
+                    space,
+                    notice.annotation.statement.seq,
+                )?)
                 .map_err(|_| damaged())?;
             if annotation.space != space
                 || annotation.header_digest != notice.notice.digest().map_err(|_| damaged())?

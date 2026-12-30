@@ -3276,7 +3276,10 @@ fn copy_state(ctx: &Ctx<'_>, key: &[u8]) -> Result<CopyState> {
 
 // Reserve the retry before I/O so a timeout, restart or overlapping pass
 // cannot bypass backoff. A successful submission retires both rows.
-fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
+fn ready_burns(
+    ctx: &mut Ctx<'_>,
+    route: &crate::succession::Route,
+) -> Result<Vec<(Vec<u8>, MessageRef)>> {
     let mut ready = Vec::new();
     // Index outstanding rows from before the due-time queue once.
     if !ctx.tx.exists(POLL, BURN_ORDER.as_bytes())? {
@@ -3286,16 +3289,18 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
         }
         ctx.tx.put(POLL, BURN_ORDER.as_bytes(), &())?;
     }
-    while ready.len() < 8 {
-        let Some(ordered) = ctx.tx.keys_after(BURN_ORDER, &[], &[], 1)?.pop() else {
-            break;
-        };
+    for ordered in page_keys(ctx.tx, BURN_ORDER, route, 8, ctx.now)? {
         let Some((stamp, key)) = ordered.split_first_chunk::<8>() else {
             ctx.tx.delete(BURN_ORDER, &ordered)?;
             continue;
         };
         if u64::from_be_bytes(*stamp) > ctx.now.as_millis() {
             break;
+        }
+        if let Some((space, _)) = key.split_first_chunk()
+            && !route.serves(SpaceId::from_bytes(*space))
+        {
+            continue;
         }
         ctx.tx.delete(BURN_ORDER, &ordered)?;
         let (due, attempts, waiting_for) = retry_for(ctx.tx, key);
@@ -3407,9 +3412,10 @@ fn check_at(tx: &crate::store::Tx<'_>, key: &[u8], due: Timestamp) -> Result<()>
 fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
     tx: &crate::store::Tx<'_>,
     now: Timestamp,
+    route: &crate::succession::Route,
 ) -> Result<Vec<T>> {
     let mut copies = Vec::new();
-    for ordered in tx.keys_after(ORDER, &[], &[], 32)? {
+    for ordered in page_keys(tx, ORDER, route, 32, now)? {
         let Some((stamp, key)) = ordered.split_first_chunk::<8>() else {
             tx.delete(ORDER, &ordered)?;
             continue;
@@ -3426,6 +3432,38 @@ fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
         }
     }
     Ok(copies)
+}
+
+// A disconnected route can leave a full page due. Each connection walks
+// past those rows without claiming or rescheduling another route's work.
+fn page_keys(
+    tx: &crate::store::Tx<'_>,
+    queue: &str,
+    route: &crate::succession::Route,
+    limit: usize,
+    now: Timestamp,
+) -> Result<Vec<Vec<u8>>> {
+    if !route.scoped() {
+        return tx.keys_after(queue, &[], &[], limit);
+    }
+    let mut cursor = queue.as_bytes().to_vec();
+    cursor.push(0);
+    if let Some(space) = route.space {
+        cursor.extend_from_slice(space.as_bytes());
+    }
+    let after = tx.get::<Vec<u8>>(POLL, &cursor)?;
+    let mut keys = tx.keys_after(queue, &[], after.as_deref().unwrap_or_default(), limit)?;
+    keys.retain(|key| {
+        key.first_chunk::<8>()
+            .is_none_or(|stamp| u64::from_be_bytes(*stamp) <= now.as_millis())
+    });
+    if keys.is_empty() && after.is_some() {
+        keys = tx.keys_after(queue, &[], &[], limit)?;
+    }
+    if let Some(key) = keys.last() {
+        tx.put(POLL, &cursor, key)?;
+    }
+    Ok(keys)
 }
 
 const ROUND: std::time::Duration = std::time::Duration::from_secs(1);
@@ -3531,19 +3569,27 @@ impl BrokerClient {
 
     async fn poll_copies(&self) -> Result<()> {
         use futures::StreamExt;
+        let scope = self.successor_space;
         let copies = self
             .endpoint
-            .run(|ctx| {
-                if let Some(at) = ctx.tx.get::<Timestamp>(POLL, &[])?
+            .run(move |ctx| {
+                let poll = scope
+                    .as_ref()
+                    .map_or(&[][..], |space| space.as_bytes().as_slice());
+                if let Some(at) = ctx.tx.get::<Timestamp>(POLL, poll)?
                     && at <= ctx.now
                     && at.saturating_add(DurationMs::from_secs(2)) > ctx.now
                 {
                     return Ok(Vec::new());
                 }
-                let batch = due_copies::<Watch>(ctx.tx, ctx.now)?;
+                let route = crate::succession::Route::load(ctx, scope)?.0;
+                let mut batch = due_copies::<Watch>(ctx.tx, ctx.now, &route)?;
                 if !batch.is_empty() {
-                    ctx.tx.put(POLL, &[], &ctx.now)?;
+                    ctx.tx.put(POLL, poll, &ctx.now)?;
                 }
+                batch.retain(|(copy, _)| {
+                    copy.sources.iter().all(|source| route.serves(source.space))
+                });
                 Ok(batch)
             })
             .await?;
@@ -3594,7 +3640,14 @@ impl BrokerClient {
     /// the next pass and a confirmed burn removes it in the feed transaction.
     pub async fn burn_copies(&self) -> Result<usize> {
         self.poll_copies().await?;
-        let waiting = self.endpoint.run(ready_burns).await?;
+        let scope = self.successor_space;
+        let waiting = self
+            .endpoint
+            .run(move |ctx| {
+                let route = crate::succession::Route::load(ctx, scope)?.0;
+                ready_burns(ctx, &route)
+            })
+            .await?;
         let mut burned = 0;
         let deadline = tokio::time::Instant::now() + ROUND;
         let attempts = waiting.into_iter().map(|(key, copy)| async move {
@@ -3914,6 +3967,30 @@ pub(crate) fn quote_consent(
 }
 
 #[test]
+fn a_stopped_route_cannot_hold_the_next_page_of_burns() {
+    let db =
+        crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [28; 32]).unwrap();
+    db.txn(|tx| {
+        let now = Timestamp::from_millis(1_000);
+        for position in 1_u64..=9 {
+            tx.put(BURN_ORDER, &order_key(&position.to_be_bytes(), 0), &0_u64)?;
+        }
+        let mut route = crate::succession::Route::default();
+        route.space = Some(SpaceId::from_bytes([1; 16]));
+        assert_eq!(page_keys(tx, BURN_ORDER, &route, 8, now)?.len(), 8);
+        let first = route.clone();
+        route.space = Some(SpaceId::from_bytes([2; 16]));
+        assert_eq!(page_keys(tx, BURN_ORDER, &route, 8, now)?.len(), 8);
+        assert_eq!(
+            page_keys(tx, BURN_ORDER, &first, 8, now)?,
+            [order_key(&9_u64.to_be_bytes(), 0)]
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn a_backlog_cannot_extend_a_source_check() {
     let db =
         crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [29; 32]).unwrap();
@@ -3927,14 +4004,19 @@ fn a_backlog_cannot_extend_a_source_check() {
         tx.put(CHECKED, &last, &Timestamp::from_millis(99_999))?;
         assert!(!fresh_check(tx, &last, now)?);
         for _ in 0..112 {
-            let batch = due_copies::<u64>(tx, now)?;
+            let batch = due_copies::<u64>(tx, now, &Default::default())?;
             assert_eq!(batch.len(), 32);
             for id in batch {
                 check_at(tx, &id.to_be_bytes(), next_check(now))?;
             }
         }
         assert!(!fresh_check(tx, &last, now)?);
-        assert_eq!(*due_copies::<u64>(tx, now)?.last().unwrap(), 3608);
+        assert_eq!(
+            *due_copies::<u64>(tx, now, &Default::default())?
+                .last()
+                .unwrap(),
+            3608
+        );
         tx.put(CHECKED, &last, &now)?;
         assert!(fresh_check(tx, &last, now)?);
         Ok(())
@@ -3955,7 +4037,7 @@ fn only_overdue_copies_are_polled_oldest_first() {
             tx.put(CHECKED, &key, &checked)?;
             check_at(tx, &key, next_check(checked))?;
         }
-        assert_eq!(due_copies::<u64>(tx, now)?, [3, 2]);
+        assert_eq!(due_copies::<u64>(tx, now, &Default::default())?, [3, 2]);
         Ok(())
     })
     .unwrap();

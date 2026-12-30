@@ -106,6 +106,15 @@ impl BoundaryChecks for MirrorBoundary {
             .require_fresh_authority()
             .await
             .map_err(mapped)?;
+        if self
+            .endpoint
+            .pair_service(config.space)
+            .await
+            .map_err(mapped)?
+            .is_some()
+        {
+            self.client.refresh_authority().await.map_err(mapped)?;
+        }
         if !crate::bridge::stands(&self.endpoint, &self.client, registration).await? {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -298,7 +307,8 @@ impl<T: PlatformTransport> Bridge<T> {
         }
         // The burn feed is applied before anything is decided about a post: a burned message
         // is never posted, and its earlier post is withdrawn.
-        if let Err(error) = self.client.synchronize_burns().await {
+        let session = self.client_for(registration.config().space).await?;
+        if let Err(error) = session.synchronize_burns().await {
             report.deferred = Some(rtk_types::HasOutcome::outcome(&error));
             return Ok(report);
         }
@@ -540,9 +550,12 @@ impl<T: PlatformTransport> Bridge<T> {
         if info.expires_at.is_some() || info.erased || info.size > MAX_FILE {
             return uncarried();
         }
+        let Ok(session) = self.client_for(message.space).await else {
+            return uncarried();
+        };
         match self
             .endpoint
-            .read_attachment(message, index as usize, MAX_FILE, &*self.client)
+            .read_attachment(message, index as usize, MAX_FILE, &*session)
             .await
         {
             Ok(bytes) => File {
@@ -570,7 +583,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 &self.transport,
                 &MirrorBoundary {
                     endpoint: self.endpoint.clone(),
-                    client: self.client.clone(),
+                    client: self.client_for(registration.config().space).await?,
                     content: delivery.carries_content(),
                     statement: delivery.is_statement(),
                 },

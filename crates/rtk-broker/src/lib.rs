@@ -132,8 +132,9 @@ pub use journal::{RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
 pub use keys::{BrokerKeys, export_journal_key};
 pub use kt::{KtLog, logged_principals};
 pub use launch::{
-    KT_KEY_NAME, KT_ORIGIN, launch, launch_with_enrollment, launch_with_metadata,
-    operator_statement,
+    KT_KEY_NAME, KT_ORIGIN, accept_fresh_agreements, check_fresh_appointment, launch,
+    launch_with_enrollment, launch_with_metadata, open_successor, operator_statement, retire_vote,
+    selected_succession, succession_offer, succession_status, take_over,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
@@ -152,11 +153,12 @@ pub use router::{
     ServiceRequest, TransparencyQuery,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
-pub use session::{hold_refusal, refusal, refusal_floor};
+pub use session::{archive_request, hold_refusal, refusal, refusal_floor, spaces_of};
 pub use sink::SinkSession;
 pub use wire::TrustAnchor;
 
 pub mod request_control;
+pub mod succession;
 
 /// Maximum public enrollment request including the first-device ceremony
 /// and WebAuthn assertion (§4.2). The broker, relay and native client agree.

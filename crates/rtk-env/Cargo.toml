@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+test-clock = []
 dev-logs = []
 
 [dependencies]

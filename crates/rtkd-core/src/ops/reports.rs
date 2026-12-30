@@ -18,10 +18,15 @@ pub(super) async fn dispatch(
     let endpoint = runtime.endpoint();
     match (operation, request) {
         (OperationId::Report, Request::Report(input)) => {
+            let space = input
+                .messages
+                .first()
+                .ok_or_else(|| Error::malformed("report messages"))?
+                .space;
             report(
                 input,
                 endpoint,
-                runtime.sequencer().await?,
+                runtime.sequencer_for(space).await?,
                 &context.changes,
             )
             .await
@@ -382,7 +387,7 @@ async fn preserve(
     let Some(moderator) = endpoint.preservable(message).await.map_err(domain)? else {
         return Ok(Err(Outcome::PolicyDenied));
     };
-    let client = runtime.sequencer().await?;
+    let client = runtime.sequencer_for(message.space).await?;
     let intent = super::message::intent_digest(OperationId::ReportPreserve, &message)?;
     seal(endpoint, &client, message, moderator, true, intent).await
 }

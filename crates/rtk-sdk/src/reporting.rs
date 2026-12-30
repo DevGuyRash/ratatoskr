@@ -482,7 +482,11 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
         },
     )]
     .into();
-    let sequencer = crate::sequencer::key(ctx, header.statement.space)?;
+    let sequencer = crate::sequencer::key_at(
+        ctx,
+        header.statement.space,
+        report.annotation().statement.seq,
+    )?;
     rtk_retention::report::verify_signed_report(&report, &roster, &sequencer)?;
     let statement = &report.annotation().statement;
     // A report carries the bytes its sender committed to. A message's plaintext has them behind

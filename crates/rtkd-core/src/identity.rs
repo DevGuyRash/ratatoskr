@@ -311,6 +311,17 @@ async fn declare(
     Ok(any)
 }
 
+/// Retry unfinished changes before preparing another removal. Each
+/// client covers only its installed spaces, independently of home (§18.4).
+pub(crate) async fn maintain_memberships(endpoint: &Endpoint, client: &BrokerClient) {
+    if let Err(error) = endpoint.finish_native_changes(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "unanswered changes of spaces were not looked for");
+    }
+    if let Err(error) = endpoint.remove_departed(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "revoked members were not looked for");
+    }
+}
+
 /// [`maintain`] for an endpoint, its sequencer session and the identity-authority key it holds.
 /// A key that does not certify the principal's credential publishes nothing: another org's
 /// identity authority publishes that principal. A rotated device key is taken into use once KT

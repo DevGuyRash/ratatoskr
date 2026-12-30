@@ -67,6 +67,7 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
     journal: &J,
     claim: SeqClaim,
 ) {
+    transfer_at_tip(primary).await;
     batched_journal_state(primary).await;
     messages(primary, journal).await;
     let space = SpaceId::from_bytes([124; 16]);
@@ -439,4 +440,98 @@ async fn messages<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .await,
         Err(StoreError::Fenced)
     ));
+}
+
+/// The same primary transaction reserves the move and cuts off the former writer.
+async fn transfer_at_tip<P: JournalApplier>(primary: &P) {
+    let space = SpaceId::from_bytes([218; 16]);
+    let scope = Scope::Space(space);
+    let old = SequencerLease::new(Generation(5), BrokerId([1; 32]));
+    let new = SequencerLease::new(Generation(6), BrokerId([2; 32]));
+    primary
+        .advance_generation(space, old.generation, old.holder)
+        .await
+        .unwrap();
+    let key = DedupKey([81; 32]);
+    let begin = || primary.sequenced(space, old);
+    let mut writer = begin().await.unwrap();
+    writer.append_ciphertext(key, vec![7]).await.unwrap();
+    writer.commit().await.unwrap();
+    let tx = begin().await.unwrap();
+    assert!(matches!(
+        tx.transfer_space(new.holder, Seq(1), vec![9]).await,
+        Err(StoreError::Fenced)
+    ));
+    // A transfer uses the normal sequenced commit, including its durability
+    // decision. Refusal there rolls back both registers and the fence.
+    let tx = begin().await.unwrap();
+    rtk_env::failpoints::set(
+        "sequenced.before_commit",
+        rtk_env::failpoints::Action::Error,
+    );
+    let refused = tx.transfer_space(new.holder, Seq(2), vec![9]).await;
+    rtk_env::failpoints::remove("sequenced.before_commit");
+    assert!(matches!(refused, Err(StoreError::Backend(_))));
+    assert!(
+        primary
+            .read_register(space, pending_transfer())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        primary
+            .read_register(space, designated_broker())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    begin()
+        .await
+        .unwrap()
+        .transfer_space(new.holder, Seq(2), vec![9])
+        .await
+        .unwrap();
+    assert_eq!(
+        primary
+            .read_register(space, pending_transfer())
+            .await
+            .unwrap(),
+        Some(vec![9])
+    );
+    assert!(matches!(begin().await, Err(StoreError::Fenced)));
+    assert!(matches!(
+        primary.sequenced(space, new).await,
+        Err(StoreError::Fenced)
+    ));
+    assert!(matches!(
+        primary
+            .advance_generation(space, Generation(7), new.holder)
+            .await,
+        Err(StoreError::Fenced)
+    ));
+    // Authority replay is the only path allowed to release the pending fence.
+    let mut tx = primary
+        .begin_apply(JournalKind::Authority, scope, Some(new))
+        .await
+        .unwrap();
+    tx.delete_sequenced(StateTable::Registers, pending_transfer())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        primary
+            .advance_generation(space, Generation(7), old.holder)
+            .await,
+        Err(StoreError::Fenced)
+    ));
+    let mut tx = primary.sequenced(space, new).await.unwrap();
+    assert_eq!(
+        tx.append_ciphertext(DedupKey([82; 32]), vec![8])
+            .await
+            .unwrap()
+            .seq,
+        Seq(2)
+    );
+    tx.commit().await.unwrap();
 }

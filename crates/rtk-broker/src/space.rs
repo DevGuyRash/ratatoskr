@@ -579,6 +579,30 @@ async fn run<P, J>(
             },
         };
         let Some(command) = command else { break };
+        if let Some(archive) = shared.archive_for(space) {
+            let inner = match &command {
+                Command::Session { command, .. } => command.as_ref(),
+                other => other,
+            };
+            let allowed = match inner {
+                Command::Burn { target, .. } => target.seq <= archive.through,
+                Command::ReadClaim { message, .. } => message.seq <= archive.through,
+                // The archive holds no message beyond its end, and neither
+                // takes a position. The sweep settles its journal first.
+                Command::FileRead { .. }
+                | Command::FileKey { .. }
+                | Command::SettleFiles { .. } => true,
+                Command::Rights { .. }
+                | Command::Observe { .. }
+                | Command::RetentionTick
+                | Command::LeaseLost => true,
+                _ => false,
+            };
+            if !allowed {
+                refuse(command, BrokerError::refused(Outcome::Fenced));
+                continue;
+            }
+        }
         if !matches!(command, Command::RetentionTick) {
             last_request = tokio::time::Instant::now();
         }
@@ -1072,6 +1096,33 @@ fn claim_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("claim", request.as_bytes())
 }
 
+/// A confirmed old action ends its claim in both projections. Replay
+/// must not reopen a lease or move an earlier closing time.
+pub(crate) async fn close_retired_claim<T: rtk_store::ApplyTxn>(
+    tx: &mut T,
+    record: &rtk_proto::ReconciliationRecord,
+) -> rtk_store::StoreResult<()> {
+    let id = record.request_id;
+    let key = claim_key(id);
+    if let Some(bytes) = tx.get_sequenced(StateTable::Registers, key).await? {
+        let mut held: ClaimRecord =
+            rtk_codec::from_slice(&bytes).map_err(crate::journal::store_invalid)?;
+        held.claim = None;
+        held.closed_at.get_or_insert(record.time);
+        tx.put_sequenced(
+            StateTable::Registers,
+            key,
+            crate::journal::store_encode(&held)?,
+        )
+        .await?;
+    }
+    if let Some(mut held) = tx.claim(id).await? {
+        held.closed_at.get_or_insert(record.time);
+        tx.put_claim(held).await?;
+    }
+    Ok(())
+}
+
 /// Written atomically with a holder's removal. A card signed again with the
 /// same admission key cannot reopen intake (§13.9).
 pub(crate) fn withdrawn_key() -> rtk_proto::DedupKey {
@@ -1205,12 +1256,49 @@ where
     /// Load a space: its policy from the applied authority journal, its roster and state under
     /// its fence. A space without a policy does not exist; it may still be created.
     async fn load(shared: Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Self> {
+        let archive = shared.archive_for(space).is_some();
+        if !archive && shared.appointed.is_some_and(|only| only != space) {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
+        if shared
+            .journals
+            .primary
+            .read_register(space, crate::succession::switch::cut_key())
+            .await?
+            .is_some()
+            != archive
+            || (shared.appointed != Some(space)
+                && shared
+                    .journals
+                    .primary
+                    .read_register(space, crate::succession::switch::origin_key())
+                    .await?
+                    .is_some())
+        {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
         let policy = shared
             .journals
             .authority_state(Scope::Space(space), policy_key())
             .await?
             .map(|bytes| decode::<SpacePolicy>(&bytes))
             .transpose()?;
+        // A journal outage normally still allows cursor reads. It cannot open a
+        // pending installation or bring back a retired holder on that path.
+        if policy.is_some() && shared.journals.mode() != crate::journal::ServingMode::Serving {
+            let primary = &shared.journals.primary;
+            if primary
+                .read_register(space, rtk_store::pending_transfer())
+                .await?
+                .is_some()
+                || primary
+                    .read_register(space, rtk_store::designated_broker())
+                    .await?
+                    .is_some_and(|id| id.as_slice() != shared.broker_id().as_bytes())
+            {
+                return Err(BrokerError::refused(Outcome::Fenced));
+            }
+        }
         let (state, roster, history) = if policy.is_some() {
             let mut tx = shared
                 .journals
@@ -1346,6 +1434,9 @@ where
 
     /// Bring the directory in line with the space: its card while it is Listed and open (§13.1).
     fn list(&self) {
+        if self.shared.archive_for(self.space).is_some() {
+            return;
+        }
         self.shared.directory.set(
             rtk_proto::CardSubject::Space(self.space),
             (self.policy.visibility == Discoverability::Listed && self.closure.is_none())
@@ -1554,6 +1645,11 @@ where
     /// The lease, acquiring it (and advancing every store's fence) on first use. By itself it
     /// serves only what reading needs.
     async fn fence(&mut self) -> BrokerResult<SequencerLease> {
+        if let Some(archive) = self.shared.archive_for(self.space) {
+            // Do not advance the retired fence. The primary and journal
+            // still check the opening lease on each transaction.
+            return Ok(archive.lease);
+        }
         if let Some(lease) = self.lease.as_ref().map(|owned| owned.lease) {
             self.shared
                 .journals
@@ -2497,6 +2593,41 @@ where
         }
         let policy = create.policy;
         policy.validate(self.space)?;
+        if policy
+            .succession
+            .as_ref()
+            .is_some_and(|p| p.origin != shared.keys.verifying_key())
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if policy.succession.is_some() {
+            shared
+                .keys
+                .retain_member_projection(&shared.state_directory)?;
+        }
+        if let Some(pair) = policy
+            .succession
+            .as_ref()
+            .and_then(|plan| plan.pair.as_ref())
+        {
+            if pair.bridge != caller.principal
+                || !matches!(
+                    caller.certificate.statement.key_custody,
+                    rtk_types::KeyCustody::OperatedBy(_)
+                )
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            if let Some((person, device, key)) = pair.represented
+                && !shared.kt.entry(person)?.is_some_and(|entry| {
+                    entry.devices.iter().any(|cert| {
+                        cert.principal == person && cert.device == device && cert.device_key == key
+                    })
+                })
+            {
+                return Err(BrokerError::refused(Outcome::NotAdmitted));
+            }
+        }
         let creator_rights = policy.rights_of(caller.principal);
         if policy.generation != Generation(1)
             || !holds(&creator_rights, rights::ADMIN)
@@ -2576,6 +2707,28 @@ where
             },
         };
         if roster.members.is_empty() {
+            // Only the original creation can attest that no attachment has
+            // ever been sealed. An old space cannot infer this from a listing.
+            if matches!(
+                policy.lock,
+                rtk_identity::MembershipLock::Pair { .. }
+                    | rtk_identity::MembershipLock::BridgedPair { .. }
+                    | rtk_identity::MembershipLock::UnlinkedBridgedPair { .. }
+                    | rtk_identity::MembershipLock::None
+            ) {
+                txn.put(
+                    StateTable::Registers,
+                    crate::succession::projection_key(),
+                    encode(&shared.keys.projection_id(self.space)?)?,
+                )
+                .await?;
+                txn.put(
+                    StateTable::Registers,
+                    crate::blob::inventory_key(),
+                    encode(&crate::blob::Inventory::new())?,
+                )
+                .await?;
+            }
             roster.members.insert(
                 caller.device,
                 RosterEntry {
@@ -5066,9 +5219,26 @@ where
         if !commit.adds.is_empty() {
             // A holder of `admit` alone admits whom it approved: a requester whose offer waits
             // for its Welcome (§12.2, §13.9). Anybody else takes `invite`.
+            let agreed = shared.appointed == Some(self.space)
+                && crate::succession::switch::admit(&mut txn, caller.device, &commit).await?;
+            if agreed {
+                for added in &commit.adds {
+                    if shared
+                        .journal_revoked(
+                            Some(&mut txn),
+                            added.statement.principal,
+                            added.statement.device,
+                        )
+                        .await?
+                    {
+                        return Err(BrokerError::refused(Outcome::NotAdmitted));
+                    }
+                }
+            }
             if readmission
-                || !(holds(&role_rights, rights::ADMIT)
-                    && self.approved(&mut txn, &caller, &commit.adds).await?)
+                || !agreed
+                    && !(holds(&role_rights, rights::ADMIT)
+                        && self.approved(&mut txn, &caller, &commit.adds).await?)
             {
                 authorize(
                     registry,
@@ -6070,12 +6240,44 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
+        if policy.succession.is_some()
+            && shared
+                .journals
+                .primary
+                .read_register(self.space, crate::succession::switch::origin_key())
+                .await?
+                .is_some()
+        {
+            return Err(crate::succession::HistoryGap::FreshSource.into());
+        }
+        if policy.succession != current.succession
+            && matches!(
+                current.lock,
+                rtk_identity::MembershipLock::BridgedPair { .. }
+                    | rtk_identity::MembershipLock::UnlinkedBridgedPair { .. }
+            )
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if policy.succession != current.succession
+            && policy
+                .succession
+                .as_ref()
+                .is_some_and(|p| p.origin != shared.keys.verifying_key())
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         policy.check_change(
             &current,
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
             now,
         )?;
+        if policy.succession.is_some() && shared.appointed.is_none() {
+            shared
+                .keys
+                .retain_member_projection(&shared.state_directory)?;
+        }
         // Retention comes with every published policy; only an administrator's sets it.
         let retention =
             retention.filter(|_| holds(&current.rights_at(caller.principal, now), rights::ADMIN));
@@ -6591,7 +6793,7 @@ where
         }
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
-        let slot = self.notice_slot(now);
+        let slot = self.burn_slot(now);
         rtk_env::failpoint!("broker.before_explicit_burn")
             .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
         let outcome = shared
@@ -6603,7 +6805,7 @@ where
                 crate::journal::AuthorityData {
                     delivery: Some(history),
                     burn_proof,
-                    notice: Some(slot),
+                    notice: slot,
                     ..Default::default()
                 },
                 move |tx| inputs.validate(tx),
@@ -6611,7 +6813,7 @@ where
             .await?;
         if matches!(&outcome, rtk_store::AppendOutcome::Committed(_)) {
             self.state.stamp(now);
-            self.unpublished += 1;
+            self.unpublished += u64::from(slot.is_some());
         }
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
@@ -7751,10 +7953,20 @@ where
         }
     }
 
+    // Archive burns advance the signed feed only. Recording a log slot
+    // would let restore publish a notice in a permanently retired space.
+    fn burn_slot(&self, now: Timestamp) -> Option<crate::journal::NoticeSlot> {
+        self.shared
+            .archive_for(self.space)
+            .is_none()
+            .then(|| self.notice_slot(now))
+    }
+
     /// Publish outstanding authority notices in journal order, including
     /// any left by a crash. A failed append stays pending for the next tick.
     async fn publish_notices(&mut self) -> BrokerResult<()> {
-        if self.state.gap.is_some() {
+        if self.state.gap.is_some() || self.shared.archive_for(self.space).is_some() {
+            // Only the signed authority feed advances in an archive.
             self.notices_pending = false;
             return Ok(());
         }
@@ -7781,9 +7993,18 @@ where
             let mut last = from;
             for entry in entries.iter().take_while(|e| e.position() <= applied) {
                 last = entry.position();
-                let (event, data) = crate::journal::authority_record(entry.body())?;
+                let (event, mut data) = crate::journal::authority_record(entry.body())?;
                 if let rtk_proto::AuthorityEvent::Burn(notice) = &event {
                     // A burn applied by a replay is decided too.
+                    rtk_env::failpoint!("broker.before_burn_notice")
+                        .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+                    crate::succession::burns::project(
+                        &shared.audit.past,
+                        &shared.keys,
+                        entry.head(),
+                        notice,
+                        &mut data,
+                    )?;
                     self.burns.burn(notice.seq);
                 }
                 let notice = crate::journal::notice_of(scope, event, &data)?;

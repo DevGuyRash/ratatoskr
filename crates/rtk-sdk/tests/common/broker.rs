@@ -794,6 +794,7 @@ where
             kt_at: None,
         });
         self.signs(rtk_broker::endpoint_feeds::FeedSnapshot {
+            home: None,
             nonce: query.nonce,
             device: query.device,
             spaces: query.spaces.clone(),

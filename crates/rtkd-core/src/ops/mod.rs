@@ -39,6 +39,7 @@ pub(crate) use notify::saved_preferences;
 pub(crate) use recovery::DEVICE_LOSS;
 mod custodian;
 mod org_root;
+mod pair_succession;
 mod recovery;
 mod reminder;
 mod reports;
@@ -52,9 +53,11 @@ pub mod up;
 mod webhook;
 pub mod withdrawal;
 
-/// The background owners of one endpoint: its join exchanges, its link duties and its reconciler.
+/// One owner per endpoint for join exchanges, appointed sessions, link duties and reconciliation.
 pub struct Drivers {
     joins: rtk_sdk::JoinDriver,
+    stop: tokio_util::sync::CancellationToken,
+    successors: tokio_util::task::AbortOnDropHandle<()>,
     links: tokio_util::task::AbortOnDropHandle<()>,
     reconciler: tokio_util::task::AbortOnDropHandle<()>,
 }
@@ -157,7 +160,9 @@ impl DispatchContext {
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
         for (_, mut driver) in drivers {
+            driver.stop.cancel();
             driver.joins.close().await;
+            let _ = driver.successors.await;
             crate::endpoint::end(&mut driver.links).await;
             crate::endpoint::end(&mut driver.reconciler).await;
         }
@@ -181,6 +186,21 @@ impl DispatchContext {
             ..self.clone()
         }
     }
+    /// Start the installation and any agents with durable appointments.
+    /// Each may have to come back without a session at home (§§4.9, 18.4).
+    pub async fn resume_endpoints(&self) {
+        self.resume_joins().await;
+        for agent in self.agents.endpoints().await {
+            if agent
+                .endpoint()
+                .succession_routes()
+                .await
+                .is_ok_and(|spaces| !spaces.is_empty())
+            {
+                self.resume_joins_of(agent).await;
+            }
+        }
+    }
     pub async fn resume_joins(&self) {
         if let Ok(endpoint) = self.endpoint() {
             self.resume_joins_of(endpoint).await;
@@ -189,15 +209,33 @@ impl DispatchContext {
     /// Keep the join exchanges of `endpoint` moving while this daemon runs.
     pub(crate) async fn resume_joins_of(&self, endpoint: Arc<EndpointRuntime>) {
         let mut drivers = self.join_driver.lock().await;
-        if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
+        let device = endpoint.device();
+        if drivers.contains_key(&device) {
             return;
         }
-        let device = endpoint.device();
+        // The home service can be gone at startup (§18.4). A durable
+        // appointment also needs the reconciler and link duties. Each
+        // operation still obtains its own live client, including joins.
+        if endpoint.sequencer().await.is_err()
+            && !endpoint
+                .endpoint()
+                .succession_routes()
+                .await
+                .is_ok_and(|routes| !routes.is_empty())
+        {
+            return;
+        }
         // Whoever asks, the duties are those of `endpoint`, with its own records.
         let duties = Arc::new(match self.agents.runtime_of(endpoint.principal()).await {
             Some((agent, state_dir)) => self.for_owned_task().acting_as(agent, state_dir),
             None => self.for_owned_task(),
         });
+        let stop = self.lifecycle.shutdown.child_token();
+        let successors = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+            let runtime = endpoint.clone();
+            let stop = stop.clone();
+            async move { runtime.follow_successors(stop).await }
+        }));
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
             async move {
@@ -216,6 +254,8 @@ impl DispatchContext {
             device,
             Drivers {
                 joins: driver,
+                stop,
+                successors,
                 links,
                 reconciler,
             },
@@ -693,7 +733,7 @@ async fn dispatch_scoped(
         }
         Report | ReportOffer | ReportDeclare | ReportRecipients | ReportPreserve | ReportList
         | ReportRead => apart(move || reports::dispatch(operation, request, context)),
-        SpaceRecovery | SpaceRecover => {
+        SpaceSuccession | SpaceRecovery | SpaceRecover => {
             apart(move || recovery::dispatch(operation, request, context))
         }
         NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull

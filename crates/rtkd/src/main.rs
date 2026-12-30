@@ -2640,7 +2640,7 @@ async fn run(
             lifecycle,
         });
         context.agents.attach().await;
-        context.resume_joins().await;
+        context.resume_endpoints().await;
         context.resume_calls().await;
         // A bridge process serves its platform's attachments through its custodian, and nothing
         // else: a bridge is no recipient of notices, attaches no bridges and has no note-to-self

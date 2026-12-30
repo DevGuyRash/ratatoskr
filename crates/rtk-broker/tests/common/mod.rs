@@ -1315,7 +1315,7 @@ impl Env {
         }
     }
 
-    async fn pg_journal(&self, db: Db) -> rtk_store_pg::PostgresJournalStore {
+    pub(super) async fn pg_journal(&self, db: Db) -> rtk_store_pg::PostgresJournalStore {
         let pg = self.pg.as_ref().unwrap();
         let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
             .await

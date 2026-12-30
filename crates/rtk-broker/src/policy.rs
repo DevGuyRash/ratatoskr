@@ -133,7 +133,7 @@ const OWNER: &str = "owner";
 
 /// The broker-enforced policy of one space.
 ///
-/// Its last two fields came later. Each is left out while it says what a policy without it meant, so
+/// Optional fields are left out while they say what a policy without them meant, so
 /// a policy stored before them is read, and written again as it was (§19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
@@ -169,6 +169,9 @@ pub struct SpacePolicy {
     /// for everyone, and becomes readable with the card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_card: bool,
+    /// Eligible replacements and the electorate (§18.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succession: Option<crate::succession::Plan>,
     /// First instant at which a published right no longer counts (§8.4, §12.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expires: BTreeMap<PrincipalId, BTreeMap<Right, Timestamp>>,
@@ -241,6 +244,7 @@ impl SpacePolicy {
             budgets: BTreeMap::new(),
             webhooks: true,
             awaiting_card: false,
+            succession: None,
             expires: BTreeMap::new(),
         }
     }
@@ -456,6 +460,9 @@ impl SpacePolicy {
 
     /// Check the policy's own invariants against the space it governs.
     pub fn validate(&self, space: SpaceId) -> BrokerResult<()> {
+        if let Some(plan) = &self.succession {
+            plan.validate(&self.lock)?;
+        }
         let listed = self.visibility == Discoverability::Listed;
         let card_ok = match &self.card {
             None => !listed,

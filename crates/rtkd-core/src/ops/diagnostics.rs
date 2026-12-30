@@ -172,28 +172,40 @@ async fn preflight(
         && let Some(space) = preflight_space(&input.action)
     {
         let runtime = context.endpoint()?;
-        match runtime.sequencer().await {
-            Ok(client) => match client
-                .preview_current_spaces(
+        // Each space can have a different sequencer. Keep a single deadline
+        // for reaching all of them, and evaluate under the primary's fresh
+        // snapshot only if every other read also completed (§17.6).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let refresh = async {
+            for destination in others {
+                let client = runtime.sequencer_for(destination).await?;
+                client
+                    .preview_current(
+                        destination,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        std::future::ready(()),
+                    )
+                    .await
+                    .map_err(domain)?;
+            }
+            runtime.sequencer_for(space).await
+        };
+        match tokio::time::timeout_at(deadline, refresh).await {
+            Ok(Ok(client)) => match client
+                .preview_current(
                     space,
-                    &others,
-                    std::time::Duration::from_secs(10),
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
                     evaluate_preflight(operation, input.clone(), context),
                 )
                 .await
+                .map_err(domain)
             {
                 Ok(answer) => return answer,
-                Err(error)
-                    if matches!(
-                        error.outcome(),
-                        Outcome::TargetUnavailable
-                            | Outcome::TimedOut
-                            | Outcome::JournalUnavailable
-                    ) => {}
-                Err(error) => return Err(domain(error)),
+                Err(error) if offline(&error) => {}
+                Err(error) => return Err(error),
             },
-            Err(error) if offline(&error) => {}
-            Err(error) => return Err(error),
+            Ok(Err(error)) if !offline(&error) => return Err(error),
+            _ => {}
         }
     }
     evaluate_preflight(operation, input, context).await
@@ -705,7 +717,7 @@ async fn explain(
     };
     if let Some(space) = space {
         let entries = async {
-            let client = runtime.sequencer().await?;
+            let client = runtime.sequencer_for(space).await?;
             authority_pages(&client, rtk_proto::Scope::Space(space)).await
         }
         .await;
@@ -772,7 +784,7 @@ async fn read_execution_evidence(
     let endpoint = runtime.endpoint();
     let cached = match async {
         runtime
-            .sequencer()
+            .sequencer_for(space)
             .await?
             .synchronize_evidence(space)
             .await
@@ -869,12 +881,28 @@ pub(super) async fn committed_revocation(
     runtime: &EndpointRuntime,
     id: rtk_proto::RevocationId,
 ) -> Result<(rtk_proto::JournalHead, rtk_identity::RevocationRecord)> {
-    let client = runtime.sequencer().await?;
-    let mut scopes = vec![rtk_proto::Scope::Principal(runtime.principal())];
     let spaces = runtime.endpoint().spaces().await.map_err(domain)?;
-    scopes.extend(spaces.into_iter().map(rtk_proto::Scope::Space));
+    let scopes = std::iter::once(rtk_proto::Scope::Principal(runtime.principal()))
+        .chain(spaces.into_iter().map(rtk_proto::Scope::Space));
+    let mut unavailable = None;
     for scope in scopes {
-        for (head, event) in authority_pages(&client, scope).await? {
+        let page = async {
+            let client = match scope {
+                rtk_proto::Scope::Space(space) => runtime.sequencer_for(space).await?,
+                _ => runtime.sequencer().await?,
+            };
+            authority_pages(&client, scope).await
+        }
+        .await;
+        let entries = match page {
+            Ok(entries) => entries,
+            Err(error) if offline(&error) => {
+                unavailable = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for (head, event) in entries {
             if let Some(rtk_proto::AuthorityEvent::Revocation {
                 id: held,
                 target,
@@ -894,7 +922,7 @@ pub(super) async fn committed_revocation(
             }
         }
     }
-    Err(Error::refused(Outcome::NotFound, "committed revocation"))
+    Err(unavailable.unwrap_or_else(|| Error::refused(Outcome::NotFound, "committed revocation")))
 }
 /// A link's declaration and what the broker observed of it, in whichever space holds it.
 pub(super) async fn observed_link(
@@ -904,8 +932,21 @@ pub(super) async fn observed_link(
     rtk_broker::wire::LinkDiagnostic,
     rtk_links::machine::Declaration,
 )> {
-    let client = runtime.sequencer().await?;
-    for space in runtime.endpoint().spaces().await.map_err(domain)? {
+    let endpoint = runtime.endpoint();
+    let spaces = match endpoint.link_scope(link).await.map_err(domain)? {
+        Some(space) => vec![space],
+        None => endpoint.spaces().await.map_err(domain)?,
+    };
+    let mut unavailable = None;
+    for space in spaces {
+        let client = match runtime.sequencer_for(space).await {
+            Ok(client) => client,
+            Err(error) if offline(&error) => {
+                unavailable = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         match client
             .request::<_, rtk_broker::wire::LinkDiagnostic>(
                 &rtk_broker::wire::LinkDiagnosticRead { space, link },
@@ -923,10 +964,16 @@ pub(super) async fn observed_link(
                 return Ok((found, declaration));
             }
             Err(error) if matches!(error.outcome(), Outcome::NotFound | Outcome::NotVisible) => {}
-            Err(error) => return Err(domain(error)),
+            Err(error) => {
+                let error = domain(error);
+                if !offline(&error) {
+                    return Err(error);
+                }
+                unavailable = Some(error);
+            }
         }
     }
-    Err(Error::refused(Outcome::NotFound, "link"))
+    Err(unavailable.unwrap_or_else(|| Error::refused(Outcome::NotFound, "link")))
 }
 pub(super) async fn secret_panel(
     context: &DispatchContext,
@@ -1646,7 +1693,7 @@ async fn current_value(
         .visible_message(reference)
         .await
         .map_err(domain)?;
-    state_value(input.space, &input.register, &message)?
+    state_value(&input.register, &message)?
         .ok_or_else(|| Error::refused(Outcome::NotVisible, "register value"))
 }
 
@@ -1684,7 +1731,7 @@ async fn state_values(
                 }
                 Err(error) => return Err(domain(error)),
             };
-            if let Some(value) = state_value(input.space, &input.register, &message)? {
+            if let Some(value) = state_value(&input.register, &message)? {
                 values.push(value);
                 if values.len() > input.limit as usize {
                     return Ok(values);
@@ -1697,7 +1744,6 @@ async fn state_values(
 }
 
 fn state_value(
-    space: rtk_types::SpaceId,
     register: &str,
     message: &VisibleMessage,
 ) -> Result<Option<rtk_api::dto::StateValue>> {
@@ -1708,7 +1754,7 @@ fn state_value(
         return Ok(None);
     }
     Ok(Some(rtk_api::dto::StateValue {
-        space,
+        space: message.message.space,
         register: write.register.clone(),
         seq: message.message.seq,
         author: message.author,

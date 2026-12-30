@@ -4792,6 +4792,7 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
             };
             let at = world.env.now();
             let snapshot = FeedSnapshot {
+                home: None,
                 nonce: q.nonce,
                 device: q.device,
                 spaces: q.spaces.clone(),

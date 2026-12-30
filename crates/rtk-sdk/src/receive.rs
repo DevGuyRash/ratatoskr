@@ -630,7 +630,11 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                         managed: &rtk_retention::derivatives::ManagedQuotes::default(),
                         max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
                         devices: &roster,
-                        broker_key: &crate::sequencer::key(ctx, held.header.statement.space)?,
+                        broker_key: &crate::sequencer::key_at(
+                            ctx,
+                            held.header.statement.space,
+                            held.annotation.statement.seq,
+                        )?,
                     },
                     ctx.now,
                 )?;
@@ -1171,6 +1175,50 @@ impl Sequenced {
     }
 }
 
+/// Only original, authenticated items already buffered on import can
+/// complete a follower's comparison. Membership changes require the
+/// ordinary startup and rejoin path, not a carried same-epoch tail.
+pub(crate) fn carried_at(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    policy: &mut rtk_broker::SpacePolicy,
+) -> Result<Option<SignedAnnotation>> {
+    use rtk_broker::wire::Notice;
+    let item = ctx.tx.get::<Sequenced>(kind::AHEAD, &seq_key(space, seq))?;
+    Ok(match item {
+        Some(Sequenced::Delivery {
+            deliver,
+            bundled: true,
+            freshness: None,
+            ..
+        }) if deliver.header.statement.op_class != OpClass::Membership => Some(deliver.annotation),
+        Some(Sequenced::BrokerNotice(notice)) => {
+            crate::native_broker::verify_notice(ctx, &notice)?;
+            // Votes bind the final policy, including floor generations.
+            // Never learn a new electorate or admission lock this way.
+            if let Notice::Policy(next) | Notice::Floor { policy: next, .. } = notice.notice {
+                crate::native_broker::check_policy_notice(space, Some(policy), &next)?;
+                if next.succession != policy.succession || next.lock != policy.lock {
+                    return Err(Outcome::Fenced.into());
+                }
+                *policy = *next;
+            }
+            Some(notice.annotation)
+        }
+        _ => None,
+    })
+}
+
+/// Retry only the space whose quorum and live comparison were checked.
+/// The caller rechecks the applied history before this transaction commits.
+pub(crate) fn apply_carried(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    ctx.recovery_start = Some(space);
+    let result = drain_space(ctx, space, &mut Vec::new());
+    ctx.recovery_start = None;
+    result.map(drop)
+}
+
 /// What taking one sequenced item did.
 pub(crate) enum Taken {
     /// Applied, followed by any held items it unblocked; the item's own report comes first
@@ -1217,6 +1265,14 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
     let Some(record) = space::find(ctx.tx, statement.space)? else {
         return Err(SdkError::Outcome(Outcome::NotFound));
     };
+    // A session can outlive the vote. Preserve the signed evidence outside
+    // the ordered buffer, including notices and replies to earlier sends.
+    if crate::succession::frozen(ctx.tx, statement.space)? {
+        let evidence = item.annotation();
+        let key = rtk_proto::tagged_digest("ratatoskr.succession.late/1", evidence)?;
+        ctx.tx.put("succession-late", &key, evidence)?;
+        return Ok(Taken::Held);
+    }
     if statement.seq <= record.cursor {
         again(ctx, item.annotation())?;
         // The broker's acceptance of this device's own entry at a position already applied: the
@@ -1322,7 +1378,7 @@ pub(crate) fn burned_item(
     };
     if let Some((_, annotation)) = notice.burn_proof.as_deref()
         && annotation
-            .verify(&crate::sequencer::key(ctx, burn.space)?)
+            .verify(&crate::sequencer::key_at(ctx, burn.space, burn.seq)?)
             .is_ok_and(|statement| {
                 statement.message_ref() == named && !held.statement.same_item(statement)
             })
@@ -1348,7 +1404,7 @@ pub(crate) fn burns_from(
     let prefix = space.as_bytes();
     let applied = tx
         .scan_after::<rtk_broker::wire::NoticeDeliver>(
-            "native-broker-notice",
+            crate::native_broker::NOTICE,
             prefix,
             Some(&after),
             usize::MAX,
@@ -1392,7 +1448,11 @@ fn equivocation(
         return Ok(());
     }
     first
-        .verify(&crate::sequencer::key(ctx, statement.space)?)
+        .verify(&crate::sequencer::key_at(
+            ctx,
+            statement.space,
+            statement.seq,
+        )?)
         .map_err(|_| crate::store::corrupt("sequenced annotation"))?;
     // Kept also where the space stopped for something else: on a broker that signed two histories
     // no other way out holds.
@@ -2072,7 +2132,7 @@ fn process_delivery(
     bundle_state: Option<crate::InboxState>,
     expired: &mut bool,
 ) -> Result<Processed> {
-    if crate::recovery_evidence::require_ready(ctx).is_err() {
+    if crate::succession::require_ready(ctx, deliver.annotation.statement.space).is_err() {
         return Ok(Processed::Wait);
     }
     let annotation = deliver.annotation.clone();
@@ -2448,7 +2508,9 @@ pub(crate) fn accept_entry(
     observe_generation(ctx.tx, statement.space, statement.generation)?;
     // The broker records it with everything it accepts (§4.6). A partner's does so for itself, and
     // the own one hears nothing of it (§18.1).
-    if crate::sequencer::partner(ctx.tx, statement.space)?.is_none() {
+    if crate::pair_service::space(ctx.tx)? == Some(statement.space) {
+        crate::pair_service::record(ctx.tx, statement.space, generation)?;
+    } else if crate::sequencer::partner(ctx.tx, statement.space)?.is_none() {
         crate::recovery_evidence::confirmed(ctx.tx, generation)?;
     }
     let message = statement.message_ref();
@@ -2740,6 +2802,7 @@ fn foreign_delivery(
                 sender,
             ))));
         }
+        crate::succession::require_ready(ctx, space_id)?;
         if !labeled_commit
             && let Some(opening) = ctx.opening.take()
             && let Some(app) = opening.apply(tx, &deliver)?
@@ -2751,7 +2814,7 @@ fn foreign_delivery(
                 app.sender,
             ))));
         }
-        with_mls(ctx, |p, v| {
+        crate::endpoint::with_space_mls(ctx, space_id, |p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, &mls, &header, v)? {
                 rtk_mls::Processed::Application(app) => {
@@ -2879,7 +2942,7 @@ fn foreign_delivery(
     let mls = deliver.mls.clone();
     let unvalidated = UnvalidatedMessage::from(deliver);
     let opened = match unvalidated.open(
-        &crate::sequencer::key(ctx, message.space)?,
+        &crate::sequencer::key_at(ctx, message.space, message.seq)?,
         &sender.device_key,
         &aad,
         &plaintext,

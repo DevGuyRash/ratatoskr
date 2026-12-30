@@ -2,20 +2,27 @@
 //! The appointment driver validates the decision and prefix first. Both
 //! tenures use the same fenced primary and immutable chunk volume. The
 //! successor has separate broker keys. No old private key moves.
-use super::{Binding, BlobStore, FileRecovery, inventory_key};
+//!
+//! The cut and the sealed state commit with the transfer of the space. The
+//! successor installs them once its appointment is applied, before it serves.
+//! Until then every file operation answers `fenced`, on both servers. A stop
+//! at any step resumes there. Without the keys of the predecessor its files
+//! are withheld and reported, and the takeover goes on.
+use super::{Binding, BlobStore, Burned, FileRecovery, inventory_key};
 use crate::{
     BrokerError, BrokerKeys, BrokerResult, sequencer_key,
     wire::{LogRecord, decode, encode, state_key},
 };
 use rtk_crypto::{HpkeEnvelope, KeyClass, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 use rtk_proto::{BrokerId, Signed, Statement, files::SequencerKey};
 use rtk_retention::policy::AttachmentFloors;
 use rtk_store::{
-    JournalApplier, JournalStore, PrimaryStore, SequencedTxn, SequencerLease, StateTable,
+    ApplyTxn, JournalApplier, JournalStore, PrimaryStore, SequencedTxn, SequencerLease, StateTable,
 };
 use rtk_types::{Outcome, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DOMAIN: &[u8] = b"ratatoskr.file-succession/1";
 const TABLE: StateTable = StateTable::Registers;
@@ -65,9 +72,13 @@ pub async fn freeze(tx: &mut impl SequencedTxn, appointment: Appointment) -> Bro
     if let Some(bytes) = tx.get(TABLE, fence_key()).await? {
         match decode::<Fence>(&bytes)? {
             prior if prior == frozen => return Ok(()),
+            // A replacement that never finished its own installation can be
+            // replaced as well. What it did not install counts as lost.
             Fence::Active(lease)
-                if lease.holder == appointment.former.holder
-                    && lease.generation <= appointment.former.generation => {}
+            | Fence::Frozen(Appointment {
+                successor: lease, ..
+            }) if lease.holder == appointment.former.holder
+                && lease.generation <= appointment.former.generation => {}
             _ => return Err(fenced()),
         }
     }
@@ -165,35 +176,15 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
         )?;
         let mut tx = self.begin(appointment, appointment.former).await?;
         freeze(&mut tx, appointment).await?;
-        let store = self.store();
-        let mut files = Vec::new();
-        let expected = tx.get(TABLE, inventory_key()).await?;
-        for (id, _) in store.surviving(space, expected).await? {
-            let key = rtk_proto::DedupKey(id);
-            let mut binding = if let Some(bytes) = tx.get(TABLE, key).await? {
-                store.binding(space, key, &bytes)?
-            } else {
-                // Drafts and cards have no accepted use. Carry only duties.
-                Binding::default()
-            };
-            restrict(&mut tx, &mut binding, appointment, now).await?;
-            files.push((id, binding));
-        }
-        let plain = zeroize::Zeroizing::new(encode(&files)?);
-        let envelope = rtk_crypto::hpke_seal(
-            &recipient.public,
-            DOMAIN,
-            &encode(&(appointment, recipient))?,
-            &plain,
-        )?;
-        let transfer = Signed::sign(
-            Transfer {
-                appointment,
-                recipient,
-                envelope,
-            },
-            self.keys.signing(),
-        )?;
+        let transfer = seal_state(
+            &mut tx,
+            &self.store(),
+            self.keys,
+            appointment,
+            recipient,
+            now,
+        )
+        .await?;
         tx.commit().await?;
         Ok(transfer)
     }
@@ -207,113 +198,16 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
         transfer: Option<&Signed<Transfer>>,
         now: Timestamp,
     ) -> BrokerResult<FileRecovery> {
-        let space = appointment.space;
         if BrokerId::from_key(former) != appointment.former.holder {
             return Err(fenced());
         }
-        let store = self.store();
         let mut tx = self.begin(appointment, appointment.successor).await?;
-        let previous = tx
-            .get(TABLE, fence_key())
-            .await?
-            .as_deref()
-            .map(decode::<Fence>)
-            .transpose()?;
-        if previous != Some(Fence::Frozen(appointment)) {
-            return Err(fenced());
-        }
-        let mut files = std::collections::BTreeMap::<[u8; 32], Binding>::new();
-        if let Some(signed) = transfer {
-            let transfer = signed.verify(former)?;
-            let key = transfer.recipient;
-            if transfer.appointment != appointment
-                || key.space != space
-                || key.generation != appointment.successor.generation
-                || key.broker != appointment.successor.holder
-                || now >= key.retirement()
-                || key.starts > now
-            {
-                return Err(fenced());
-            }
-            let root = sequencer_key::root(&store.dir, key.broker);
-            let secret = sequencer_key::secret(&root, sequencer_key::slot(key.starts), false)?;
-            if secret.public_key() != key.public {
-                return Err(fenced());
-            }
-            let plain = rtk_crypto::hpke_open(
-                &secret,
-                DOMAIN,
-                &encode(&(appointment, key))?,
-                &transfer.envelope,
-            )?;
-            for (blob, binding) in decode::<Vec<([u8; 32], Binding)>>(&plain)? {
-                if files.insert(blob, binding).is_some() {
-                    return Err(fenced());
-                }
-            }
-        }
-        let changes: AttachmentFloors = tx
-            .get(TABLE, super::floors_key())
-            .await?
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .unwrap_or_default();
-        let until = now.saturating_add(changes.peak_since(0));
-        let mut report = FileRecovery::default();
-        let expected = tx.get(TABLE, inventory_key()).await?;
-        let mut surviving = store.surviving(space, expected).await?;
-        for id in files.keys() {
-            surviving.entry(*id).or_default();
-        }
-        let updated: super::Inventory = surviving.keys().copied().collect();
-        tx.put(TABLE, inventory_key(), encode(&updated)?).await?;
-        tx.put(TABLE, super::recovery_key(), encode(&(now, until))?)
-            .await?;
-        for (id, blob) in surviving {
-            let mut binding = files.remove(&id).unwrap_or_default();
-            restrict(&mut tx, &mut binding, appointment, now).await?;
-            let missing = match blob {
-                Some(blob) => !binding.uses.is_empty() && !store.complete(space, &blob).await?,
-                None => true,
-            };
-            if missing {
-                report.missing += 1;
-                binding.withhold(now);
-            }
-            if !binding.uses.iter().any(|u| u.message.is_some()) {
-                report.withheld += 1;
-                let prior = binding
-                    .recovery
-                    .map_or_else(Timestamp::default, |(start, end)| {
-                        changes.recovery_end(start, end)
-                    });
-                binding.recovery = Some((now, prior.max(until)));
-                let due = binding.lifetime(&changes).1;
-                report.deferred_until = Some(report.deferred_until.map_or(due, |old| old.max(due)));
-            }
-            let key = rtk_proto::DedupKey(id);
-            tx.put(TABLE, key, store.protect(space, key, &binding)?)
-                .await?;
-        }
-        let key = crate::read_claim::restore_key();
-        let epoch: u64 = tx
-            .get(TABLE, key)
-            .await?
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .unwrap_or_default();
-        tx.put(
-            TABLE,
-            key,
-            encode(&epoch.checked_add(1).ok_or_else(fenced)?)?,
-        )
-        .await?;
-        tx.put(
-            TABLE,
-            fence_key(),
-            encode(&Fence::Active(appointment.successor))?,
+        let report = install_state(
+            &mut tx,
+            &self.store(),
+            appointment,
+            transfer.map(|signed| (former, signed)),
+            now,
         )
         .await?;
         tx.commit().await?;
@@ -321,12 +215,233 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
     }
 }
 
+async fn floors(tx: &mut impl SequencedTxn) -> BrokerResult<AttachmentFloors> {
+    Ok(tx
+        .get(TABLE, super::floors_key())
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// The minimum live state for the successor. A draft or card package has no
+/// accepted use and is uploaded again, so it does not travel.
+async fn seal_state(
+    tx: &mut impl SequencedTxn,
+    store: &BlobStore,
+    keys: &BrokerKeys,
+    appointment: Appointment,
+    recipient: SequencerKey,
+    now: Timestamp,
+) -> BrokerResult<Signed<Transfer>> {
+    let space = appointment.space;
+    let changes = floors(tx).await?;
+    let mut files = Vec::new();
+    let expected = tx.get(TABLE, inventory_key()).await?;
+    for (id, _) in store.surviving(space, expected).await? {
+        let key = rtk_proto::DedupKey(id);
+        if let Some(bytes) = tx.get(TABLE, key).await? {
+            let mut binding = store.binding(space, key, &bytes)?;
+            restrict(tx, &mut binding, appointment, &changes, now).await?;
+            files.push((id, binding));
+        }
+    }
+    let plain = zeroize::Zeroizing::new(encode(&files)?);
+    let envelope = rtk_crypto::hpke_seal(
+        &recipient.public,
+        DOMAIN,
+        &encode(&(appointment, recipient))?,
+        &plain,
+    )?;
+    Ok(Signed::sign(
+        Transfer {
+            appointment,
+            recipient,
+            envelope,
+        },
+        keys.signing(),
+    )?)
+}
+
+type Sealed = std::collections::BTreeMap<[u8; 32], Binding>;
+
+/// `None` once the submission key it was sealed to has retired. Nobody can
+/// read it any more, so its files are lost. Anything altered stays refused.
+fn open_state(
+    store: &BlobStore,
+    appointment: Appointment,
+    former: &VerifyingKey,
+    signed: &Signed<Transfer>,
+    now: Timestamp,
+) -> BrokerResult<Option<Sealed>> {
+    let transfer = signed.verify(former)?;
+    let key = transfer.recipient;
+    if BrokerId::from_key(former) != appointment.former.holder
+        || transfer.appointment != appointment
+        || key.space != appointment.space
+        || key.generation != appointment.successor.generation
+        || key.broker != appointment.successor.holder
+        || key.starts > now
+    {
+        return Err(fenced());
+    }
+    if now >= key.retirement() {
+        return Ok(None);
+    }
+    let root = sequencer_key::root(&store.dir, key.broker);
+    let secret = sequencer_key::secret(&root, sequencer_key::slot(key.starts), false)?;
+    if secret.public_key() != key.public {
+        return Err(fenced());
+    }
+    let plain = zeroize::Zeroizing::new(rtk_crypto::hpke_open(
+        &secret,
+        DOMAIN,
+        &encode(&(appointment, key))?,
+        &transfer.envelope,
+    )?);
+    let mut files = Sealed::new();
+    for (blob, binding) in decode::<Vec<([u8; 32], Binding)>>(&plain)? {
+        if files.insert(blob, binding).is_some() {
+            return Err(fenced());
+        }
+    }
+    Ok(Some(files))
+}
+
+async fn install_state(
+    tx: &mut impl SequencedTxn,
+    store: &BlobStore,
+    appointment: Appointment,
+    transfer: Option<(&VerifyingKey, &Signed<Transfer>)>,
+    now: Timestamp,
+) -> BrokerResult<FileRecovery> {
+    let space = appointment.space;
+    let previous = tx
+        .get(TABLE, fence_key())
+        .await?
+        .as_deref()
+        .map(decode::<Fence>)
+        .transpose()?;
+    if previous != Some(Fence::Frozen(appointment)) {
+        return Err(fenced());
+    }
+    let mut files = match transfer {
+        Some((former, signed)) => {
+            open_state(store, appointment, former, signed, now)?.unwrap_or_default()
+        }
+        None => Sealed::new(),
+    };
+    let changes = floors(tx).await?;
+    let until = now.saturating_add(changes.peak_since(0));
+    let mut report = FileRecovery::default();
+    let expected = tx.get(TABLE, inventory_key()).await?;
+    let mut surviving = store.surviving(space, expected).await?;
+    for id in files.keys() {
+        surviving.entry(*id).or_default();
+    }
+    let mut updated: super::Inventory = surviving.keys().copied().collect();
+    tx.put(TABLE, super::recovery_key(), encode(&(now, until))?)
+        .await?;
+    for (id, blob) in surviving {
+        let key = rtk_proto::DedupKey(id);
+        let accepted = tx.get(TABLE, key).await?.is_some();
+        let known = files.remove(&id);
+        if blob.is_none() && !accepted {
+            // An upload that nobody used and that left nothing behind.
+            updated.remove(&id);
+            continue;
+        }
+        let unknown = accepted && known.is_none();
+        let mut binding = known.unwrap_or_default();
+        let deleting = match &blob {
+            Some(blob) => super::deleting(&store.path(space, blob)).await?,
+            None => false,
+        };
+        if deleting || (binding.retired.is_some() && binding.uses.is_empty()) {
+            // It ended before the move. Only its folder can be left, and the
+            // sweep removes that.
+            updated.remove(&id);
+            binding = Binding {
+                retired: Some(binding.retired.unwrap_or(now).min(now)),
+                ..Binding::default()
+            };
+        } else {
+            restrict(tx, &mut binding, appointment, &changes, now).await?;
+            let complete = match blob {
+                Some(blob) if accepted => store.complete(space, &blob).await?,
+                Some(_) => true,
+                None => false,
+            };
+            if !complete && (unknown || !binding.uses.is_empty()) {
+                report.missing += 1;
+            }
+            let live = binding.uses.iter().any(|usage| usage.message.is_some());
+            if unknown || (live && !complete) {
+                report.withheld += 1;
+            }
+            if !complete {
+                binding.withhold(now);
+            }
+            // Nobody may open these again. An end already known keeps its own duties.
+            if unknown || !accepted || (live && !complete) {
+                let prior = binding
+                    .recovery
+                    .map_or_else(Timestamp::default, |(start, end)| {
+                        changes.recovery_end(start, end)
+                    });
+                binding.recovery = Some((now, prior.max(until)));
+                let due = binding.lifetime(&changes).1;
+                report.deferred_until = report.deferred_until.max(Some(due));
+            }
+        }
+        tx.put(TABLE, key, store.protect(space, key, &binding)?)
+            .await?;
+    }
+    tx.put(TABLE, inventory_key(), encode(&updated)?).await?;
+    let key = crate::read_claim::restore_key();
+    let epoch: u64 = tx
+        .get(TABLE, key)
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default();
+    tx.put(
+        TABLE,
+        key,
+        encode(&epoch.checked_add(1).ok_or_else(fenced)?)?,
+    )
+    .await?;
+    let lost = tx.get(TABLE, loss_key()).await?;
+    tx.put(TABLE, loss_key(), encode(&report.after(lost)?)?)
+        .await?;
+    tx.delete(TABLE, transfer_key()).await?;
+    tx.put(
+        TABLE,
+        fence_key(),
+        encode(&Fence::Active(appointment.successor))?,
+    )
+    .await?;
+    Ok(report)
+}
+
+/// End what the anchor does not carry. A burn or timer from before the move
+/// keeps its own time, so no later hold can protect that use again (§8.3).
 async fn restrict(
     tx: &mut impl SequencedTxn,
     binding: &mut Binding,
     anchor: Appointment,
+    changes: &AttachmentFloors,
     now: Timestamp,
 ) -> BrokerResult<()> {
+    let mut burned = Burned::new();
+    for seq in binding.positions() {
+        if let Some(bytes) = tx.get(TABLE, super::burned_at(seq)).await? {
+            burned.insert(seq, decode(&bytes)?);
+        }
+    }
+    binding.end(&burned, changes, now);
     for usage in &mut binding.uses {
         let Some(message) = usage.message else {
             continue;
@@ -337,10 +452,294 @@ async fn restrict(
                 Some(bytes) => LogRecord::decode(&bytes)?.digest()? == message.header_digest,
                 None => false,
             };
-        if !anchored || usage.end.is_some_and(|at| at <= now) {
+        if !anchored {
             usage.message = None;
             usage.end = Some(usage.end.map_or(now, |at| at.min(now)));
         }
     }
     Ok(())
+}
+
+/// What the members lost with their files since the first move. Counts only:
+/// a server that can no longer read a use must not guess at its message.
+pub(crate) fn loss_key() -> rtk_proto::DedupKey {
+    state_key("file-loss", b"")
+}
+
+/// The sealed state between the transfer and its installation, with the
+/// predecessor's key. The appointment pins that key by its broker ID.
+fn transfer_key() -> rtk_proto::DedupKey {
+    state_key("file-transfer", b"")
+}
+
+impl FileRecovery {
+    fn after(self, prior: Option<Vec<u8>>) -> BrokerResult<Self> {
+        let prior: Self = prior
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            withheld: prior.withheld.saturating_add(self.withheld),
+            missing: prior.missing.saturating_add(self.missing),
+            deferred_until: prior.deferred_until.max(self.deferred_until),
+        })
+    }
+
+    fn note(&self) {
+        if *self != Self::default() {
+            note!(
+                Warn,
+                Step::Broker,
+                "attachments lost to a change of server",
+                withheld = self.withheld,
+                missing = self.missing
+            );
+        }
+    }
+}
+
+/// The files of the space in the hands of the appointment driver.
+pub(crate) struct Files<'a> {
+    pub store: BlobStore,
+    pub keys: &'a BrokerKeys,
+    /// Where the seed of a former server can be.
+    former: Vec<PathBuf>,
+}
+
+impl<'a> Files<'a> {
+    /// The surviving state directory holds the chunks, the seed of the first
+    /// server and one directory for each replacement. `elsewhere` is another
+    /// place that the operator keeps the former seed in.
+    pub(crate) fn new(
+        state: &Path,
+        elsewhere: Option<&Path>,
+        keys: &'a BrokerKeys,
+    ) -> BrokerResult<Self> {
+        let mut former = Vec::new();
+        for root in [Some(state), elsewhere].into_iter().flatten() {
+            former.push(root.to_owned());
+            let listing = match std::fs::read_dir(root) {
+                Ok(listing) => listing,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(super::io(error)),
+            };
+            for entry in listing {
+                let path = entry.map_err(super::io)?.path();
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("sequencer-"))
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+                {
+                    former.push(path);
+                }
+            }
+        }
+        Ok(Self {
+            store: BlobStore::new(state.join("blobs"), keys),
+            keys,
+            former,
+        })
+    }
+
+    /// An unreadable seed stops the move while it can still be repaired. An
+    /// absent one means that the predecessor is gone.
+    fn predecessor(&self, broker: BrokerId) -> BrokerResult<Option<BrokerKeys>> {
+        for dir in &self.former {
+            if !crate::keys::has_seed(dir) {
+                continue;
+            }
+            let keys = BrokerKeys::load(dir, crate::KT_KEY_NAME)?;
+            if keys.broker_id() == broker {
+                return Ok(Some(keys));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Freeze the files and seal their state inside the transaction that is
+    /// about to transfer the space.
+    pub(crate) async fn hand_over(
+        &self,
+        tx: &mut impl SequencedTxn,
+        appointment: Appointment,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let Some(keys) = self.predecessor(appointment.former.holder)? else {
+            note!(
+                Refused,
+                Step::Broker,
+                "no keys of the former server to pass its attachments on",
+                space = appointment.space
+            );
+            freeze(tx, appointment).await?;
+            tx.delete(TABLE, transfer_key()).await?;
+            return Ok(());
+        };
+        let store = BlobStore::new(self.store.dir.clone(), &keys);
+        if let Some(bytes) = tx.get(TABLE, fence_key()).await?
+            && let Fence::Frozen(unfinished) = decode(&bytes)?
+            && unfinished.successor.holder == appointment.former.holder
+        {
+            let sealed = held(tx).await?;
+            install_state(
+                tx,
+                &store,
+                unfinished,
+                sealed.as_ref().map(|(key, transfer)| (key, transfer)),
+                now,
+            )
+            .await?;
+        }
+        freeze(tx, appointment).await?;
+        // No request carries this key. Both ends of the envelope are here.
+        let recipient = sequencer_key::publish(
+            &self.store.dir,
+            self.keys,
+            appointment.space,
+            appointment.successor.generation,
+            now,
+        )?
+        .statement;
+        let transfer = seal_state(tx, &store, &keys, appointment, recipient, now).await?;
+        tx.put(
+            TABLE,
+            transfer_key(),
+            encode(&(keys.verifying_key(), transfer))?,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Before the listener: finish an installation that is due, or look for
+    /// files that went missing since. Neither holds back the other files.
+    pub(crate) async fn settle<P, J>(
+        &self,
+        journals: &crate::journal::Journals<P, J>,
+        space: SpaceId,
+        now: Timestamp,
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let holder = journals
+            .primary
+            .read_register(space, fence_key())
+            .await?
+            .as_deref()
+            .map(decode::<Fence>)
+            .transpose()?;
+        let report = match holder {
+            Some(Fence::Frozen(appointment)) => {
+                if appointment.successor.holder != self.keys.broker_id() {
+                    return Err(fenced());
+                }
+                let mut tx = journals
+                    .primary
+                    .sequenced(space, appointment.successor)
+                    .await?;
+                let sealed = held(&mut tx).await?;
+                let report = install_state(
+                    &mut tx,
+                    &self.store,
+                    appointment,
+                    sealed.as_ref().map(|(key, transfer)| (key, transfer)),
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                rtk_env::failpoint!("succession.after_files").map_err(|_| fenced())?;
+                report
+            }
+            _ => self.check(journals, space, now).await?,
+        };
+        report.note();
+        Ok(())
+    }
+
+    /// The inventory answers for itself. A listed file without its bytes is
+    /// withheld alone (§18.4).
+    async fn check<P, J>(
+        &self,
+        journals: &crate::journal::Journals<P, J>,
+        space: SpaceId,
+        now: Timestamp,
+    ) -> BrokerResult<FileRecovery>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let store = &self.store;
+        let mut tx = super::file_tx(journals, self.keys.broker_id(), space).await?;
+        let changes: AttachmentFloors = tx
+            .get_sequenced(TABLE, super::floors_key())
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        let expected = tx
+            .get_sequenced(TABLE, inventory_key())
+            .await?
+            .ok_or(BrokerError::Failed("missing attachment inventory"))?;
+        let listed: super::Inventory = decode(&expected)?;
+        let mut report = FileRecovery::default();
+        for (id, blob) in store.surviving(space, Some(expected)).await? {
+            let key = rtk_proto::DedupKey(id);
+            if !listed.contains(&id) {
+                continue;
+            }
+            let Some(bytes) = tx.get_sequenced(TABLE, key).await? else {
+                continue;
+            };
+            let mut binding = store.binding(space, key, &bytes)?;
+            binding.settle(&mut tx, &changes, now).await?;
+            if binding.uses.iter().all(|usage| usage.message.is_none())
+                || match blob {
+                    Some(blob) => store.complete(space, &blob).await?,
+                    None => false,
+                }
+            {
+                continue;
+            }
+            binding.withhold(now);
+            report.withheld += 1;
+            report.missing += 1;
+            tx.put_sequenced(TABLE, key, store.protect(space, key, &binding)?)
+                .await?;
+        }
+        if report != FileRecovery::default() {
+            let lost = tx.get_sequenced(TABLE, loss_key()).await?;
+            tx.put_sequenced(TABLE, loss_key(), encode(&report.after(lost)?)?)
+                .await?;
+            tx.commit().await?;
+        }
+        Ok(report)
+    }
+}
+
+async fn held(
+    tx: &mut impl SequencedTxn,
+) -> BrokerResult<Option<(VerifyingKey, Signed<Transfer>)>> {
+    tx.get(TABLE, transfer_key())
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()
+}
+
+/// What the members of `space` lost, for them to read (§18.4).
+pub(crate) async fn loss<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+) -> BrokerResult<FileRecovery> {
+    primary
+        .read_register(space, loss_key())
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()
+        .map(Option::unwrap_or_default)
 }

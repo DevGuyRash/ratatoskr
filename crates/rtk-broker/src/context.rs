@@ -54,6 +54,8 @@ pub(crate) type Consents = HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilte
 
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
+    pub(crate) appointed: Option<rtk_types::SpaceId>,
+    pub(crate) archive: Option<crate::succession::Archive>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     /// Requests of devices without an identity, for their org's authority to take (§4.2).
@@ -116,6 +118,13 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    pub(crate) fn archive_for(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Option<crate::succession::Archive> {
+        self.archive.filter(|a| a.space == space)
+    }
+
     pub(crate) fn check_running(&self) -> crate::BrokerResult<()> {
         if self.cancel.is_cancelled() {
             Err(crate::BrokerError::refused(

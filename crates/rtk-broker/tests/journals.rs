@@ -406,6 +406,19 @@ async fn closed_return(env: Env) {
     let evidence = env.journal_head(Db::Evidence, scope).await;
     let heads = witnessed_pair(&[authority], &[evidence], &log_key(7));
     filled(&env, &heads).await;
+    // This directory has no local return note. The record on the shared
+    // evidence store must stop even an inspection before ordinary startup.
+    let path = write_config(&env, &env.path("candidate"), "");
+    let mut candidate = rtk_broker::BrokerConfig::load(&path).unwrap();
+    candidate.state.successor = std::num::NonZeroU32::new(2);
+    let error = rtk_broker::succession_offer(&candidate, space)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("finish the partner return"),
+        "{error}"
+    );
     let pending = env.path("state/partner-recovery.rce");
     std::fs::write(&pending, rtk_codec::to_vec(&heads).unwrap()).unwrap();
     for _ in 0..2 {
@@ -548,12 +561,28 @@ async fn older_layout(env: Env) {
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
     let broker = rtk_broker::launch(&config, false).await.unwrap();
     broker.shutdown().await;
+    let destination = env.path("replacement");
+    let mut replacement =
+        rtk_broker::BrokerConfig::load(&write_config(&env, &destination, "")).unwrap();
+    replacement.state.successor = std::num::NonZeroU32::new(1);
     // An otherwise current primary can also carry an incompatible revision.
     for change in [
         "UPDATE rtk_primary_layout SET version=0",
         "DROP TABLE rtk_primary_layout",
     ] {
         env.execute(Db::Primary, change, &[]).await;
+        // The operator inspects the external primary before claiming its fresh directory.
+        let space = rtk_types::SpaceId::from_bytes([7; 16]);
+        let error = rtk_broker::succession_offer(&replacement, space)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+        assert!(error.to_string().contains("development build"));
+        assert!(matches!(
+            rtk_broker::place::standing(&destination).unwrap(),
+            rtk_broker::place::Standing::Unclaimed
+        ));
         for restored in [false, true] {
             let error = rtk_broker::launch(&config, restored).await.err().unwrap();
             assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
@@ -3914,6 +3943,43 @@ async fn a_restored_broker_serves_after_a_slow_object_journal_catch_up() {
     broker.stop().await;
     server.abort();
     let _ = server.await;
+}
+
+/// §5.1. Replace the files in place without using the broker's restore command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn succession_checks_personal_progress_even_under_a_standalone_config() {
+    use rtk_broker::place::{self, Copied, Standing};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let dir = env.path("personal/broker");
+    let path = write_config(&env, &dir, "");
+    let mut config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    config.state.embedded = true;
+    config.state.progress_dir = Some(env.dir.path().to_owned());
+    let first = rtk_broker::launch(&config, false).await.unwrap();
+    first.shutdown().await;
+    let primary = env.path(&Stores::main(&env).primary);
+    let backup = std::fs::read(&primary).unwrap();
+    let second = rtk_broker::launch(&config, false).await.unwrap();
+    let mut alice = Client::connect(second.local_addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(second.local_addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    alice.close().await;
+    second.shutdown().await;
+    std::fs::write(primary, backup).unwrap();
+    // The location alone says that these files belong here.
+    place::claim(&dir, &dir.canonicalize().unwrap()).unwrap();
+    assert_eq!(place::standing(&dir).unwrap(), Standing::Here);
+    config.state.embedded = false;
+    config.state.successor = std::num::NonZeroU32::new(2);
+    assert!(matches!(
+        rtk_broker::succession_offer(&config, space).await,
+        Err(rtk_broker::BrokerError::Refused(Outcome::Fenced))
+    ));
+    assert_eq!(
+        place::standing(&dir).unwrap(),
+        Standing::Copy(Copied::Declared)
+    );
 }
 
 /// §5.1. Replace the files in place without using the broker's restore command.
