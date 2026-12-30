@@ -208,3 +208,66 @@ pub fn workspace(root: &Path, metadata: &Metadata) -> Result<Vec<String>, String
     }
     Ok(problems)
 }
+
+/// §22.4. Check a committed record against the release builder's resolved Cargo graph.
+/// Ambiguous package instances cannot establish a feature set.
+pub fn vetting(graph: &Path, record: &Path) -> Result<(), String> {
+    use rtk_labels::evidence::VettingRecord;
+    #[derive(Deserialize)]
+    struct Graph {
+        packages: Vec<Package>,
+        resolve: Resolve,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        id: String,
+        name: String,
+        version: String,
+    }
+    #[derive(Deserialize)]
+    struct Resolve {
+        nodes: Vec<Node>,
+    }
+    #[derive(Deserialize)]
+    struct Node {
+        id: String,
+        features: BTreeSet<String>,
+    }
+    let read = |path| std::fs::read(path).map_err(|e| format!("vetting input: {e}"));
+    let graph: Graph = serde_json::from_slice(&read(graph)?).map_err(|e| e.to_string())?;
+    let record: VettingRecord =
+        serde_json::from_slice(&read(record)?).map_err(|e| e.to_string())?;
+    let mut matches = graph
+        .packages
+        .iter()
+        .filter(|p| p.name == record.component && p.version == record.release);
+    let missing = || format!("no-vetting-record:{}", record.component);
+    let package = matches.next().ok_or_else(missing)?;
+    let mut nodes = graph
+        .resolve
+        .nodes
+        .iter()
+        .filter(|node| node.id == package.id);
+    let node = nodes.next().ok_or_else(missing)?;
+    if matches.next().is_some() || nodes.next().is_some() {
+        return Err(missing());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?;
+    VettingRecord::require(
+        &package.name,
+        &package.version,
+        &node.features,
+        rtk_types::Timestamp::from_millis(now.as_millis() as u64),
+        Some(&record),
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "vetted {} {} with {} open findings",
+        package.name,
+        package.version,
+        record.open_findings.len()
+    );
+    Ok(())
+}

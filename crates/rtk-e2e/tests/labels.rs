@@ -460,7 +460,20 @@ async fn release_signer_promotes_only_the_exact_daemon_run() {
     xtask::evidence::publish(&binary, &before.configuration, runs.path(), &collected).unwrap();
     let digest =
         data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&std::fs::read(&collected).unwrap()));
-    let promote = |configuration: &str| {
+    let review = EvidenceRun {
+        target: ResultTarget::Capability("ceremony.frontend".parse().unwrap()),
+        kind: EvidenceKind::IndependentReview {
+            reviewer: "independent".into(),
+            scope: "frontend build".into(),
+            usability_record: Some("confirmation flow".into()),
+        },
+        ..run.clone()
+    };
+    let reviews = signer.path().join("reviews.json");
+    let bytes = serde_json::to_vec(&[review]).unwrap();
+    let pin = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&bytes));
+    std::fs::write(&reviews, bytes).unwrap();
+    let promote = |configuration: &str, review_pin: &str| {
         Command::new(&binary)
             .args(["release", "sign-evidence", "--state-dir"])
             .arg(signer.path())
@@ -468,12 +481,16 @@ async fn release_signer_promotes_only_the_exact_daemon_run() {
             .arg(&binary)
             .arg("--collector")
             .arg(&collected)
+            .arg("--reviews")
+            .arg(&reviews)
+            .args(["--reviews-sha256", review_pin])
             .args(["--sha256", &digest, "--configuration", configuration])
             .output()
             .unwrap()
     };
-    assert!(!promote("different").status.success());
-    let signed = promote(&before.configuration);
+    assert!(!promote("different", &pin).status.success());
+    assert!(!promote(&before.configuration, &digest).status.success());
+    let signed = promote(&before.configuration, &pin);
     assert!(signed.status.success(), "{signed:?}");
     std::fs::write(
         daemon.state.path().join("evidence-manifest.json"),
@@ -482,6 +499,8 @@ async fn release_signer_promotes_only_the_exact_daemon_run() {
     .unwrap();
     let after = completed(daemon.call::<ops::Evidence>(&Empty {}).await).manifest;
     assert_eq!(after.results[0].run(), &run);
+    let frontend: rtk_types::CapabilityId = "ceremony.frontend".parse().unwrap();
+    assert!(after.capabilities[&frontend].meets_requirement());
     assert!(after.capabilities[&id].records(rtk_types::EvidenceStatus::ImplementedUnproven));
     assert!(!after.capabilities[&id].meets_requirement());
     after

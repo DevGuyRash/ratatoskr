@@ -522,3 +522,43 @@ fn reach_publication_requires_a_complete_class_in_one_run() {
         serde_json::from_slice(&std::fs::read(root.join("tested-agents.json")).unwrap()).unwrap();
     assert_eq!(failed["tested"], serde_json::json!({}));
 }
+
+#[test]
+fn release_vetting_checks_the_resolved_features_and_version() {
+    let room = tempfile::tempdir().unwrap();
+    let graph = room.path().join("graph.json");
+    let record = room.path().join("record.json");
+    let data = rtk_labels::evidence::VettingRecord {
+        component: "example".into(),
+        release: "1.0.0".into(),
+        enabled_features: vec!["tls".into()],
+        review_scope: "transport".into(),
+        reviewer: "external".into(),
+        reviewed_at: Timestamp::from_millis(1),
+        open_findings: vec!["one finding".into()],
+        update_policy: "review on change".into(),
+    };
+    std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
+    let check = |version: &str, feature: &str| {
+        std::fs::write(
+            &graph,
+            serde_json::to_vec(&serde_json::json!({
+                "packages": [{"id":"component","name":"example","version":version}],
+                "resolve":{"nodes":[{"id":"component","features":[feature]}]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("vetting")
+            .arg(&graph)
+            .arg(&record)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(check("1.0.0", "tls"));
+    assert!(!check("1.0.1", "tls"));
+    assert!(!check("1.0.0", "extra"));
+}

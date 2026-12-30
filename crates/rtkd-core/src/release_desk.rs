@@ -1137,6 +1137,7 @@ pub fn sign_evidence(
     configuration: &str,
     collector: &Path,
     sha256: &str,
+    reviews: Option<(&Path, &str)>,
 ) -> Result<SignedEvidence> {
     use std::io::Read;
     #[derive(Deserialize)]
@@ -1144,19 +1145,26 @@ pub fn sign_evidence(
         manifest: rtk_labels::EvidenceManifest,
         verification_key: VerifyingKey,
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(collector)?
-        .take(rtk_api::dto::MAX_JSON_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > rtk_api::dto::MAX_JSON_BYTES || configuration.trim().is_empty() {
-        return Err(Error::malformed("collector file or configuration"));
+    fn checked(path: &Path, expected: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(rtk_api::dto::MAX_JSON_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > rtk_api::dto::MAX_JSON_BYTES {
+            return Err(Error::malformed("evidence file size"));
+        }
+        if data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&bytes)) != expected {
+            return Err(Error::refused(
+                Outcome::SignatureInvalid,
+                "evidence file digest",
+            ));
+        }
+        Ok(bytes)
     }
-    if data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&bytes)) != sha256 {
-        return Err(Error::refused(
-            Outcome::SignatureInvalid,
-            "collector digest",
-        ));
+    if configuration.trim().is_empty() {
+        return Err(Error::malformed("evidence configuration"));
     }
+    let bytes = checked(collector, sha256)?;
     let Collected {
         mut manifest,
         verification_key,
@@ -1175,6 +1183,30 @@ pub fn sign_evidence(
             Outcome::PolicyDenied,
             "review in test results",
         ));
+    }
+    if let Some((path, digest)) = reviews {
+        use rtk_labels::evidence::{EvidenceKind, EvidenceRun, ResultRecord, ResultTarget};
+        let runs: Vec<EvidenceRun> = serde_json::from_slice(&checked(path, digest)?)
+            .map_err(|_| Error::malformed("independent review records"))?;
+        let now = rtk_env::SystemClock.now();
+        let mut records = manifest.results;
+        for (index, run) in runs.into_iter().enumerate() {
+            if !matches!(run.kind, EvidenceKind::IndependentReview { .. })
+                || !matches!(run.target, ResultTarget::Capability(_))
+                || run.completed_at > now
+            {
+                return Err(Error::malformed("independent review context"));
+            }
+            records.push(
+                ResultRecord::from_artifact(
+                    format!("review-{digest}-{index}"),
+                    &rtk_codec::to_vec(&run).map_err(domain)?,
+                )
+                .map_err(domain)?,
+            );
+        }
+        manifest = rtk_labels::EvidenceManifest::from_results(build, configuration, records)
+            .map_err(domain)?;
     }
     let key = signer(state)?;
     manifest.signature = None;

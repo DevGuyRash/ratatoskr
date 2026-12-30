@@ -30,6 +30,12 @@ pub enum Step {
         /// Lowercase SHA-256 of the independently checked collector output.
         #[arg(long)]
         sha256: String,
+        /// Independent review runs, supplied separately from test results.
+        #[arg(long, requires = "reviews_sha256")]
+        reviews: Option<PathBuf>,
+        /// Digest authenticated with the independent reviewer.
+        #[arg(long, requires = "reviews")]
+        reviews_sha256: Option<String>,
     },
     /// Sign a package you rebuilt, as a release version of one line.
     Sign {
@@ -256,12 +262,15 @@ pub fn run(step: Step) -> Result<()> {
             configuration,
             collector,
             sha256,
+            reviews,
+            reviews_sha256,
         } => print(&desk::sign_evidence(
             &state_dir,
             &binary,
             &configuration,
             &collector,
             &sha256,
+            reviews.as_deref().zip(reviews_sha256.as_deref()),
         )?),
         Step::SignerKey { state_dir } => print(&desk::signer_key(&state_dir)?),
         Step::Sign {
