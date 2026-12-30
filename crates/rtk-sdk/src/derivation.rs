@@ -4030,10 +4030,10 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, id: OutboxId, payload: &Payload) -> 
             .statement
             .selection
             .separate_export
-        && !ctx
+        && ctx
             .tx
             .get::<rtk_types::EffectId>(SEPARATE_EXPORT, &id.0)?
-            .is_some_and(|effect| effect.to_string() == value.event_id)
+            .is_none_or(|effect| effect.to_string() != value.event_id)
     {
         return Err(Outcome::PolicyDenied.into());
     }
