@@ -297,8 +297,18 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
         // install claims no separation it does not have (§17.5).
         assert_eq!(up["solo"]["label"], "sealed", "{up}");
         assert_eq!(up["embedded_broker"], true);
-        assert_eq!(up["classes"]["custodian"], "SC-3");
-        assert_eq!(up["classes"]["controller"], "CC-3");
+        use rtk_labels::platform::{InstallType, Platform, unconfined};
+        let expected = unconfined(Platform::current(), InstallType::User);
+        assert_eq!(up["classes"]["custodian"], json!(expected.sc.class));
+        assert_eq!(up["classes"]["enforcement"], json!(expected.x.class));
+        assert_eq!(up["classes"]["controller"], json!(expected.cc.class));
+        if let Ok(platform) = std::env::var("RTK_RELEASE_PLATFORM") {
+            assert_eq!(
+                platform,
+                format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+            );
+            assert!(expected.row.is_some_and(|row| row.tier_one));
+        }
     }
 
     machine.run_daemon();

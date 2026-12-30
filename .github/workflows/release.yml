@@ -103,6 +103,7 @@
       },
       "env": {
         "RTK_ALLOW_SKIP_PG": "0",
+        "RTK_RELEASE_PLATFORM": "${{ matrix.platform }}",
         "CARGO_TARGET_DIR": "target",
         "RUSTUP_AUTO_INSTALL": "0"
       },
