@@ -469,7 +469,7 @@ async fn explain(
             crate::api::completed(operation, result)?
         }
         rtk_api::dto::ExplainTarget::Secret(id)
-        | rtk_api::dto::ExplainTarget::SecretLedger { handle: id, .. } => {
+        | rtk_api::dto::ExplainTarget::SecretLedger { handle: id, .. } => 'secret: {
             let after = match &input.target {
                 rtk_api::dto::ExplainTarget::SecretLedger { after, .. } => *after,
                 _ => 0,
@@ -497,15 +497,12 @@ async fn explain(
                     "end": crate::secret_ends::note(context, &runtime, *id).await?.map(|note| note.text),
                     "advice": super::secret::END_ADVICE
                 }));
-                return crate::api::completed(operation, result);
+                break 'secret crate::api::completed(operation, result)?;
             };
             if panel.policy.creator == runtime.principal() && panel.advice.is_empty() {
                 panel.advice.push(super::secret::END_ADVICE.into());
             }
             let mut result = metadata_result(input.target.clone());
-            result.detail = Some(
-                serde_json::to_value(&panel).map_err(|_| Error::malformed("secret metadata"))?,
-            );
             result.secret = Some(rtk_api::dto::SecretTrace { handle: rtk_api::dto::Rce::new(&panel.handle).map_err(|_| Error::malformed("secret handle"))?,
                 mode: match panel.mode { rtk_secrets::custody::CarryMode::S1 => rtk_api::dto::SecretMode::Carry, rtk_secrets::custody::CarryMode::S2Bound => rtk_api::dto::SecretMode::Bound,
                     rtk_secrets::custody::CarryMode::S2Contained => rtk_api::dto::SecretMode::Contained, rtk_secrets::custody::CarryMode::S3 => rtk_api::dto::SecretMode::Readable },
@@ -515,6 +512,17 @@ async fn explain(
                 policy: "owner-signed use policy; structured metadata and signed use ledger are in detail".into(), uses: panel.ledger.iter().filter_map(|entry| entry.statement.use_class.map(|use_class| rtk_api::dto::SecretUseTrace {
                     attempt: entry.statement.attempt, use_class, at: entry.statement.at, outcome: entry.statement.outcome.clone(),
                 })).collect(), relays: vec![], creation_path: panel.creation, echo_records: vec![] });
+            if panel.policy.creator == runtime.principal()
+                && let Ok(record) = crate::secret_state::load(&context.state_dir, *id)
+                && record.creator.principal == runtime.principal()
+                && record.policy.generation > panel.policy.generation
+                && record.payload.is_some()
+            {
+                panel.advice.push(format!("This ledger covers the earlier generation. Published generation {} awaits delivery here.", record.policy.generation.0));
+                panel
+                    .advice
+                    .extend(super::secret::recovery_labels(context, record.gift()?).await?);
+            }
             let item = secret_item(&panel, endpoint.now())?;
             let composed = assemble_metadata(endpoint, &item)?;
             result.detail =

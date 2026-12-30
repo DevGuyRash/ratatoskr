@@ -5259,6 +5259,21 @@ async fn replacement_evidence_survives_restart() {
             && labels.contains(" + "),
         "{labels}"
     );
+    let (status, display) = fixture
+        .daemon
+        .cli_human(&[
+            "secret",
+            "get",
+            "--args",
+            &serde_json::json!({"handle":handle}).to_string(),
+        ])
+        .await;
+    assert!(
+        status.success()
+            && display.contains("claimed revoked")
+            && display.contains("unevidenced live values 2"),
+        "{display}"
+    );
     request["client_id"] = "another-client".into();
     let (status, _) = fixture
         .daemon
