@@ -10,6 +10,7 @@ fn gate_sees_imports_nested_macros_setups_and_details() {
         tokio::select! { _ = wait() => tracing::info!("x") }
         log::warn!("x");
         let _ = "tracing::error!()";
+        if event != other || log != previous || note != current {}
         log::note!(Warn, Step::Api, "failed", development_detail = text());
         log::note!(Change, Step::Api, "busy", from = false, to = true);
         log::note!(Refused, Step::Api, "too large", bytes, limit);

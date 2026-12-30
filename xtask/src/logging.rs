@@ -22,6 +22,9 @@ pub fn inventory(source: &str) -> Result<Inventory, String> {
                     let at = name.span().start().line;
                     let next =
                         |ch| matches!(tokens.get(i+1),Some(TokenTree::Punct(p)) if p.as_char()==ch);
+                    // The `!` in `event != other` is also a punctuation token.
+                    let invocation =
+                        next('!') && matches!(tokens.get(i + 2), Some(TokenTree::Group(_)));
                     match name.to_string().as_str() {
                         "tracing_subscriber"
                         | "env_logger"
@@ -31,7 +34,7 @@ pub fn inventory(source: &str) -> Result<Inventory, String> {
                         | "set_boxed_logger"
                         | "set_dispatcher"
                         | "set_global_subscriber" => found.setups.push(at),
-                        "note" if next('!') => found.notes.push(at),
+                        "note" if invocation => found.notes.push(at),
                         "development_detail" => found.detail.push(at),
                         "__write_note" => found.internal.push(at),
                         "tracing"
@@ -43,7 +46,7 @@ pub fn inventory(source: &str) -> Result<Inventory, String> {
                         "info" | "error" | "warn" | "debug" | "trace" | "event" | "span"
                         | "info_span" | "debug_span" | "trace_span" | "error_span"
                         | "warn_span" | "log"
-                            if next('!')
+                            if invocation
                                 && !matches!(tokens.get(i.wrapping_sub(3)),Some(TokenTree::Ident(id)) if id=="tracing") =>
                         {
                             found.legacy += 1
