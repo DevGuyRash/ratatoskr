@@ -58680,6 +58680,7 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "signature-invalid",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",

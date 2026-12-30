@@ -25,6 +25,18 @@ use support::{Fixture, WAIT, until};
 
 const REQUEST: Duration = Duration::from_secs(20);
 
+#[test]
+fn key_list_reports_an_invalid_contact_proof() {
+    let answer = rtkd_core::api::reported(
+        rtk_api::OperationId::KeyList,
+        Outcome::SignatureInvalid,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(answer["reply"]["outcome"], "signature-invalid");
+}
+
 /// A path-2 controller change: one key of the set signs, so an objection window opens.
 fn one_key_change(
     principal: PrincipalId,
