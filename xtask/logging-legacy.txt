@@ -124,7 +124,6 @@ crates/rtkd-core/src/agent/mod.rs 10
 crates/rtkd-core/src/agent/starter.rs 1
 crates/rtkd-core/src/bound_use.rs 1
 crates/rtkd-core/src/bridge_callback.rs 4
-crates/rtkd-core/src/bridge_role.rs 23
 crates/rtkd-core/src/bridge_worker.rs 7
 crates/rtkd-core/src/calls.rs 7
 crates/rtkd-core/src/config.rs 2
@@ -157,7 +156,6 @@ crates/rtkd-core/src/ops/secret.rs 4
 crates/rtkd-core/src/ops/space.rs 3
 crates/rtkd-core/src/ops/up.rs 1
 crates/rtkd-core/src/partners.rs 5
-crates/rtkd-core/src/phone.rs 19
 crates/rtkd-core/src/provider_budget.rs 3
 crates/rtkd-core/src/reconciler.rs 4
 crates/rtkd-core/src/roles/authority.rs 1
