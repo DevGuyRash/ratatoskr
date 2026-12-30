@@ -333,7 +333,7 @@ pub async fn join(state: &Path) -> Result<()> {
         return print(&serde_json::json!({ "handover": answer, "code": code }));
     }
     let mut input = DeviceInput::stdin();
-    let invitation = invitation(&carried(&mut input).await?)?;
+    let invitation = invitation(&carried(&mut input, MAX_TEXT).await?)?;
     let runtime = begin(
         state,
         &invitation.statement.broker,
