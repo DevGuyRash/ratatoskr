@@ -542,7 +542,7 @@ impl<U: ShlinkUse> Shortener<U> {
         if mode == "unlisted" {
             rtk_env::log::note!(
                 Info,
-                rtk_env::log::Step::Link,
+                rtk_env::log::Step::Disclosure,
                 "calling an unlisted personal shortener under its dedicated signed policy"
             );
         }

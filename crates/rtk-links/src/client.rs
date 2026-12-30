@@ -108,7 +108,7 @@ pub async fn resolve_box(network: &Network, url: &mut OpenUrl) -> Result<()> {
         url.redirect(&location)?;
         rtk_env::log::note!(
             Debug,
-            rtk_env::log::Step::Link,
+            rtk_env::log::Step::Disclosure,
             "resolved short link to pinned origin"
         );
     }

@@ -115,7 +115,7 @@ impl Endpoint {
             ctx.tx.put(OFFER, link.as_bytes(), &offer)?;
             rtk_env::log::note!(
                 Info,
-                rtk_env::log::Step::Link,
+                rtk_env::log::Step::Disclosure,
                 "prepared a receiving key for another member to declare a drop box",
                 space,
                 link,
@@ -184,7 +184,7 @@ pub(crate) fn declared(ctx: &Ctx<'_>, d: &Declaration) -> Result<()> {
             .put(RECEIVING, d.link.as_bytes(), &semantic_declaration(d))?;
         rtk_env::log::note!(
             Info,
-            rtk_env::log::Step::Link,
+            rtk_env::log::Step::Disclosure,
             "accepted a drop box matching the local offer and its named creator",
             link = d.link,
             space = d.space

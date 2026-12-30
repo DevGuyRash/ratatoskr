@@ -86,7 +86,7 @@ pub fn signed_bytes<T: Serialize + ?Sized>(
 ///
 /// The secret half is zeroized on drop and has no `Debug`, `Display` or serialization.
 pub struct SigningKey {
-    inner: SigningMaterial,
+    inner: Box<SigningMaterial>,
     class: KeyClass,
 }
 
@@ -112,7 +112,7 @@ impl SigningKey {
             return Err(CryptoError::UnsupportedAlgorithm);
         }
         Ok(Self {
-            inner: SigningMaterial::Provider(key, std::sync::Arc::new(sign)),
+            inner: Box::new(SigningMaterial::Provider(key, std::sync::Arc::new(sign))),
             class,
         })
     }
@@ -120,7 +120,9 @@ impl SigningKey {
     pub fn generate(rng: &mut dyn Rng, class: KeyClass) -> Self {
         let mut rng = rng;
         SigningKey {
-            inner: SigningMaterial::Local(ed25519_dalek::SigningKey::generate(&mut rng)),
+            inner: Box::new(SigningMaterial::Local(ed25519_dalek::SigningKey::generate(
+                &mut rng,
+            ))),
             class,
         }
     }
@@ -128,14 +130,16 @@ impl SigningKey {
     /// Rebuild a key from its 32-byte seed (used by key stores).
     pub(crate) fn from_seed(seed: &[u8; 32], class: KeyClass) -> Self {
         SigningKey {
-            inner: SigningMaterial::Local(ed25519_dalek::SigningKey::from_bytes(seed)),
+            inner: Box::new(SigningMaterial::Local(
+                ed25519_dalek::SigningKey::from_bytes(seed),
+            )),
             class,
         }
     }
 
     /// The 32-byte seed, for key stores that wrap it.
     pub(crate) fn seed(&self) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
-        match &self.inner {
+        match self.inner.as_ref() {
             SigningMaterial::Local(key) => Ok(Zeroizing::new(key.to_bytes())),
             SigningMaterial::Provider(..) => Err(CryptoError::UnsupportedAlgorithm),
         }
@@ -148,7 +152,7 @@ impl SigningKey {
 
     /// The public half.
     pub fn verifying_key(&self) -> VerifyingKey {
-        match &self.inner {
+        match self.inner.as_ref() {
             SigningMaterial::Local(key) => VerifyingKey(key.verifying_key()),
             SigningMaterial::Provider(key, _) => *key,
         }
@@ -170,7 +174,7 @@ impl SigningKey {
             });
         }
         let message = signed_bytes(class, value)?;
-        match &self.inner {
+        match self.inner.as_ref() {
             SigningMaterial::Local(key) => Ok(Signature(key.sign(&message))),
             SigningMaterial::Provider(key, sign) => {
                 let signature = sign(&message)?;

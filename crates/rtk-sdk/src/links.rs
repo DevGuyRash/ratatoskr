@@ -1411,7 +1411,7 @@ impl Endpoint {
             {
                 rtk_env::log::note!(
                     Refused,
-                    rtk_env::log::Step::Link,
+                    rtk_env::log::Step::Disclosure,
                     "space disabled this link level",
                     space = input.space,
                     level = input.level
@@ -2091,7 +2091,7 @@ impl BrokerClient {
                 if people.len() < threshold {
                     rtk_env::log::note!(
                         Refused,
-                        rtk_env::log::Step::Link,
+                        rtk_env::log::Step::Disclosure,
                         "too few human gateway approvers",
                         space,
                         request,
@@ -2121,7 +2121,7 @@ impl BrokerClient {
                     ctx.tx.put("gateway-link-question", &key, &id)?;
                     rtk_env::log::note!(
                         Debug,
-                        rtk_env::log::Step::Link,
+                        rtk_env::log::Step::Disclosure,
                         "queued gateway approval for resolved scope",
                         space,
                         request,

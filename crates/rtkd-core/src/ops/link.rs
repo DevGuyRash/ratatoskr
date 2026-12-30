@@ -626,7 +626,7 @@ pub(super) async fn serving_defaults(
             let lifetime = rtk_links::machine::default_lifetime(input.level, input.verb, &settings);
             rtk_env::log::note!(
                 Debug,
-                rtk_env::log::Step::Link,
+                rtk_env::log::Step::Disclosure,
                 "applied deployment link lifetime",
                 level = input.level,
                 lifetime

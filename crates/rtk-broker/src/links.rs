@@ -169,7 +169,7 @@ where
     if !allowed {
         rtk_env::log::note!(
             Refused,
-            rtk_env::log::Step::Link,
+            rtk_env::log::Step::Disclosure,
             "shared link fetch limit reached",
             limit = rate.count,
             window_ms = rate.per_ms
