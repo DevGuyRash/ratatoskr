@@ -105,6 +105,7 @@ impl Socket {
                 basis: ClassBasis::Declared,
                 unavailable: vec![],
                 s2_guidance: None,
+                x2_unavailable: None,
             },
             running: vec![DaemonRole::Endpoint],
             peers: vec![],

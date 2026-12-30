@@ -76,6 +76,9 @@ pub struct ClassReport {
     /// Platform guidance for a user installation that cannot provide S2 custody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s2_guidance: Option<String>,
+    /// Why X2 confinement is unavailable for this endpoint, even if a separate tool can run confined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x2_unavailable: Option<String>,
 }
 
 /// Install the signed distribution; system installation requires OS consent.

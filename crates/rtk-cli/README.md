@@ -351,3 +351,7 @@ A remote GD relies on the gateway to enforce its scope. Anyone who steals a bear
 Use `rtk space inventory` to see each delegate's principal and class in the parent's declared destinations. Local delegates are announced before credential delivery. Withdrawal follows exit, expiry or revocation through the space sequence, so a disconnected parent can leave a stale entry. The parent's local list also retains recently ended delegates.
 
 At X1, `secret.use` refuses contained process input through an environment variable, a file or standard input. Each requires X2 confinement. The policy names the environment variable or file path. Standard input and the HTTP Basic authorization header have fixed positions and take no name. Every contained use requires a rate limit.
+
+## Checking enforcement
+
+Read `classes.enforcement` in `rtk --json up`. When X2 is unavailable for this endpoint, `classes.x2_unavailable` explains why. On Linux a separate tool launched under confinement can earn X2 for that run alone. A working custodian does not establish confinement.

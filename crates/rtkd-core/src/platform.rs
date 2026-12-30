@@ -370,6 +370,7 @@ pub fn class_report(
         delegate: report.delegate.class,
         basis: rtk_api::dto::ClassBasis::Declared,
         s2_guidance: report.s2_guidance.map(str::to_owned),
+        x2_unavailable: report.x2_unavailable.as_ref().map(|why| why.reason.clone()),
         unavailable: s2
             .iter()
             .chain(veiled)
