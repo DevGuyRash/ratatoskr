@@ -961,7 +961,7 @@ async fn scenario(mut env: Env) {
             rtk_labels::inventory::DestinationKind::Delegate {
                 class: rtk_types::DelegateClass::Gd
             }
-        )
+        ) && destination.display_name().contains("(GD)")
     }));
     assert!(destinations.iter().any(|destination| {
         matches!(

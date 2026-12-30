@@ -500,28 +500,51 @@ impl Delegates {
             .as_ref()
             .map_or(rtk_types::DelegateClass::D2, |cell| cell.class());
         let door = cell.as_ref().map(|cell| cell.address()).transpose()?;
-        // Members learn that this one uses such delegates before one of them reads anything.
-        if let Some(outbox) = endpoint
+        let (delegate, publication) = endpoint
             .endpoint()
-            .publish_delegate_class(plan.scope.space, class)
-            .await
-            .map_err(crate::ops::domain)?
-        {
-            client
-                .wait_accepted(outbox, std::time::Duration::from_secs(30))
-                .await
-                .map_err(crate::ops::domain)?;
-        }
-        let delegate = endpoint
-            .endpoint()
-            .create_local_delegate(holder, class, plan.scope)
+            .create_declared_delegate(holder, class, plan.scope)
             .await
             .map_err(crate::ops::domain)?;
-        let token = self
-            .0
-            .tokens
-            .mint(&mut rand_core::OsRng)
-            .map_err(Error::from)?;
+        let admission = async {
+            if let Some(outbox) = publication {
+                client
+                    .wait_accepted(outbox, std::time::Duration::from_secs(30))
+                    .await
+                    .map_err(crate::ops::domain)?;
+            }
+            // A parent can list and revoke the new record while publication is pending.
+            if !endpoint
+                .endpoint()
+                .local_delegates()
+                .await
+                .map_err(crate::ops::domain)?
+                .iter()
+                .any(|d| d.principal == delegate.principal && d.ended.is_none())
+            {
+                return Err(Error::denied("the delegate has ended"));
+            }
+            endpoint
+                .endpoint()
+                .check_delegate_scope(delegate.scope.clone())
+                .await
+                .map_err(crate::ops::domain)?;
+            self.0
+                .tokens
+                .mint(&mut rand_core::OsRng)
+                .map_err(Error::from)
+        }
+        .await;
+        let token = match admission {
+            Ok(token) => token,
+            Err(error) => {
+                endpoint
+                    .endpoint()
+                    .end_local_delegate(delegate.principal, DelegateEnd::Stopped)
+                    .await
+                    .map_err(crate::ops::domain)?;
+                return Err(error);
+            }
+        };
         let live = Arc::new(Live {
             credential_file: cell.is_none().then(|| {
                 credential_directory(&endpoint)

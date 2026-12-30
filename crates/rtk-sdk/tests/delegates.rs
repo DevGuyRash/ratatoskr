@@ -282,6 +282,21 @@ async fn a_members_own_delegates_keep_to_their_threads_and_their_claims() {
                 .unwrap(),
         );
     }
+    let visible = async |both: bool| {
+        common::eventually(&alice.endpoint, || async {
+            let seen = alice
+                .endpoint
+                .space_inventories(space)
+                .await
+                .unwrap()
+                .plaintext
+                .render();
+            seen.contains(&format!("{} (D2)", delegates[0].principal))
+                && seen.contains(&delegates[1].principal.to_string()) == both
+        })
+        .await;
+    };
+    visible(true).await;
     let request = |byte| RequestId::from_bytes([byte; 16]);
     // It was handed no secret, and its other rights say so too.
     let secret = rtk_types::SecretHandleId::from_bytes([5; 16]);
@@ -434,6 +449,7 @@ async fn a_members_own_delegates_keep_to_their_threads_and_their_claims() {
             .outcome(),
         Outcome::PolicyDenied
     );
+    visible(false).await;
     // What it holds from before is no better.
     assert_eq!(
         second

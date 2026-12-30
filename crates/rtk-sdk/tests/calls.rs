@@ -503,7 +503,7 @@ async fn recording_and_other_pending_edits_reach_the_call_peer_together() {
     let class = rtk_types::DelegateClass::D2;
     let delegate =
         t.a.endpoint
-            .publish_delegate_class(t.space, class)
+            .publish_delegate(t.space, rtk_types::PrincipalId::from_bytes([81; 16]), class)
             .await
             .unwrap()
             .unwrap();

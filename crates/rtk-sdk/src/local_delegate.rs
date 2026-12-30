@@ -243,6 +243,19 @@ impl Endpoint {
         class: DelegateClass,
         scope: DelegateScope,
     ) -> Result<LocalDelegate> {
+        self.create_declared_delegate(holder, class, scope)
+            .await
+            .map(|(delegate, _)| delegate)
+    }
+
+    /// Record a delegate and queue its disclosure atomically. Wait for any returned
+    /// publication before handing the delegate its credential.
+    pub async fn create_declared_delegate(
+        &self,
+        holder: VerifyingKey,
+        class: DelegateClass,
+        scope: DelegateScope,
+    ) -> Result<(LocalDelegate, Option<crate::OutboxId>)> {
         self.run_changed(move |ctx| {
             check_scope(ctx, &scope)?;
             let oldest =
@@ -267,7 +280,14 @@ impl Endpoint {
             capability(ctx, &delegate, delegate.scope.rights.clone())?;
             ctx.tx
                 .put(RECORD, delegate.principal.as_bytes(), &delegate)?;
-            Ok(delegate)
+            let publication = crate::gateway_inventory::edit_delegate(
+                ctx,
+                delegate.scope.space,
+                delegate.principal,
+                class,
+                true,
+            )?;
+            Ok((delegate, publication))
         })
         .await
     }
@@ -299,18 +319,31 @@ impl Endpoint {
         principal: PrincipalId,
         reason: DelegateEnd,
     ) -> Result<LocalDelegate> {
-        self.run_changed(move |ctx| {
-            let mut delegate = load(ctx, principal)?;
-            if reason == DelegateEnd::Revoked {
-                crate::delegate::hold(ctx, principal)?;
-            }
-            if delegate.ended.is_none() || reason == DelegateEnd::Revoked {
-                delegate.ended = Some((reason, ctx.now));
-                ctx.tx.put(RECORD, principal.as_bytes(), &delegate)?;
-            }
-            Ok(delegate)
-        })
-        .await
+        let ended = self
+            .run_changed(move |ctx| {
+                let mut delegate = load(ctx, principal)?;
+                if reason == DelegateEnd::Revoked {
+                    crate::delegate::hold(ctx, principal)?;
+                }
+                if delegate.ended.is_none() || reason == DelegateEnd::Revoked {
+                    delegate.ended = Some((reason, ctx.now));
+                    ctx.tx.put(RECORD, principal.as_bytes(), &delegate)?;
+                }
+                Ok(delegate)
+            })
+            .await?;
+        // Revocation must survive loss of publication authority or a full outbox.
+        let space = ended.scope.space;
+        let class = ended.class;
+        if let Err(error) = self
+            .run_changed(move |ctx| {
+                crate::gateway_inventory::edit_delegate(ctx, space, principal, class, false)
+            })
+            .await
+        {
+            tracing::warn!(%principal, %error, "could not withdraw delegate declaration");
+        }
+        Ok(ended)
     }
 
     /// This endpoint acting for a live delegate of its own, under a capability for that

@@ -314,12 +314,14 @@ async fn incremental_edits(export: bool) {
     }
     let class = rtk_types::DelegateClass::D2;
     let delegate = sdk
-        .publish_delegate_class(space, class)
+        .publish_delegate(space, rtk_types::PrincipalId::from_bytes([81; 16]), class)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        sdk.publish_delegate_class(space, class).await.unwrap(),
+        sdk.publish_delegate(space, rtk_types::PrincipalId::from_bytes([81; 16]), class)
+            .await
+            .unwrap(),
         Some(delegate)
     );
     edits.push(delegate);
@@ -380,7 +382,9 @@ async fn incremental_edits(export: bool) {
             .any(|held| held.kind == DestinationKind::Delegate { class })
     );
     assert_eq!(
-        sdk.publish_delegate_class(space, class).await.unwrap(),
+        sdk.publish_delegate(space, rtk_types::PrincipalId::from_bytes([81; 16]), class)
+            .await
+            .unwrap(),
         None
     );
     a.close().await;

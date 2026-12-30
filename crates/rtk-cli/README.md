@@ -347,3 +347,5 @@ Secret values and stdin bearer lines are read through an owned file descriptor, 
 Check the rights, threads, expiry and secret handles in `rtk delegate list`. A D1 delegate receives scoped plaintext. D2 can reach the parent's state. Signatures identify the delegate. A compromised parent exposes its own content and all scoped content of its D1 and D2 delegates, plus every secret value with SC-3. A handle lets the delegate ask the parent's gate and custodian for uses allowed by policy. If any use is contained, assume the delegate can extract the value.
 
 A remote GD relies on the gateway to enforce its scope. Anyone who steals a bearer credential can act as that delegate. A compromised gateway exposes everything it read for all delegates and every secret its custodian held for them.
+
+Use `rtk space inventory` to see each delegate's principal and class in the parent's declared destinations. Local delegates are announced before credential delivery. Withdrawal follows exit, expiry or revocation through the space sequence, so a disconnected parent can leave a stale entry. The parent's local list also retains recently ended delegates.

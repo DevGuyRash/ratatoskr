@@ -248,6 +248,36 @@ pub(crate) fn queue(
     )
 }
 
+pub(crate) fn edit_delegate(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    class: rtk_types::DelegateClass,
+    present: bool,
+) -> Result<Option<OutboxId>> {
+    let mut destination = Destination {
+        id: DestinationId([0; 16]),
+        name: format!("delegate {principal}"),
+        kind: rtk_labels::inventory::DestinationKind::Delegate { class },
+        placement: rtk_labels::inventory::Placement::EndpointLocal,
+    };
+    destination.id = destination
+        .expected_id()
+        .map_err(|error| SdkError::from(error.outcome()))?;
+    let mut draft = Draft::for_edit(ctx, space)?;
+    if draft
+        .declaration
+        .destinations
+        .iter()
+        .any(|held| held.id == destination.id)
+        == present
+    {
+        return Ok(draft.pending);
+    }
+    draft.replace(&[destination.id], present.then_some(destination), false);
+    draft.queue(ctx).map(Some)
+}
+
 impl Endpoint {
     /// Keep notify destinations visible to peers without replacing other egress declarations.
     pub async fn publish_notify_destination(
@@ -266,39 +296,15 @@ impl Endpoint {
             .await
     }
 
-    /// Declare that this member hands content of `space` to delegates of `class` on its own
-    /// machine (§12.5). A class stays declared once it was: a member that uses short-lived
-    /// delegates does not announce each one. Return a pending publication to wait for,
-    /// or `None` when the class is already sequenced and no change is pending.
-    pub async fn publish_delegate_class(
+    /// Publish an individual local delegate (§12.5), preserving all pending edits.
+    pub async fn publish_delegate(
         &self,
         space: SpaceId,
+        principal: PrincipalId,
         class: rtk_types::DelegateClass,
     ) -> Result<Option<OutboxId>> {
-        let mut destination = Destination {
-            id: rtk_labels::inventory::DestinationId([0; 16]),
-            name: format!("local delegates of class {class}"),
-            kind: rtk_labels::inventory::DestinationKind::Delegate { class },
-            placement: rtk_labels::inventory::Placement::EndpointLocal,
-        };
-        destination.id = destination
-            .expected_id()
-            .map_err(|error| SdkError::from(error.outcome()))?;
-        self.run_changed(move |ctx| {
-            let mut draft = Draft::for_edit(ctx, space)?;
-            if draft
-                .declaration
-                .destinations
-                .iter()
-                .any(|held| held.id == destination.id)
-            {
-                // A caller must still wait for an unsequenced declaration.
-                return Ok(draft.pending);
-            }
-            draft.declaration.destinations.push(destination);
-            draft.queue(ctx).map(Some)
-        })
-        .await
+        self.run_changed(move |ctx| edit_delegate(ctx, space, principal, class, true))
+            .await
     }
 
     pub(crate) async fn publish_destination(
