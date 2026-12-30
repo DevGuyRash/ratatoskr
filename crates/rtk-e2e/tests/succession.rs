@@ -1355,6 +1355,9 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
     let annotation = rtk_proto::DeliveryAnnotation {
         claim_exhausted: false,
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
+        wake_window: None,
         space,
         seq,
         generation: row.generation,
@@ -3146,6 +3149,9 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         rtk_proto::DeliveryAnnotation {
             claim_exhausted: false,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
+            wake_window: None,
             space,
             seq: Seq(tip.0 + 1),
             generation: Generation(999),

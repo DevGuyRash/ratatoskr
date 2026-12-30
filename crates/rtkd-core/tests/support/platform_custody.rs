@@ -55,7 +55,7 @@ pub struct Custody {
 }
 impl Custody {
     #[allow(dead_code)]
-    pub fn matrix_records(&self) -> usize {
+    pub fn matrix_records(&self) -> i64 {
         rusqlite::Connection::open_with_flags(
             self._dir.path().join("custodian.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
