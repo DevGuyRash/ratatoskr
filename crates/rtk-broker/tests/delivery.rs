@@ -6215,7 +6215,7 @@ async fn removed_reader(env: Env) {
             blob,
             index: 0,
         };
-        let key = key.statement.clone();
+        let key = key.statement;
         let read =
             rtk_broker::sequencer_key::FileRead::seal(key, member.device, message, get).unwrap();
         let answer = b.call(&read).await;
