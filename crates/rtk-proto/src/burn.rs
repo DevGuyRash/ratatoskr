@@ -426,6 +426,10 @@ pub struct Checkpoint {
     /// Covered by the device signature so a relay cannot strip or substitute it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readmission: Option<Box<crate::SignedAnnotation>>,
+    /// Digest of applied burn notices through this authority position (§7.7).
+    /// Unlike a journal anchor this commits to what the server actually disclosed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burns: Option<crate::FeedHead>,
 }
 
 impl Checkpoint {

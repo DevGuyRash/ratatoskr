@@ -296,6 +296,7 @@ pub(crate) fn checkpoint(
             epoch_authenticator,
             signer: ctx.inner.device,
             readmission: readmission(ctx, space)?,
+            burns: None,
         },
         ctx.inner.keys().signing(),
     )?)

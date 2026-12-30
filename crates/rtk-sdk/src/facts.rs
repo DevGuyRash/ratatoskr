@@ -2733,6 +2733,7 @@ pub(crate) fn apply_burn_feed(
     }
     crate::burn_sync::finish(ctx, &mut feed, head)?;
     ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)?;
+    crate::verification::judge_waiting(ctx)?;
     Ok(feed.catch_up_ready())
 }
 
