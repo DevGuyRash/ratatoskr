@@ -503,9 +503,14 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
             Some(request.key_package_ref),
             NOW,
             &fresh,
+            &mut SeededRng::from_u64(712),
         )
         .unwrap();
         ticket::Redemption::verify(&redemption).unwrap();
+        assert_ne!(redemption.statement.holder(), fresh.verifying_key());
+        let mut altered = redemption.statement.clone();
+        altered.link = id(75);
+        assert!(ticket::Redemption::verify(&Signed::sign(altered, &fresh).unwrap()).is_err());
         let ordinary = request.clone();
         let request = answering(&request, d, &redemption.statement, &fresh);
         assert!(
@@ -936,6 +941,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             (verb == LinkVerb::JoinGuest).then_some(request.key_package_ref),
             NOW,
             &key,
+            &mut rng,
         )
         .unwrap();
         let claim = b"presentation".to_vec();
@@ -968,6 +974,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             proof.statement.key_package.map(|_| KeyPackageRef([52; 32])),
             NOW,
             &other_key,
+            &mut rng,
         )
         .unwrap();
         assert!(reserved(reserve(&credential, &other, &claim).await));
@@ -1309,6 +1316,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             Some(KeyPackageRef([n; 32])),
             NOW,
             &key,
+            &mut rng,
         )
         .unwrap();
         let answer = store

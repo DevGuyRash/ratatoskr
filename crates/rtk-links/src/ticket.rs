@@ -130,7 +130,12 @@ pub struct Redemption {
     pub link: LinkId,
     pub principal: PrincipalId,
     pub device: DeviceId,
+    /// The certified device key remains the identity used for KT, refusals and ordering.
     pub public_key: rtk_crypto::VerifyingKey,
+    /// For guests the device countersigns a one-use key's proof over this exact offer.
+    /// Old reservations decode for recovery, but cannot start another admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<(rtk_crypto::VerifyingKey, rtk_crypto::Signature)>,
     pub key_package: Option<KeyPackageRef>,
     /// By the device's clock, and later than in every redemption of this link it made before. Of
     /// two the later one counts, in whatever order they arrive.
@@ -142,30 +147,80 @@ impl Statement for Redemption {
     }
 }
 impl Redemption {
+    const PROOF: StatementClass =
+        StatementClass::new("ratatoskr.link.guest-proof/1", KeyClass::Device);
+
+    /// Produce the statement for the device to countersign. The one-use private key
+    /// is dropped here. Retries retain only the signed statement.
+    pub fn new(
+        link: LinkId,
+        principal: PrincipalId,
+        device: DeviceId,
+        key_package: Option<KeyPackageRef>,
+        made_at: Timestamp,
+        public_key: rtk_crypto::VerifyingKey,
+        rng: &mut dyn Rng,
+    ) -> Result<Self> {
+        let mut statement = Self {
+            link,
+            principal,
+            device,
+            public_key,
+            key_package,
+            made_at,
+            fresh: None,
+        };
+        if key_package.is_some() {
+            let one_use = SigningKey::generate(rng, KeyClass::Device);
+            statement.fresh = Some((
+                one_use.verifying_key(),
+                one_use.sign(Self::PROOF, &statement)?,
+            ));
+        }
+        Ok(statement)
+    }
+
     pub fn sign(
         link: LinkId,
         principal: PrincipalId,
         device: DeviceId,
         key_package: Option<KeyPackageRef>,
         made_at: Timestamp,
-        fresh_key: &SigningKey,
+        signer: &SigningKey,
+        rng: &mut dyn Rng,
     ) -> Result<Signed<Self>> {
         Ok(Signed::sign(
-            Self {
+            Self::new(
                 link,
                 principal,
                 device,
-                public_key: fresh_key.verifying_key(),
                 key_package,
                 made_at,
-            },
-            fresh_key,
+                signer.verifying_key(),
+                rng,
+            )?,
+            signer,
         )?)
     }
     pub fn verify(signed: &Signed<Self>) -> Result<&Self> {
-        signed
+        let value = signed
             .verify(&signed.statement.public_key)
-            .map_err(|_| not_admitted())
+            .map_err(|_| not_admitted())?;
+        match (value.key_package, value.fresh) {
+            (Some(_), Some((key, signature))) if key != value.public_key => {
+                let mut statement = value.clone();
+                statement.fresh = None;
+                key.verify(Self::PROOF, &statement, &signature)
+                    .map_err(|_| not_admitted())?;
+            }
+            (None, None) => {}
+            _ => return Err(not_admitted()),
+        }
+        Ok(value)
+    }
+    /// Enrollment already presents the new device key. A guest proves a new key per offer.
+    pub fn holder(&self) -> rtk_crypto::VerifyingKey {
+        self.fresh.map_or(self.public_key, |(key, _)| key)
     }
     /// The exchange a redemption opens between its device and the link's creator.
     pub fn exchange(&self) -> Result<RequestId> {
@@ -181,7 +236,7 @@ impl Redemption {
             space: target_space(declaration),
             principal: self.principal,
             device: self.device,
-            key: self.public_key.to_bytes(),
+            key: self.holder().to_bytes(),
             key_package: self.key_package,
         }
     }

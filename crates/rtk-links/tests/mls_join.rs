@@ -44,14 +44,18 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
             machine::prepare(spec, &common::authority(), w.now, &common::registry()).unwrap();
         let redemption = bob
             .signer
-            .sign_statement(ticket::Redemption {
-                link: plan.declaration().link,
-                principal: bob.certificate.principal,
-                device: bob.certificate.device,
-                public_key: bob.certificate.device_key,
-                key_package: Some(kp.reference()),
-                made_at: w.now,
-            })
+            .sign_statement(
+                ticket::Redemption::new(
+                    plan.declaration().link,
+                    bob.certificate.principal,
+                    bob.certificate.device,
+                    Some(kp.reference()),
+                    w.now,
+                    bob.certificate.device_key,
+                    &mut bob.rng,
+                )
+                .unwrap(),
+            )
             .unwrap();
         let signed = bob
             .signer

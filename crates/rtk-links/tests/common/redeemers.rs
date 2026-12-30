@@ -115,7 +115,16 @@ impl Guest {
             DeviceId::from_bytes([self.1; 16]),
         );
         let package = package.map(|n| KeyPackageRef([n; 32]));
-        ticket::Redemption::sign(link, principal, device, package, made_at, &self.0).unwrap()
+        ticket::Redemption::sign(
+            link,
+            principal,
+            device,
+            package,
+            made_at,
+            &self.0,
+            &mut SeededRng::from_u64(u64::from(self.1) + 1000 + u64::from(nth)),
+        )
+        .unwrap()
     }
 }
 /// The link of a test and what its box holds.

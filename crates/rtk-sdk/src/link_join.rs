@@ -453,8 +453,15 @@ impl Endpoint {
                 Some(reference),
                 made_at,
                 ctx.inner.keys().signing(),
+                ctx.rng,
             )
             .map_err(mapped)?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Admission,
+                "bound a fresh guest key to the membership offer",
+                space = target
+            );
             let name = Some(ticket.space_name.clone());
             let view = redemption_view(ctx, &declaration, &redemption.statement, None, name)?;
             // The broker counts the exchange's day, and says when it ends once it took this up.
