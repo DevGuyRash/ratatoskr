@@ -1370,6 +1370,7 @@ async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
         let mut requests = Vec::new();
         for tag in [193 + 4 * number, 195 + 4 * number] {
             let input = RequestSubmitRequest {
+                budget_claim: None,
                 independently_reproducible_evidence: false,
                 space: pair.space,
                 thread: threads.items[0].thread,
@@ -1783,5 +1784,152 @@ async fn checkpoint_asks_the_other_daemon_for_a_comparison() {
                 .any(|row| row.device == peer && row.comparison == Some(VerificationView::Verified))
         })
         .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_budgeted_request_reaches_the_other_daemon_and_binds_the_retry_key() {
+    use rtk_delivery::{BudgetCommand, BudgetId, BudgetMode, CredentialControl};
+    let pair = pair().await;
+    pair.bob_joins().await;
+    let space = pair.space;
+    let [(payer, _), (recipient, _)] = pair.people;
+    let ledger = "42".repeat(16);
+    let right = rtk_policy::Right::new(format!("spend:{ledger}")).unwrap();
+    let role = RoleWriteRequest {
+        space,
+        role: "payers".into(),
+        if_generation: rtk_types::Generation(0),
+        rights: vec![right.clone()],
+        constraints: vec![],
+        holders: vec![payer],
+        parents: vec![],
+        expires: None,
+        reason: "fund shared work".into(),
+        stop: vec![],
+    };
+    let change = pair.alice.call::<ops::RoleCreate>(&role).await;
+    assert!(
+        matches!(
+            change.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            } | Reply::Completed { .. }
+        ),
+        "{change:?}"
+    );
+    until("the recipient knows the spending right", || async {
+        completed(
+            pair.bob
+                .call::<ops::AuthorityGet>(&AuthorityRequest {
+                    space,
+                    principal: payer,
+                    operation: None,
+                    thread: None,
+                })
+                .await,
+        )
+        .rights
+        .contains(&right)
+    })
+    .await;
+    let parent = BudgetId([65; 16]);
+    for command in [
+        BudgetCommand::Create {
+            ledger: parent,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 30,
+            concurrency: 1,
+        },
+        BudgetCommand::AllocateSpace {
+            parent,
+            child: BudgetId([66; 16]),
+            space,
+            amount: 20,
+            concurrency: 1,
+        },
+    ] {
+        completed(
+            pair.alice
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+        );
+    }
+    let thread = completed(
+        pair.alice
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(space),
+                ..Default::default()
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    let request = RequestId::from_bytes([81; 16]);
+    let mut input = RequestSubmitRequest {
+        budget_claim: Some(RequestBudget { ledger, amount: 15 }),
+        independently_reproducible_evidence: false,
+        space,
+        thread,
+        request,
+        operation: "send".into(),
+        args: serde_json::json!({"text":"work"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(DurationMs::from_mins(10)),
+        wake: rtk_types::WakeLevel::None,
+        targets: vec![recipient],
+        idempotency_key: RequestId::from_bytes([82; 16]),
+    };
+    let arguments = serde_json::to_string(&input).unwrap();
+    let (status, reply) = pair
+        .alice
+        .cli(&["request", "submit", "--args", &arguments], None)
+        .await;
+    assert!(status.success(), "{reply}");
+    until("the paid request is available to the recipient", || async {
+        matches!(pair.bob.call::<ops::RequestGet>(&RequestRef {space, request}).await.reply,
+            Reply::Completed {result} if result.status.request == request)
+    })
+    .await;
+    let explained = completed(
+        pair.bob
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Request(request),
+                diagram: false,
+            })
+            .await,
+    );
+    assert_eq!(explained.budgets[0].reserved, 15);
+    assert!(
+        explained.budgets[0]
+            .assurance
+            .contains("advisory, no bound")
+    );
+    completed(pair.alice.call::<ops::RequestSubmit>(&input).await);
+    for changed in [
+        Some(RequestBudget {
+            ledger: "42".repeat(16),
+            amount: 14,
+        }),
+        Some(RequestBudget {
+            ledger: "43".repeat(16),
+            amount: 15,
+        }),
+        None,
+    ] {
+        input.budget_claim = changed;
+        assert!(matches!(
+            pair.alice.call::<ops::RequestSubmit>(&input).await.reply,
+            Reply::Reported {
+                outcome: Outcome::CasConflict,
+                ..
+            }
+        ));
     }
 }

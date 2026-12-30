@@ -7606,6 +7606,7 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
     let request = rtk_types::RequestId::from_bytes([171; 16]);
     api::completed(
         a.call::<ops::RequestSubmit>(&RequestSubmitRequest {
+            budget_claim: None,
             independently_reproducible_evidence: false,
             space: f.space,
             thread: endpoint.space_info(f.space).await.unwrap().main_thread,

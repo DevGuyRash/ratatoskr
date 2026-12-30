@@ -89,6 +89,7 @@ async fn native_attachment_retention_and_burn_survive_restart() {
     completed(
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                budget_claim: None,
                 independently_reproducible_evidence: false,
                 space,
                 thread,
@@ -272,6 +273,7 @@ async fn native_acceptance_contract_refuses_evidence_that_expires_before_dispute
             .await,
     );
     let request = RequestSubmitRequest {
+        budget_claim: None,
         independently_reproducible_evidence: true,
         space,
         thread: threads.items[0].thread,
@@ -493,6 +495,7 @@ async fn native_reproducible_contract_survives_restart_and_checks_each_citation(
     completed(
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                budget_claim: None,
                 independently_reproducible_evidence: true,
                 space,
                 thread,

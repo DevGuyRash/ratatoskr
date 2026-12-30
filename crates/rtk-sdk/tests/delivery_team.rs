@@ -1406,6 +1406,7 @@ async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_slots_cover_the_subtree_until_proven_finished() {
     let team = Team::new(7832).await;
+    common::permit_spend(&team.alice, &team.a, team.space).await;
     let endpoint = &team.alice.endpoint;
     let [root, left, leaf, right] = [1, 2, 3, 4].map(|n| BudgetId([n; 16]));
     endpoint
@@ -1671,6 +1672,7 @@ where
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
     let space = common::direct_space(pki, &alice, &a, &bob).await;
+    common::permit_spend(&alice, &a, space).await;
     let ledger = BudgetId([7; 16]);
     endpoint
         .monetary_budget(Budget::Create {
@@ -1784,6 +1786,7 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_work() {
     let mut team = Team::new(7760).await;
+    common::permit_spend(&team.alice, &team.a, team.space).await;
     let ledger = BudgetId([77; 16]);
     team.alice
         .endpoint
@@ -1928,6 +1931,7 @@ async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_wor
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bystanders_cannot_force_request_workflow_or_monetary_transitions() {
     let team = Team::new(7710).await;
+    common::permit_spend(&team.alice, &team.a, team.space).await;
     let space = team.space;
     let request = team.submit().await;
     let runner = EffectRunner::new(team.bob.endpoint.clone());
@@ -3068,6 +3072,7 @@ async fn only_the_workflow_owner_can_attest_completed_compensation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ambiguity_report_after_recovery_prevents_refund_and_survives_restore() {
     let mut team = Team::new(7810).await;
+    common::permit_spend(&team.alice, &team.a, team.space).await;
     let request = team.submit().await;
     let ledger = BudgetId([81; 16]);
     for command in [
@@ -4790,4 +4795,135 @@ async fn fork_burn_skips_a_compacted_copy() {
 #[tokio::test]
 async fn fork_burn_skips_eight_waiting_copies() {
     delete_forks(ForkCase::Waiting).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spending_on_own_request_requires_current_right_and_class_even_at_provider_start() {
+    let team = Team::new(8174).await;
+    let endpoint = &team.alice.endpoint;
+    let space = team.space;
+    let ledger = BudgetId([45; 16]);
+    let first = team.submit().await;
+    let second = team.submit().await;
+    for command in [
+        Budget::Create {
+            ledger,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 100,
+            concurrency: 2,
+        },
+        Budget::Prices {
+            ledger,
+            prices: rtk_delivery::PriceTable {
+                version: Generation(1),
+                input_price: 2,
+                output_price: 3,
+            },
+        },
+    ] {
+        endpoint.monetary_budget(command).await.unwrap();
+    }
+    let reserve = |request| Budget::Reserve {
+        ledger,
+        space,
+        request,
+        input: rtk_delivery::CostInput {
+            max_input: Some(3),
+            max_output: Some(4),
+            provider_output_cap: true,
+            tool_cost: Some(0),
+        },
+    };
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(first))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    common::permit_spend(&team.alice, &team.a, space).await;
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(first))
+            .await
+            .unwrap()
+            .reserved,
+        18
+    );
+    let mut rules = endpoint
+        .authority_view(space, team.alice.principal)
+        .await
+        .unwrap()
+        .rules;
+    rules.minimums.require(
+        rtk_policy::Right::new("spend").unwrap(),
+        rtk_types::EnforcementClass::X1,
+    );
+    let change = endpoint
+        .publish_authority(space, team.alice.principal, rules)
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(change, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(second))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        endpoint
+            .begin_provider_usage(ledger, first)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let view = endpoint
+        .monetary_budget(Budget::Cancel {
+            ledger,
+            request: first,
+        })
+        .await
+        .unwrap();
+    assert_eq!((view.headroom, view.reserved, view.disputed), (100, 0, 0));
+    let qualified = team
+        .pki
+        .posture(endpoint, 2, rtk_types::EnforcementClass::X1)
+        .await;
+    endpoint.record_posture(qualified).await.unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(second))
+            .await
+            .unwrap()
+            .reserved,
+        18
+    );
+    endpoint.begin_provider_usage(ledger, second).await.unwrap();
+    let third = team.submit().await;
+    endpoint.monetary_budget(reserve(third)).await.unwrap();
+    let narrowed = endpoint
+        .add_request_constraints(
+            space,
+            third,
+            [rtk_policy::Constraint::NoExternalEffects].into(),
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(narrowed, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        endpoint
+            .begin_provider_usage(ledger, third)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    team.close().await;
 }

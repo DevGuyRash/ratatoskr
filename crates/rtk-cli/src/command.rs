@@ -855,7 +855,8 @@ pub struct SendArgs {
 #[derive(Args, Debug)]
 pub struct ExplainArgs {
     pub target: Option<String>,
-    /// For secret history, use HANDLE@SEQUENCE with detail.observed.ledger_next.
+    /// For a budget, use the same ledger ID as run --budget. For secret history,
+    /// use HANDLE@SEQUENCE with detail.observed.ledger_next.
     pub id: Option<String>,
     #[arg(long)]
     pub diagram: bool,
@@ -2346,6 +2347,7 @@ fn role_mention(text: &str, role: &str, named: &str) -> Result<RoleMention, Surf
 
 fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
     match kind {
+        "budget" => Ok(ExplainTarget::Budget(parse_json_id(id)?)),
         "request" => Ok(ExplainTarget::Request(parse_id(id)?)),
         "message" => Ok(ExplainTarget::Message(parse_value(id)?)),
         "wake" => Ok(ExplainTarget::Wake(parse_value(id)?)),

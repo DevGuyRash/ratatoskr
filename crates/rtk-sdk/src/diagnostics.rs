@@ -404,18 +404,11 @@ impl Endpoint {
             }
             let held = crate::request::require(ctx.tx, space, request)?;
             let descriptor = ctx.inner.registry.resolve(&held.op);
-            let budget: Option<rtk_proto::Signed<crate::BudgetReservation>> = ctx
-                .tx
-                .get("budget-reservation", &crate::request::key(space, request))?;
-            if let Some(budget) = &budget {
-                budget
-                    .verify(&crate::sequencer::key(ctx, space)?)
-                    .map_err(|_| crate::store::corrupt("budget reservation"))?;
-            }
+            let budget = crate::budget::proof(ctx, &held.header, &held.annotation, held.deadline)?;
             Ok((
                 (descriptor.effect_class == rtk_types::EffectClass::E3)
                     .then_some(descriptor.e3_stance),
-                budget.map(|record| record.statement),
+                budget,
             ))
         })
         .await

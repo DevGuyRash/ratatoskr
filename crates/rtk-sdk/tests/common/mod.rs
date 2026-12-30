@@ -1798,3 +1798,34 @@ pub fn as_published(
     };
     policy.with_departures(&[(creator, departure)].into())
 }
+
+/// Grant the test member the spend right through a sequenced policy revision.
+pub async fn permit_spend(
+    member: &Member,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+) {
+    let endpoint = &member.endpoint;
+    let mut rights = endpoint
+        .authority_view(space, member.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(Right::new("spend").unwrap());
+    let outbox = endpoint
+        .publish_authority(
+            space,
+            member.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = client.wait_accepted(outbox, WAIT).await.unwrap();
+    eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+}

@@ -761,13 +761,39 @@ Three things concern whoever runs the installation:
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
 - An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.
 
+## Share a budget between spaces
+
+Create a strict controlled parent with `budget.apply`. The space administrator on the endpoint holding that ledger submits `AllocateSpace { parent, child, space, amount, concurrency }` for each space. Give each slice a fresh child ID. The parent sets aside both the money and the concurrent slots before the sequencer can accept a claim. Use that child ID as 32 lowercase hexadecimal digits for the ledger in a request and in `spend:<ledger>` grants. The slice cannot also be used as a local provider ledger. Each space reserves from its own slice without contacting the allocator.
+
+To move funds, submit the same allocation with a lower total first. The sequencer checks outstanding and settled costs before any money returns to the parent. Then increase the other allocation. Keep the original concurrency and space. If an acknowledgement is lost, retry the allocation after the next policy notice. Money and slots stay committed during uncertainty. The SDK's `space_budget` reads the ceiling and concurrency from that notice. A stop blocks local admission immediately and removes the affected spend rights at the broker on the next policy alignment.
+
+For `rtk request submit --args`, add `"budget_claim":{"ledger":"42424242424242424242424242424242","amount":15}` to the request object, using your own ledger ID and a positive maximum. Address the worker in `targets`. Keep the same claim on retries. Changing it under the same idempotency key returns `cas-conflict`. The recipient checks the sequencer signature over the exact header digest and the published slice before using the request. Delegates cannot spend on behalf of the endpoint.
+
+After the payer receives the worker's fenced result, use `SettleSpace { space, request, child }` through `budget.apply` to charge the signed fixed amount and free the slot. Repeating the settlement returns the original totals. Check `rtk explain request REQUEST` for the settlement notice. This charge covers the shared work request. A provider generation has its own tariff and usage record.
+
+## Authorize paid work
+
+The member paying for a provider call needs `spend` or `spend:<ledger>` in the request space. Write a monetary ledger ID as 32 lowercase hexadecimal digits in this right. Note-to-self grants its sole member `spend` by default. In a shared space grant the right explicitly, even when the payer submitted the request. The current minimum class and restrictions apply both when reserving and when starting generation. Cancelling an unused reservation still works after a right is withdrawn.
+
+Use `budget.apply` with `BudgetCommand::BindProvider` for each adapter and model on a ledger. Set `model.adapter` to `openai` or `anthropic` and `model.model` to the exact identifier pinned by the secret policy. Set `limits.max_input` to the adapter conversation limit (262144 bytes), `limits.max_output` to the largest allowed token request, `provider_output_cap` to true and `tool_cost` to zero for generation. Supply a versioned `PriceTable` in integer units per token. Increase the version to change a tariff. The binding shown by `rtk budget binding` keeps the model and prices used for that reservation. The separate `Prices` command only prices standalone reservations. Strict bindings reject missing prices, missing limits, arithmetic overflow and open-ended charges with `budget-unboundable`.
+
+To permit a particular unpriced model, create a controlled ledger with `BudgetMode::Advisory` and bind that model with `prices: None`. The result says `advisory, no bound`. The provider limit, concurrent slot, cancellation and dispute handling still apply. A zero monetary debit here means there is no conversion to currency. It does not mean generation was free. A missing model binding is always refused.
+
+### Check what was charged
+
+Use `rtk --json explain budget LEDGER` with the same base64 ledger ID as `rtk run --budget`. The detail separates reservations, settled amounts, disputes and `self_reported_unverified`. That last total is a decimal string so even large reports retain every digit. An uncontrolled credential has no finite overshoot bound. Use `rtk explain request REQUEST` to see the space reservation and any local charges for that request. A space reservation alone says nothing about provider usage.
+
 ## Cancel a paid generation
 
 Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
 
-The supplied adapters send non-streaming Chat Completions and Messages. Neither operation has another stop command. [OpenAI cancellation](https://developers.openai.com/api/reference/resources/responses/methods/cancel) requires a background Response. [Anthropic cancellation](https://platform.claude.com/docs/en/api/messages/batches) applies to a message batch.
+The supplied Chat Completions and Messages adapters default to a complete reply. Set `stream` to true in the sealed conversation to request a provider event stream. The custodian caps output with `max_tokens`, limits the entire response to 512 KiB, and only releases the text after final usage and the stream terminator arrive. An incomplete stream or reported overrun releases no partial output and leaves the charge disputed. Neither operation has another stop command. [OpenAI cancellation](https://developers.openai.com/api/reference/resources/responses/methods/cancel) requires a background Response. [Anthropic cancellation](https://platform.claude.com/docs/en/api/messages/batches) applies to a message batch.
 
 For a cancelled request, `safety.get` reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
+
+### Reconcile a lost provider reply
+
+For a provider or billing proxy that supplies signed final usage, pin its billing device verification key as `report_key` in `BindProvider`. The custodian sends an opaque `x-rtk-usage-reference` header (32 bytes in lowercase hex). The billing service signs `rtk_delivery::ProviderUsage` with the decoded reference and the final input and output token counts. Use `rtk_proto::Signed::sign` with its device key. Submit the signed record through `budget.apply` as `ReconcileProvider { ledger, request, report }`. The reference can also be read from the original `ModelCostBinding::usage_reference()`. Repeating the identical report is safe. The original key and prices apply even if a later binding changed them. Without a verified report, the disputed maximum stays charged. Leave `report_key` unset for providers without this facility.
 
 ## Paired exchange
 

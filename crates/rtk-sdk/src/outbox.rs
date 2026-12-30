@@ -1433,6 +1433,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         capability_ref: delegated_capability.or(capability),
     };
     rtk_env::log::link(Some(request_id), None, None);
+    crate::budget::admit_claim(ctx, &record, &meta)?;
     let entry = OutboxEntry {
         id,
         space: compose.space,
@@ -1639,6 +1640,9 @@ fn held_by_pre_send(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
 /// error, the entry stays queued, and it is gated again when the fault is gone.
 fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     let record = space::load(ctx.tx, entry.space)?;
+    if verdict(crate::budget::admit_claim(ctx, &record, &entry.meta))?.is_err() {
+        return Ok(SendGate::Refused);
+    }
     if verdict(crate::delegate::recheck_queued(ctx, &record, entry))?.is_err() {
         return Ok(SendGate::Refused);
     }
@@ -3485,7 +3489,7 @@ fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
         return Err(Outcome::TargetBurned.into());
     }
     if let EntryState::Prepared { header, .. } = &entry.state {
-        crate::budget::check(ctx, &record, &header.statement)?;
+        // A redrive asks for the reservation. Only delivery can prove it was made.
         rtk_retention::policy::check_send(
             &crate::space_management::message_envelope(ctx.tx, &record, &header.statement)?,
             &header.statement.burn_class,

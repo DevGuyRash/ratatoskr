@@ -931,7 +931,7 @@ catalogue! {
     InboxHook: "inbox.hook", 1, InboxHookRequest => InboxHookResult, Write, false, "Take the briefing a harness lifecycle hook gives its agent; due wakes are dispatched through tier B.";
     InboxPresented: "inbox.presented", 1, InboxPresentedRequest => Empty, Write, false, "Report that the messages of a briefing reached the agent's context.";
     Ack: "ack", 5, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
-    BudgetApply: "budget.apply", 3, BudgetRequest => Rce<rtk_delivery::BudgetView>, Request, false, "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.";
+    BudgetApply: "budget.apply", 3, BudgetRequest => Rce<rtk_delivery::BudgetView>, Request, false, "Manage local and sequencer budget slices, provider tariffs, reservations, settlements and unverified self-reports.";
     BudgetGet: "budget.get", 1, BudgetGetRequest => Rce<rtk_delivery::BudgetView>, Read, false, "Read the durable local ledger and its advisory qualification.";
     BudgetBinding: "budget.binding", 1, BudgetBindingRequest => Rce<rtk_delivery::ModelCostBinding>, Read, false, "Read the immutable request/content/price/output-cap reservation binding.";
     InterruptReports: "interrupt.reports", 1, MessageRequest => Vec<Rce<rtk_delivery::InterruptReport>>, Read, false, "Read recipient-authenticated acknowledgement, safe-point and inability reports, with deadline status.";

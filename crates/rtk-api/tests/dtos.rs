@@ -82,6 +82,10 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
         }));
     }
     assert_request(Request::RequestSubmit(RequestSubmitRequest {
+        budget_claim: Some(RequestBudget {
+            ledger: "42".repeat(16),
+            amount: 15,
+        }),
         independently_reproducible_evidence: false,
         space: message.space,
         thread: ThreadId::from_bytes([3; 16]),
@@ -166,6 +170,7 @@ fn all_explain_targets_are_available_through_the_same_dto() {
     let registration = RegistrationId::from_bytes([2; 16]);
     let request = RequestId::from_bytes([3; 16]);
     let targets = vec![
+        ExplainTarget::Budget(Rce::new(&rtk_delivery::BudgetId([11; 16])).unwrap()),
         ExplainTarget::Request(request),
         ExplainTarget::Message(message_ref()),
         ExplainTarget::Wake(message_ref()),
@@ -194,7 +199,7 @@ fn all_explain_targets_are_available_through_the_same_dto() {
         ExplainTarget::Disclosure(LedgerId([10; 16])),
         ExplainTarget::Bound(Param::QL),
     ];
-    assert_eq!(targets.len(), 18);
+    assert_eq!(targets.len(), 19);
     for target in targets {
         assert_request(Request::Explain(ExplainRequest {
             target,

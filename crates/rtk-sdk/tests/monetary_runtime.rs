@@ -140,3 +140,220 @@ async fn agent_cannot_sign_a_generation_stop_even_through_the_sdk() {
         Outcome::PolicyDenied
     );
 }
+
+#[path = "common/world.rs"]
+mod world;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_slice_is_debited_before_publication_and_cannot_also_be_spent_locally() {
+    use rtk_types::{HasOutcome, Outcome};
+    let w = world::world().await;
+    let endpoint = &w.alice.endpoint;
+    let first = world::bare_space(&w).await;
+    let second = world::bare_space(&w).await;
+    for space in [first, second] {
+        common::eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor.0 > 0
+        })
+        .await;
+    }
+    let [parent, a, b] = [80, 81, 82].map(|id| BudgetId([id; 16]));
+    endpoint
+        .monetary_budget(BudgetCommand::Create {
+            ledger: parent,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 1000,
+            concurrency: 2,
+        })
+        .await
+        .unwrap();
+    let allocate = async |space, child, amount| {
+        endpoint
+            .allocate_space_budget(&w.client, parent, child, space, amount, 1)
+            .await
+    };
+    let (left, right) = tokio::join!(allocate(first, a, 400), allocate(second, b, 400));
+    left.unwrap();
+    right.unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget_view(parent)
+            .await
+            .unwrap()
+            .headroom,
+        200
+    );
+    assert_eq!(
+        endpoint
+            .monetary_budget(BudgetCommand::Create {
+                ledger: a,
+                mode: BudgetMode::Strict,
+                control: CredentialControl::Controlled,
+                ceiling: 400,
+                concurrency: 1,
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    for (space, child) in [(first, a), (second, b)] {
+        common::eventually(endpoint, || async {
+            endpoint
+                .space_budget(space, child)
+                .await
+                .unwrap()
+                .is_some_and(|s| s.ceiling == 400)
+        })
+        .await;
+    }
+    assert_eq!(
+        allocate(second, b, 601).await.unwrap_err().outcome(),
+        Outcome::BudgetDenied
+    );
+    assert_eq!(allocate(first, a, 300).await.unwrap().headroom, 300);
+    assert_eq!(allocate(second, b, 500).await.unwrap().headroom, 200);
+    world::shutdown(w).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swarm_reservation_arrives_with_the_request_and_exhausts_the_space_slice() {
+    use common::WAIT;
+    use rtk_types::{DurationMs, HasOutcome, Outcome, WakeLevel};
+    let w = world::broker_world(PrincipalKind::Agent, rtk_types::KeyCustody::PrincipalHeld).await;
+    let space = world::bare_space_of(&w, rtk_policy::SpaceTemplate::Swarm).await;
+    let (peer, client) = world::second_member(&w, space, 8191).await;
+    let sender = &w.alice.endpoint;
+    for endpoint in [sender, &peer.endpoint] {
+        endpoint.acknowledge_membership(space, None).await.unwrap();
+    }
+    common::permit_spend(&w.alice, &w.client, space).await;
+    let parent = BudgetId([55; 16]);
+    let child = BudgetId([56; 16]);
+    sender
+        .monetary_budget(BudgetCommand::Create {
+            ledger: parent,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 10,
+            concurrency: 2,
+        })
+        .await
+        .unwrap();
+    sender
+        .allocate_space_budget(&w.client, parent, child, space, 10, 1)
+        .await
+        .unwrap();
+    for endpoint in [sender, &peer.endpoint] {
+        common::eventually(endpoint, || async {
+            endpoint.space_budget(space, child).await.unwrap().is_some()
+        })
+        .await;
+    }
+    let thread = sender.space_info(space).await.unwrap().main_thread;
+    let submit = async |amount| {
+        let capability = sender
+            .request_capability(space, "send".into(), DurationMs::from_mins(10))
+            .await
+            .unwrap();
+        sender
+            .request_with_budget(
+                rtk_sdk::RequestSpec {
+                    space,
+                    thread,
+                    op: "send".into(),
+                    args: Vec::new(),
+                    capability,
+                    deadline: sender.now().saturating_add(DurationMs::from_mins(10)),
+                    parent: None,
+                    audience: rtk_proto::Audience::Principals(
+                        [peer.principal].into_iter().collect(),
+                    ),
+                    wake: WakeLevel::None,
+                    wake_targets: Default::default(),
+                },
+                Some(rtk_proto::BudgetClaim {
+                    ledger: "38".repeat(16),
+                    amount,
+                }),
+            )
+            .await
+            .unwrap()
+    };
+    let (outbox, request) = submit(7).await;
+    let seq = w.client.wait_accepted(outbox, WAIT).await.unwrap();
+    let reference = sender.sent_ref(outbox).await.unwrap();
+    common::eventually(&peer.endpoint, || async {
+        peer.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    peer.endpoint
+        .authorize_tool(reference, "send".into(), Vec::new())
+        .await
+        .unwrap();
+    let (_, proof) = peer
+        .endpoint
+        .request_diagnostic_policy(space, request)
+        .await
+        .unwrap();
+    assert_eq!(proof.unwrap().maximum, 7);
+    let (over, _) = submit(4).await;
+    assert_eq!(
+        w.client
+            .wait_accepted(over, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    assert_eq!(
+        sender
+            .settle_space_request(&w.client, space, request, child)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    rtk_sdk::EffectRunner::new(peer.endpoint.clone())
+        .claim(&client, space, request, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    let result = peer
+        .endpoint
+        .send_result(
+            space,
+            thread,
+            request,
+            rtk_proto::ResultStatus::Completed,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let closed = client.wait_accepted(result, WAIT).await.unwrap();
+    common::eventually(sender, || async {
+        sender.space_info(space).await.unwrap().cursor >= closed
+    })
+    .await;
+    for _ in 0..2 {
+        let view = sender
+            .settle_space_request(&w.client, space, request, child)
+            .await
+            .unwrap();
+        assert_eq!((view.reserved, view.settled, view.headroom), (0, 7, 3));
+    }
+    common::eventually(&peer.endpoint, || async {
+        matches!(
+            peer.endpoint
+                .request_budget_settlement(space, request)
+                .await
+                .unwrap(),
+            Some((_, rtk_broker::budget::Settlement::Usage { actual: 7 }))
+        )
+    })
+    .await;
+    let (remaining, _) = submit(3).await;
+    w.client.wait_accepted(remaining, WAIT).await.unwrap();
+    client.close().await;
+    world::shutdown(w).await;
+}

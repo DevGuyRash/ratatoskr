@@ -273,6 +273,21 @@ async fn preflight_endpoint(
     crate::api::completed(operation, result)
 }
 
+fn credentials(control: rtk_delivery::CredentialControl) -> &'static str {
+    match control {
+        rtk_delivery::CredentialControl::Controlled => "controlled",
+        rtk_delivery::CredentialControl::Uncontrolled => "uncontrolled",
+    }
+}
+
+fn assurance(advisory: bool) -> &'static str {
+    if advisory {
+        "advisory, no bound"
+    } else {
+        "enforced-conditional on correct prices and provider output limits"
+    }
+}
+
 async fn explain(
     operation: OperationId,
     input: rtk_api::dto::ExplainRequest,
@@ -301,6 +316,22 @@ async fn explain(
         Vec::new()
     };
     let mut value = match &target {
+        rtk_api::dto::ExplainTarget::Budget(id) => {
+            let ledger = id.decode().map_err(|_| Error::malformed("budget ledger"))?;
+            let (control, view) = endpoint.monetary_diagnostic(ledger).await.map_err(domain)?;
+            let mut result = metadata_result(target.clone());
+            result.detail = Some(serde_json::json!({
+                "credentials": credentials(control),
+                "assurance": assurance(view.advisory),
+                "self_reported_unverified": view.self_reported_unverified.to_string(),
+                "reserved": view.reserved,
+                "settled": view.settled,
+                "disputed": view.disputed,
+                "headroom": view.headroom,
+                "finite_overshoot_bound": view.finite_overshoot_bound,
+            }));
+            crate::api::completed(operation, result)?
+        }
         rtk_api::dto::ExplainTarget::Key(id) => {
             match external_key_metadata(operation, *id, input.diagram, context).await? {
                 Some(value) => value,
@@ -1560,6 +1591,54 @@ async fn explain_endpoint(
                 .map_err(|_| Error::malformed("outcome record"))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut budgets: Vec<_> = reserved
+        .map(|budget| rtk_api::dto::BudgetTrace {
+            request: budget.request,
+            credentials: "not established by a sequencer claim".into(),
+            assurance: "space slice only. Uncontrolled spend is advisory, no bound".into(),
+            disputed: settled.as_ref().and_then(|(ledger, status)| {
+                (ledger == &budget.ledger
+                    && matches!(status, rtk_broker::budget::Settlement::Ambiguous))
+                .then_some(budget.maximum)
+            }),
+            reserved: budget.maximum,
+            settled: settled.as_ref().and_then(|(ledger, settlement)| {
+                if ledger != &budget.ledger {
+                    None
+                } else {
+                    match settlement {
+                        rtk_broker::budget::Settlement::Usage { actual }
+                        | rtk_broker::budget::Settlement::Reconcile { actual } => Some(*actual),
+                        rtk_broker::budget::Settlement::Ambiguous => None,
+                    }
+                }
+            }),
+            unit: budget.ledger,
+        })
+        .into_iter()
+        .collect();
+    if let Some(request) = request_target {
+        for charge in endpoint
+            .request_charges(message.space, request)
+            .await
+            .map_err(domain)?
+        {
+            let row = charge.reservation;
+            budgets.push(rtk_api::dto::BudgetTrace {
+                request,
+                unit: data_encoding::HEXLOWER.encode(&charge.ledger.0),
+                credentials: credentials(charge.control).into(),
+                assurance: assurance(charge.advisory).into(),
+                reserved: row.maximum.amount(),
+                settled: (row.state == rtk_delivery::ReservationState::Settled
+                    && !row.maximum.unpriced())
+                .then_some(row.settled),
+                disputed: (row.state == rtk_delivery::ReservationState::Disputed
+                    && !row.maximum.unpriced())
+                .then_some(row.disputed),
+            });
+        }
+    }
     crate::api::completed(
         operation,
         rtk_api::dto::ExplainResult {
@@ -1625,27 +1704,7 @@ async fn explain_endpoint(
             }),
             receipts: device_receipts,
             denials,
-            budgets: reserved
-                .map(|budget| rtk_api::dto::BudgetTrace {
-                    request: budget.request,
-                    reserved: budget.maximum,
-                    settled: settled.as_ref().and_then(|(ledger, settlement)| {
-                        if ledger != &budget.ledger {
-                            None
-                        } else {
-                            match settlement {
-                                rtk_broker::budget::Settlement::Usage { actual }
-                                | rtk_broker::budget::Settlement::Reconcile { actual } => {
-                                    Some(*actual)
-                                }
-                                rtk_broker::budget::Settlement::Ambiguous => None,
-                            }
-                        }
-                    }),
-                    unit: budget.ledger,
-                })
-                .into_iter()
-                .collect(),
+            budgets,
             attempts,
             outcomes,
             authority: Vec::new(),

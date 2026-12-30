@@ -73,6 +73,7 @@ async fn agent_tokens_cannot_administer_budgets_or_force_close_even_their_own_re
         agent
             .call::<ops::RequestSubmit>(
                 &RequestSubmitRequest {
+                    budget_claim: None,
                     independently_reproducible_evidence: false,
                     space,
                     thread,

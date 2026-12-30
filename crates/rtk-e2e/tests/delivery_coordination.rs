@@ -72,6 +72,7 @@ fn submission(
     tag: u8,
 ) -> RequestSubmitRequest {
     RequestSubmitRequest {
+        budget_claim: None,
         independently_reproducible_evidence: false,
         space,
         thread,
@@ -306,6 +307,7 @@ async fn commit_reveal_and_floor_use_durable_machine_state() {
     );
     // A non-holder cannot send, even though its ordinary role still holds `send`.
     let mut input = RequestSubmitRequest {
+        budget_claim: None,
         independently_reproducible_evidence: false,
         space,
         thread,
@@ -916,6 +918,40 @@ async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finit
                 .await,
         );
     }
+    // PC-20 is checked at configuration time, before any request or provider call.
+    for (provider_output_cap, tool_cost, priced) in [
+        (false, Some(0), true),
+        (true, None, true),
+        (true, Some(0), false),
+    ] {
+        let command = C::BindProvider {
+            report_key: None,
+            ledger: child,
+            model: rtk_delivery::ProviderModel {
+                adapter: "openai".into(),
+                model: "bounded".into(),
+            },
+            limits: rtk_delivery::CostInput {
+                max_input: Some(262_144),
+                max_output: Some(50),
+                provider_output_cap,
+                tool_cost,
+            },
+            prices: priced.then_some(rtk_delivery::PriceTable {
+                version: Generation(1),
+                input_price: 1,
+                output_price: 2,
+            }),
+        };
+        outcome(
+            daemon
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+            Outcome::BudgetUnboundable,
+        );
+    }
     let parent_view: BudgetView = completed(
         daemon
             .call::<ops::BudgetGet>(&BudgetGetRequest {
@@ -996,6 +1032,16 @@ async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finit
     assert!(view.advisory);
     assert_eq!(view.finite_overshoot_bound, None);
     assert_eq!(view.self_reported_unverified, 500);
+    let id = serde_json::to_value(Rce::new(&advisory).unwrap()).unwrap();
+    let (status, answer) = daemon
+        .cli(&["explain", "budget", id.as_str().unwrap()], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    let detail = &answer["reply"]["result"]["detail"];
+    assert_eq!(detail["assurance"], "advisory, no bound");
+    assert_eq!(detail["credentials"], "uncontrolled");
+    assert_eq!(detail["self_reported_unverified"], "500");
+    assert_eq!(detail["settled"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

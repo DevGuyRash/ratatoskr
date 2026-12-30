@@ -513,16 +513,7 @@ fn judge_item(
     .map_err(at_step(4))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
-            check_request(
-                ctx,
-                record,
-                &header,
-                sender,
-                payload,
-                boundary,
-                opened.annotation().statement.delivered_at,
-            )
-            .map_err(at_step(4))?;
+            check_request(ctx, record, &opened, sender, payload, boundary).map_err(at_step(4))?;
             RequestChecked::attest(&opened)
         }
         Payload::Result(payload) => {
@@ -723,12 +714,13 @@ pub(crate) fn dispatch_consent(
 fn check_request(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
-    header: &rtk_proto::PublicHeader,
+    opened: &Opened,
     sender: &DeviceCertificate,
     payload: &rtk_proto::RequestPayload,
     boundary: Boundary,
-    sequenced_at: rtk_types::Timestamp,
 ) -> Result<()> {
+    let header = &opened.header().statement;
+    let sequenced_at = opened.annotation().statement.delivered_at;
     if payload.deadline <= ctx.now {
         return Err(Outcome::TimedOut.into());
     }
@@ -747,7 +739,13 @@ fn check_request(
         .policy
         .holds_at(sender.principal, "request:root", ctx.now);
     rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)?;
-    crate::budget::check(ctx, record, header)?;
+    crate::budget::check(
+        ctx,
+        record,
+        opened.header(),
+        opened.annotation(),
+        payload.deadline,
+    )?;
     // The policy generation the sender acted under is newer than this endpoint's: the
     // decision would use a stale policy input, so it fails closed (§4.10 rule 141).
     if header.policy_generation > space::header_generation(ctx.tx, record)? {
@@ -966,16 +964,7 @@ pub(crate) fn operation_authority_constraints(
     crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let rules = record.policy.rules(sender.principal).unwrap_or_default();
-    let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
-        .filter(|p| p.principal == sender.principal)
-        .map(|p| p.declaration);
-    if rules
-        .member
-        .as_ref()
-        .is_some_and(|expected| Some(expected) != declared.as_ref())
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
+    let declared = crate::authority::device_member(ctx, sender.principal, sender.device, &rules)?;
     crate::capability::check_issuer(
         ctx,
         record,
@@ -3074,7 +3063,7 @@ fn take_opened(
                         && header.statement.policy_generation
                             <= space::header_generation(ctx.tx, record)?
                         && matches!(
-                            crate::budget::check(ctx, record, &header.statement),
+                            crate::budget::check(ctx, record, &header, &annotation, deadline),
                             Err(SdkError::Outcome(Outcome::PolicyInputStale))
                         ))) =>
         {

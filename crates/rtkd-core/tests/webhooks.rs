@@ -4167,7 +4167,7 @@ async fn provider_call() {
     use rtk_testkit::credential_api::{COMPLETION_TOKENS, CredentialApi, PROMPT_TOKENS};
     let _serial = SERIAL.lock().await;
     let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
-    r.grant(&["secret:use"]).await;
+    r.grant(&["secret:use", "spend"]).await;
     let key = data_encoding::HEXLOWER.encode(&random());
     let api = CredentialApi::start(&r.base.world.ca, key.as_bytes()).await;
     let origin = api.origin();
@@ -4232,18 +4232,30 @@ async fn provider_call() {
             ceiling: 10_000_000,
             concurrency: 4,
         },
-        BudgetCommand::Prices {
+        BudgetCommand::BindProvider {
+            report_key: None,
+            model: rtk_delivery::ProviderModel {
+                adapter: "openai".into(),
+                model: "gpt-test".into(),
+            },
+            limits: rtk_delivery::CostInput {
+                max_input: Some(262_144),
+                max_output: Some(4096),
+                provider_output_cap: true,
+                tool_cost: Some(0),
+            },
             ledger,
-            prices: rtk_delivery::PriceTable {
+            prices: Some(rtk_delivery::PriceTable {
                 version: rtk_types::Generation(1),
                 input_price: 1,
                 output_price: 10,
-            },
+            }),
         },
     ] {
         endpoint.monetary_budget(command).await.unwrap();
     }
     let conversation = rtk_codec::to_vec(&Conversation {
+        stream: false,
         messages: vec![Message {
             role: Role::User,
             text: "say hello".into(),

@@ -5,7 +5,7 @@ use rtk_types::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Read-only explanation of any of the seventeen PRD target kinds.
+/// Read-only explanation of an authorized target.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExplainRequest {
@@ -117,6 +117,10 @@ pub struct DenialTrace {
 /// Reserved and settled budget accounting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BudgetTrace {
+    /// Scope of enforcement. A sequencer debit alone says nothing about external spend.
+    pub assurance: String,
+    pub credentials: String,
+    pub disputed: Option<u64>,
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
     pub reserved: u64,
@@ -373,6 +377,8 @@ pub enum TraceStage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "id", rename_all = "kebab-case")]
 pub enum ExplainTarget {
+    /// Local ledger, encoded as in budget.get.
+    Budget(Rce<rtk_delivery::BudgetId>),
     Request(#[schemars(with = "Via<RequestId>")] RequestId),
     Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
     Wake(#[schemars(with = "Via<MessageRef>")] MessageRef),

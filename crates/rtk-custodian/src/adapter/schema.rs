@@ -517,6 +517,12 @@ impl Projection {
     ) -> Self {
         Self { operation, fields }
     }
+    /// A fixed label supplied by the budget gate, independent of any provider field.
+    #[cfg(feature = "adapter-llm")]
+    pub(crate) fn unpriced(&mut self) {
+        self.fields
+            .push(("budget", ProjectedValue::Text("advisory, no bound".into())));
+    }
     /// The operation.
     pub fn operation(&self) -> &'static str {
         self.operation

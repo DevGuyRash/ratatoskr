@@ -66,6 +66,11 @@ pub(super) async fn dispatch(
                 // Existing clients and persisted retry keys retain their original intent.
                 super::message::intent_digest(operation, &fields)?
             };
+            // Bind the debit to the complete routing intent, before looking up a prior send.
+            let intent = match &input.budget_claim {
+                Some(claim) => super::message::intent_digest(operation, &(intent, claim))?,
+                None => intent,
+            };
             let previous = endpoint
                 .endpoint()
                 .request_submission(input.space, input.idempotency_key, intent)
@@ -114,7 +119,7 @@ pub(super) async fn dispatch(
                     .map_err(domain)?;
                 endpoint
                     .endpoint()
-                    .request_with_contract_idempotent(
+                    .request_with_budget_idempotent(
                         RequestSpec {
                             space: input.space,
                             thread: input.thread,
@@ -131,6 +136,10 @@ pub(super) async fn dispatch(
                         input.idempotency_key,
                         intent,
                         input.independently_reproducible_evidence,
+                        input.budget_claim.map(|claim| rtk_proto::BudgetClaim {
+                            ledger: claim.ledger,
+                            amount: claim.amount,
+                        }),
                     )
                     .await
                     .map_err(domain)?
@@ -397,11 +406,34 @@ pub(super) async fn dispatch(
                     ));
                 }
             }
-            let view = endpoint
-                .endpoint()
-                .monetary_budget(command)
-                .await
-                .map_err(domain)?;
+            let view = match command {
+                rtk_delivery::BudgetCommand::AllocateSpace {
+                    parent,
+                    child,
+                    space,
+                    amount,
+                    concurrency,
+                } => {
+                    let client = endpoint.sequencer().await?;
+                    endpoint
+                        .endpoint()
+                        .allocate_space_budget(&client, parent, child, space, amount, concurrency)
+                        .await
+                }
+                rtk_delivery::BudgetCommand::SettleSpace {
+                    space,
+                    request,
+                    child,
+                } => {
+                    let client = endpoint.sequencer().await?;
+                    endpoint
+                        .endpoint()
+                        .settle_space_request(&client, space, request, child)
+                        .await
+                }
+                command => endpoint.endpoint().monetary_budget(command).await,
+            }
+            .map_err(domain)?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget view"))?,

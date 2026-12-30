@@ -60,6 +60,19 @@ async fn reservations(env: Env) {
             .await,
     )
     .unwrap();
+    let empty = priced(
+        &owner,
+        space,
+        0,
+        &Spec {
+            policy_generation: Generation(2),
+            ..Spec::text()
+        },
+    );
+    assert_eq!(
+        refused(&clients[0].call(&empty).await),
+        Outcome::BudgetDenied
+    );
     let all_ids: Vec<_> = std::iter::once(&owner).chain(ids.iter()).collect();
     let messages: Vec<_> = all_ids
         .iter()

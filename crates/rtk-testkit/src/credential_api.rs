@@ -1,5 +1,5 @@
 //! A pinned credential destination for the real §7.11 routing scenario. It records only
-//! authorization counts, never request credentials, bodies, headers or log captures.
+//! authorization counts, limits and opaque usage references, never request credentials, bodies or log captures.
 use crate::{TestCa, https::HttpsServer};
 use axum::{
     Router,
@@ -26,6 +26,7 @@ struct ApiState {
     revoked: AtomicUsize,
     /// The `max_tokens` of every chat completion asked for, in order.
     completions: std::sync::Mutex<Vec<u64>>,
+    usage_reference: std::sync::Mutex<Option<[u8; 32]>>,
     /// While set, an accepted chat completion's answer waits until the test releases it.
     hold: std::sync::atomic::AtomicBool,
     accepted: tokio::sync::Notify,
@@ -61,6 +62,7 @@ impl CredentialApi {
             issued_under: std::sync::Mutex::new(None),
             revoked: AtomicUsize::new(0),
             completions: std::sync::Mutex::new(Vec::new()),
+            usage_reference: std::sync::Mutex::new(None),
             hold: std::sync::atomic::AtomicBool::new(false),
             accepted: tokio::sync::Notify::new(),
             disconnected: tokio::sync::Notify::new(),
@@ -115,6 +117,14 @@ impl CredentialApi {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+    /// The opaque billing reference sent with the last completion.
+    pub fn usage_reference(&self) -> Option<[u8; 32]> {
+        *self
+            .state
+            .usage_reference
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     /// Hold the answer of the next accepted chat completion or workflow cancellation: the provider has done the work,
     /// and the caller hears of it only after [`Self::release_completion`].
     pub fn hold_completion(&self) {
@@ -152,17 +162,26 @@ pub const PROMPT_TOKENS: u64 = 12;
 /// Completion tokens a chat completion reports, at most its `max_tokens`.
 pub const COMPLETION_TOKENS: u64 = 5;
 
-/// An OpenAI-style chat completion for the expected bearer key, non-streaming, with usage.
+/// An OpenAI-style completion, optionally suspended between a delta and final usage.
 async fn chat_completion(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
     body: String,
-) -> Json {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use futures::StreamExt;
+    let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let answer = acme(&state, &headers, || {
-        let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
         let Some(limit) = request["max_tokens"].as_u64() else {
             return (StatusCode::BAD_REQUEST, "{}".into());
         };
+        *state
+            .usage_reference
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = headers
+            .get("x-rtk-usage-reference")
+            .and_then(|v| data_encoding::HEXLOWER.decode(v.as_bytes()).ok())
+            .and_then(|v| v.try_into().ok());
         state
             .completions
             .lock()
@@ -174,17 +193,47 @@ async fn chat_completion(
         });
         (StatusCode::OK, body.to_string())
     });
-    hold_answer(&state, answer).await
+    if answer.0 == StatusCode::OK && request["stream"] == true {
+        if request["stream_options"]["include_usage"] != true {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let output = request["max_tokens"]
+            .as_u64()
+            .unwrap()
+            .min(COMPLETION_TOKENS);
+        let first = futures::stream::once(async {
+            Ok::<_, std::convert::Infallible>(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".to_owned(),
+            )
+        });
+        let last = futures::stream::once(async move {
+            wait_for_completion(&state).await;
+            let counts = serde_json::json!({"choices":[], "usage":{"prompt_tokens":PROMPT_TOKENS,"completion_tokens":output}});
+            Ok::<_, std::convert::Infallible>(format!("data: {counts}\n\ndata: [DONE]\n\n"))
+        });
+        return (
+            [(CONTENT_TYPE, "text/event-stream")],
+            axum::body::Body::from_stream(first.chain(last)),
+        )
+            .into_response();
+    }
+    if answer.0.is_success() {
+        wait_for_completion(&state).await;
+    }
+    answer.into_response()
 }
 
 async fn cancel_run(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
     let answer = acme(&state, &headers, || (StatusCode::ACCEPTED, "{}".into()));
-    hold_answer(&state, answer).await
+    if answer.0.is_success() {
+        wait_for_completion(&state).await;
+    }
+    answer
 }
 
-async fn hold_answer(state: &ApiState, answer: Json) -> Json {
+async fn wait_for_completion(state: &ApiState) {
     let release = state.release.notified();
-    if answer.0.is_success() && state.hold.load(Ordering::SeqCst) {
+    if state.hold.load(Ordering::SeqCst) {
         struct Waiting<'a>(Option<&'a tokio::sync::Notify>);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
@@ -198,7 +247,6 @@ async fn hold_answer(state: &ApiState, answer: Json) -> Json {
         release.await;
         waiting.0 = None;
     }
-    answer
 }
 
 /// An OAuth 2.0 token endpoint: [`AUTHORIZATION_CODE`] for [`OAUTH_CLIENT`] is redeemed once,

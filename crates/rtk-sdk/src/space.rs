@@ -749,7 +749,8 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
         return rights(
             &[
                 MEMBER_RIGHTS,
-                &["secret:create", "secret:use"],
+                // Its sole member manages and pays for its own provider calls (§14.3).
+                &["secret:create", "secret:use", "spend"],
                 // A paste is an L1 or L2 link of a note (§13.10).
                 &["declassify", "link:create:L1", "link:create:L2"],
                 // What this principal's endpoint did outside, for a webhook or a notice, is

@@ -2735,6 +2735,7 @@ async fn an_opted_in_consent_rule_is_enforced_at_the_broker_and_disclosed_to_hos
     let mut request = async || {
         key += 1;
         a.call::<ops::RequestSubmit>(&RequestSubmitRequest {
+            budget_claim: None,
             independently_reproducible_evidence: false,
             space: f.space,
             thread,
@@ -2877,6 +2878,7 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
     // stays private and is applied at Alice's endpoint.
     api::completed(
         b.call::<ops::RequestSubmit>(&RequestSubmitRequest {
+            budget_claim: None,
             independently_reproducible_evidence: false,
             space: f.space,
             thread,

@@ -883,16 +883,51 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
         BudgetId, BudgetLedger, BudgetMode, CostInput, CredentialControl, PriceTable,
         defensible_maximum,
     };
-    for provider in ["openai", "anthropic"] {
+    for (provider, stream, tokens) in [
+        ("openai", false, 9),
+        ("anthropic", false, 9),
+        ("openai", true, 9),
+        ("anthropic", true, 9),
+        ("openai", true, 13),
+        ("anthropic", true, 13),
+    ] {
         let env = Env::new();
         let key = data_encoding::HEXLOWER.encode(&random32());
         let ca = rtk_testkit::TestCa::new();
-        let fake=Fake::start(&ca,{
-            let key=key.clone();move |seen|{
+        let fake = Fake::start(&ca, {
+            let key = key.clone();
+            move |seen| {
                 let headers:BTreeMap<_,_>=seen.headers.iter().cloned().collect();
-                if provider=="openai" {assert_eq!(headers["authorization"],format!("Bearer {key}"));assert_eq!(seen.path,"/v1/chat/completions");}
-                else {assert_eq!(headers["x-api-key"],key);assert_eq!(headers["anthropic-version"],"2023-06-01");assert_eq!(seen.path,"/v1/messages");}
-                let request:serde_json::Value=serde_json::from_slice(&seen.body).unwrap();assert_eq!(request["max_tokens"],12);assert_eq!(request["stream"],false);assert_eq!(request["messages"],json!([{"role":"user","content":"Say hello"}]));
+                if provider == "openai" {
+                    assert_eq!(headers["authorization"],format!("Bearer {key}"));
+                    assert_eq!(seen.path,"/v1/chat/completions");
+                } else {
+                    assert_eq!(headers["x-api-key"],key);
+                    assert_eq!(headers["anthropic-version"],"2023-06-01");
+                    assert_eq!(seen.path,"/v1/messages");
+                }
+                let request:serde_json::Value=serde_json::from_slice(&seen.body).unwrap();
+                assert_eq!(request["max_tokens"],12);
+                assert_eq!(request["stream"],stream);
+                assert_eq!(request["messages"],json!([{"role":"user","content":"Say hello"}]));
+                if stream {
+                    let body = if provider == "openai" {
+                        assert_eq!(request["stream_options"]["include_usage"], true);
+                        let usage = json!({"choices":[], "usage":{"prompt_tokens":7, "completion_tokens":tokens}});
+                        let delta = json!({"choices":[{"delta":{"content":"Hello\nworld"}}]});
+                        format!("data: {delta}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+                    } else {
+                        [
+                            json!({"type":"message_start", "message":{"usage":{"input_tokens":7}}}),
+                            json!({"type":"content_block_start", "content_block":{"type":"text","text":"Hello"}}),
+                            json!({"type":"content_block_delta", "delta":{"type":"text_delta","text":"\nworld"}}),
+                            json!({"type":"content_block_stop"}),
+                            json!({"type":"message_delta", "usage":{"output_tokens":tokens}}),
+                            json!({"type":"message_stop"}),
+                        ].iter().map(|event|format!("data: {event}\n\n")).collect()
+                    };
+                    return Reply::Raw(200, vec![("content-type","text/event-stream".into())],body.into_bytes());
+                }
                 if provider=="openai" {Reply::Json(200,json!({"choices":[{"message":{"content":"Hello\nworld"}}],"usage":{"prompt_tokens":7,"completion_tokens":9},"ignored":key}))}
                 else {Reply::Json(200,json!({"content":[{"type":"text","text":"Hello\nworld"}],"usage":{"input_tokens":7,"output_tokens":9},"ignored":key}))}
             }
@@ -934,6 +969,7 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
         let cell = Cell::register(&custodian, env.now()).await;
         let gate = Gate::start(&env, custodian.clone(), &creator).await;
         let content = rtk_codec::to_vec(&Conversation {
+            stream,
             messages: vec![Message {
                 role: Role::User,
                 text: "Say hello".into(),
@@ -1009,6 +1045,13 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
         let mut call = make();
         call.facts.model_reservation = Some(permit.clone());
         let answer = gate.call(call).await;
+        if tokens > 12 {
+            assert!(answer.in_doubt());
+            permit.settle(&mut budget, prices, &answer).unwrap();
+            assert_eq!(budget.totals(), (0, 76, 76));
+            gate.close().await;
+            continue;
+        }
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&done(&answer)).unwrap(),
             json!({"text":"Hello\nworld","input_tokens":7,"output_tokens":9})

@@ -2159,12 +2159,33 @@ impl Endpoint {
         intent: [u8; 32],
         independently_reproducible_evidence: bool,
     ) -> Result<(OutboxId, RequestId)> {
+        self.request_with_budget_idempotent(
+            spec,
+            requested_id,
+            key,
+            intent,
+            independently_reproducible_evidence,
+            None,
+        )
+        .await
+    }
+
+    /// The same idempotent submission with a sequencer debit bound into the signed header.
+    pub async fn request_with_budget_idempotent(
+        &self,
+        spec: RequestSpec,
+        requested_id: Option<RequestId>,
+        key: RequestId,
+        intent: [u8; 32],
+        independently_reproducible_evidence: bool,
+        budget: Option<rtk_proto::BudgetClaim>,
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
                 queue_request(
                     ctx,
                     spec,
-                    None,
+                    budget,
                     requested_id,
                     independently_reproducible_evidence,
                 )
@@ -3714,11 +3735,6 @@ pub(crate) fn queue_request(
         spec.deadline,
         independently_reproducible_evidence,
     )?;
-    // Spending is a high-risk right, withheld during a recovery window (§4.6). No threshold is
-    // configured, so every claimed amount is above it.
-    if budget.is_some() {
-        crate::identity_journal::require_high_risk(ctx)?;
-    }
     let request_id = requested_id
         .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
         .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));

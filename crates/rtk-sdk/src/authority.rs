@@ -641,6 +641,26 @@ pub(crate) fn grants_for(
     Ok(grants)
 }
 
+/// Use the declaration of the actual device, respecting any class pinned by the space.
+pub(crate) fn device_member(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+    rules: &AuthorityRules,
+) -> Result<Option<MemberDeclaration>> {
+    let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
+        .filter(|p| p.principal == principal)
+        .map(|p| p.declaration);
+    if rules
+        .member
+        .as_ref()
+        .is_some_and(|expected| Some(expected) != declared.as_ref())
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(declared)
+}
+
 /// Effective authority (§12.1) for an action of `principal` in a space that no capability token
 /// carries: its rights now through member rights and held roles, the scoped grants that count,
 /// its sequenced restrictions with the andon state in force, its revocation, its current
@@ -651,9 +671,36 @@ pub(crate) fn decide(
     principal: PrincipalId,
     operation: &OperationRequest,
     boundary: Boundary,
+    device: Option<DeviceId>,
+    lineage: Option<rtk_types::RequestId>,
 ) -> Result<rtk_policy::AuthorizationDecision> {
     let rules = rules_of(record, principal).unwrap_or_default();
-    let member = rules.member.as_ref();
+    let declared = if let Some(device) = device {
+        if record.policy.kind == crate::SpaceKind::Group {
+            crate::posture::floor(
+                ctx.tx,
+                ctx.now,
+                &ctx.inner.trust,
+                &record.policy.policy,
+                principal,
+                device,
+                &ctx.inner.registry.resolve(&operation.op).required_rights,
+            )?;
+        }
+        device_member(ctx, principal, device, &rules)?
+    } else {
+        rules.member.clone()
+    };
+    let member = declared.as_ref();
+    let mut inherited = constraints_on(record, principal, ctx.now);
+    if let Some(request) = lineage {
+        inherited.extend(
+            crate::safety::constraints(ctx, record.space, request)?
+                .as_set()
+                .iter()
+                .cloned(),
+        );
+    }
     let mut rights = record.policy.rights_at(principal, ctx.now);
     // A guest's `send` is in the threads its link names (§13.5).
     if operation.op == "send"
@@ -673,10 +720,13 @@ pub(crate) fn decide(
             role_rights: &rights,
             grants: &grants_for(ctx, record, principal, operation, boundary, member)?,
             token: None,
-            inherited: &InheritedConstraints::new(constraints_on(record, principal, ctx.now)),
+            inherited: &InheritedConstraints::new(inherited),
             restrictions: &restrictions_on(ctx, record, principal, boundary)?,
             member,
-            space_minimums: Some(&rules.minimums),
+            // The broker projection is per principal. Device floors apply at the
+            // endpoint before sending and on receipt, for the actual spending device.
+            space_minimums: (device.is_some() || !matches!(boundary, Boundary::BudgetReservation))
+                .then_some(&rules.minimums),
             consent: None,
             revoked: rules.revoked,
             boundary,
@@ -767,6 +817,8 @@ impl Endpoint {
                         principal,
                         &action.request(space),
                         Boundary::Dispatch,
+                        None,
+                        None,
                     )?;
                     Some((
                         action.operation,

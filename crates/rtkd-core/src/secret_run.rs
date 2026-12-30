@@ -316,6 +316,7 @@ pub(crate) mod implementation {
                 ledger,
                 self.record.space,
                 request,
+                adapter,
                 operation,
                 system.parameters.as_ref(),
             )

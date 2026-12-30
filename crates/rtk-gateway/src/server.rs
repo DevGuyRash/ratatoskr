@@ -604,6 +604,7 @@ impl Gateway {
                 if args.wake != WakeLevel::None
                     || !args.targets.is_empty()
                     || args.capability_ref.is_some()
+                    || args.budget_claim.is_some()
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }

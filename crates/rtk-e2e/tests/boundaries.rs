@@ -3198,6 +3198,7 @@ const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference", "adapte
 /// and the typed provider call a tool makes through `rtk run` (§14.3).
 #[cfg(target_os = "linux")]
 struct Provider {
+    billing: rtk_crypto::SigningKey,
     fixture: secret::Fixture,
     ledger: rtk_delivery::BudgetId,
     handle: rtk_types::SecretHandleId,
@@ -3212,9 +3213,14 @@ impl Provider {
     }
     /// The provider fixture whose bound use allows `uses` calls a minute.
     async fn with_rate(backend: common::Backend, uses: u64) -> Self {
+        Self::for_model(backend, uses, "gpt-test", false).await
+    }
+    async fn for_model(backend: common::Backend, uses: u64, model: &str, stream: bool) -> Self {
         // The custodian's conversation type, by its RCE field and variant names.
         #[derive(serde::Serialize)]
         struct Conversation {
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            stream: bool,
             messages: Vec<Message>,
         }
         #[derive(serde::Serialize)]
@@ -3242,7 +3248,7 @@ impl Provider {
                     "adapter": "openai",
                     "operation": "generate",
                     "parameters": {
-                        "model": {"kind": "enumeration", "values": ["gpt-test"]},
+                        "model": {"kind": "enumeration", "values": [model]},
                         "max_tokens": {"kind": "integer", "min": 1, "max": 4096}
                     },
                     "charged": false,
@@ -3258,6 +3264,8 @@ impl Provider {
                 .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
                 .await,
         );
+        let billing =
+            rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
         let ledger = rtk_delivery::BudgetId([7; 16]);
         for command in [
             rtk_delivery::BudgetCommand::Create {
@@ -3267,13 +3275,24 @@ impl Provider {
                 ceiling: 10_000_000,
                 concurrency: 4,
             },
-            rtk_delivery::BudgetCommand::Prices {
+            rtk_delivery::BudgetCommand::BindProvider {
+                report_key: Some(billing.verifying_key()),
+                model: rtk_delivery::ProviderModel {
+                    adapter: "openai".into(),
+                    model: "gpt-test".into(),
+                },
+                limits: rtk_delivery::CostInput {
+                    max_input: Some(262_144),
+                    max_output: Some(4096),
+                    provider_output_cap: true,
+                    tool_cost: Some(0),
+                },
                 ledger,
-                prices: rtk_delivery::PriceTable {
+                prices: Some(rtk_delivery::PriceTable {
                     version: rtk_types::Generation(1),
                     input_price: 1,
                     output_price: 10,
-                },
+                }),
             },
         ] {
             completed(
@@ -3286,6 +3305,7 @@ impl Provider {
             );
         }
         let conversation = rtk_codec::to_vec(&Conversation {
+            stream,
             messages: vec![Message {
                 role: Role::User,
                 text: "say hello".into(),
@@ -3294,11 +3314,12 @@ impl Provider {
         .unwrap();
         let body = serde_json::json!({
             "use": "bound:openai:generate",
-            "parameters": {"model": "gpt-test", "max_tokens": 64},
+            "parameters": {"model": model, "max_tokens": 64},
             "content_base64": data_encoding::BASE64.encode(&conversation),
         })
         .to_string();
         Self {
+            billing,
             fixture,
             ledger,
             handle,
@@ -3391,6 +3412,87 @@ impl Provider {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_call_needs_a_price_for_the_actual_model() {
+    let mut provider = Provider::for_model(common::Backend::Sqlite, 10, "unpriced", false).await;
+    let refused = provider.run(true).await;
+    assert_eq!(
+        refused["reply"]["outcome"], "budget-unboundable",
+        "{refused}"
+    );
+    assert!(provider.fixture.api.completions().is_empty());
+    assert_eq!(provider.amounts().await, Some((0, 0, 0)));
+    provider.fixture.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_call_with_explicit_advisory_permission_runs_without_a_price() {
+    use rtk_delivery::{BudgetCommand, BudgetMode, CredentialControl};
+    let mut provider = Provider::start(common::Backend::Sqlite).await;
+    let ledger = rtk_delivery::BudgetId([8; 16]);
+    provider.ledger = ledger;
+    for command in [
+        BudgetCommand::Create {
+            ledger,
+            mode: BudgetMode::Advisory,
+            control: CredentialControl::Controlled,
+            ceiling: 0,
+            concurrency: 1,
+        },
+        BudgetCommand::BindProvider {
+            ledger,
+            model: rtk_delivery::ProviderModel {
+                adapter: "openai".into(),
+                model: "gpt-test".into(),
+            },
+            limits: rtk_delivery::CostInput {
+                max_input: Some(262144),
+                max_output: Some(64),
+                provider_output_cap: true,
+                tool_cost: Some(0),
+            },
+            prices: None,
+            report_key: None,
+        },
+    ] {
+        completed(
+            provider
+                .fixture
+                .daemon
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+        );
+    }
+    // Each response releases the only slot even though there is no currency conversion.
+    for _ in 0..2 {
+        let answer = provider.run(true).await;
+        let run: RunResult = serde_json::from_value(answer["reply"]["result"].clone())
+            .unwrap_or_else(|_| panic!("{answer}"));
+        let output: serde_json::Value = serde_json::from_str(run.output.trim()).unwrap();
+        assert_eq!(output["budget"], "advisory, no bound");
+        assert_eq!(output["text"], "hello");
+    }
+    assert_eq!(provider.fixture.api.completions(), [64, 64]);
+    let view = completed(
+        provider
+            .fixture
+            .daemon
+            .call::<ops::BudgetGet>(&BudgetGetRequest {
+                ledger: Rce::new(&ledger).unwrap(),
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    assert!(view.advisory && view.reservations.is_empty());
+    assert_eq!(view.finite_overshoot_bound, None);
+    provider.fixture.stop().await;
+}
+
 /// SEC-14.3-CREDENTIAL-PROXY (§14.3): `rtk run` admits a provider call only after reserving its
 /// defensible maximum against the run's ledger, binds that reservation into the custodian's
 /// use, caps the provider's output at it, and settles the ledger on the usage the provider
@@ -3449,7 +3551,7 @@ async fn cancelling_a_running_generation_closes_the_provider_socket_postgres() {
 
 #[cfg(target_os = "linux")]
 async fn cancel_generation(backend: common::Backend) {
-    let mut provider = Provider::start(backend).await;
+    let mut provider = Provider::for_model(backend, 10, "gpt-test", true).await;
     provider.fixture.api.hold_completion();
     let run = provider.start_run().await;
     provider.accepted().await;
@@ -3535,6 +3637,62 @@ async fn a_provider_call_whose_custodian_answer_is_lost_holds_its_maximum_disput
     );
     assert_eq!(provider.fixture.api.completions(), vec![64]);
     drop(run);
+    let daemon = &provider.fixture.daemon;
+    let ledger = provider.ledger;
+    let held = completed(
+        daemon
+            .call::<ops::BudgetGet>(&BudgetGetRequest {
+                ledger: Rce::new(&ledger).unwrap(),
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    let request = rtk_types::RequestId::from_bytes(*held.reservations[0].id.as_bytes());
+    let report = rtk_proto::Signed::sign(
+        rtk_delivery::ProviderUsage {
+            reference: provider
+                .fixture
+                .api
+                .usage_reference()
+                .expect("reference arrived with the provider call"),
+            input_tokens: 12,
+            output_tokens: 5,
+        },
+        &provider.billing,
+    )
+    .unwrap();
+    let reconcile = async |report| {
+        daemon
+            .call::<ops::BudgetApply>(&BudgetRequest {
+                command: Rce::new(&rtk_delivery::BudgetCommand::ReconcileProvider {
+                    ledger,
+                    request,
+                    report,
+                })
+                .unwrap(),
+            })
+            .await
+    };
+    let mut forged = report.clone();
+    forged.statement.input_tokens = 0;
+    assert!(matches!(
+        reconcile(forged).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    assert_eq!(provider.amounts().await, Some((0, maximum, maximum)));
+    for _ in 0..2 {
+        let charged = completed(reconcile(report.clone()).await).decode().unwrap();
+        assert_eq!(
+            (charged.settled, charged.disputed, charged.headroom),
+            (62, 0, 10_000_000 - 62)
+        );
+    }
+    assert_eq!(provider.amounts().await, Some((0, 62, 0)));
+    assert_eq!(provider.fixture.api.completions(), vec![64]);
     provider.fixture.stop().await;
 }
 

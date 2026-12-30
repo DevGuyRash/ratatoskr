@@ -82,6 +82,8 @@ pub fn responses() -> BTreeMap<String, Value> {
         space: example_message().space,
         request: rtk_types::RequestId::from_bytes([0; 16]),
         content: [0; 32],
+        model: None,
+        report_key: None,
         input: rtk_delivery::CostInput {
             max_input: None,
             max_output: None,

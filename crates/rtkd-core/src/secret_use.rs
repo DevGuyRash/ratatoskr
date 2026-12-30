@@ -591,11 +591,15 @@ pub(crate) async fn use_secret(
         ));
     }
     if let Some((operation, ledger)) = provider {
+        let UseForm::Bound { adapter, .. } = &clause.form else {
+            return Err(outside("a provider call requires a bound use"));
+        };
         let budget = ProviderBudget::reserve(
             endpoint.endpoint(),
             ledger,
             record.space,
             request,
+            adapter,
             operation,
             Some(use_.wanted.parameters()),
         )

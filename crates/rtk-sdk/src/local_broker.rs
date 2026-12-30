@@ -514,6 +514,30 @@ pub(crate) fn project_rights(
         }
         let mut departure = Departure::default();
         for name in rights::ALL.into_iter().chain(rights::TOLD) {
+            if name == rights::SPEND && !base.budgets.is_empty() {
+                // Drop even the broker owner's broad default. Preserve each permitted ledger
+                // separately so a stopped member cannot consume another slice at the sequencer.
+                departure.withheld.insert(rtk_policy::Right::new(name)?);
+                for ledger in base.budgets.keys() {
+                    if crate::receive::verdict(crate::budget::spend(
+                        ctx, record, *principal, None, None, None, ledger,
+                    ))?
+                    .is_ok()
+                    {
+                        let right = rtk_policy::Right::new(format!("spend:{ledger}"))?;
+                        if let Some(end) =
+                            record.policy.runs_out(*principal, right.as_str(), ctx.now)
+                        {
+                            expires
+                                .entry(*principal)
+                                .or_insert_with(BTreeMap::new)
+                                .insert(right.clone(), end);
+                        }
+                        departure.conferred.insert(right);
+                    }
+                }
+                continue;
+            }
             // The header names the interrupt right by its wake level.
             let (names, level): (&[&str], _) = match name {
                 rights::WAKE_INTERRUPT => (&[name, "interrupt"], rtk_types::WakeLevel::Interrupt),
