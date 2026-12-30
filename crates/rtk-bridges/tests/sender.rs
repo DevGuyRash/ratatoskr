@@ -865,93 +865,193 @@ async fn every_message_preserves_each_locator_when_several_messages_are_waiting(
     );
 }
 
+async fn peer_request(s: &Scenario) -> rtk_types::RequestId {
+    let peer = &s.alice.endpoint;
+    let lifetime = DurationMs::from_hours(3);
+    let capability = peer
+        .request_capability(s.space, "send".into(), lifetime)
+        .await
+        .unwrap();
+    let (id, request) = peer
+        .request(rtk_sdk::RequestSpec {
+            space: s.space,
+            thread: peer.space_info(s.space).await.unwrap().main_thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: peer.now().saturating_add(lifetime),
+            parent: None,
+            audience: rtk_proto::Audience::Principals([s.bob.principal].into()),
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    s.a.wait_accepted(id, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.bob.endpoint, || async {
+        s.bob
+            .endpoint
+            .request_message(s.space, request)
+            .await
+            .is_ok()
+    })
+    .await;
+    request
+}
+
+async fn withdraw(s: &Scenario, request: rtk_types::RequestId) {
+    let id = s
+        .alice
+        .endpoint
+        .safety_control(
+            s.space,
+            rtk_delivery::SafetyCommand::Cancel {
+                request,
+                cleanup: Vec::new(),
+                reason: "withdraw unclaimed work".into(),
+            },
+        )
+        .await
+        .unwrap();
+    s.a.wait_accepted(id, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.bob.endpoint, || async {
+        s.bob
+            .endpoint
+            .cancellation(s.space, request)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hourly_summary_separates_messages_from_requests_still_open_when_due() {
+async fn hourly_summary_rechecks_cancellations_even_on_a_request_without_the_locator() {
     let _serial = SERIAL.lock().await;
-    let time = Arc::new(deployment::OffsetClock::default());
-    let s = Scenario::with_clock(
-        Platform::Slack,
+    for cancel_count in [1, 2] {
+        Box::pin(cancel_before_resume(cancel_count)).await;
+    }
+}
+
+async fn cancel_before_resume(cancel_count: usize) {
+    let s = Scenario::new(
         Mode::Notify {
             opt_ins: OptIns::default(),
             choice: DigestChoice::Summary,
             cadence: Cadence::Hourly,
         },
         false,
-        time.clone(),
     )
     .await;
-    s.peer_says("progress").await;
-    let peer = &s.alice.endpoint;
-    let right = rtk_policy::Right::new(sdk::CHARGE_E2).unwrap();
-    peer.authorize_outbound_ops(&s.a, s.space, vec![right.clone()])
-        .await
+    // Start with the two contributions of an already prepared open-work
+    // snapshot. A request arrival by itself is not an activity digest item.
+    let requests = [peer_request(&s).await, peer_request(&s).await];
+    let now = s.world.pki.now();
+    for request in requests {
+        let message = s
+            .bob
+            .endpoint
+            .request_message(s.space, request)
+            .await
+            .unwrap();
+        let locator = rtk_bridges::notice::Locator::parse(
+            s.bob.endpoint.create_locator(message).await.unwrap(),
+        )
         .unwrap();
-    for mins in [10, 120] {
-        let capability = peer
-            .grant_capability(
-                s.space,
-                peer.device_key(),
-                [right.clone()].into(),
-                DurationMs::from_mins(30),
+        s.registration
+            .accumulate(
+                rtk_bridges::digest::Activity {
+                    message,
+                    locator,
+                    event: rtk_bridges::notice::Event::Request,
+                    sender: None,
+                    per_principal_burn: false,
+                },
+                &rtk_delivery::NotifyAuthorization {
+                    registration: Ok(()),
+                    space_policy: Ok(()),
+                    event_opted_in: true,
+                    burn: Ok(()),
+                },
+                now,
             )
             .await
             .unwrap();
-        let (id, request) = peer
-            .request(rtk_sdk::RequestSpec {
-                space: s.space,
-                thread: peer.space_info(s.space).await.unwrap().main_thread,
-                op: sdk::CHARGE_E2.into(),
-                args: rtk_codec::to_vec(&1u32).unwrap(),
-                capability,
-                deadline: peer.now().saturating_add(DurationMs::from_mins(mins)),
-                parent: None,
-                audience: rtk_proto::Audience::ThreadSubscribers,
-                wake: rtk_types::WakeLevel::None,
-                wake_targets: Default::default(),
-            })
+        s.registration.set_cursor(message.seq).await.unwrap();
+    }
+    let time = rtk_env::ManualClock::new(now);
+    let sender = s.sender(Arc::new(time.clone()));
+    time.advance(DurationMs::from_hours(1));
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let interrupted = sender.pass(&s.registration, &s.aliases).await;
+    rtk_env::failpoints::remove("executor.pb2");
+    assert!(!interrupted.unwrap().delivered);
+    let flight = s.registration.flight().await.unwrap().unwrap();
+    assert_eq!(flight.ids().len(), 2);
+    for request in requests.into_iter().take(cancel_count) {
+        withdraw(&s, request).await;
+        let retained = s
+            .bob
+            .endpoint
+            .request_message(s.space, request)
             .await
             .unwrap();
-        s.a.wait_accepted(id, sdk::WAIT).await.unwrap();
-        sdk::eventually(&s.bob.endpoint, || async {
+        if cancel_count == 1 {
+            assert_ne!(retained, flight.source);
+        }
+        s.bob.endpoint.message_facts(retained).await.unwrap();
+        assert!(
             s.bob
                 .endpoint
-                .request_snapshot(s.space, request)
+                .request_result(s.space, request)
                 .await
                 .unwrap()
-                .is_some()
-        })
-        .await;
+                .is_none()
+        );
     }
-    let sender = s.sender(time.clone());
-    assert_eq!(
+    for _ in 0..3 {
+        time.advance(DurationMs::from_mins(1));
+        sender.pass(&s.registration, &s.aliases).await.unwrap();
+    }
+    assert!(s.registration.pending().await.unwrap().is_empty());
+    assert_eq!(s.fake.count(), 2 - cancel_count);
+    if cancel_count == 1 {
+        assert_eq!(s.notices()[0]["count"], "1");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hourly_summary_counts_only_messages_in_the_activity_digest() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            choice: DigestChoice::Summary,
+            cadence: Cadence::Hourly,
+        },
+        false,
+    )
+    .await;
+    s.peer_says("progress").await;
+    let request = peer_request(&s).await;
+    let time = rtk_env::ManualClock::new(s.world.pki.now());
+    let sender = s.sender(Arc::new(time.clone()));
+    let collected = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!(collected.observed, 1);
+    assert!(!collected.delivered);
+    withdraw(&s, request).await;
+    time.advance(DurationMs::from_hours(1));
+    assert!(
         sender
             .pass(&s.registration, &s.aliases)
             .await
             .unwrap()
-            .observed,
-        3
+            .delivered
     );
-    time.advance(DurationMs::from_mins(61));
-    for client in [&s.a, &s.b] {
-        sdk::eventually(&s.bob.endpoint, || async {
-            client.refresh_authority().await.is_ok()
-        })
-        .await;
-    }
-    for _ in 0..2 {
-        assert!(
-            sender
-                .pass(&s.registration, &s.aliases)
-                .await
-                .unwrap()
-                .delivered
-        );
-    }
     let notices = s.notices();
-    assert_eq!(notices.len(), 2);
+    assert_eq!(notices.len(), 1);
     assert_eq!(notices[0]["event"], "digest");
-    assert_eq!(notices[1]["event"], "request");
-    assert!(notices.iter().all(|n| n["count"] == "1"));
+    assert_eq!(notices[0]["count"], "1");
     assert!(s.registration.pending().await.unwrap().is_empty());
 }
 
