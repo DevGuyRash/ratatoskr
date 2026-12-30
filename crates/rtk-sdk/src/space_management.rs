@@ -280,6 +280,24 @@ fn pending_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
 
+/// Apply C1 before validating a newly selected default or set of allowed triggers.
+fn apply_burn_ceiling(ctx: &Ctx<'_>, policy: &mut SpacePolicy) -> Result<()> {
+    // Validate allowed triggers against the ceiling this policy will carry (§8.3).
+    if policy.retention_ceiling.is_none()
+        && (!policy.default_burn.triggers.triggers().is_empty()
+            || policy
+                .retention_options
+                .as_ref()
+                .is_some_and(|options| !options.allowed_triggers.is_empty()))
+    {
+        policy.retention_ceiling = Some(rtk_retention::policy::default_ceiling(
+            policy.retention_floor,
+            ctx.operational()?.burn_ceiling,
+        )?);
+    }
+    Ok(())
+}
+
 fn plan_named(
     ctx: &mut Ctx<'_>,
     template: TemplateDocument,
@@ -320,6 +338,7 @@ fn plan_named(
     if let Some(within) = options.verified_within {
         planned.policy.verified_within = within;
     }
+    apply_burn_ceiling(ctx, &mut planned.policy)?;
     policy_shape(ctx, &planned.policy, &planned.group)?;
     space::require_creator_floor(ctx, &planned.policy)?;
     planned.statement = Signed::sign(
@@ -700,19 +719,7 @@ impl Endpoint {
                 let rights = space::expected_rights(&next, principal);
                 next.rights.insert(principal, rights);
             }
-            // Validate allowed triggers against the ceiling this policy will carry (§8.3).
-            if next.retention_ceiling.is_none()
-                && (!next.default_burn.triggers.triggers().is_empty()
-                    || next
-                        .retention_options
-                        .as_ref()
-                        .is_some_and(|options| !options.allowed_triggers.is_empty()))
-            {
-                next.retention_ceiling = Some(rtk_retention::policy::default_ceiling(
-                    next.retention_floor,
-                    ctx.operational()?.burn_ceiling,
-                )?);
-            }
+            apply_burn_ceiling(ctx, &mut next)?;
             next.lowered_from = lowered_from(&record.policy, &next);
             policy_shape(ctx, &next, &group)?;
             check_floor_change(&record.policy, &next)?;
