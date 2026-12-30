@@ -4704,6 +4704,15 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             wire::decode::<SpaceId>(&frame.body).ok()?
         }
         #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::CREATE) => {
+            wire::decode::<Signed<rtk_links::wire::CreateRequest>>(&frame.body)
+                .ok()?
+                .statement
+                .record
+                .declaration()
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
         ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::POLL) => {
             wire::decode::<Signed<rtk_links::deposits::DepositPoll>>(&frame.body)
                 .ok()?
