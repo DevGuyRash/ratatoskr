@@ -1112,6 +1112,14 @@ async fn plan_record(
                     .find(|destination| destination.origin == *origin);
                 // A destination only another custodian reaches is that custodian's to allow.
                 match destination {
+                    Some(destination)
+                        if *identity_pin != [0; 32] && *identity_pin != destination.spki =>
+                    {
+                        return Err(Error::refused(
+                            Outcome::PolicyDenied,
+                            "the creator and operator pinned different servers",
+                        ));
+                    }
                     Some(destination) => *identity_pin = destination.spki,
                     None if *local => {
                         return Err(Error::refused(
@@ -1705,11 +1713,35 @@ fn bound_clause(
     } else {
         None
     };
-    if input
-        .parameters
-        .keys()
-        .any(|name| !operation.params.iter().any(|spec| spec.name == name))
-    {
+    // The pin is a policy constraint on the destination. It never becomes
+    // an operation parameter the caller could choose at secret.use.
+    let shared = manifest.id == "shlink"
+        && matches!(input.parameters.get("hosting"),
+        Some(rtk_api::dto::SecretParameterRule::Enumeration {values})
+        if values.len() == 1 && values.iter().any(|mode| mode == "shared-operator"));
+    let mut identity_pin = [0; 32];
+    if shared {
+        let Some(rtk_api::dto::SecretParameterRule::Enumeration { values }) =
+            input.parameters.get("identity_pin")
+        else {
+            return Err(outside());
+        };
+        let pin = values
+            .first()
+            .filter(|p| values.len() == 1 && p.len() == 64)
+            .ok_or_else(outside)?;
+        identity_pin = data_encoding::HEXLOWER
+            .decode(pin.as_bytes())
+            .map_err(|_| outside())?
+            .try_into()
+            .map_err(|_| outside())?;
+        if identity_pin == [0; 32] {
+            return Err(outside());
+        }
+    }
+    if input.parameters.keys().any(|name| {
+        !(shared && name == "identity_pin" || operation.params.iter().any(|spec| spec.name == name))
+    }) {
         return Err(outside());
     }
     let mut parameters = BTreeMap::new();
@@ -1792,7 +1824,7 @@ fn bound_clause(
             }
             Destination::Origin {
                 origin: normalized.as_str().to_owned(),
-                identity_pin: [0; 32],
+                identity_pin,
             }
         }
         (

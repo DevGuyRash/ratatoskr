@@ -139,6 +139,8 @@ pub enum LookupAnswer {
     NotFound,
     /// A retained artifact expired or was erased, supported by the system's retention evidence.
     Burned,
+    /// A refused lookup says nothing about an earlier attempt.
+    Refused(Outcome),
     /// The lookup itself failed.
     Unknown,
 }
@@ -4105,9 +4107,9 @@ impl<S: ExternalSystem> Run<'_, S> {
                     )))
                 }
             }
-            LookupAnswer::Unknown => Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
-                log.evidence_gap,
-            ))),
+            LookupAnswer::Unknown | LookupAnswer::Refused(_) => Ok(std::ops::ControlFlow::Break(
+                EffectOutcome::unknown(log.evidence_gap),
+            )),
             LookupAnswer::Burned => Err(Outcome::TargetBurned.into()),
         }
     }
@@ -4152,6 +4154,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             match self.system.lookup(&permit).await {
                 LookupAnswer::Found(response) => response,
                 LookupAnswer::Burned => return Err(Outcome::TargetBurned.into()),
+                LookupAnswer::Refused(outcome) => return Err(outcome.into()),
                 LookupAnswer::NotFound | LookupAnswer::Unknown => {
                     return Err(Outcome::TargetUnavailable.into());
                 }
@@ -4201,7 +4204,10 @@ impl<S: ExternalSystem> Run<'_, S> {
         };
         Ok(match self.system.lookup(&permit).await {
             LookupAnswer::Found(response) => Some(response),
-            LookupAnswer::NotFound | LookupAnswer::Unknown | LookupAnswer::Burned => None,
+            LookupAnswer::NotFound
+            | LookupAnswer::Unknown
+            | LookupAnswer::Burned
+            | LookupAnswer::Refused(_) => None,
         })
     }
 }

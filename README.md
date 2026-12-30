@@ -215,6 +215,10 @@ rtk-mcp --https --listen "$LISTEN_ADDR" --tls-cert "$CHAIN" --tls-key "$KEY" \
 
 Require active tokens with matching issuer and audience, an unexpired `exp` and scopes for the exact allowed tool names. For a private introspection service, use its literal IP and `--oauth-ca` with a DER root. Check [MCP transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports), [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and [OAuth introspection](https://www.rfc-editor.org/rfc/rfc7662.html) for protocol details.
 
+## Share a short link
+
+You can use your own Shlink server or [one shared by an operator](docs/operations.md#run-a-shared-shlink-server). If its health check fails at creation, the original link works and the daemon does not try to shorten it again. Create a new link if you need a short URL. After revocation, use `rtk link get <link>` on the creating device to check for outstanding removal and see what to do.
+
 ## Connect a webhook
 
 Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. A [ping, egress or ingest webhook](crates/rtkd-core/README.md#webhooks) needs its own `webhook:register:⟨kind⟩` right, and an egress webhook also the approval of another member. Serve the challenge at the exact URL `webhook register` returns, then run `webhook verify`. `webhook get` shows the state, the keys to pin and what did not arrive. `webhook rotate`, `webhook redrive` and `webhook remove` change it.

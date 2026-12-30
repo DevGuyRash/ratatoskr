@@ -210,10 +210,13 @@ pub struct LinkView {
     /// The shortener made the link, but this endpoint does not know its short URL.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shortened_without_url: bool,
-    /// Why a requested short URL is missing: the link itself is live without it.
+    /// Why shortening or cleanup failed on the creating endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
     pub shortener_outcome: Option<rtk_types::Outcome>,
+    /// Outstanding short URL removal and what the creator can do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_url_cleanup: Option<String>,
     /// How many redemptions the link takes in all, and how many it has taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uses: Option<u32>,

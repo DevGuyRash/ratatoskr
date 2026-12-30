@@ -623,6 +623,14 @@ Any other answer settles nothing. The issuer must answer `never-issued` only onc
 
 Without a `settlement_url`, the exchange stays in `rtk reconcile`. Look through the applications you authorized at the issuer, revoke the one in question, and settle the request with `rtk reconcile` as `abandoned`, also if you found none. Do not settle it as `confirmed-done`: that says that the credential exists, and until you settle the request as `abandoned` after all, which you then confirm on your other device, the secret cannot be activated or rotated.
 
+## Run a shared Shlink server
+
+Use a [listed Shlink release](../crates/rtk-links/README.md#shared-shlink-releases) on every replica. Publish the HTTPS origin and TLS public key pin. Issue each person a separate author-only key and follow the [custodian setup](../crates/rtk-custodian/README.md#shared-shlink) for all three operations. The key needs separated custody. The shortener sees clicks and can redirect a browser. Open links natively to keep the fragment out of the destination page.
+
+Keep the TLS public key when renewing a certificate. Wait for the new Shlink version to be listed before upgrading. A changed key, an unavailable health endpoint and an unlisted release all give `secret-use-denied: unlisted shlink version`. If you must change keys, plan for manual cleanup of old mappings. The signed policies still pin the previous key.
+
+If the check fails at creation, share the original link or make a new one after the service recovers. Revoking a link stops serving at the broker even if its short URL remains. On the creating device, `rtk link get <link>` shows `short_url` and `short_url_cleanup` when removal is unconfirmed. Look for the last failure in `shortener_outcome`. The daemon retries after four seconds and doubles the wait up to one hour. A restart resets the wait. A withdrawn or expired key stops automatic cleanup. Check the mapping in Shlink before removing it by hand. Leave an alias that now points elsewhere alone.
+
 ## What is not there yet
 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.

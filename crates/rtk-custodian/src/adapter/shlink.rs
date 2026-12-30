@@ -22,6 +22,12 @@ impl BoundAdapter for Adapter {
 
     fn plan(&self, input: &PlanInput<'_>) -> Result<Plan> {
         let origin = origin(input)?;
+        if matches!(input.params.get("hosting"), Some(rtk_secrets::policy::Parameter::Text(mode)) if mode == "shared-operator")
+            && !(matches!(input.clause.parameters.get("hosting"), Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) if modes.len()==1 && modes.contains("shared-operator"))
+                && matches!(&input.clause.destination, PolicyDestination::Origin{identity_pin,..} if *identity_pin != [0;32]))
+        {
+            return Err(outside());
+        }
         let operation = shlink::Operation::parse(input.operation.name, input.params)?;
         let (method, path, body) = match operation {
             shlink::Operation::Create(params) => {
@@ -79,7 +85,7 @@ impl BoundAdapter for Adapter {
             path,
             headers,
             body,
-            credential: true,
+            credential: input.operation.name != "health",
         }))
     }
 

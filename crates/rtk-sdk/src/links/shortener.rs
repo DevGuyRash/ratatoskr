@@ -148,8 +148,31 @@ struct State {
     short: Option<ShortUrl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     without_url: Option<WithoutUrl>,
-    delete: Option<(RequestId, crate::OutboxId)>,
+    delete: Option<Deletion>,
+    cleanup: Option<ShortCleanup>,
     deleted: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Deletion {
+    request: RequestId,
+    outbox: crate::OutboxId,
+    deadline: Timestamp,
+}
+
+/// Why the creator still has a short URL after serving ended (§13.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShortCleanup {
+    Pending,
+    Retry(Outcome),
+    KeyWithdrawn,
+    KeyExpired,
+}
+
+impl ShortCleanup {
+    fn stopped(&self) -> bool {
+        matches!(self, Self::KeyWithdrawn | Self::KeyExpired)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -231,12 +254,15 @@ impl<S: ExternalSystem> ExternalSystem for Bound<'_, S> {
             match self.lookup(permit).await {
                 LookupAnswer::Found(response) => return CallResult::Done(response),
                 LookupAnswer::NotFound => return self.inner.call(permit, op, args).await,
-                _ => {
-                    return CallResult::Ambiguous(ExternalResponse {
+                // No DELETE was attempted. Recovery of an earlier ambiguous
+                // DELETE still uses lookup() directly and remains unresolved.
+                LookupAnswer::Refused(outcome) => {
+                    return CallResult::Refused(ExternalResponse {
                         status: None,
-                        body: Vec::new(),
+                        body: outcome.to_string().into_bytes(),
                     });
                 }
+                _ => return CallResult::NotSent,
             }
         }
         match self.inner.call(permit, op, args).await {
@@ -314,6 +340,48 @@ impl Endpoint {
         .await
     }
 
+    /// The creator's outstanding cleanup, including a key that can no longer be used.
+    pub async fn short_cleanup(&self, link: LinkId) -> Result<Option<(ShortUrl, ShortCleanup)>> {
+        self.run(move |ctx| {
+            let Some(state) = ctx.tx.get::<State>(STATE, link.as_bytes())? else {
+                return Ok(None);
+            };
+            if state.deleted || !saved(ctx, link)?.over(ctx.now) {
+                return Ok(None);
+            }
+            Ok(state
+                .short
+                .map(|url| (url, state.cleanup.unwrap_or(ShortCleanup::Pending))))
+        })
+        .await
+    }
+
+    /// Retire only a known end of this key. Uncertain standing and a rotation
+    /// must allow a later attempt with fresh authority.
+    pub async fn stop_short_cleanup(&self, link: LinkId, end: crate::SecretEnd) -> Result<bool> {
+        let reason = match end {
+            crate::SecretEnd::Revoked { .. } | crate::SecretEnd::Burned => {
+                ShortCleanup::KeyWithdrawn
+            }
+            crate::SecretEnd::Expired => ShortCleanup::KeyExpired,
+            _ => return Ok(false),
+        };
+        self.run_changed(move |ctx| {
+            let mut state: State = ctx
+                .tx
+                .get(STATE, link.as_bytes())?
+                .ok_or(Outcome::NotFound)?;
+            if !saved(ctx, link)?.over(ctx.now) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            state.delete = None;
+            state.cleanup = Some(reason);
+            ctx.tx.put(STATE, link.as_bytes(), &state)?;
+            Ok(true)
+        })
+        .await
+    }
+
     /// The calls to shorteners that ended without a record here, or have not run yet.
     pub async fn open_shortenings(&self) -> Result<Vec<OpenShortening>> {
         self.run(|ctx| {
@@ -321,7 +389,7 @@ impl Endpoint {
             for (_, state) in ctx.tx.scan::<State>(STATE, &[])? {
                 let request = match (&state.short, state.delete) {
                     (None, _) if state.without_url.is_none() => state.create,
-                    (Some(_), Some((delete, _))) if !state.deleted => delete,
+                    (Some(_), Some(delete)) if !state.deleted => delete.request,
                     _ => continue,
                 };
                 if let Some(saved) = ctx
@@ -368,7 +436,7 @@ impl Endpoint {
                             Some(WithoutUrl::Ended(Outcome::OutcomeUnknown { reason: None }));
                     }
                 }
-            } else if state.delete.is_some_and(|(delete, _)| delete == request)
+            } else if state.delete.is_some_and(|delete| delete.request == request)
                 && standing == crate::EffectStanding::Done
             {
                 state.deleted = true;
@@ -393,12 +461,15 @@ impl Endpoint {
         self.run(|ctx| {
             let mut due = Vec::new();
             for (_, state) in ctx.tx.scan::<State>(STATE, &[])? {
-                if state.short.is_none() || state.deleted {
+                if state.short.is_none()
+                    || state.deleted
+                    || state.cleanup.as_ref().is_some_and(ShortCleanup::stopped)
+                {
                     continue;
                 }
                 let link = state.args.link;
                 if let Some(saved) = ctx.tx.get::<Saved>(super::RECORD, link.as_bytes())?
-                    && (saved.ended.is_some() || saved.draft.expiry <= ctx.now)
+                    && saved.over(ctx.now)
                 {
                     due.push(link);
                 }
@@ -424,7 +495,8 @@ fn queue(
     op: &str,
     args: Vec<u8>,
     request: RequestId,
-) -> Result<crate::OutboxId> {
+) -> Result<(crate::OutboxId, Timestamp)> {
+    let deadline = ctx.now.saturating_add(DurationMs::from_mins(10));
     let record = crate::space::load(ctx.tx, state.input.space)?;
     let capability = own_capability(ctx, state)?;
     let (outbox, _) = crate::ops::queue_request(
@@ -435,7 +507,7 @@ fn queue(
             op: op.to_owned(),
             args,
             capability,
-            deadline: ctx.now.saturating_add(DurationMs::from_mins(10)),
+            deadline,
             parent: None,
             // Only the creator's endpoints see its own cleanup of its own short name.
             audience: Audience::Principals([ctx.principal()?].into()),
@@ -446,7 +518,7 @@ fn queue(
         Some(request),
         false,
     )?;
-    Ok(outbox)
+    Ok((outbox, deadline))
 }
 
 impl BrokerClient {
@@ -482,7 +554,7 @@ impl BrokerClient {
                     tags: spec.tags.clone(),
                 };
                 let request = RequestId::from_bytes(ctx.random());
-                let outbox = queue(ctx, &held, SHORTEN, rtk_codec::to_vec(&args)?, request)?;
+                let (outbox, _) = queue(ctx, &held, SHORTEN, rtk_codec::to_vec(&args)?, request)?;
                 let state = State {
                     create: request,
                     create_outbox: outbox,
@@ -490,6 +562,7 @@ impl BrokerClient {
                     short: None,
                     without_url: None,
                     delete: None,
+                    cleanup: None,
                     deleted: false,
                 };
                 ctx.tx.put(STATE, link.as_bytes(), &state)?;
@@ -571,11 +644,16 @@ impl BrokerClient {
                 if held.ended.is_none() && held.draft.expiry > ctx.now {
                     return Err(Outcome::PolicyDenied.into());
                 }
+                if state.cleanup.as_ref().is_some_and(ShortCleanup::stopped) {
+                    return Err(Outcome::SecretUseDenied { reason: None }.into());
+                }
                 if class != EffectClass::E2 {
                     return Err(Outcome::CapabilityAbsent.into());
                 }
-                let (request, outbox) = match state.delete {
-                    Some(pending) => pending,
+                // Only deletion can start over after its deadline. Bound checks
+                // the current mapping even on the replacement's first attempt.
+                let (request, outbox) = match state.delete.filter(|d| d.deadline > ctx.now) {
+                    Some(pending) => (pending.request, pending.outbox),
                     None => {
                         let args = UnshortenArgs {
                             link,
@@ -584,9 +662,13 @@ impl BrokerClient {
                             short_url: short.0,
                         };
                         let request = RequestId::from_bytes(ctx.random());
-                        let outbox =
+                        let (outbox, deadline) =
                             queue(ctx, &held, UNSHORTEN, rtk_codec::to_vec(&args)?, request)?;
-                        state.delete = Some((request, outbox));
+                        state.delete = Some(Deletion {
+                            request,
+                            outbox,
+                            deadline,
+                        });
                         ctx.tx.put(STATE, link.as_bytes(), &state)?;
                         (request, outbox)
                     }
@@ -597,28 +679,46 @@ impl BrokerClient {
         let Some((space, request, outbox, origin)) = pending else {
             return Ok(());
         };
-        match self
+        let (result, retire) = match self
             .run_effect(space, request, outbox, &origin, false, system)
-            .await?
+            .await
         {
-            EffectOutcome::Done { .. } | EffectOutcome::DoneWithoutAnswer { .. } => {}
-            EffectOutcome::FailedDefinite {
+            Ok(
+                EffectOutcome::Done { .. }
+                | EffectOutcome::DoneWithoutAnswer { .. }
+                | EffectOutcome::Recovered { .. },
+            ) => (Ok(()), false),
+            Ok(EffectOutcome::FailedDefinite {
                 response,
                 earlier_open: false,
                 ..
-            } => return Err(refusal(&response).into()),
-            _ => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
-        }
+            }) => (Err(refusal(&response).into()), true),
+            Ok(_) => (Err(Outcome::OutcomeUnknown { reason: None }.into()), false),
+            Err(error) => (Err(error), false),
+        };
+        let failure = result.as_ref().err().map(HasOutcome::outcome);
         self.endpoint
             .run_changed(move |ctx| {
                 let mut state: State = ctx
                     .tx
                     .get(STATE, link.as_bytes())?
                     .ok_or(Outcome::NotFound)?;
-                state.deleted = true;
+                // An older worker must not retire another worker's replacement.
+                if let Some(reason) = failure {
+                    if state.deleted || state.delete.is_none_or(|d| d.request != request) {
+                        return Ok(());
+                    }
+                    state.cleanup = Some(ShortCleanup::Retry(reason));
+                    if retire {
+                        state.delete = None;
+                    }
+                } else {
+                    state.deleted = true;
+                }
                 ctx.tx.put(STATE, link.as_bytes(), &state)
             })
-            .await
+            .await?;
+        result
     }
 
     async fn run_effect<S: ExternalSystem>(
