@@ -415,7 +415,7 @@ impl EncapsulatedRequest {
         }
         let mut headers = http::HeaderMap::new();
         let name = crate::fetch::LINK_GUIDE;
-        if let Some(value) = message.header().fields().get(name.as_bytes()) {
+        if let Some(value) = message.header().get(name.as_bytes()) {
             headers.insert(
                 name,
                 http::HeaderValue::from_bytes(value)
