@@ -104,7 +104,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `tracing`
 
 - **Version · license:** 0.1.44 · `MIT`
-- **Why:** structured logging and spans everywhere (architecture §3.1 rule 7), with secret-bearing types kept out of fields by construction.
+- **Why:** legacy instrumentation awaiting migration in `xtask/logging-legacy.txt`. The shipped programs install no general field subscriber. Architecture §3.1 rule 7 uses a closed event schema in `rtk-env`, existing `serde_json` and a bounded standard-library channel.
 - **Alternatives considered:** `log` (no spans or structured fields); `slog` (smaller ecosystem around tokio).
 - **Attack surface:** privileged position — none directly; the risk is what callers log, which the secret types' missing `Debug`/`Display` prevents; unsafe/native — 7 `unsafe` sites, `tracing-attributes` proc macro; reachable code — event dispatch only; publishers — 9 crates beneath it; maintenance — active; ownership — tokio-rs organization.
 - **Features:** `default-features = false`; `std`. `rtk-custodian`, `rtk-broker`, `rtk-sdk`, `rtkd-core` and `rtkd` use event and span macros, so the `attributes` default and its `tracing-attributes` proc macro are not built. The daemon records only typed outcomes when an authenticated operator-statement refresh fails.
@@ -112,10 +112,10 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `tracing-subscriber`
 
 - **Version · license:** 0.3.23 · `MIT`
-- **Why:** the broker's plain-text log output and `RUST_LOG`-style filtering.
+- **Why:** test-only observation of legacy tracing events while those sites are migrated.
 - **Alternatives considered:** a first-party subscriber (rejected: filtering and formatting are not a few lines); `env_logger` (no spans).
 - **Attack surface:** privileged position — parses the log filter from the environment or configuration (operator-controlled, not remote input); unsafe/native — 27 `unsafe` sites; reachable code — formatting and filter matching (`matchers`/`regex` for `env-filter`); publishers — 32 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `std`, `fmt`, `env-filter` with default features off. The broker retains `RUST_LOG`-style filtering without ANSI colors or a `log` bridge.
+- **Features:** `std`, `fmt`, `env-filter` with default features off. Shipped diagnostics ignore `RUST_LOG`.
 
 ## MLS and the cryptographic stack
 

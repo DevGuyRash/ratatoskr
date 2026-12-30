@@ -42,6 +42,7 @@ commands:
   ci <part>       run one of them; its results go to xtask-results in the target directory
   ci verdict <results-dir>
            judge the results of all of them, one directory for each
+  logging  refuse direct subscribers and new raw events, inventory development details
   tiers    crate tier order (docs/ARCHITECTURE.md §2)
   unsafe   #![forbid(unsafe_code)] in every crate except rtk-ffi
   deps     every [workspace.dependencies] entry has a complete docs/DEPENDENCIES.md
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
             (name, None, None) => run_part(name),
             _ => Err(USAGE.to_owned()),
         },
+        (Some("logging"), None) => check_logging(),
         (Some("tiers"), None) => check_tiers(),
         (Some("unsafe"), None) => check_unsafe(),
         (Some("deps"), None) => check_deps(),
@@ -186,9 +188,10 @@ fn run(part: Part, results: &std::path::Path) -> Step {
 
 /// Every gate runs, so that one report has all that is wrong.
 fn gates() -> Step {
-    let gates: [fn() -> Step; 17] = [
+    let gates: [fn() -> Step; 18] = [
         || cargo(&["fmt", "--all", "--", "--check"]),
         check_tiers,
+        check_logging,
         check_unsafe,
         check_deps,
         check_secrets,
@@ -348,6 +351,10 @@ fn fresh_results_dir() -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     Ok(dir)
+}
+
+fn check_logging() -> Step {
+    report("logging", xtask::logging::check(&workspace::root())?)
 }
 
 fn check_tiers() -> Step {

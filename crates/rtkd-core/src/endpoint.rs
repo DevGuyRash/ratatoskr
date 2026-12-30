@@ -338,7 +338,7 @@ impl BrokerSession {
         // Sending session.close alone cannot tell us that the release finished.
         // Keep Drop's kill and reap for cancellation or a stuck child, within the
         // five seconds an owning CLI gives the whole daemon to stop.
-        let started = std::time::Instant::now();
+        let started = rtk_env::log::Span::begin(rtk_env::log::Step::Broker, None);
         let graceful = async {
             let _ = self.client.stop().await;
             drop(child.stdin.take());
@@ -353,7 +353,7 @@ impl BrokerSession {
         ) {
             tracing::warn!(target: "rtk_service", "forcing the embedded broker to stop");
         }
-        tracing::debug!(target: "rtk_startup", elapsed = ?started.elapsed(), "embedded broker shutdown");
+        started.finish(None);
     }
 }
 
@@ -1607,9 +1607,6 @@ impl EndpointRuntime {
             .envs(rtk_env::log::child_env());
         if rtk_env::JsonLinesSink::requested() {
             command.env(rtk_env::JsonLinesSink::DECISION_TRACE, "1");
-        }
-        if tracing::enabled!(target: "rtk_startup", tracing::Level::DEBUG) {
-            command.env("RUST_LOG", "rtk_startup=debug");
         }
         let child = command
             .arg("--config")

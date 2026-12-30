@@ -308,7 +308,7 @@ pub async fn read_call<R: AsyncRead + Unpin>(
     let story = std::str::from_utf8(&id)
         .ok()
         .and_then(Story::local)
-        .ok_or(IpcError::UnexpectedEof)?;
+        .ok_or(IpcError::MalformedFrame)?;
     Ok((
         Context::incoming(Some(story)),
         read_secret_frame(reader, limit).await?,

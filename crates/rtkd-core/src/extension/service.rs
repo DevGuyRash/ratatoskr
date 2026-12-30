@@ -288,7 +288,7 @@ impl Extensions {
         for (space, id) in instances.into_iter().filter(|(_, id)| !owned.contains(id)) {
             if let Err(error) = self.settle(endpoint, client, space, id, &[]).await {
                 clean = false;
-                tracing::warn!(outcome = %error.outcome(), "extension declaration cleanup deferred");
+                rtk_env::log::failure(rtk_env::log::Step::Extension, &error.outcome());
             }
         }
         *recovered = clean;
@@ -392,7 +392,7 @@ impl Extensions {
             .settle(endpoint, client, instance.space, instance.id, keep)
             .await
         {
-            tracing::warn!(outcome = %error.outcome(), "extension declaration cleanup deferred");
+            rtk_env::log::failure(rtk_env::log::Step::Extension, &error.outcome());
         }
     }
 
@@ -957,7 +957,7 @@ impl Extensions {
         };
         if let Ok(logs) = logs {
             for log in logs {
-                tracing::info!(target: "rtk_extension", extension = %instance.id, message = %log);
+                rtk_env::log::development_detail(rtk_env::log::Step::Extension, || log.to_string());
             }
         }
         // Like the logs above: what the process hands over counts only under a grant this
@@ -1537,7 +1537,7 @@ impl Extensions {
                     ))
                 });
                 if let Err(error) = retired {
-                    tracing::warn!(outcome = %error.outcome(), "extension declaration retained for cleanup");
+                    rtk_env::log::failure(rtk_env::log::Step::Extension, &error.outcome());
                 }
             }
         }

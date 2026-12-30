@@ -575,7 +575,7 @@ impl Sessions {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         live.insert(session.id, session.clone());
         self.registered(page, caller.principal);
-        tracing::info!(device = %caller.device, "session established");
+        rtk_env::log::ready(rtk_env::log::Step::Session);
         Ok(session)
     }
 
@@ -698,7 +698,7 @@ impl Sessions {
             .unwrap_or_else(|e| e.into_inner())
             .insert(session.id, session.clone());
         self.registered(page, caller.principal);
-        tracing::info!(device = %caller.device, ?origin, "server-side session established");
+        rtk_env::log::ready(rtk_env::log::Step::Session);
         Ok(session)
     }
 
@@ -750,7 +750,10 @@ impl Sessions {
                         .await,
                         Ok(Ok(()))
                     ) {
-                        tracing::warn!("device ownership expires after unsuccessful release");
+                        rtk_env::log::failure(
+                            rtk_env::log::Step::Ownership,
+                            &Outcome::TargetUnavailable,
+                        );
                     }
                 }));
         }
@@ -784,6 +787,7 @@ impl Sessions {
         J: JournalStore + Clone + 'static,
     {
         let follow = async {
+            let mut retries = 0u64;
             loop {
                 let page = shared
                     .journals
@@ -795,6 +799,7 @@ impl Sessions {
                 let mut caught_up = true;
                 match page {
                     Ok(rows) => {
+                        retries = 0;
                         caught_up = rows.len() < shared.limits.catch_up_page;
                         if let Some(last) = rows.last() {
                             cursor = last.0;
@@ -807,7 +812,14 @@ impl Sessions {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "could not read applied revocations, retrying this page")
+                        rtk_env::log::retry(
+                            rtk_env::log::Step::Journal,
+                            {
+                                retries += 1;
+                                retries
+                            },
+                            &rtk_types::HasOutcome::outcome(&error),
+                        );
                     }
                 }
                 if !changed.is_empty() {
@@ -937,7 +949,7 @@ impl Sessions {
         let (next, principals) = match service.revoked(from).await {
             Ok(answer) => answer,
             Err(error) => {
-                tracing::debug!(outcome = %error.outcome(), "the organization's authority does not say now whom it revoked");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 (from, vec![])
             }
         };
@@ -955,7 +967,7 @@ impl Sessions {
             };
             // One that has to wait holds up nobody else.
             if let Err(error) = put_out.await {
-                tracing::warn!(%principal, outcome = %error.outcome(), "a member whom the organization's authority revoked is put out in a later round");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 retries.push_back(principal);
             }
         }

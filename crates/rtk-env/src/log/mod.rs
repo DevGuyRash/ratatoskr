@@ -82,6 +82,10 @@ pub enum Step {
     Custodian,
     Bridge,
     CellPrepare,
+    Extension,
+    Challenge,
+    Proof,
+    Ownership,
     CellStart,
     CellReady,
     CellConfinement,
@@ -125,6 +129,7 @@ enum Event {
     Retry,
     Link,
     Lost,
+    Ready,
     Detail,
 }
 
@@ -331,6 +336,11 @@ fn emit(step: Step, event: Event, level: Level, fields: impl FnOnce(&mut Record)
     {
         log.lost.fetch_add(1, Relaxed);
     }
+}
+
+#[track_caller]
+pub fn ready(step: Step) {
+    emit(step, Event::Ready, Level::Info, |_| {});
 }
 
 #[track_caller]
