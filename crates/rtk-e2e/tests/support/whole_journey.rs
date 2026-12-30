@@ -121,7 +121,7 @@ async fn journey(backend: Backend, pb: u8) {
     } else {
         None
     };
-    let space = join::space(&b, vec![]).await;
+    let space = join::space(&b, rtk_types::Confidentiality::Sealed, vec![]).await;
     join::admit(&b, &a, space).await;
     let thread = main_thread(&b, space).await;
     let mut b = Endpoint {
@@ -1100,7 +1100,7 @@ async fn continued_by_another_device(first: u32, replacement: u32, removed: bool
     let a = agents.pop().unwrap();
     let b_id = attach(&b, &remote).await;
     let a_id = attach(&a, &remote).await;
-    let space = join::space(&b, vec![]).await;
+    let space = join::space(&b, rtk_types::Confidentiality::Sealed, vec![]).await;
     join::admit(&b, &a, space).await;
     let thread = main_thread(&b, space).await;
     let mut b = Endpoint {

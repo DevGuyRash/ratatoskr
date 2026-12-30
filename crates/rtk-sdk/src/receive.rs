@@ -74,9 +74,12 @@ pub(crate) enum MessageStatus {
 pub(crate) struct MessageRecord {
     pub annotation: SignedAnnotation,
     pub header: SignedHeader,
-    /// The MLS ciphertext as delivered (bundle export carries it).
+    /// The original broker frame.
     #[serde(with = "serde_bytes")]
     pub mls: Vec<u8>,
+    /// Only broker-readable frames need a separate ciphertext for transport (§5.1).
+    #[serde(with = "serde_bytes", default, skip_serializing_if = "Vec::is_empty")]
+    pub bundled: Vec<u8>,
     pub sender: PrincipalId,
     /// The sender device's certificate as MLS authenticated it.
     pub sender_certificate: Option<DeviceCertificate>,
@@ -109,6 +112,11 @@ fn sender_roles(
 }
 
 impl MessageRecord {
+    pub(crate) fn erase_frame(&mut self) {
+        self.mls.clear();
+        self.bundled.clear();
+    }
+
     pub fn reference(&self) -> MessageRef {
         self.annotation.statement.message_ref()
     }
@@ -249,7 +257,7 @@ pub(crate) fn device_receipt(
 /// sender. The caller queues the report durably with the rest of the item's effects.
 #[allow(clippy::too_many_arguments)]
 fn deny(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
     mls: &[u8],
@@ -267,6 +275,11 @@ fn deny(
         &MessageRecord {
             annotation: annotation.clone(),
             header: header.clone(),
+            bundled: if annotation.statement.space == header.statement.space {
+                crate::bundle::protect(ctx, header, mls)?
+            } else {
+                Vec::new()
+            },
             mls: mls.to_vec(),
             sender,
             sender_certificate: None,
@@ -2067,7 +2080,7 @@ impl crate::dispatch::InboxState {
 /// commit, or an application message through steps 1–5.
 fn process_delivery(
     ctx: &mut Ctx<'_>,
-    deliver: Deliver,
+    mut deliver: Deliver,
     bundle_state: Option<crate::InboxState>,
     expired: &mut bool,
 ) -> Result<Processed> {
@@ -2095,6 +2108,9 @@ fn process_delivery(
         expired_undelivered: false,
     };
     if header.statement.sender_device == ctx.inner.device {
+        if bundle_state.is_some() && record.state != SpaceState::Rejoining {
+            crate::bundle::uncover(ctx, &header, &mut deliver.mls)?;
+        }
         own_delivery(ctx, &record, &annotation, &header, deliver.mls)?;
         return Ok(Processed::Done(quiet));
     }
@@ -2128,6 +2144,10 @@ fn process_delivery(
     }
     if deliver.mls.is_empty() || *expired {
         return header_only(ctx, &record, &annotation, &header, bundle_state.is_some());
+    }
+    // Only now have preceding membership commits established the frame's epoch.
+    if bundle_state.is_some() {
+        crate::bundle::uncover(ctx, &header, &mut deliver.mls)?;
     }
     foreign_delivery(ctx, &record, deliver, bundle_state)
 }
@@ -2199,6 +2219,7 @@ fn header_only(
             annotation: annotation.clone(),
             header: header.clone(),
             mls: Vec::new(),
+            bundled: Vec::new(),
             sender,
             sender_certificate: None,
             status,
@@ -2363,6 +2384,7 @@ fn settle_own(
                     &MessageRecord {
                         annotation: sequenced.clone(),
                         header: header.clone(),
+                        bundled: crate::bundle::protect(ctx, &header, &mls)?,
                         mls,
                         sender: identity.certificate.statement.principal,
                         sender_certificate: Some(identity.certificate.statement),
@@ -2461,6 +2483,7 @@ pub(crate) fn accept_entry(
                     annotation: annotation.clone(),
                     header: header.clone(),
                     mls: mls.clone(),
+                    bundled: Vec::new(),
                     sender: identity.certificate.statement.principal,
                     sender_certificate: Some(identity.certificate.statement.clone()),
                     status: MessageStatus::Commit,
@@ -2489,6 +2512,7 @@ pub(crate) fn accept_entry(
                     annotation: annotation.clone(),
                     header: header.clone(),
                     mls: mls.clone(),
+                    bundled: crate::bundle::protect(ctx, &header, &mls)?,
                     sender: identity.certificate.statement.principal,
                     sender_certificate: Some(identity.certificate.statement.clone()),
                     status: MessageStatus::Own,
@@ -2791,6 +2815,7 @@ fn foreign_delivery(
                     annotation: annotation.clone(),
                     header: header.clone(),
                     mls,
+                    bundled: Vec::new(),
                     sender: summary.committer.principal,
                     sender_certificate: Some(summary.committer.clone()),
                     status: MessageStatus::Commit,
@@ -3127,6 +3152,7 @@ fn take_opened(
             annotation: annotation.clone(),
             header: header.clone(),
             mls: mls.clone(),
+            bundled: crate::bundle::protect(ctx, &header, &mls)?,
             sender: sender.principal,
             sender_certificate: Some(sender.clone()),
             status: if history_only {
@@ -3340,7 +3366,7 @@ fn erase_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq, burn: bool) -> Result<()>
         }
         let original = record.clone();
         record.status = MessageStatus::Burned;
-        record.mls.clear();
+        record.erase_frame();
         ctx.tx.put(kind::MESSAGE, &key, &record)?;
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
         crate::ops::directed(ctx, record.reference())?;
