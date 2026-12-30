@@ -129,15 +129,17 @@ impl Custodian {
         let bundle = PolicyBundle::decode(&request.policy)?;
         self.check_request(creator, request, &bundle)?;
         let policy = bundle.policy;
-        if !self.names_others(creator.principal, &request.recipients)
+        let local = !self.names_others(creator.principal, &request.recipients)
             && !policy
                 .recipients
                 .iter()
-                .any(|r| r.device.is_some() && r.principal != creator.principal)
-        {
+                .any(|r| r.device.is_some() && r.principal != creator.principal);
+        if local && !policy.acknowledgments.accept_unevidenced_recovery {
             return Ok(None);
         }
-        self.can_check_named_keys()?;
+        if !local {
+            self.can_check_named_keys()?;
+        }
         let approval = approval.ok_or_else(|| Error::from(Outcome::CeremonyRequired))?;
         let statement = approval
             .confirmation
@@ -153,6 +155,9 @@ impl Custodian {
             return Err(Outcome::CeremonyRequired.into());
         }
         policy.validate(self.now())?;
+        if local {
+            return Ok(None);
+        }
         self.delivery_targets(
             creator,
             &policy,
@@ -1287,6 +1292,12 @@ impl Custodian {
             .transact_v(
                 |state, verifier| {
                     Self::register_current(state)?;
+                    if let Some(shown) = policy.acknowledgments.recovery
+                        && (!independent
+                            || shown != state.registry.recovery(policy.handle, now).disclosure())
+                    {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
                     Ok(vec![(
                         state.registry.registration_command(
                             &registration,

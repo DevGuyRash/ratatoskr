@@ -2357,6 +2357,29 @@ async fn rotated_key(backend: common::Backend, interrupt: bool) {
     );
     assert!(audit.observe(spends[2].2).is_err());
     assert!(audit.contradicted());
+
+    // The exception for the third live key is a decision about this slot.
+    let (_, third) = fixture
+        .generate(
+            serde_json::json!({"kind":"ed25519-signing-key"}),
+            Some(handle),
+            |metadata| {
+                jwt_signing(metadata);
+                metadata["policy"]["acknowledgments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("accept-unevidenced-recovery".into());
+            },
+        )
+        .await;
+    let third = third.expect_err("the creator must see the recovery sum");
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&third).await)
+            .await,
+    );
+    assert_ne!(public_key(&fixture, handle).await, second);
     fixture.stop().await;
 }
 #[cfg(target_os = "linux")]

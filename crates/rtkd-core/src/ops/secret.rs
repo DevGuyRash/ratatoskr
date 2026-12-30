@@ -802,6 +802,7 @@ async fn prepare_put(
         // Without either, the custodian generates it now, under the creator's `secret:create`
         // authority.
         if !shared(&policy)
+            && !policy.acknowledgments.accept_unevidenced_recovery
             && !policy
                 .uses
                 .iter()
@@ -1039,11 +1040,35 @@ async fn plan_record(
         metadata,
         principal,
         recipients,
-        created_at,
         slot,
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
     )?;
+    if policy.acknowledgments.accept_unevidenced_recovery {
+        use rtk_custodian::protocol::{GateAnswer, GateCall};
+        let previous = current.filter(|_| created.is_some()).ok_or_else(|| {
+            Error::refused(
+                Outcome::PolicyDenied,
+                "only an independent replacement can waive the live value limit",
+            )
+        })?;
+        policy.acknowledgments.recovery = Some(
+            match custodian
+                .gate(GateCall::Recovery {
+                    handle: policy.handle,
+                    generation: previous.policy.generation,
+                    creator: principal,
+                })
+                .await?
+            {
+                GateAnswer::Recovery(disclosure) => disclosure,
+                GateAnswer::Refused(outcome) => {
+                    return Err(Error::refused(outcome, "replacement recovery disclosure"));
+                }
+                _ => return Err(Error::malformed("replacement recovery disclosure")),
+            },
+        );
+    }
     if *carry {
         if policy.budget.mode == BudgetMode::Sequenced {
             return Err(Error::refused(
@@ -1074,8 +1099,8 @@ async fn plan_record(
     }
     if let Some(limit) = ceiling {
         policy.expires = policy.expires.min(created_at.saturating_add(limit));
-        policy.validate(created_at).map_err(domain)?;
     }
+    policy.validate(created_at).map_err(domain)?;
     endpoint
         .endpoint()
         .secret_burn(metadata.space, policy.expires)
@@ -1504,7 +1529,6 @@ fn policy_from_input(
     input: &rtk_api::dto::SecretMetadataInput,
     principal: rtk_types::PrincipalId,
     recipients: Vec<Recipient>,
-    now: rtk_types::Timestamp,
     slot: &Slot,
     t_cell: bool,
 ) -> Result<UsePolicy> {
@@ -1619,7 +1643,6 @@ fn policy_from_input(
         carry_key: None,
         revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
     };
-    policy.validate(now).map_err(domain)?;
     Ok(policy)
 }
 
@@ -2139,6 +2162,24 @@ pub fn render_activation(
     text.push_str("If it is for another of your devices, compare the key with what `rtk custodian get` shows there.\n");
     text.push_str("This deadline includes the space's retention ceiling measured from proposal creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
+    if policy.acknowledgments.accept_unevidenced_recovery {
+        let shown = policy
+            .acknowledgments
+            .recovery
+            .ok_or_else(|| Error::malformed("replacement recovery disclosure"))?;
+        let probability = f64::from_bits(shown.probability_bits);
+        if !(0.0..=1.0).contains(&probability) {
+            return Err(Error::malformed("replacement recovery probability"));
+        }
+        let _ = writeln!(
+            text,
+            "Before replacement at the creating custodian: recovery sum {probability:e}, unevidenced live values {}. You are waiving the live value limit. The new key adds another term. Replacing a key does not revoke it at the issuer.",
+            shown.live
+        );
+        if !shown.guarantee_available {
+            text.push_str("Estimate only. The recovery guarantee is unavailable.\n");
+        }
+    }
     if let Some(relay) = &policy.relay {
         if policy.carry_key.is_some() {
             text.push_str("You are sealing directly to the final recipient. The delivery group sees your identity and device, the recipient device, the policy, deadline and signed updates about this gift. The original space ID and log position stay behind. Uses stop when your signed checks or the delivery feed go stale.\n");

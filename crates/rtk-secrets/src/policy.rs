@@ -211,6 +211,8 @@ pub struct Acknowledgments {
     pub reviewed_not_tested: bool,
     pub same_host_custody: bool,
     pub accept_unevidenced_recovery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::registry::RecoveryDisclosure>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipient {
@@ -267,6 +269,13 @@ pub struct UsePolicy {
 }
 impl UsePolicy {
     pub fn validate(&self, now: Timestamp) -> Result<()> {
+        if self.acknowledgments.accept_unevidenced_recovery
+            != self.acknowledgments.recovery.is_some()
+        {
+            return Err(Error::policy(
+                "replacement requires a signed recovery disclosure",
+            ));
+        }
         self.evidence
             .validate_kind()
             .map_err(|e| Error::policy(e.reason))?;

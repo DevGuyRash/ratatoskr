@@ -587,6 +587,10 @@ A reviewed twin read requires two different authorization codes for the same sub
 
 If either response is lost, keep the original attempt. The custodian can return a completed pair or request closure of both issuer keys, retaining each confirmed closure across interruptions. A partial result never activates a pair. The issuer must answer for both keys before closure is complete.
 
+## Replacing a credential
+
+Give `secret put` the same handle in `rotates`. Generating or exchanging a new independent value adds a term to the recovery sum. At the live value limit, retire the old credential at the issuer or include `accept-unevidenced-recovery` in the policy acknowledgments. Check the current recovery sum and live count on the confirming device before accepting this exception. A changed sum requires a new decision.
+
 ## Ending a shared credential
 
 Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.

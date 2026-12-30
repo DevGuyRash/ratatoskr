@@ -781,6 +781,13 @@ impl Fixture {
                 policy.uses.iter().any(|clause| clause.class
                     == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4))
             );
+            if policy.acknowledgments.accept_unevidenced_recovery {
+                let shown = rendered["rendered"].as_str().unwrap();
+                assert!(
+                    shown.contains("recovery sum ") && shown.contains("unevidenced live values 2"),
+                    "{shown}"
+                );
+            }
             // The human is shown how long the credential will really live, as a date.
             assert!(
                 rendered["rendered"]

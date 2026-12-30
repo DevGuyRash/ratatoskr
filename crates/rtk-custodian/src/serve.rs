@@ -416,6 +416,23 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .retire(handle, generation)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::Recovery {
+            handle,
+            generation,
+            creator,
+        } => custodian
+            .read(|state, _| {
+                let registry = &state.registry;
+                if !registry
+                    .version(crate::ingest::version_id(handle, generation))
+                    .is_some_and(|v| v.slot == handle && v.principal == creator)
+                {
+                    return Err(rtk_types::Outcome::NotFound.into());
+                }
+                Ok(registry.recovery(handle, custodian.now()).disclosure())
+            })
+            .await
+            .map_or_else(refused, GateAnswer::Recovery),
         GateCall::Explain { handle } => custodian
             .explain_page(handle, None)
             .await

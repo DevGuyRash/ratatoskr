@@ -106,6 +106,25 @@ pub struct Recovery {
     pub probability: f64,
     pub guarantee_available: bool,
 }
+/// The creator's pre-replacement observation, signed with the policy. RCE
+/// carries the exact floating-point representation as an integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryDisclosure {
+    pub probability_bits: u64,
+    pub live: u64,
+    pub guarantee_available: bool,
+}
+
+impl Recovery {
+    pub fn disclosure(&self) -> RecoveryDisclosure {
+        RecoveryDisclosure {
+            probability_bits: self.probability.to_bits(),
+            live: self.unevidenced_live_values as u64,
+            guarantee_available: self.guarantee_available,
+        }
+    }
+}
+
 impl LineageRegistry {
     /// Revoke or burn a handle this custodian created (registered here) but does not hold, for
     /// example an activated import whose envelope its creator's endpoint still carries. It is

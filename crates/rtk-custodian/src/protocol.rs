@@ -625,6 +625,11 @@ pub enum RelayLookup {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    Recovery {
+        handle: rtk_types::SecretHandleId,
+        generation: rtk_types::Generation,
+        creator: rtk_types::PrincipalId,
+    },
     /// §7.11 Only a locally approved recovery key, and never a partitioned slice.
     BackupCustody {
         recovery: X25519Public,
@@ -851,6 +856,7 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    Recovery(rtk_secrets::registry::RecoveryDisclosure),
     CustodyBackup(Box<(rtk_proto::CustodyBackup, crate::backup::BackupCoverage)>),
     NextCustodianKey(X25519Public),
     /// The next authority page to carry, including for an empty feed.
