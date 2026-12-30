@@ -274,7 +274,9 @@ pub async fn outside_service(daemon: &mut Daemon) -> crate::common::Identity {
     let identity = daemon.public_bootstrap().identity;
     let mut credential = identity.credential.statement;
     let mut certificate = identity.certificate.statement;
-    let principal = rtk_types::PrincipalId::from_bytes(crate::common::random16());
+    let nonce = crate::common::random16();
+    let principal = rtk_proto::PrincipalCredential::id_for_home(credential.org, nonce);
+    credential.home_nonce = Some(nonce);
     let device = rtk_types::DeviceId::from_bytes(crate::common::random16());
     let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
     credential.principal_id = principal;
