@@ -2975,11 +2975,14 @@ async fn burned() {
             .reply,
     );
     let history = burned.disclosures.unwrap();
-    let webhook = history
+    let webhooks: Vec<_> = history
         .declared
         .iter()
-        .find(|entry| entry.path == "webhook")
-        .expect("the solo delivery belongs to the shared message");
+        .filter(|entry| entry.path == "webhook")
+        .collect();
+    let [webhook] = webhooks.as_slice() else {
+        panic!("the source declaration and solo delivery are one exposure");
+    };
     assert_eq!(webhook.state, "possible");
     assert!(history.summary().contains(&r.url));
     assert!(!history.summary().contains("secret plan"));

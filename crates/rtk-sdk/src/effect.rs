@@ -4138,6 +4138,10 @@ pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>
                 verify_stored_attempt(ctx, &attempt)?;
                 if attempt.statement.attempt_id == d.attempt_id
                     && attempt.statement.executor == d.actor
+                    // A declaration can also be in the original audience's space.
+                    // Only its actual carrier holds this attempt.
+                    && attempt.statement.effect_id
+                        == crate::outbound::effect_id(tx, d.space, attempt.statement.request_id)?
                 {
                     found = Some(attempt);
                     break;

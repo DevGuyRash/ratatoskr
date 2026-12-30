@@ -229,6 +229,11 @@ impl Endpoint {
                             &[],
                         )?
                     {
+                        if intent.statement.ledger_id != id
+                            || !crate::ledger_retention::access(ctx, &intent.statement)?.allowed()
+                        {
+                            continue;
+                        }
                         intent
                             .verify(
                                 &crate::receive::verdict(crate::evidence::historical_signer(
@@ -239,22 +244,11 @@ impl Endpoint {
                                 .map_err(|_| crate::store::corrupt("disclosure signer"))?,
                             )
                             .map_err(|_| crate::store::corrupt("disclosure intent"))?;
-                        if intent.statement.ledger_id != id {
-                            continue;
-                        }
-                        let record = crate::space::load(ctx.tx, intent.statement.space)?;
-                        if !record.policy.holds_at(me, "read", ctx.now)
-                            && !record.policy.holds_at(me, "inspect:disclosure", ctx.now)
-                        {
-                            return Err(Outcome::NotFound.into());
-                        }
+                        let space = intent.statement.space;
                         let outcome: Option<rtk_proto::Signed<rtk_proto::OutcomeRecord>> =
                             ctx.tx.get(
                                 crate::evidence::OUTCOME,
-                                &crate::evidence::outcome_key(
-                                    record.space,
-                                    intent.statement.attempt_id,
-                                ),
+                                &crate::evidence::outcome_key(space, intent.statement.attempt_id),
                             )?;
                         if let Some(outcome) = &outcome {
                             outcome
@@ -279,7 +273,7 @@ impl Endpoint {
                             }
                             _ => rtk_proto::DisclosureState::Possible,
                         };
-                        let (book, _) = crate::label_state::ledger(ctx.tx, record.space)?;
+                        let (book, _) = crate::label_state::ledger(ctx.tx, space)?;
                         let report = if let Some(entry) = book.entry(id) {
                             if entry.intent() != &intent.statement {
                                 return Err(crate::store::corrupt("disclosure ledger mismatch"));

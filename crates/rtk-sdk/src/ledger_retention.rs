@@ -318,21 +318,15 @@ impl Endpoint {
     }
 }
 
-/// Authorize against the ledger's own space. Only open an entry's retained
-/// detail through its current wrap and the configured retention decision.
-pub(crate) fn detail(
+pub(crate) fn access(
     ctx: &Ctx<'_>,
-    book: &rtk_labels::DisclosureLedger,
-    ledger: LedgerId,
-) -> Result<DetailView> {
-    let entry = book
-        .entry(ledger)
-        .ok_or(SdkError::from(Outcome::NotFound))?;
-    let space = entry.intent().space;
+    intent: &rtk_proto::DisclosureIntent,
+) -> Result<rtk_labels::ledger::DisclosureAccess> {
+    let space = intent.space;
     let policy = crate::space::load(ctx.tx, space)?;
     let principal = ctx.principal()?;
     let member = policy.policy.holds_at(principal, "read", ctx.now);
-    let visible = match &entry.intent().object {
+    let visible = match &intent.object {
         rtk_proto::DisclosedObject::Message(message) => {
             crate::receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
                 held.reference() == *message
@@ -346,17 +340,28 @@ pub(crate) fn detail(
         )?,
         rtk_proto::DisclosedObject::Space => member,
     };
-    book.visible_entry(
-        ledger,
-        rtk_labels::ledger::DisclosureAccess {
-            member,
-            object_visible: visible,
-            inspect_disclosure: policy
-                .policy
-                .holds_at(principal, "inspect:disclosure", ctx.now),
-        },
-    )
-    .map_err(|e| SdkError::from(e.outcome()))?;
+    Ok(rtk_labels::ledger::DisclosureAccess {
+        member,
+        object_visible: visible,
+        inspect_disclosure: policy
+            .policy
+            .holds_at(principal, "inspect:disclosure", ctx.now),
+    })
+}
+
+/// Authorize against the ledger's own space. Only open an entry's retained
+/// detail through its current wrap and the configured retention decision.
+pub(crate) fn detail(
+    ctx: &Ctx<'_>,
+    book: &rtk_labels::DisclosureLedger,
+    ledger: LedgerId,
+) -> Result<DetailView> {
+    let entry = book
+        .entry(ledger)
+        .ok_or(SdkError::from(Outcome::NotFound))?;
+    let space = entry.intent().space;
+    book.visible_entry(ledger, access(ctx, entry.intent())?)
+        .map_err(|e| SdkError::from(e.outcome()))?;
     let storage = key(space, ledger);
     let Some(record) = ctx.tx.get::<DetailRecord>(DETAILS, &storage)? else {
         return Ok(DetailView::Reduced);
