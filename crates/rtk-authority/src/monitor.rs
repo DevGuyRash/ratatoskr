@@ -284,7 +284,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             high_water: None,
             next_attempt: self.clock.now(),
         };
-        let record: PrincipalRecord = self
+        let mut record: PrincipalRecord = self
             .db
             .read(key("principal", &binding.principal())?)
             .await?
@@ -383,6 +383,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 compromised_since: None,
             },
         ));
+        self.refresh_roles(&mut record, &mut entry).await?;
+        tx.changes.push(
+            self.db
+                .change(key("principal", &binding.principal())?, &record)
+                .await?,
+        );
         tx.changes.push(
             self.db
                 .change(key("monitor", &(binding.principal(), id))?, &watch)
@@ -398,6 +404,53 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         .await?;
         self.commit_kt(tx).await
     }
+    /// Sign the public roles this transaction publishes without including monitor URLs.
+    pub(crate) async fn refresh_roles(
+        &self,
+        record: &mut PrincipalRecord,
+        entry: &mut rtk_kt::KtEntry,
+    ) -> Result<()> {
+        let mut next = record.enrollment.credential.statement.clone();
+        if record.authority_certificate.key != self.config.authority.key {
+            return Err(denied());
+        }
+        next.external_roles.clear();
+        for attribute in &entry.attributes {
+            if let rtk_kt::KtAttribute::ExternalKeyRole(b) = attribute
+                && b.revoked_at.is_none()
+                && let Some(expires) = b.expires_at
+                && expires > self.clock.now()
+            {
+                next.external_roles.push(rtk_proto::CredentialRole {
+                    key: ControllerKeyId(
+                        b.key_fingerprint
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| denied())?,
+                    ),
+                    role: rtk_proto::BindingRole::from_kt_name(&b.role).ok_or_else(denied)?,
+                    valid_from: b.valid_from,
+                    expires,
+                });
+            }
+        }
+        next.external_roles
+            .sort_by_key(|r| (r.key.0, r.role.kt_name(), r.valid_from));
+        record.enrollment.credential = self.sign(next.clone()).await?;
+        entry.credentials = vec![next];
+        entry
+            .attributes
+            .retain(|a| !matches!(a, rtk_kt::KtAttribute::CredentialSignature(_)));
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "signed credential attributes from the verified external roles",
+            principal = entry.principal,
+            roles = record.enrollment.credential.statement.external_roles.len()
+        );
+        Ok(())
+    }
+
     pub async fn external_status(
         &self,
         principal: PrincipalId,

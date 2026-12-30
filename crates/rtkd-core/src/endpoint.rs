@@ -902,6 +902,7 @@ impl EndpointRuntime {
                 .collect::<Result<Vec<_>>>()?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    external_roles: Vec::new(),
                     enrollment_passkey: None,
                     reissued: false,
                     home_nonce: Some(nonce),

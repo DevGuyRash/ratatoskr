@@ -734,14 +734,7 @@ async fn explain(
                 kind: Some(rtk_api::dto::RegistrationKind::Link(declaration.verb)),
                 mode: Some(rtk_api::dto::RegistrationMode::Link(declaration.mode)),
                 // The shortener operator is named in the link's disclosure (§13.7).
-                declaration: [
-                    Some(declaration.audience().to_owned()),
-                    declaration.shortener_disclosure(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" "),
+                declaration: declaration.sharing_notice(),
                 deliveries: vec![],
                 notices: vec![],
                 redemptions: observed.redemptions,
@@ -759,7 +752,20 @@ async fn explain(
                 verb: declaration.verb,
                 retrieval: declaration.mode,
                 registration: registration_report(observed.revoked),
-                fetches: Default::default(),
+                fetches: observed
+                    .ip_classes
+                    .iter()
+                    .map(|(class, count)| {
+                        use rtk_explain::explain::CoarseIpClass;
+                        let class = match class.as_str() {
+                            "public" => CoarseIpClass::Public,
+                            "private" => CoarseIpClass::Private,
+                            "oblivious" => CoarseIpClass::Oblivious,
+                            _ => CoarseIpClass::Unknown,
+                        };
+                        (class, *count)
+                    })
+                    .collect(),
             });
             if input.diagram {
                 result.mermaid = Some(
@@ -1491,6 +1497,7 @@ async fn explain_endpoint(
                 .find(|key| key.id().is_ok_and(|key| key == id.into()))
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "controller key"))?;
             result.key = Some(rtk_api::dto::KeyView {
+                certification_statements: Vec::new(),
                 forge_advisories: Vec::new(),
                 signer_disclosure: None,
                 fingerprint: None,
@@ -2660,6 +2667,7 @@ async fn preflight_other(
     let mut capability = None;
     let (op, args, kind) = match &input.action {
         PreflightAction::Link(link) => {
+            let (mode, expiry) = super::link::serving_defaults(&runtime, link).await?;
             let gateway = super::link::gateway_of(link)?;
             if link.shortener.is_some() {
                 super::link::shortener_of(link, &context.current_classes().await)?;
@@ -2671,8 +2679,8 @@ async fn preflight_other(
                     rtk_policy::LinkRequest {
                         level: link.level,
                         verb: link.verb,
-                        retrieval: link.mode,
-                        expiry: Some(link.expiry),
+                        retrieval: mode,
+                        expiry: Some(expiry),
                         ceiling_rights: link.rights.iter().cloned().collect(),
                         reader: rtk_types::ReachClass::R3,
                         approve_on_redeem: link
@@ -2692,7 +2700,7 @@ async fn preflight_other(
             registration = Some(RegistrationPrediction {
                 level: Some(link.level),
                 kind: Some(RegistrationKind::Link(link.verb)),
-                mode: Some(RegistrationMode::Link(link.mode)),
+                mode: Some(RegistrationMode::Link(mode)),
                 readers: link.gateway.into_iter().collect(),
                 disclosure: match link.level {
                     rtk_types::LinkLevel::L0 => "instructions only",

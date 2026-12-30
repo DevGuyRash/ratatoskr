@@ -1,49 +1,76 @@
-//! Bearer ticket redemption binds a fresh device proof before admission. The token is sealed
-//! inside the age box, including L2's passphrase layer; the broker stores only its hash.
+//! §13.5 ticket redemption binds a fresh device proof before admission. The token is sealed
+//! inside the age box, including L2's passphrase layer; the broker stores only the verification root.
 use crate::{
     LinkVerb, Result,
     admission::{AdmissionContext, VerifiedCeremony, not_admitted, require_ceremony},
     machine::{Declaration, JoinTarget},
 };
-use rtk_crypto::{KeyClass, Rng, SigningKey, StatementClass, sha256};
+use rtk_crypto::{KeyClass, Rng, SigningKey, StatementClass};
 use rtk_identity::{
     AdmissionRequest, EndpointAdmissionPolicy, MembershipLock, VerifiedJoinConsent,
 };
+use rtk_policy::{CapabilityIssuer, CapabilityRoot, CapabilityToken};
 use rtk_proto::{CeremonyClass, KeyPackageRef, Signed, Statement};
 use rtk_types::*;
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-pub struct TicketCredential(Zeroizing<[u8; 16]>);
+pub struct TicketCredential {
+    root: CapabilityRoot,
+    token: CapabilityToken,
+}
 impl TicketCredential {
-    pub fn generate(rng: &mut dyn Rng) -> Self {
-        let mut b = Zeroizing::new([0; 16]);
-        rng.fill_bytes(b.as_mut());
-        Self(b)
+    pub fn issue(d: &Declaration, rng: &mut dyn Rng) -> Result<Self> {
+        let mut seed = Zeroizing::new([0; 32]);
+        rng.fill_bytes(seed.as_mut());
+        let issuer = CapabilityIssuer::from_bytes(&seed);
+        let root = issuer.root().map_err(|_| not_admitted())?;
+        let token = issuer
+            .mint_ticket(d.creator, d.link, d.expiry, rng)
+            .map_err(|_| not_admitted())?;
+        Ok(Self { root, token })
     }
     pub fn parse(text: &str) -> Result<Self> {
-        if text.len() != 22 {
+        if text.len() > 2048 {
             return Err(not_admitted());
         }
-        let bytes = Zeroizing::new(
+        let mut bytes = Zeroizing::new(
             data_encoding::BASE64URL_NOPAD
                 .decode(text.as_bytes())
                 .map_err(|_| not_admitted())?,
         );
-        let array = bytes.as_slice().try_into().map_err(|_| not_admitted())?;
-        Ok(Self(Zeroizing::new(array)))
+        let root = CapabilityRoot::from_bytes(
+            bytes
+                .get(..32)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(not_admitted)?,
+        );
+        let token = CapabilityToken::from_bytes(bytes.split_off(32)).map_err(|_| not_admitted())?;
+        Ok(Self { root, token })
     }
-    /// Explicit export into a TLS POST body, never a URL, log or shortener request.
+    /// Explicit export for private endpoint storage. Never send the append key.
     pub fn expose_for_redemption(&self) -> Zeroizing<String> {
-        Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(self.0.as_ref()))
+        let mut bytes = Zeroizing::new(self.root.as_bytes().to_vec());
+        bytes.extend_from_slice(&Zeroizing::new(self.token.to_bytes()));
+        Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(&bytes))
     }
-    /// What a broker keeps of the credential.
-    pub fn hash(&self) -> [u8; 32] {
-        sha256(self.0.as_ref())
+    pub(crate) fn present(&self, proof: [u8; 32], rng: &mut dyn Rng) -> Result<Self> {
+        let token = self
+            .token
+            .present_ticket(self.root, proof, rng)
+            .map_err(|_| not_admitted())?;
+        Ok(Self {
+            root: self.root,
+            token,
+        })
     }
-    pub(crate) fn matches(&self, hash: &[u8; 32]) -> bool {
-        bool::from(self.hash().ct_eq(hash))
+    pub(crate) fn verify(&self, root: [u8; 32], d: &Declaration, proof: [u8; 32]) -> Result<()> {
+        if self.root.as_bytes() != &root {
+            return Err(crate::Error::hidden());
+        }
+        self.token
+            .verify_ticket(self.root, d.creator, d.link, d.expiry, proof)
+            .map_err(|_| crate::Error::hidden())
     }
 }
 /// A ticket box constructed with the exact same two layers as a view box. A typed constructor
@@ -59,13 +86,19 @@ pub struct OpenedTicket {
     pub provenance: Signed<crate::linkbox::Provenance>,
     pub content: Zeroizing<Vec<u8>>,
 }
-const TICKET_PREFIX: &[u8] = b"rtk-link-ticket/1\n";
+const TICKET_PREFIX: &[u8] = b"rtk-link-ticket/2\n";
 /// What follows the credential in a ticket box's plaintext.
 pub(crate) fn content_of(plain: &[u8]) -> Option<&[u8]> {
-    plain.strip_prefix(TICKET_PREFIX)?.get(16..)
+    split_ticket(plain).map(|(_, content)| content)
+}
+fn split_ticket(plain: &[u8]) -> Option<(&[u8], &[u8])> {
+    let bytes = plain.strip_prefix(TICKET_PREFIX)?;
+    let n = usize::from(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?));
+    bytes.get(2..)?.split_at_checked(n)
 }
 /// Run on ComputePool. The credential is generated here and is never exported in the URL.
 pub fn seal_box(
+    declaration: &Declaration,
     fragment: &crate::urls::Fragment,
     passphrase: Option<(&rtk_crypto::Passphrase, rtk_crypto::Argon2Params)>,
     provenance: crate::linkbox::Provenance,
@@ -76,9 +109,15 @@ pub fn seal_box(
     if content.len() > crate::linkbox::MAX_BOX_BYTES - 16384 {
         return Err(crate::Error::malformed());
     }
-    let credential = TicketCredential::generate(rng);
+    if declaration.link != provenance.link || declaration.creator != provenance.creator {
+        return Err(not_admitted());
+    }
+    let credential = TicketCredential::issue(declaration, rng)?;
+    let text = credential.expose_for_redemption();
+    let length = u16::try_from(text.len()).map_err(|_| not_admitted())?;
     let mut plain = Zeroizing::new(TICKET_PREFIX.to_vec());
-    plain.extend_from_slice(credential.0.as_ref());
+    plain.extend_from_slice(&length.to_be_bytes());
+    plain.extend_from_slice(text.as_bytes());
     plain.extend_from_slice(content);
     let ciphertext = crate::linkbox::seal(
         fragment,
@@ -92,11 +131,11 @@ pub fn seal_box(
         link: provenance.link,
         level: provenance.level,
         ciphertext,
-        credential_hash: credential.hash(),
+        credential_hash: *credential.root.as_bytes(),
     })
 }
 /// Open locally after a non-consuming POST fetch. Only decryption of the complete signed
-/// container releases the bearer credential needed by LinkStore::reserve_ticket.
+/// container releases the appendable Biscuit for local presentation.
 pub fn open_box(
     ciphertext: &[u8],
     fragment: &crate::urls::Fragment,
@@ -110,18 +149,13 @@ pub fn open_box(
 }
 impl OpenedTicket {
     pub fn from_verified(opened: crate::linkbox::OpenedBox) -> Result<Self> {
-        let plain = opened
-            .content
-            .strip_prefix(TICKET_PREFIX)
-            .ok_or_else(not_admitted)?;
-        let bytes = plain.get(..16).ok_or_else(not_admitted)?;
-        let credential = TicketCredential(Zeroizing::new(
-            bytes.try_into().map_err(|_| not_admitted())?,
-        ));
+        let (bytes, content) = split_ticket(&opened.content).ok_or_else(not_admitted)?;
+        let credential =
+            TicketCredential::parse(std::str::from_utf8(bytes).map_err(|_| not_admitted())?)?;
         Ok(OpenedTicket {
             credential,
             provenance: opened.provenance,
-            content: Zeroizing::new(plain[16..].to_vec()),
+            content: Zeroizing::new(content.to_vec()),
         })
     }
 }
@@ -130,7 +164,12 @@ pub struct Redemption {
     pub link: LinkId,
     pub principal: PrincipalId,
     pub device: DeviceId,
+    /// The certified device key remains the identity used for KT, refusals and ordering.
     pub public_key: rtk_crypto::VerifyingKey,
+    /// For guests the device countersigns a one-use key's proof over this exact offer.
+    /// Old reservations decode for recovery, but cannot start another admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<(rtk_crypto::VerifyingKey, rtk_crypto::Signature)>,
     pub key_package: Option<KeyPackageRef>,
     /// By the device's clock, and later than in every redemption of this link it made before. Of
     /// two the later one counts, in whatever order they arrive.
@@ -142,30 +181,80 @@ impl Statement for Redemption {
     }
 }
 impl Redemption {
+    const PROOF: StatementClass =
+        StatementClass::new("ratatoskr.link.guest-proof/1", KeyClass::Device);
+
+    /// Produce the statement for the device to countersign. The one-use private key
+    /// is dropped here. Retries retain only the signed statement.
+    pub fn new(
+        link: LinkId,
+        principal: PrincipalId,
+        device: DeviceId,
+        key_package: Option<KeyPackageRef>,
+        made_at: Timestamp,
+        public_key: rtk_crypto::VerifyingKey,
+        rng: &mut dyn Rng,
+    ) -> Result<Self> {
+        let mut statement = Self {
+            link,
+            principal,
+            device,
+            public_key,
+            key_package,
+            made_at,
+            fresh: None,
+        };
+        if key_package.is_some() {
+            let one_use = SigningKey::generate(rng, KeyClass::Device);
+            statement.fresh = Some((
+                one_use.verifying_key(),
+                one_use.sign(Self::PROOF, &statement)?,
+            ));
+        }
+        Ok(statement)
+    }
+
     pub fn sign(
         link: LinkId,
         principal: PrincipalId,
         device: DeviceId,
         key_package: Option<KeyPackageRef>,
         made_at: Timestamp,
-        fresh_key: &SigningKey,
+        signer: &SigningKey,
+        rng: &mut dyn Rng,
     ) -> Result<Signed<Self>> {
         Ok(Signed::sign(
-            Self {
+            Self::new(
                 link,
                 principal,
                 device,
-                public_key: fresh_key.verifying_key(),
                 key_package,
                 made_at,
-            },
-            fresh_key,
+                signer.verifying_key(),
+                rng,
+            )?,
+            signer,
         )?)
     }
     pub fn verify(signed: &Signed<Self>) -> Result<&Self> {
-        signed
+        let value = signed
             .verify(&signed.statement.public_key)
-            .map_err(|_| not_admitted())
+            .map_err(|_| not_admitted())?;
+        match (value.key_package, value.fresh) {
+            (Some(_), Some((key, signature))) if key != value.public_key => {
+                let mut statement = value.clone();
+                statement.fresh = None;
+                key.verify(Self::PROOF, &statement, &signature)
+                    .map_err(|_| not_admitted())?;
+            }
+            (None, None) => {}
+            _ => return Err(not_admitted()),
+        }
+        Ok(value)
+    }
+    /// Enrollment already presents the new device key. A guest proves a new key per offer.
+    pub fn holder(&self) -> rtk_crypto::VerifyingKey {
+        self.fresh.map_or(self.public_key, |(key, _)| key)
     }
     /// The exchange a redemption opens between its device and the link's creator.
     pub fn exchange(&self) -> Result<RequestId> {
@@ -181,7 +270,7 @@ impl Redemption {
             space: target_space(declaration),
             principal: self.principal,
             device: self.device,
-            key: self.public_key.to_bytes(),
+            key: self.holder().to_bytes(),
             key_package: self.key_package,
         }
     }

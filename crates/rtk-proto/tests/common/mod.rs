@@ -1001,6 +1001,7 @@ pub fn device_certificate(keys: &Keys, admitted_by: Admitter) -> DeviceCertifica
 
 pub fn principal_credential(keys: &Keys) -> PrincipalCredential {
     PrincipalCredential {
+        external_roles: Vec::new(),
         enrollment_passkey: None,
         reissued: false,
         home_nonce: None,

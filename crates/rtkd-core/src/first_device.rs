@@ -46,15 +46,24 @@ const RECIPIENT: &str = "first-device-recovery";
 /// Enroll this computer as a person's first device. Read the invitation file only
 /// if enrollment still needs it. An installed device can finish transcription offline.
 pub async fn enroll_from_file(state: &Path, invitation: &Path) -> Result<()> {
-    first(state, Some(invitation), None).await
+    enroll(state, Some(invitation), None, None).await
 }
 
 /// Enroll through the organization's own sign-in, optionally started by a daemon.
 pub async fn org_sign_in(state: &Path, handover: Option<&Path>) -> Result<()> {
-    first(state, None, handover).await
+    enroll(state, None, handover, None).await
 }
 
-async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>) -> Result<()> {
+/// Enroll with an optional identity-only external attestation on this device.
+pub async fn enroll(
+    state: &Path,
+    invitation: Option<&Path>,
+    handover: Option<&Path>,
+    attest: Option<&Path>,
+) -> Result<()> {
+    let agent = attest
+        .map(crate::external_signing::Agent::read)
+        .transpose()?;
     #[cfg(feature = "test-support")]
     let runtime = if std::env::var_os("RTK_E2E_LATE_ENROLLMENT").is_some() {
         use rtk_env::{Clock, ManualClock, SystemClock};
@@ -83,7 +92,7 @@ async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>)
     match endpoint.identity().await {
         Ok(_) => {
             let recipient = held.ok_or_else(|| Error::denied("this device is already enrolled"))?;
-            return show_code(&runtime, &recipient, state, &mut input).await;
+            return show_code(&runtime, &recipient, state, &mut input, agent.as_ref()).await;
         }
         Err(error) if error.outcome() == Outcome::NotAdmitted => {}
         Err(error) => return Err(domain(error)),
@@ -127,7 +136,7 @@ async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>)
             ));
         }
         if invited.resumed(&runtime).await? {
-            return show_code(&runtime, &recipient, state, &mut input).await;
+            return show_code(&runtime, &recipient, state, &mut input, agent.as_ref()).await;
         }
         // The SDK returns an earlier presentation even after expiry. Only
         // the issuer can tell whether that presentation reached it in time.
@@ -142,7 +151,7 @@ async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>)
                     }) if resuming => continue,
                     result => result?,
                 }
-                return show_code(&runtime, &recipient, state, &mut input).await;
+                return show_code(&runtime, &recipient, state, &mut input, agent.as_ref()).await;
             }
             Err(rtk_sdk::SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable))
                 if resuming =>
@@ -212,7 +221,7 @@ async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>)
     };
     println!("Asking the organization to admit you…");
     invited.admit(&runtime, *presentation).await?;
-    show_code(&runtime, &recipient, state, &mut input).await
+    show_code(&runtime, &recipient, state, &mut input, agent.as_ref()).await
 }
 
 /// Keep the recipient until the person acknowledges the sheet.
@@ -221,9 +230,9 @@ async fn show_code(
     recipient: &CodeRecipient,
     state: &Path,
     input: &mut DeviceInput,
+    agent: Option<&crate::external_signing::Agent>,
 ) -> Result<()> {
     let endpoint = runtime.endpoint();
-    let identity = endpoint.identity().await.map_err(domain)?;
     if endpoint
         .recovery_code_recorded()
         .await
@@ -237,6 +246,32 @@ async fn show_code(
     } else {
         crate::roles::enrollment::require_registration(runtime).await?;
     }
+    if let Some(agent) = agent
+        && let Err(error) = agent.enroll(runtime, input).await
+    {
+        eprintln!(
+            "Enrollment has completed but the external binding was not confirmed. Check key list before retrying with device sign. Continue to save your recovery code."
+        );
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Admission,
+            "enrolled device could not confirm its external identity statement",
+            outcome = error.outcome()
+        );
+        show_recovery_sheet(runtime, recipient, state, input).await?;
+        return Err(error);
+    }
+    show_recovery_sheet(runtime, recipient, state, input).await
+}
+
+async fn show_recovery_sheet(
+    runtime: &EndpointRuntime,
+    recipient: &CodeRecipient,
+    state: &Path,
+    input: &mut DeviceInput,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let identity = endpoint.identity().await.map_err(domain)?;
     let sealed = endpoint
         .first_device_recovery_code()
         .await

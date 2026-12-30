@@ -43,6 +43,8 @@ mod error;
 #[cfg(any(unix, windows))]
 pub mod extension;
 #[cfg(any(unix, windows))]
+mod external_signing;
+#[cfg(any(unix, windows))]
 pub mod first_device;
 pub mod forms;
 #[cfg(any(unix, windows))]
@@ -76,6 +78,8 @@ pub mod partners;
 mod phone;
 pub mod platform;
 pub mod process;
+#[cfg(any(unix, windows))]
+mod provider;
 #[cfg(any(
     all(any(unix, windows), feature = "notify"),
     all(target_os = "linux", feature = "egress-proxy")

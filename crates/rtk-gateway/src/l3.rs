@@ -170,6 +170,12 @@ impl Gateway {
                     "text/plain; charset=utf-8",
                     answer.body().to_vec(),
                 );
+                if !instructs && answer.status().is_success() {
+                    response.headers_mut().insert(
+                        "ratatoskr-skipped-messages",
+                        http::HeaderValue::from(d.skipped.len() as u64),
+                    );
+                }
                 let name = rtk_sdk::services::net::fetch::LINK_GUIDE;
                 if let Some(guide) = answer.headers().get(name) {
                     response.headers_mut().insert(name, guide.clone());

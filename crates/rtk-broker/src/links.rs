@@ -153,6 +153,31 @@ fn credential_key(link: LinkId, credential: [u8; 32]) -> BrokerResult<DedupKey> 
     )?))
 }
 
+/// Charge the same link across public, session and gateway requests. Do this before
+/// lookup so the limit cannot distinguish a live ID from a missing one.
+pub(super) fn permit_fetch<P, J>(shared: &Shared<P, J>, link: LinkId) -> bool
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let rate = shared.rates.link_fetches;
+    let allowed = shared.limiter.allow(
+        "links.fetch",
+        &[(crate::limits::Subject::Link(link), rate)],
+        shared.now(),
+    );
+    if !allowed {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Disclosure,
+            "shared link fetch limit reached",
+            limit = rate.count,
+            window_ms = rate.per_ms
+        );
+    }
+    allowed
+}
+
 /// The link that `id` names in a URL, in its one canonical spelling.
 fn link_named(id: &str) -> Option<LinkId> {
     let bytes = data_encoding::BASE32_NOPAD.decode(id.as_bytes()).ok()?;
@@ -625,6 +650,11 @@ where
             };
         }
         let facts = facts(&shared, row.declaration()).await?;
+        let admission_key = facts.admission_key;
+        let handle = request.accept.as_deref() == Some(rtk_links::client::HANDLE);
+        if handle && (request.post || row.declaration().level != LinkLevel::L0) {
+            return Ok(LinkAnswer::NotFound);
+        }
         let response = store
             .serve_matching(
                 ServeRequest {
@@ -649,6 +679,17 @@ where
         }
         if response.status() != http::StatusCode::OK {
             return Ok(LinkAnswer::NotFound);
+        }
+        if handle {
+            let page = rtk_links::client::AdmissionHandle {
+                link,
+                space,
+                key: admission_key.ok_or_else(BrokerError::not_found)?,
+            };
+            return Ok(LinkAnswer::Served(crate::router::LinkResponse {
+                content_type: rtk_links::client::HANDLE.to_owned(),
+                body: rtk_codec::to_vec(&page)?.into(),
+            }));
         }
         let content_type = response
             .headers()
@@ -960,6 +1001,12 @@ where
         // releasing the worker. A deposit timeout is no verdict on an earlier try.
         let deadline = tokio::time::Instant::now() + crate::server::LINK_LOOKUP;
         Box::pin(async move {
+            if let Some(link) = link_named(&request.id)
+                && let Ok(shared) = self.shared()
+                && !permit_fetch(&shared, link)
+            {
+                return LinkAnswer::NotFound;
+            }
             let deposit =
                 request.post && !request.body.is_empty() && request.authorization.is_some();
             rtk_links::serving::lookup_until(

@@ -70,6 +70,7 @@ pub(super) async fn dispatch(
                     {
                         exported_objects.push_str("\nL3 registrations still require the gateway’s checks for each reader.");
                     }
+                    inventory.shorteners.retain(|id, _| live.contains_key(id));
                     for (id, link) in live {
                         exported_objects.push_str(&format!(
                             "\n{id} {} {:?} {:?}, {}, expires {}",
@@ -91,6 +92,12 @@ pub(super) async fn dispatch(
                 rtk_api::dto::SpaceInventoryResult {
                     declared_destinations: {
                         let mut text = inventory.plaintext.render();
+                        for (link, origin) in &inventory.shorteners {
+                            text.push_str(&format!(
+                                "\n{link} {}",
+                                rtk_links::machine::shortener_notice(origin)
+                            ));
+                        }
                         for event in &inventory.egress_changes {
                             for path in &event.paths {
                                 text.push_str(&format!(

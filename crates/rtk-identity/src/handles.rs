@@ -483,6 +483,34 @@ impl IdentityAttestation {
         self.expiry
     }
 
+    /// §4.11. Prepare an external agent request and the controller's opposite direction.
+    /// Verify the returned signature with `verify_external` before releasing a binding.
+    pub fn agent_request(
+        principal: PrincipalId,
+        key: &KeyMaterial,
+        validity_start: Timestamp,
+        expiry: Timestamp,
+        controller: &SigningKey,
+    ) -> Result<(AttestationSignature, Vec<u8>), IdentityError> {
+        let body = IdentityAttestationBody {
+            principal,
+            key,
+            validity_start,
+            expiry,
+            direction: "controller-to-external",
+        };
+        let signature = controller
+            .sign(IDENTITY_ATTESTATION, &body)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        let external = IdentityAttestationBody {
+            direction: "external-to-controller",
+            ..body
+        };
+        let bytes = rtk_crypto::signed_bytes(IDENTITY_ATTESTATION, &external)
+            .map_err(|_| IdentityError::Invalid("external attestation"))?;
+        Ok((AttestationSignature::Ed25519(signature), bytes))
+    }
+
     /// Signs both directions of the canonical attestation with the controller and external keys.
     pub fn sign_ed25519(
         principal: PrincipalId,

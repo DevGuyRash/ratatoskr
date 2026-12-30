@@ -84,6 +84,7 @@ pub async fn enroll_with(
     let certificate = endpoint.certify_device(template).await.unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            external_roles: Vec::new(),
             enrollment_passkey: None,
             reissued: false,
             home_nonce: None,

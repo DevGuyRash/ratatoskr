@@ -566,7 +566,7 @@ fn encode_entries(state: &State) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
                 rtk_codec::write_bytes(&mut out, b"Signing");
                 let class = rtk_codec::to_vec(&key.class()).map_err(CryptoError::from)?;
                 out.extend_from_slice(&class);
-                out.extend_from_slice(key.seed().as_ref());
+                out.extend_from_slice(key.seed()?.as_ref());
             }
             Entry::Agreement(secret) => {
                 rtk_codec::write_bytes(&mut out, b"Agreement");

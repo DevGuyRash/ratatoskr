@@ -117,8 +117,8 @@ async fn only_the_creator_hears_that_a_use_was_not_taken() {
         let mut missing = link.0.clone();
         missing.link = id(73);
         let missing = Ticket(
-            missing,
-            ticket::TicketCredential::generate(&mut SeededRng::from_u64(72)),
+            missing.clone(),
+            ticket::TicketCredential::issue(&missing, &mut SeededRng::from_u64(72)).unwrap(),
         );
         let nowhere = Guest::new(90).redemption(id(73), None);
         let answer = missing.consume(&store, &nowhere, (device(), &me)).await;

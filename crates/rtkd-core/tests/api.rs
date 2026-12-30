@@ -371,6 +371,26 @@ async fn loopback_requires_token_numeric_host_and_exact_origin() {
             request.as_bytes(),
         )
         .await;
+        assert!(response.starts_with(b"HTTP/1.1 428"));
+        let ack = if origin.starts_with("https:") {
+            "host-trusting"
+        } else {
+            "local-bundle"
+        };
+        let notice = String::from_utf8(response).unwrap();
+        assert!(
+            notice.contains(ack) && notice.contains(&origin) && notice.contains("sealed content")
+        );
+        let request = request.replacen(
+            "Content-Type:",
+            &format!("RTK-Browser-Notice: {ack}\r\nContent-Type:"),
+            1,
+        );
+        let response = raw(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+            request.as_bytes(),
+        )
+        .await;
         assert!(response.starts_with(b"HTTP/1.1 200"));
     }
     {

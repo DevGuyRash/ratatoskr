@@ -176,7 +176,6 @@ where
             ceiling_at: None,
             locked: false,
             gateway_accepted: false,
-            approval_required: false,
             approved_scope: None,
             confirmed_scope: None,
         },

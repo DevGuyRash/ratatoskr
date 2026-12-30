@@ -453,8 +453,15 @@ impl Endpoint {
                 Some(reference),
                 made_at,
                 ctx.inner.keys().signing(),
+                ctx.rng,
             )
             .map_err(mapped)?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Admission,
+                "bound a fresh guest key to the membership offer",
+                space = target
+            );
             let name = Some(ticket.space_name.clone());
             let view = redemption_view(ctx, &declaration, &redemption.statement, None, name)?;
             // The broker counts the exchange's day, and says when it ends once it took this up.
@@ -1010,7 +1017,9 @@ impl BrokerClient {
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
                 // The creator judges this card once, and bars for good whom it does not prove.
                 let claim = rtk_codec::to_vec(&IdentityCard::own_proven(ctx)?)?;
-                let mut submission = TicketSubmission::new(&credential, held.redemption, claim);
+                let mut submission =
+                    TicketSubmission::new(&credential, held.redemption, claim, ctx.rng)
+                        .map_err(mapped)?;
                 if destination(ctx, &held.origin, held.declaration.creator)? != held.partner {
                     return Err(Outcome::TargetMismatch.into());
                 }

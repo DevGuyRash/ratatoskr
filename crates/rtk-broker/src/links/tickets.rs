@@ -93,6 +93,9 @@ where
         {
             return Err(BrokerError::not_found());
         }
+        if !super::permit_fetch(shared, redemption.link) {
+            return Err(BrokerError::not_found());
+        }
         let space = self.space_of(shared, redemption.link).await?;
         self.warm(shared, space).await?;
         let store = super::store(shared, space, restore)?;

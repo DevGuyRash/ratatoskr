@@ -1192,18 +1192,25 @@ async fn join(
     context: &Arc<DispatchContext>,
     input: rtk_api::dto::JoinRequest,
 ) -> Result<Value> {
-    let space = match (input.space, input.link) {
-        (Some(space), None) => space,
-        (None, Some(link)) if input.note.is_empty() && input.introduction.is_none() => {
+    let (space, handle_key) = match (input.space, input.link) {
+        (Some(space), None) => (space, None),
+        (None, Some(link)) if input.introduction.is_none() => {
             let agreed = input.accept_disclosure;
-            let joined = super::link::join(link, agreed, endpoint, context).await?;
-            return crate::api::completed(
-                OperationId::Join,
-                rtk_api::dto::JoinView {
-                    next_step: joined.next_step(),
-                    ..join_view(joined.progress, Some(joined.redemption))
-                },
-            );
+            if let Some(handle) = super::link::handle(&link, agreed, endpoint, context).await? {
+                (handle.space, Some(handle.key))
+            } else {
+                if !input.note.is_empty() {
+                    return Err(Error::malformed("a guest ticket takes no join note"));
+                }
+                let joined = super::link::join(link, agreed, endpoint, context).await?;
+                return crate::api::completed(
+                    OperationId::Join,
+                    rtk_api::dto::JoinView {
+                        next_step: joined.next_step(),
+                        ..join_view(joined.progress, Some(joined.redemption))
+                    },
+                );
+            }
         }
         _ => {
             return Err(Error::malformed(
@@ -1227,6 +1234,26 @@ async fn join(
             ),
             _ => domain(error),
         })?;
+    if let Some(expected) = handle_key {
+        if expected != key.public {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "handle key differs from the verified space card",
+                space
+            );
+            return Err(Error::refused(
+                Outcome::PolicyInputStale,
+                "admission key changed",
+            ));
+        }
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Admission,
+            "verified handle against signed space card",
+            space
+        );
+    }
     // The request introduces this principal to an approver that may never have met it.
     if let Some(kt) = &kt {
         endpoint
@@ -1324,6 +1351,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
             })
             .collect(),
         untrusted_note: request.note,
+        trust_floor: request.trust_floor.into(),
         expires: request.expires,
         approved: request.approved,
         approved_by: request

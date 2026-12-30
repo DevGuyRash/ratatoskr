@@ -54,7 +54,7 @@ const MAX_REFUSED: usize = 64;
 const MAX_WAITING: usize = 256;
 /// The most reservations one poll returns.
 const MAX_TASKS: usize = 8;
-/// The body of a redemption `POST`. Never logged: it carries the bearer credential.
+/// The body of a redemption `POST`. Never logged: it carries the sealed Biscuit presentation.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TicketSubmission {
@@ -84,13 +84,26 @@ impl TicketSubmission {
         credential: &TicketCredential,
         redemption: Signed<Redemption>,
         claim: Vec<u8>,
-    ) -> Self {
-        Self {
+        rng: &mut dyn rtk_crypto::Rng,
+    ) -> Result<Self> {
+        let proof = Self::presentation(&redemption, &claim)?;
+        let credential = credential.present(proof, rng)?;
+        Ok(Self {
             partner: None,
             credential: credential.expose_for_redemption().to_string(),
             redemption,
             claim,
+        })
+    }
+    fn presentation(redemption: &Signed<Redemption>, claim: &[u8]) -> Result<[u8; 32]> {
+        if claim.len() > MAX_CLAIM {
+            return Err(Error::hidden());
         }
+        rtk_proto::tagged_digest(
+            "ratatoskr.link.ticket-presentation/1",
+            &(redemption, rtk_crypto::sha256(claim)),
+        )
+        .map_err(|_| Error::hidden())
     }
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         Ok(Zeroizing::new(rtk_codec::to_vec(self)?))
@@ -454,26 +467,28 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             return Err(Error::new(Outcome::Overloaded, "link rate limit"));
         }
         let credential = submission.credential()?;
+        let proof = TicketSubmission::presentation(&submission.redemption, &submission.claim)?;
         let signed = submission.redemption.clone();
         let claim = submission.claim.clone();
         let request = compute
             .submit(move || Redemption::verify(&signed).cloned())?
             .await??;
         let mut tx = self.current().await?;
-        let now = self.clock.now();
         let row: LinkRecord = read(&mut tx, row_key(request.link))
             .await?
             .ok_or_else(Error::hidden)?;
         let join = row.declaration.verb == LinkVerb::JoinGuest;
         if !(join || row.declaration.verb == LinkVerb::Enroll)
-            || row
-                .credential_hash
-                .is_none_or(|hash| !credential.matches(&hash))
             || join != request.key_package.is_some()
-            || claim.len() > MAX_CLAIM
         {
             return Err(Error::hidden());
         }
+        let root = row.credential_hash.ok_or_else(Error::hidden)?;
+        let declaration = row.declaration.clone();
+        compute
+            .submit(move || credential.verify(root, &declaration, proof))?
+            .await??;
+        let now = self.clock.now();
         let exchange = request.exchange()?;
         let mut state: TicketState = read(&mut tx, state_key(request.link))
             .await?

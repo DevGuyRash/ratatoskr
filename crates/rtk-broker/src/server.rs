@@ -94,10 +94,10 @@ pub(crate) struct Server<P, J> {
 impl<P, J> Server<P, J> {
     /// The binding a session established over this request gets.
     fn binding(&self, browser: bool, exporter: [u8; 32]) -> ChannelBinding {
-        if self.behind_proxy {
-            ChannelBinding::Proxied
-        } else if browser {
+        if browser {
             ChannelBinding::Browser
+        } else if self.behind_proxy {
+            ChannelBinding::Proxied
         } else {
             ChannelBinding::Exporter(exporter)
         }
@@ -327,6 +327,12 @@ fn respond(status: StatusCode, content_type: &'static str, body: Bytes) -> Respo
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Include refusals and malformed requests. All unknown paths share the same response.
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
     rtk_net::tls::insert_hsts(headers);
     response
 }
@@ -529,6 +535,25 @@ where
     let browser = origin.is_some();
     let mut response = match (method, path.as_str()) {
         (Method::OPTIONS, _) if browser => preflight(),
+        // A browser cannot add an arbitrary header to a WebSocket handshake.
+        (Method::GET, "/v1/ws")
+            if browser
+                && request
+                    .headers()
+                    .get(header::SEC_WEBSOCKET_PROTOCOL)
+                    .is_none_or(|v| v != "rtk.host-trusting.v1") =>
+        {
+            browser_notice()
+        }
+        (Method::POST, "/v1/session/hello" | "/v1/session/prove")
+            if browser
+                && request
+                    .headers()
+                    .get("rtk-browser-notice")
+                    .is_none_or(|v| v != "host-trusting") =>
+        {
+            browser_notice()
+        }
         // Real-runtime transport faults (§15.4), before any session state changes.
         (Method::GET, "/v1/ws") if rtk_env::failpoint!("broker.block_upgrade").is_err() => {
             not_found()
@@ -567,6 +592,15 @@ where
     response
 }
 
+fn browser_notice() -> Response<Body> {
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "browser session awaits host-trusting notice acknowledgement"
+    );
+    respond(StatusCode::PRECONDITION_REQUIRED,"text/plain",Bytes::from_static(b"Host-trusting browser. Whoever serves this page can change its code and read or change sealed content. Display this before connecting. Then use RTK-Browser-Notice: host-trusting or the WebSocket protocol rtk.host-trusting.v1."))
+}
+
 /// The CORS preflight answer for an allowed browser origin.
 fn preflight() -> Response<Body> {
     let mut response = respond(StatusCode::NO_CONTENT, "text/plain", Bytes::new());
@@ -577,7 +611,7 @@ fn preflight() -> Response<Body> {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("content-type, rtk-proof"),
+        HeaderValue::from_static("content-type, rtk-proof, rtk-browser-notice"),
     );
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,
@@ -1805,11 +1839,6 @@ fn locator_page() -> Response<Body> {
     );
     let headers = response.headers_mut();
     headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
-    headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'"),
     );
@@ -1983,11 +2012,6 @@ where
             if let Some(guide) = guide {
                 headers.insert(rtk_net::fetch::LINK_GUIDE, guide);
             }
-            headers.insert(
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
-            );
-            headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
             headers.insert(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(
@@ -2168,6 +2192,12 @@ where
     let mut response = Response::new(Full::new(Bytes::new()).boxed_unsync());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let headers = response.headers_mut();
+    if binding == ChannelBinding::Browser {
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("rtk.host-trusting.v1"),
+        );
+    }
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     if let Ok(accept) = HeaderValue::from_str(&accept) {

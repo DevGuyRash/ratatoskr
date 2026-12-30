@@ -158,14 +158,23 @@ pub(crate) fn pass_on(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !crate::consent::usable(ctx)? {
         return Ok(());
     }
-    let mut held: Vec<_> = ctx
+    let held: Vec<_> = ctx
         .tx
         .scan::<Signed<MemberAvailability>>(DECLARED, space.as_bytes())?
         .into_iter()
         .map(|(_, declaration)| declaration)
         .collect();
-    held.truncate(CARRIED);
-    send(ctx, space, &held)
+    for batch in held.chunks(CARRIED) {
+        send(ctx, space, batch)?;
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Admission,
+        "queued availability for new member",
+        space,
+        batches = held.len().div_ceil(CARRIED)
+    );
+    Ok(())
 }
 
 /// Keep what members declare in `space`. Each declaration is authenticated by the principal's own

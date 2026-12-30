@@ -1142,6 +1142,44 @@ pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> 
         return Ok(format!("Unsigned argument: {amount}\n"));
     }
     match value.approval.op_id.as_str() {
+        "link:create:L3" => {
+            let link: rtk_links::machine::Declaration = rtk_codec::from_slice(&value.args)?;
+            if link.level != rtk_types::LinkLevel::L3
+                || link.space != value.approval.space_id
+                || link.scope != value.scope
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            let gateway = link.gateway.as_ref().ok_or(Outcome::Malformed)?;
+            let ApprovalScope::Resolved(items) = &link.scope else {
+                return Err(Outcome::Malformed.into());
+            };
+            let sources = items
+                .iter()
+                .map(|(seq, header_digest)| rtk_types::MessageRef {
+                    space: link.space,
+                    seq: *seq,
+                    header_digest: *header_digest,
+                })
+                .collect::<Vec<_>>();
+            Ok(format!(
+                "L3 {:?} link {} by {}. Gateway {} at {:?}, operator {:?}, infrastructure {:?}. Retrieval {:?}, uses {:?}, expires {}. Receiver {:?}. {} messages omitted. {}\nSources:\n{}",
+                link.verb,
+                link.link,
+                link.creator,
+                gateway.principal,
+                gateway.origin,
+                gateway.declaration.operator,
+                gateway.declaration.infrastructure,
+                link.mode,
+                link.uses,
+                link.expiry.rfc3339(),
+                link.receiver.as_ref().map(|receiver| receiver.principal),
+                link.skipped.len(),
+                link.sharing_notice(),
+                render_sources(&sources)
+            ))
+        }
         "fork" | "cross-post" => {
             let plan: crate::ExportSelection = rtk_codec::from_slice(&value.args)?;
             Ok(format!(
@@ -1195,6 +1233,16 @@ pub(crate) fn operation_scope(
     request: rtk_types::MessageRef,
 ) -> Result<ApprovalScope> {
     let sources = match op {
+        "link:create:L3" => {
+            let link: rtk_links::machine::Declaration = rtk_codec::from_slice(args)?;
+            if link.space != request.space
+                || link.level != rtk_types::LinkLevel::L3
+                || !matches!(&link.scope, ApprovalScope::Resolved(items) if items.len() <= rtk_links::machine::MAX_GATEWAY_SOURCES)
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            return Ok(link.scope);
+        }
         "fork" | "cross-post" => {
             Some(rtk_codec::from_slice::<crate::ExportSelection>(args)?.sources)
         }

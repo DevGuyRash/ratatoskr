@@ -141,6 +141,7 @@ fn every_variant_has_its_outcome() {
             },
         ),
         (CryptoError::ExcessiveWorkFactor, Outcome::Failed),
+        (CryptoError::SignerUnavailable, Outcome::TargetUnavailable),
         (CryptoError::Encoding(CodecError::NaN), Outcome::Malformed),
         (
             CryptoError::Encoding(CodecError::Unsupported("deserialize_any")),

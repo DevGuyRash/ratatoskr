@@ -258,6 +258,12 @@ pub struct TemplatePolicy {
     /// Only the main thread, with space-wide policy (§24 T30).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_thread: bool,
+    /// Levels disabled for every creator, independent of role grants (§13.5).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_link_levels: BTreeSet<rtk_types::LinkLevel>,
+    /// §4.11. Exact public OpenPGP certificate required to vouch for a candidate's identity key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_certifier: Option<String>,
     pub discoverability: Discoverability,
     pub confidentiality: Confidentiality,
     pub join_mode: rtk_proto::JoinMode,
@@ -362,6 +368,8 @@ impl Default for TemplatePolicy {
             leave_window_minutes: default_leave_minutes(),
             webhooks_allowed: true,
             single_thread: false,
+            disabled_link_levels: BTreeSet::new(),
+            admission_certifier: None,
             discoverability: Discoverability::Private,
             confidentiality: Confidentiality::Sealed,
             join_mode: rtk_proto::JoinMode::InviteOnly,

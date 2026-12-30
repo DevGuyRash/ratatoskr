@@ -354,6 +354,8 @@ In `rtk explain key`, read `holds` for the observation at the current key transp
 
 The key panel lists both statements for each attestation and the dates they cover. They show control at signing time. They do not establish a person’s identity or current authority.
 
+See [local signing agents](notes/external-signing.md) for first-device enrollment, generating both signatures on a signing device, and offline PKCS#11 keys.
+
 To associate an SSH or OpenPGP key without granting authority, use `rtk key bind` with a signed `RoleBinding` whose purpose (the `role` field) is `identity-attestation`. Supply both signatures in `evidence` and confirm the proposal. A contact can request `rtk key list` for your principal and compare `fingerprint` with the SSH SHA256 fingerprint or the hexadecimal OpenPGP signing fingerprint they already know. Check the validity dates and revocation flag. The contact sees the witnessed publication without the monitor URLs.
 
 The first-device entry describes the passkey at enrollment. A device-bound credential cannot be backed up by its authenticator. A sync-capable credential may have no reported backup yet. A synced credential depends on account recovery at the sync provider. For a cloud signer, use the `cloud-kms` material with the Ed25519 public `key` and declared `operator`. The KMS operator can sign whenever its policy allows. Ratatoskr cannot see changes to that policy. A generic external signer leaves its custody unspecified.
@@ -1083,6 +1085,10 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 - **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. A space cannot move to another server either.
 - **People on the servers of two organizations cannot share a space.**
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
+
+### Join requests
+
+To extend the join window beyond its 14-day default, set `airlock-window` in the endpoints’ `[bounds]` and `airlock_window_ms` in the broker’s `[limits]` to the same duration. For example, use `"21d"` and `1814400000` for three weeks. A deciding endpoint refuses a requested lifetime beyond its own window. The broker bounds storage independently.
 
 ### Moderate directory cards
 

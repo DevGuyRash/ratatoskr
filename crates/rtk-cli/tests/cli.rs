@@ -301,7 +301,8 @@ fn invitation_lifetime_uses_the_ticket_default_and_ceiling() {
                 serde_json::from_slice(&result.unwrap().unwrap().arguments).unwrap();
             let delta = days * 86_400_000;
             assert!(
-                (before + delta..=now() + delta).contains(&u128::from(request.expiry.as_millis()))
+                (before + delta..=now() + delta)
+                    .contains(&u128::from(request.expiry.unwrap().as_millis()))
             );
         }
     }

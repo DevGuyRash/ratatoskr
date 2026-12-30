@@ -1,0 +1,5 @@
+# Compatible shorteners (§13.7, E5)
+
+Checked 2026-12-30 against [Shlink REST API documentation](https://getshlink.org/documentation/api-docs/) and the existing bound adapter in `rtk-custodian`. Other implementations may attach on a principal's own instance by serving the same interface under the explicit `unlisted` hosting policy. A shortener with a different native API needs a compatibility endpoint under that principal's control. Its operator sees the public destination and clicks and can redirect a browser.
+
+Use HTTPS and JSON with the credential in the X-Api-Key header. POST to `/rest/v3/short-urls` with longUrl, customSlug, validUntil, maxVisits, tags and false findIfExists, crawlable and forwardQuery. Echo the exact mapping, bounds and tags with no redirect rules. GET and DELETE address that same path followed by the issued slug. The endpoint verifies the mapping before cleanup. The compatibility path carries no shared version qualification. The inventory and secret policy must keep the unlisted classification until a separate conformance run qualifies the implementation.

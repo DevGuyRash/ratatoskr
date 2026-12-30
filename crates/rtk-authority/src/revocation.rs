@@ -373,6 +373,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 if !found {
                     return Err(missing());
                 }
+                self.refresh_roles(&mut record, &mut entry).await?;
             }
             _ => return Err(denied()),
         }

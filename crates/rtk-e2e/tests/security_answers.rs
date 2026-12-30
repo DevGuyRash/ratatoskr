@@ -112,16 +112,19 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             .await,
     );
     let mut creation = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: None,
         shortener: None,
         space,
         level: rtk_types::LinkLevel::L1,
         verb: rtk_policy::LinkVerb::View,
-        mode: rtk_policy::RetrievalMode::Repeatable,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
         messages: vec![shared, second],
-        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-            .saturating_add(DurationMs::from_hours(2)),
+        expiry: Some(
+            rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_hours(2)),
+        ),
         rights: vec![],
         gateway: None,
         approval: None,

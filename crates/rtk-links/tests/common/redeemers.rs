@@ -115,7 +115,16 @@ impl Guest {
             DeviceId::from_bytes([self.1; 16]),
         );
         let package = package.map(|n| KeyPackageRef([n; 32]));
-        ticket::Redemption::sign(link, principal, device, package, made_at, &self.0).unwrap()
+        ticket::Redemption::sign(
+            link,
+            principal,
+            device,
+            package,
+            made_at,
+            &self.0,
+            &mut SeededRng::from_u64(u64::from(self.1) + 1000 + u64::from(nth)),
+        )
+        .unwrap()
     }
 }
 /// The link of a test and what its box holds.
@@ -137,6 +146,7 @@ pub async fn issue<P: PrimaryStore + JournalApplier, J: JournalStore>(
     let (link, _) = activate(spec);
     let declaration = link.declaration().clone();
     let sealed = ticket::seal_box(
+        &declaration,
         &urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap()),
         None,
         linkbox::Provenance {
@@ -155,7 +165,8 @@ pub async fn issue<P: PrimaryStore + JournalApplier, J: JournalStore>(
     );
     let row = NewLink::ticket(link, sealed.unwrap()).unwrap();
     store.create(row, vec![1]).await.unwrap();
-    let credential = ticket::TicketCredential::generate(&mut SeededRng::from_u64(n.into()));
+    let credential =
+        ticket::TicketCredential::issue(&declaration, &mut SeededRng::from_u64(n.into())).unwrap();
     Ticket(declaration, credential)
 }
 impl Ticket {
@@ -164,8 +175,13 @@ impl Ticket {
         store: &Store<'_, P, J>,
         redemption: &Signed<ticket::Redemption>,
     ) -> Result<tickets::Reservation, Outcome> {
-        let submission =
-            tickets::TicketSubmission::new(&self.1, redemption.clone(), b"claim".to_vec());
+        let submission = tickets::TicketSubmission::new(
+            &self.1,
+            redemption.clone(),
+            b"claim".to_vec(),
+            &mut SeededRng::from_u64(75),
+        )
+        .unwrap();
         let facts = ready_facts(&facts());
         let answer = store.reserve_ticket(submission, IpClass::Public, facts, compute());
         answer.await.map_err(|error| error.outcome())

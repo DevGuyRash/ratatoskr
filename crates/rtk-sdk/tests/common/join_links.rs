@@ -290,6 +290,7 @@ pub async fn made_up_redeemers(world: &World, link: LinkId, url: &str, count: u8
             Some(rtk_proto::KeyPackageRef([n; 32])),
             alice.now(),
             &key,
+            &mut rtk_crypto::SeededRng::from_u64(900 + u64::from(n)),
         )
         .unwrap();
         let exchange = redemption.statement.exchange().unwrap();
@@ -297,7 +298,9 @@ pub async fn made_up_redeemers(world: &World, link: LinkId, url: &str, count: u8
             &opened.credential,
             redemption,
             b"nobody".to_vec(),
-        );
+            &mut rtk_crypto::SeededRng::from_u64(99),
+        )
+        .unwrap();
         let body = submission.encode().unwrap();
         let public = url.split('#').next().unwrap();
         rtk_links::client::redeem_ticket(&world.holder(), public, body)

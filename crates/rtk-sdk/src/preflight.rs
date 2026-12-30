@@ -100,6 +100,14 @@ impl Endpoint {
                 return Err(Outcome::NotVisible.into());
             }
             let info = crate::space::info(ctx, space)?;
+            if record
+                .policy
+                .policy
+                .disabled_link_levels
+                .contains(&input.level)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             input.target_confidentiality = info.confidentiality;
             input.target_host_confidential =
                 info.label == rtk_types::ConfidentialityLabel::HostConfidential;

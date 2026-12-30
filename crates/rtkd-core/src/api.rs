@@ -2482,6 +2482,32 @@ async fn serve_operation<E: ApiExecutor>(
             Err(status) => return status.into_response(),
         },
     };
+    if let Asking::Client((caller, _)) = &asking
+        && let Some(frontend) = caller.frontend
+    {
+        let (ack, notice) = match frontend {
+            crate::frontend::FrontendClass::HostTrusting => (
+                "host-trusting",
+                "Host-trusting browser. Whoever serves this page can change its code and read or change sealed content. Do not use it for host-confidential spaces.",
+            ),
+            crate::frontend::FrontendClass::LocallyInstalledBundle => (
+                "local-bundle",
+                "This local bundle trusts the installed daemon and its release signers to handle sealed content.",
+            ),
+        };
+        if !matches!(one_header(request.headers(),"rtk-browser-notice"),Ok(Some(value)) if value==ack)
+        {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Policy,
+                "waiting for browser trust disclosure before first operation"
+            );
+            return (StatusCode::PRECONDITION_REQUIRED,json_response(serde_json::json!({
+                "notice":notice,"served_by":request.headers().get(header::ORIGIN).and_then(|v|v.to_str().ok()),
+                "acknowledge_after_display":ack
+            }))).into_response();
+        }
+    }
     let spec = match rtk_api::operation(&name) {
         Ok(spec) => spec,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),

@@ -21,6 +21,9 @@ pub(crate) enum Subject {
     Org(OrgId),
     /// An unauthenticated caller (by network address).
     Address(std::net::IpAddr),
+    /// A shared serving budget across addresses and transports (§13.8).
+    #[cfg(feature = "gateway-links")]
+    Link(rtk_types::LinkId),
     /// A device.
     Device(crate::DeviceAddress),
     /// Whoever adds principals that did not sign for it.

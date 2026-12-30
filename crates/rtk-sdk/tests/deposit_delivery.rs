@@ -63,6 +63,7 @@ async fn waiting_secrets(
         rights: Default::default(),
         paste: false,
         drop: Some(DropSpec {
+            offer: None,
             uses: 5,
             secret_receiver: Some(rtk_links::machine::DropReceiver {
                 principal: creator.principal,

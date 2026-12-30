@@ -580,7 +580,7 @@ pub struct JoinLinkArgs {
     /// With --json such a link needs this. A link of your own server never does.
     #[arg(long)]
     pub accept_disclosure: bool,
-    /// The join link's whole URL, with its fragment; `@FILE` reads it.
+    /// An L0 handle or a join ticket including its fragment. `@FILE` reads it.
     #[arg(conflicts_with = "args")]
     pub url: Option<String>,
     /// Read the passphrase of an L2 link from this file.
@@ -2277,7 +2277,7 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
         // and the ceremony's confirmation and authentication.
         let mut step: serde_json::Map<String, Value> =
             serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
-        let (link, uploads) = redeemed_link(url, args.passphrase_file.as_deref())?;
+        let (link, uploads) = redeemed_link(url, args.passphrase_file.as_deref(), false)?;
         step.insert("step".into(), "redeem-link".into());
         step.insert(
             "link".into(),
@@ -2879,6 +2879,7 @@ fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceEr
 fn redeemed_link(
     url: &str,
     passphrase_file: Option<&Path>,
+    allow_handle: bool,
 ) -> Result<(JoinLinkInput, Vec<crate::transfer::Upload>), SurfaceError> {
     let url = match url.strip_prefix('@') {
         Some(path) => {
@@ -2886,10 +2887,14 @@ fn redeemed_link(
         }
         None => Zeroizing::new(url.to_owned()),
     };
-    let parsed =
-        rtk_links::urls::OpenUrl::parse(url.trim()).map_err(|_| SurfaceError::Malformed)?;
-    let public = rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
-        .map_err(|_| SurfaceError::Malformed)?;
+    let public = if allow_handle && !url.contains('#') && passphrase_file.is_none() {
+        rtk_links::urls::PublicLinkUrl::parse(url.trim())
+    } else {
+        let parsed =
+            rtk_links::urls::OpenUrl::parse(url.trim()).map_err(|_| SurfaceError::Malformed)?;
+        rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
+    }
+    .map_err(|_| SurfaceError::Malformed)?;
     let mut uploads = Vec::new();
     let mut upload = |bytes: Zeroizing<Vec<u8>>| {
         let id = crate::transfer::transfer_id();
@@ -2945,7 +2950,7 @@ fn join_link_invocation(
     url: &str,
     passphrase_file: Option<&Path>,
 ) -> Result<Invocation, SurfaceError> {
-    let (link, uploads) = redeemed_link(url, passphrase_file)?;
+    let (link, uploads) = redeemed_link(url, passphrase_file, true)?;
     let request = JoinRequest {
         space: None,
         link: Some(link),
@@ -3149,7 +3154,7 @@ async fn seal_deposit(
         .transpose()
         .map_err(|_| malformed("link passphrase"))?
         .map(rtk_crypto::Passphrase::new);
-    let opened = native_open(
+    let (opened, resolved) = native_open(
         NativeOpen {
             url: rtk_links::urls::OpenUrl::parse(&deposit.url)
                 .map_err(|error| (error.outcome(), "link URL".to_owned()))?,
@@ -3179,7 +3184,7 @@ async fn seal_deposit(
     let mut key = [0; 16];
     rand_core::OsRng.fill_bytes(&mut key);
     let request = LinkPostRequest {
-        credential_transfer: Some(stage(Zeroizing::new(deposit.url.as_bytes().to_vec()))),
+        credential_transfer: Some(stage(Zeroizing::new(resolved.as_bytes().to_vec()))),
         passphrase_transfer: deposit.passphrase.map(stage),
         link: descriptor.provenance.statement.link,
         ciphertext,
@@ -3579,7 +3584,7 @@ impl From<(Outcome, String)> for NativeRefusal {
 async fn native_open(
     native: NativeOpen,
     state_dir: Option<&Path>,
-) -> Result<rtk_links::linkbox::OpenedBox, NativeRefusal> {
+) -> Result<(rtk_links::linkbox::OpenedBox, Zeroizing<String>), NativeRefusal> {
     let state = state_dir
         .map(Path::to_owned)
         .unwrap_or_else(crate::default_state_dir);
@@ -3624,6 +3629,11 @@ async fn native_open(
     let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
         .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
         .id();
+    // Pass on the already resolved target. A short alias may allow only one visit.
+    let resolved = url
+        .fragment
+        .share(url.destination().url())
+        .map_err(|error| (error.outcome(), "pinned link URL".to_owned()))?;
     let fragment = url.fragment;
     let origin = fragment.origin().clone();
     let compute =
@@ -3661,7 +3671,7 @@ async fn native_open(
         .await
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?;
-    Ok(opened)
+    Ok((opened, resolved))
 }
 
 fn emit_native_open(
@@ -3669,6 +3679,10 @@ fn emit_native_open(
     opened: rtk_links::linkbox::OpenedBox,
     json_mode: bool,
 ) -> i32 {
+    let snapshot = (opened.provenance.statement.view_kind
+        == Some(rtk_links::linkbox::ViewKind::Snapshot))
+    .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
+    .flatten();
     if json_mode {
         let value = serde_json::json!({
             "operation": operation,
@@ -3682,6 +3696,7 @@ fn emit_native_open(
                 "outcome": null,
                 "result": {
                     "content": opened.content.as_slice(),
+                    "skipped": snapshot.as_ref().map(|value| value.skipped.len()),
                     "provenance": opened.provenance,
                 },
                 "proposal_id": null,
@@ -3692,11 +3707,7 @@ fn emit_native_open(
         emit_line(render(&value, true));
     } else {
         let mut stdout = io::stdout().lock();
-        let rendered = (opened.provenance.statement.view_kind
-            == Some(rtk_links::linkbox::ViewKind::Snapshot))
-        .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
-        .flatten()
-        .map(|snapshot| render_snapshot(&snapshot));
+        let rendered = snapshot.as_ref().map(render_snapshot);
         let content = rendered.as_deref().unwrap_or(&opened.content);
         if let Err(error) = stdout.write_all(content).and_then(|()| stdout.flush()) {
             eprintln!("Cannot write opened content: {error}");
@@ -5808,7 +5819,7 @@ where
     }
     if let Some(native) = invocation.native_open.take() {
         return match native_open(native, trusting.as_deref()).await {
-            Ok(opened) => emit_native_open(operation, opened, cli.json),
+            Ok((opened, _)) => emit_native_open(operation, opened, cli.json),
             Err(refusal) => refusal.emit(operation, cli.json),
         };
     }
@@ -6355,6 +6366,11 @@ where
         if matches!(operation, OperationId::Paste | OperationId::LinkCreate)
             && value["reply"]["status"] == "completed"
         {
+            if !cli.json
+                && let Some(notice) = value["reply"]["result"]["sharing_notice"].as_str()
+            {
+                eprintln!("{notice}");
+            }
             match crate::link::deliver(&client, &mut value, call_timeout).await {
                 Ok(Some(url)) => {
                     let passphrase = invocation.passphrase.take();

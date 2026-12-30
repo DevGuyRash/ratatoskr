@@ -491,8 +491,13 @@ impl Endpoint {
                 let credential = std::str::from_utf8(&credential)
                     .map_err(|_| crate::store::corrupt("ticket credential"))?;
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
-                let submission =
-                    TicketSubmission::new(&credential, redeemed.redemption, redeemed.claim);
+                let submission = TicketSubmission::new(
+                    &credential,
+                    redeemed.redemption,
+                    redeemed.claim,
+                    ctx.rng,
+                )
+                .map_err(mapped)?;
                 Ok((
                     held.url,
                     submission.encode().map_err(mapped)?,
@@ -634,7 +639,7 @@ fn settle(ctx: &Ctx<'_>, mut held: Waiting, decision: Decision) -> Result<()> {
 
 /// This device's redemption of the link it opened, with what it tells the creator.
 fn redeem(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     link: LinkId,
     mut held: Opened,
     principal: PrincipalId,
@@ -644,8 +649,8 @@ fn redeem(
     let keys = ctx.inner.keys();
     let (device, signer) = (ctx.inner.device, keys.signing());
     // The device makes one redemption of a link, and sends the same one again.
-    let redemption =
-        Redemption::sign(link, principal, device, None, ctx.now, signer).map_err(mapped)?;
+    let redemption = Redemption::sign(link, principal, device, None, ctx.now, signer, ctx.rng)
+        .map_err(mapped)?;
     let seen = view(ctx, &held.declaration, &redemption.statement, None)?;
     held.redemption = Some(Redeemed { redemption, claim });
     ctx.tx.put(OPENED, link.as_bytes(), &held)?;

@@ -6643,6 +6643,7 @@ async fn a_stop_that_whoever_let_it_in_left_out_still_holds_an_agents_links() {
         rights: Default::default(),
         paste: false,
         drop: Some(rtk_sdk::links::DropSpec {
+            offer: None,
             uses: 1,
             secret_receiver: None,
         }),

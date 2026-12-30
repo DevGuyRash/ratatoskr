@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkCreateRequest {
+    /// As the receiving member, prepare a signed drop offer for this creator instead of publishing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub receive_for: Option<PrincipalId>,
+    /// As creator, name the receiver by its signed offer returned from receive_for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_offer: Option<String>,
     /// Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query
     /// or a JSON value. It never leaves the caller's staging namespace and this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24,12 +31,16 @@ pub struct LinkCreateRequest {
     pub level: LinkLevel,
     #[schemars(with = "Via<rtk_policy::LinkVerb>")]
     pub verb: rtk_policy::LinkVerb,
-    #[schemars(with = "Via<rtk_policy::RetrievalMode>")]
-    pub mode: rtk_policy::RetrievalMode,
+    /// Defaults to once for tickets and L3 views, repeatable otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_policy::RetrievalMode>>")]
+    pub mode: Option<rtk_policy::RetrievalMode>,
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub messages: Vec<MessageRef>,
-    #[schemars(with = "Via<Timestamp>")]
-    pub expiry: Timestamp,
+    /// Omission selects the deployment lifetime for this level or ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expiry: Option<Timestamp>,
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
     #[schemars(with = "Option<Via<PrincipalId>>")]
@@ -140,6 +151,15 @@ pub struct LinkRequest {
     pub link: LinkId,
 }
 
+/// A fixed snapshot. Report how many messages were withheld without identifying them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkSnapshotView {
+    pub items: Vec<super::MessageView>,
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub skipped: usize,
+}
+
 /// Open by public ID with an existing local grant reference, never a credential in a URL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +202,15 @@ pub struct LinkPostRequest {
 /// Public link metadata. Key fragments and bearer credentials never enter this serializable type.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LinkView {
+    /// A prepared receiver has a signed offer and no URL. Give this to the named creator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_offer: Option<String>,
+    /// Who can open this link and where protection ends (§13.4–8).
+    #[serde(default)]
+    pub sharing_notice: String,
+    /// Messages omitted because their authors restricted derivatives.
+    #[serde(default)]
+    pub skipped: usize,
     /// The creator's private handoff of the shareable URL with its key fragment, available
     /// only in the caller's own staging namespace and only in the reply to the creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]

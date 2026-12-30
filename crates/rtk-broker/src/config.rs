@@ -526,6 +526,8 @@ pub struct Limits {
     pub retry_after_ms: u64,
     /// The largest request hop count accepted (§6.4).
     pub max_hops: u32,
+    /// How long a join request may wait for a decision (§13.9).
+    pub airlock_window_ms: u64,
     /// Maximum claim lease length (§14.2). Longer requests are refused, never silently shortened.
     pub claim_lease_ms: u64,
     /// A long-poll waits at most this long.
@@ -574,6 +576,7 @@ impl Default for Limits {
             catch_up_page: 128,
             retry_after_ms: 1_000,
             max_hops: crate::config::DEFAULT_MAX_HOPS,
+            airlock_window_ms: rtk_types::defaults::AIRLOCK_WINDOW.as_millis(),
             claim_lease_ms: rtk_proto::CLAIM_LEASE.as_millis(),
             long_poll_ms: 25_000,
             compute_threads: 0,
@@ -613,6 +616,7 @@ impl Limits {
             || self.write_timeout_ms == 0
             || self.session_ttl_ms == 0
             || self.replay_window_ms == 0
+            || self.airlock_window_ms == 0
             || self.claim_lease_ms == 0
             || self.wake_budget_window_ms == 0
             || self.max_blob_chunks == 0
@@ -686,7 +690,7 @@ pub struct RateLimits {
     pub reactions: Rate,
     /// Push pings, per device.
     pub pings: Rate,
-    /// Link fetches, per address.
+    /// Link fetches, per address and independently per link across all readers.
     pub link_fetches: Rate,
     /// Link and paste creations, per identity and per org (§13.3).
     pub link_creations: Rate,
