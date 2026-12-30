@@ -164,9 +164,11 @@ impl CallDriver {
         let (stop, mut stopped) = watch::channel(false);
         let mut changes = runtime.endpoint().changes();
         let local = runtime.clone();
+        let pending = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         let make_worker = move |space| {
             Arc::new(Mutex::new(Worker {
                 space,
+                pending: pending.clone(),
                 recording_root: local.state_directory().join("call-recordings"),
                 runtime: local.clone(),
                 config: config.clone(),
@@ -198,7 +200,9 @@ impl CallDriver {
                         }
                         let worker = worker.clone();
                         jobs.spawn(async move {
-                            let turn = worker.lock().await.turn(request.op, request.act).await;
+                            let mut worker = worker.lock().await;
+                            let turn = worker.turn(request.op, request.act).await;
+                            worker.update_pending();
                             let _ = request.response.send(turn);
                         });
                         continue;
@@ -223,7 +227,7 @@ impl CallDriver {
                 }
                 for (space, worker) in &workers {
                     if space.is_some() && let Ok(mut ready) = worker.clone().try_lock_owned() {
-                        jobs.spawn(async move { ready.sync().await; });
+                        jobs.spawn(async move { ready.sync().await; ready.update_pending(); });
                     }
                 }
             }
@@ -452,7 +456,12 @@ struct Starting {
     given_up: bool,
 }
 
+// Discovery must still report an unannounced local mute, end or leave
+// while the space worker waits on the network. Never hold this lock over I/O.
+type Pending = Arc<std::sync::Mutex<BTreeMap<SpaceId, (CallId, Outcome)>>>;
+
 struct Worker {
+    pending: Pending,
     space: Option<SpaceId>,
     runtime: EndpointRuntime,
     config: CallConfig,
@@ -1341,6 +1350,23 @@ impl Worker {
     }
 
     /// The call with what this device has not been able to tell the others.
+    fn update_pending(&self) {
+        let Some(space) = self.space else {
+            return;
+        };
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(live) = self.calls.get(&space)
+            && let Some(why) = live.awaiting()
+        {
+            pending.insert(space, (live.call, why));
+        } else {
+            pending.remove(&space);
+        }
+    }
+
     fn view(&self, state: &CallSession) -> dto::CallView {
         dto::CallView {
             announcement: state.announcement,
@@ -1369,11 +1395,19 @@ impl Worker {
             active: state.call.is_active(),
             hidden_speaking: state.call.mode() == SpeakingMode::Hidden,
             assurance: state.assurance(),
-            awaiting: self
-                .calls
-                .get(&state.call.space())
-                .filter(|live| live.call == state.call.id())
-                .and_then(LiveCall::awaiting),
+            awaiting: if self.space.is_none() {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&state.call.space())
+                    .filter(|(id, _)| *id == state.call.id())
+                    .map(|(_, why)| why.clone())
+            } else {
+                self.calls
+                    .get(&state.call.space())
+                    .filter(|live| live.call == state.call.id())
+                    .and_then(LiveCall::awaiting)
+            },
         }
     }
 
