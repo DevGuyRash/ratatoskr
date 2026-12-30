@@ -5527,6 +5527,118 @@ async fn an_invalid_commit_behind_an_unreadable_control_leads_nobody_away() {
     t.close(vec![]).await;
 }
 
+/// Bob asked an agent for something, and it may start.
+async fn agent_with_work(seed: u64) -> (Arc<ManualClock>, Team, Member, BrokerClient, MessageRef) {
+    let clock = clock_at(-60 * 60 * 1000);
+    let t = team_on(Pki::new(clock.clone()), seed).await;
+    let agent = Member::enroll(&t.pki, seed + 3, PrincipalKind::Agent).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &agent).await;
+    }
+    let c = t.connect(&agent).await;
+    t.admit(&agent).await;
+    t.confirmed(&agent).await;
+    let all = [&t.alice, &t.bob, &agent];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let bob = &t.bob.endpoint;
+    let op = "send".to_owned();
+    let capability = bob.request_capability(t.space, op.clone(), DurationMs::from_mins(50));
+    let spec = rtk_sdk::RequestSpec {
+        space: t.space,
+        thread: bob.space_info(t.space).await.unwrap().main_thread,
+        op,
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: bob.now().saturating_add(DurationMs::from_hours(1)),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (id, _) = bob.request(spec).await.unwrap();
+    t.b.as_ref().unwrap().wait_accepted(id, WAIT).await.unwrap();
+    let work = bob.sent_ref(id).await.unwrap();
+    t.caught_up(&all).await;
+    (clock, t, agent, c, work)
+}
+
+/// The host delivers a later message to an agent and leaves out the one before, of which it says nothing.
+/// The agent starts nothing until it has that one, nor after a restart. Then it goes on, unless it was
+/// a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_message_holds_an_agent_until_the_one_before_it_came() {
+    for (seed, stopped) in [(13_301, true), (13_311, false)] {
+        let (_, t, mut agent, c, work) = agent_with_work(seed).await;
+        c.close().await;
+        let missing = if stopped {
+            stop(&t, &t.alice, &t.a).await
+        } else {
+            says_text(&t, "nothing to stop for").await
+        };
+        let later = says_text(&t, "later").await;
+        let log = t.broker.log(t.space).await;
+        let at = |seq| {
+            let mut items = log.iter();
+            let found = items.find(|item| item.annotation.statement.seq == seq);
+            found.unwrap().clone()
+        };
+        assert!(!t.held(&agent).await);
+        agent.endpoint.process_delivery(at(later)).await.unwrap();
+        for restarted in [false, true] {
+            if restarted {
+                agent.reopen(&t.pki).await;
+            }
+            assert!(t.held(&agent).await);
+            let started = starts(&t, &agent, work).await;
+            assert_eq!(started, Err(Outcome::PolicyDenied), "{restarted}");
+        }
+        agent.endpoint.process_delivery(at(missing)).await.unwrap();
+        assert_eq!(t.info_cursor(&agent).await, later);
+        assert!(!t.held(&agent).await);
+        let expected = if stopped {
+            Err(Outcome::PolicyDenied)
+        } else {
+            Ok(())
+        };
+        assert_eq!(starts(&t, &agent, work).await, expected);
+        t.close(vec![]).await;
+    }
+}
+
+/// The host says nothing of a stop, and accepts what the agent sends after it. The acceptance may
+/// overtake what is on its way, so the agent is held only once that would have come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_message_shows_an_agent_that_one_before_it_is_missing() {
+    let (clock, t, agent, c, work) = agent_with_work(13_321).await;
+    let next = Seq(t.info_cursor(&agent).await.0 + 1);
+    t.broker.tell_instead(t.space, next, None);
+    assert_eq!(stop(&t, &t.alice, &t.a).await, next);
+    let thread = agent.endpoint.space_info(t.space).await.unwrap();
+    let sent = agent
+        .endpoint
+        .send_text(t.space, thread.main_thread, "said".into());
+    sent.await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.info_cursor(&t.alice).await > next
+    })
+    .await;
+    assert!(!t.held(&agent).await);
+    clock.advance(DurationMs::from_secs(5));
+    eventually(&agent.endpoint, || async { t.held(&agent).await }).await;
+    assert_eq!(starts(&t, &agent, work).await, Err(Outcome::PolicyDenied));
+    t.close(vec![c]).await;
+}
+
+async fn says_text(t: &Team, text: &str) -> Seq {
+    let alice = &t.alice.endpoint;
+    let thread = alice.space_info(t.space).await.unwrap().main_thread;
+    let sent = alice.send_text(t.space, thread, text.into()).await;
+    t.a.wait_accepted(sent.unwrap(), WAIT).await.unwrap()
+}
+
 /// Bob may stop nobody. Two things he took back never reached Carol's agent: what it may do for a
 /// request of his, and that his words may be quoted. It does not start on that request, and goes on
 /// with everything else (§12.1). What he says about his words in general later does not tell what else he
@@ -5802,6 +5914,13 @@ async fn a_member_that_refuses_who_asked_follows_who_took_a_step_over() {
     takes_a_step_over(10_901, Held::Refuses).await;
 }
 
+/// The same where they let him ask it for nothing before he asked. The agent keeps nothing of what he
+/// asked, does nothing for it, and follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_refused_the_request_when_it_came_follows_who_took_a_step_over() {
+    takes_a_step_over(10_921, Held::RefusedAtOnce).await;
+}
+
 /// Alice, who has the claim, waits for something herself and burned it. She does not even begin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_waits_for_something_burned_does_not_begin_a_step() {
@@ -5815,6 +5934,20 @@ enum Held {
     LacksARestriction,
     Waits,
     Refuses,
+    RefusedAtOnce,
+}
+/// `agent` lets Bob ask it for nothing any more.
+async fn refuses_bob(t: &Team, agent: &Member) {
+    let who = rtk_proto::ConsentSubject::Principal(t.bob.principal);
+    let (dispatch, deny) = (
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Deny,
+    );
+    let mut next = common::consent::manifest(agent).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.push(common::consent::rule(who, dispatch, deny));
+    agent.endpoint.narrow_consent(next).await.unwrap();
 }
 
 async fn takes_a_step_over(seed: u64, by: Held) {
@@ -5829,6 +5962,9 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         b.wait_accepted(sent, WAIT).await.unwrap();
         t.bob.endpoint.sent_ref(sent).await.unwrap()
     };
+    if by == Held::RefusedAtOnce {
+        refuses_bob(&t, &agent).await;
+    }
     let (work, step) = request_of(&t, &t.bob, b).await;
     let workflow = rtk_types::RequestId::from_bytes([61; 16]);
     let coordinates = async |member: &Member, client: &BrokerClient, command| {
@@ -5870,7 +6006,7 @@ async fn takes_a_step_over(seed: u64, by: Held) {
     t.caught_up(&[&t.alice, &t.bob, &agent]).await;
     match by {
         Held::WaitsToBegin => unreachable!("Alice did not begin"),
-        Held::LacksARestriction => {}
+        Held::LacksARestriction | Held::RefusedAtOnce => {}
         Held::Waits => {
             let deadline = agent.endpoint.now();
             let deadline = deadline.saturating_add(DurationMs::from_hours(2));
@@ -5878,18 +6014,7 @@ async fn takes_a_step_over(seed: u64, by: Held) {
             assert!(ready.unwrap());
             agent.endpoint.burn_local(note).await.unwrap();
         }
-        Held::Refuses => {
-            let who = rtk_proto::ConsentSubject::Principal(t.bob.principal);
-            let (dispatch, deny) = (
-                rtk_proto::ConsentAction::Dispatch,
-                rtk_proto::ConsentDecision::Deny,
-            );
-            let mut next = common::consent::manifest(&agent).await;
-            next.base_version = Some(next.version);
-            next.version += 1;
-            next.rules.push(common::consent::rule(who, dispatch, deny));
-            agent.endpoint.narrow_consent(next).await.unwrap();
-        }
+        Held::Refuses => refuses_bob(&t, &agent).await,
     }
     c.close().await;
 
@@ -5928,8 +6053,14 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         let ended = Some(rtk_delivery::WorkflowStepState::Done);
         assert_eq!(steps.state(step), ended);
         held.push(rtk_codec::to_vec(&view).unwrap());
-        let known = member.endpoint.body(work).await;
-        known.unwrap();
+        let known = member.endpoint.body(work).await.map(drop);
+        let keeps_it = by != Held::RefusedAtOnce || member.device != agent.device;
+        let expected = if keeps_it {
+            Ok(())
+        } else {
+            Err(Outcome::NotVisible)
+        };
+        assert_eq!(known.map_err(|error| error.outcome()), expected);
     }
     assert!(
         held.iter().all(|view| *view == held[0]),
@@ -5940,11 +6071,62 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         let own = agent.endpoint.coordinate(t.space, begins(2, true)).await;
         let expected = match by {
             Held::Waits => Outcome::DependencyBurned,
+            Held::RefusedAtOnce => Outcome::NotVisible,
             _ => Outcome::DeclinedByExecutor,
         };
         assert_eq!(own.unwrap_err().outcome(), expected);
     }
     t.close(vec![]).await;
+}
+
+/// What Bob asked for the agent refuses when it comes. It keeps none of that, cannot claim it or have a
+/// part of it done, and hears that he restricted and cancelled it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_refused_a_request_follows_it_and_does_nothing_for_it() {
+    let (t, agent, c, _) = asked(13_991).await;
+    let b = t.b.as_ref().unwrap();
+    refuses_bob(&t, &agent).await;
+    let (work, request) = request_of(&t, &t.bob, b).await;
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    assert_eq!(
+        starts(&t, &agent, work).await,
+        Err(Outcome::NotFound),
+        "it is not in the inbox"
+    );
+    let runner = rtk_sdk::EffectRunner::new(agent.endpoint.clone());
+    let claimed = runner.claim(&c, t.space, request, Generation(1)).await;
+    assert_eq!(
+        claimed.map(drop).unwrap_err().outcome(),
+        Outcome::NotVisible
+    );
+    let args = runner.outbound_arguments(t.space, request).await;
+    assert_eq!(args.map(drop).unwrap_err().outcome(), Outcome::NotVisible);
+    let part = submits(&t, &agent, Some(request)).await;
+    assert_eq!(
+        part.map(drop).unwrap_err().outcome(),
+        Outcome::DependencyMissing
+    );
+
+    let limit = rtk_policy::Constraint::Named("not any more".into());
+    forbid(&t, (&t.bob, b), request, &limit).await;
+    let cancel = rtk_delivery::SafetyCommand::Cancel {
+        request,
+        cleanup: Vec::new(),
+        reason: "not any more".into(),
+    };
+    let cancel = t.bob.endpoint.safety_control(t.space, cancel).await;
+    b.wait_accepted(cancel.unwrap(), WAIT).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    let mut seen = Vec::new();
+    for member in [&t.alice, &agent] {
+        let limits = member.endpoint.inherited_constraints(t.space, request);
+        assert!(limits.await.unwrap().as_set().contains(&limit));
+        let ended = member.endpoint.cancellation(t.space, request).await;
+        let ended = ended.unwrap().expect("it was cancelled");
+        seen.push(rtk_codec::to_vec(&ended).unwrap());
+    }
+    assert_eq!(seen[0], seen[1]);
+    t.close(vec![c]).await;
 }
 
 /// `by` puts `limit` on `request`; where that was sequenced.
@@ -6140,6 +6322,194 @@ async fn a_part_of_a_request_from_a_stale_bundle_is_as_old_as_the_whole() {
     w.t.caught_up(&[&w.agent]).await;
     assert_eq!(w.starts(part).await, Err(Outcome::EpochStale));
     w.t.close(vec![clients.0, clients.1]).await;
+}
+
+/// `member`, whose client is stopped, knows of a later revocation than Alice, and takes from a file of
+/// hers everything after `after`.
+async fn imports_what_is_stale(t: &Team, member: &Member, after: Seq) {
+    let most = rtk_proto::MAX_BUNDLE_LEN;
+    let files = (t.alice.endpoint).export_bundle(t.space, after, most, 100_000);
+    let files = files.await.unwrap();
+    member.endpoint.apply_feeds(t.pki.feeds(5)).await.unwrap();
+    for file in files {
+        let imported = member.endpoint.import_bundle(file).await.unwrap();
+        assert_eq!(imported.freshness, Some(Outcome::BundleStale));
+    }
+}
+/// What Bob takes back from the agent, each time of a request of its own.
+struct TakenBack {
+    restricted: MessageRef,
+    cancelled: MessageRef,
+    step: MessageRef,
+    /// The only one that he leaves as it is.
+    untouched: MessageRef,
+    workflow: rtk_types::RequestId,
+    /// Where he bound the step to the workflow, and where he cancelled that.
+    said: [Seq; 2],
+}
+async fn coordinates(
+    t: &Team,
+    (member, client): (&Member, &BrokerClient),
+    command: rtk_delivery::CoordinationCommand,
+) -> Seq {
+    let sent = member.endpoint.coordinate(t.space, command).await.unwrap();
+    client.wait_accepted(sent, WAIT).await.unwrap()
+}
+/// Bob asked the agent for four things, and takes back three of them once it is away.
+async fn takes_back(t: &Team, agent: &Member, c: BrokerClient) -> TakenBack {
+    use rtk_delivery::CoordinationCommand as Command;
+    let b = t.b.as_ref().unwrap();
+    let mut asked = Vec::new();
+    for _ in 0..4 {
+        asked.push(request_of(t, &t.bob, b).await);
+    }
+    t.caught_up(&[&t.alice, &t.bob, agent]).await;
+    c.close().await;
+    forbid(
+        t,
+        (&t.bob, b),
+        asked[0].1,
+        &rtk_policy::Constraint::Named("not any more".into()),
+    )
+    .await;
+    let cancel = rtk_delivery::SafetyCommand::Cancel {
+        request: asked[1].1,
+        cleanup: Vec::new(),
+        reason: "not any more".into(),
+    };
+    let cancel = t.bob.endpoint.safety_control(t.space, cancel).await;
+    b.wait_accepted(cancel.unwrap(), WAIT).await.unwrap();
+    let workflow = rtk_types::RequestId::from_bytes([62; 16]);
+    let steps = vec![rtk_delivery::WorkflowStep {
+        request: asked[2].1,
+        effect_class: rtk_types::EffectClass::E1,
+        compensation: None,
+        dependencies: Default::default(),
+    }];
+    let create = Command::CreateWorkflow { workflow, steps };
+    let created = coordinates(t, (&t.bob, b), create).await;
+    t.caught_up(&[&t.bob]).await;
+    let cancel = Command::CancelWorkflow {
+        workflow,
+        request: asked[2].1,
+    };
+    let cancelled = coordinates(t, (&t.bob, b), cancel).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    TakenBack {
+        restricted: asked[0].0,
+        cancelled: asked[1].0,
+        step: asked[2].0,
+        untouched: asked[3].0,
+        workflow,
+        said: [created, cancelled],
+    }
+}
+/// What `member` reads of the workflow, if it knows it.
+async fn steps(t: &Team, member: &Member, back: &TakenBack) -> Option<Vec<u8>> {
+    let view = member.endpoint.coordination(t.space, back.workflow).await;
+    view.ok().map(|view| rtk_codec::to_vec(&view).unwrap())
+}
+async fn starts(t: &Team, agent: &Member, work: MessageRef) -> Result<(), Outcome> {
+    assert_eq!(work.space, t.space);
+    let started = agent.endpoint.dispatch(work).await;
+    started.map(drop).map_err(|error| error.outcome())
+}
+
+/// The agent had the requests from the server. That Bob took them back, it reads only in a file older than
+/// what it knows. Nobody says it again, so it counts, also once the agent is back at the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_stale_bundle_takes_away_is_gone() {
+    let (t, agent, c, _) = asked(13_951).await;
+    let back = takes_back(&t, &agent, c).await;
+    imports_what_is_stale(&t, &agent, t.info_cursor(&agent).await).await;
+    let all_gone = async || {
+        for (work, refused) in [
+            (back.restricted, Outcome::PolicyDenied),
+            (back.cancelled, Outcome::PolicyDenied),
+            // A step waits for its turn, which does not come any more.
+            (back.step, Outcome::NotVisible),
+        ] {
+            assert_eq!(starts(&t, &agent, work).await, Err(refused));
+        }
+    };
+    all_gone().await;
+    let c = t.connect(&agent).await;
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    all_gone().await;
+    assert_eq!(
+        steps(&t, &agent, &back).await,
+        steps(&t, &t.alice, &back).await
+    );
+    starts(&t, &agent, back.untouched).await.unwrap();
+    t.close(vec![c]).await;
+}
+
+/// Bob, who administers nothing, takes out a device that its owner removed, and says by what he may. The
+/// agent reads both only in a file older than what it knows, and stays in the space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_bundle_shows_why_a_device_was_taken_out() {
+    let (t, agent, c, _) = asked(13_961).await;
+    let all = [&t.alice, &t.bob, &agent];
+    let (carol, d) = person(&t, 13_964, &all).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    c.close().await;
+    d.close().await;
+    let after = t.info_cursor(&agent).await;
+    let key = device_key(&carol);
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: carol.principal,
+        device: carol.device,
+        removed_at: t.pki.now(),
+    };
+    let removal = Signed::sign(removal, &key).unwrap();
+    let told = (t.bob.endpoint).record_device_removal(removal, key.verifying_key());
+    told.await.unwrap();
+    let out = t.bob.endpoint.remove_device(t.space, carol.device).await;
+    let b = t.b.as_ref().unwrap();
+    let out = b.wait_accepted(out.unwrap(), WAIT).await.unwrap();
+    t.caught_up(&[&t.alice]).await;
+    imports_what_is_stale(&t, &agent, after).await;
+    assert_eq!(t.info_cursor(&agent).await, out);
+    assert_eq!(t.state(&agent).await, SpaceState::Active);
+    let c = t.connect(&agent).await;
+    t.caught_up(&all).await;
+    assert_eq!(t.state(&agent).await, SpaceState::Active);
+    t.close(vec![c]).await;
+}
+
+/// The agent goes on without the control that cancels a workflow, or without that and the one that made
+/// it. It does not take up what Bob asked for until it has read them, and then it is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_lacks_the_end_of_a_workflow_begins_no_step_of_it() {
+    for (seed, both) in [(13_971, false), (13_981, true)] {
+        let (t, agent, c, _) = asked(seed).await;
+        let back = takes_back(&t, &agent, c).await;
+        let missing = &back.said[usize::from(!both)..];
+        deliver_altered(&t, &agent, missing, withhold).await;
+        // Which of his requests it was, the agent cannot tell.
+        for work in [back.step, back.untouched] {
+            assert_eq!(starts(&t, &agent, work).await, Err(Outcome::NotVisible));
+        }
+        let all_know = steps(&t, &t.alice, &back).await;
+        assert_ne!(steps(&t, &agent, &back).await, all_know);
+        let c = t.connect(&agent).await;
+        t.ask(&[(&agent, &c)]).await;
+        eventually(&agent.endpoint, || async {
+            starts(&t, &agent, back.untouched).await.is_ok()
+        })
+        .await;
+        assert_eq!(steps(&t, &agent, &back).await, all_know);
+        assert_eq!(
+            starts(&t, &agent, back.step).await,
+            Err(Outcome::NotVisible)
+        );
+        t.close(vec![c]).await;
+    }
 }
 
 /// The daemon restarts between the return and the agent's next look at its inbox. Nobody reads the old

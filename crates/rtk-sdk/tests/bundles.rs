@@ -843,7 +843,11 @@ async fn a_file_beyond_the_receive_window_can_be_retried_after_its_prefix() {
     let first = bob.endpoint.import_bundle(tail.clone()).await.unwrap();
     assert_eq!(first.items[0].waiting_for, None);
     assert_eq!(first.items[0].outcome, Some(Outcome::DependencyMissing));
+    // What was dropped was seen: until Bob has come to it, he may lack a stop.
+    let held = async || bob.endpoint.space_info(space).await.unwrap().agents_held;
+    assert!(held().await);
     bob.endpoint.import_bundle(prefix.clone()).await.unwrap();
+    assert!(held().await);
     assert_eq!(
         bob.endpoint.space_info(space).await.unwrap().cursor,
         sent[1023].seq
@@ -860,6 +864,7 @@ async fn a_file_beyond_the_receive_window_can_be_retried_after_its_prefix() {
         retried.items
     );
     assert_eq!(text_of(&bob, last).await, "offline 1024");
+    assert!(!held().await);
     assert_eq!(
         bob.endpoint
             .history(space)

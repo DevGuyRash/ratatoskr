@@ -3964,6 +3964,21 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     Ok(())
 }
 
+/// Whether `payload` widens a decision in whose place another was sequenced already. Everybody read that
+/// one, so it counts for nobody any more, whenever it is sequenced.
+pub(crate) fn lost_widening(ctx: &Ctx<'_>, payload: &Payload) -> Result<bool> {
+    let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
+        return Ok(false);
+    };
+    if name != WIDENING_CONTROL {
+        return Ok(false);
+    }
+    let next = publication(name, body)?.0;
+    let key = rtk_codec::to_vec(&(next.space, next.principal))?;
+    let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    Ok(held.is_some_and(|held| held.cg >= next.cg))
+}
+
 /// A queued export is checked again immediately before it is encrypted or transmitted.
 pub(crate) fn send_check(ctx: &mut Ctx<'_>, id: OutboxId, payload: &Payload) -> Result<()> {
     if let Payload::Control(ControlPayload::Domain { name, body }) = payload

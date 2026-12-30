@@ -591,7 +591,7 @@ fn apply_consent(
             )
             .map_err(at_step(5))?;
             if !result.is_allow() {
-                crate::request::refused(
+                crate::request::record_refusal_rule(
                     ctx,
                     opened.annotation().statement.message_ref(),
                     payload,
@@ -1180,6 +1180,55 @@ pub(crate) fn short(ctx: &Ctx<'_>) -> Result<Vec<(SpaceId, Seq)>> {
     }
     Ok(short)
 }
+/// The furthest position of a space that a verified item showed this device to exist, by space. It stays
+/// where the item itself is dropped for being too far ahead.
+const SEEN: &str = "seen-ahead";
+#[derive(Default, Serialize, Deserialize)]
+struct Seen {
+    /// By a delivery. The broker delivers in order, so what is missing before it is missing.
+    delivered: Seq,
+    /// By the acceptance of an own send, or by a notice. Those overtake deliveries that are on their
+    /// way: with the position that was missing then, and since when.
+    announced: Option<(Seq, Seq, Timestamp)>,
+}
+/// How long a delivery may take that an acceptance or a notice overtook.
+const OVERTAKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(5);
+
+fn note_seen(ctx: &Ctx<'_>, cursor: Seq, seq: Seq, item: &Sequenced) -> Result<()> {
+    let key = item.annotation().statement.space;
+    let mut seen: Seen = ctx.tx.get(SEEN, key.as_bytes())?.unwrap_or_default();
+    if matches!(item, Sequenced::Delivery { .. }) {
+        seen.delivered = seen.delivered.max(seq);
+    } else {
+        let missing = Seq(cursor.0.saturating_add(1));
+        seen.announced = Some(match seen.announced {
+            Some((furthest, before, since)) if before == missing => {
+                (furthest.max(seq), missing, since)
+            }
+            Some((furthest, ..)) => (furthest.max(seq), missing, ctx.now),
+            None => (seq, missing, ctx.now),
+        });
+    }
+    ctx.tx.put(SEEN, key.as_bytes(), &seen)
+}
+/// Whether this device knows of a position in `space` that it did not come to yet. What it lacks before
+/// that may be a stop. Not asked while an item is applied, which is itself such a position.
+pub(crate) fn behind(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    if ctx.waiting.get() != Waiting::Free {
+        return Ok(false);
+    }
+    let (Some(record), Some(seen)) = (
+        space::find(ctx.tx, space)?,
+        ctx.tx.get::<Seen>(SEEN, space.as_bytes())?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(seen.delivered > record.cursor
+        || seen.announced.is_some_and(|(furthest, _, since)| {
+            furthest > record.cursor && ctx.now.saturating_since(since) >= OVERTAKEN
+        }))
+}
+
 /// A verified item at the next position may hold a later withdrawal
 /// behind it even after the initial resume, or after a bundle import.
 pub(crate) fn waiting_at_cursor(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
@@ -1292,6 +1341,9 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
             settle_own(ctx, entry, annotation.clone())?;
         }
         return Ok(Taken::Already);
+    }
+    if !crate::contradiction::lost(ctx.tx, statement.space)? {
+        note_seen(ctx, record.cursor, statement.seq, &item)?;
     }
     match &item {
         // The broker sends what the space's authority decided ahead of the messages and only once,
@@ -2755,7 +2807,7 @@ fn at_sequenced_time<T>(
     at_time(ctx, annotation.statement.delivered_at, apply)
 }
 
-/// Decrypt inside a savepoint; on any MLS failure undo its state writes.
+/// Apply something inside a savepoint; on any failure undo its writes, as with MLS state.
 fn with_savepoint<T>(tx: &Tx<'_>, apply: impl FnOnce() -> Result<T>) -> Result<T> {
     tx.raw().execute_batch("SAVEPOINT rtk_mls")?;
     match apply() {
@@ -3313,7 +3365,7 @@ fn take_opened(
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }
-            return Ok(Processed::Done(deny(
+            let denied = deny(
                 ctx,
                 &annotation,
                 &header,
@@ -3323,7 +3375,26 @@ fn take_opened(
                 step,
                 outcome,
                 receipts,
-            )?));
+            )?;
+            // Step 5 asks this member alone.
+            if step == 5
+                && let Some(deadline) = deadline
+            {
+                let recorded = with_savepoint(ctx.tx, || {
+                    crate::request::record_refused(
+                        ctx,
+                        &annotation,
+                        &header,
+                        sender.principal,
+                        deadline,
+                        history_only,
+                    )
+                });
+                if let Err(outcome) = verdict(recorded)? {
+                    tracing::info!(target: "rtk_sdk", %outcome, "a refused request counts for nobody");
+                }
+            }
+            return Ok(Processed::Done(denied));
         }
     };
     // §7.3, §8.6: a member who joined mid-request may never have seen even

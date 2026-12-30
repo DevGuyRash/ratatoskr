@@ -1745,7 +1745,14 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
         {
             return Ok(SendGate::Refused);
         }
-        if verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err() {
+        // A widening that lost its generation is void for everybody. If it may have left, only the
+        // broker can say what became of it, and what follows waits for that answer. So it goes again as
+        // it is, and what it takes back is carried on once it was sequenced.
+        let settles =
+            crate::derivation::lost_widening(ctx, &body.payload)? && !can_unlink(ctx, entry)?;
+        if !settles
+            && verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err()
+        {
             return Ok(SendGate::Refused);
         }
     }

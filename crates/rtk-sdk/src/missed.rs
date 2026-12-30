@@ -725,6 +725,16 @@ pub(crate) fn may_have_taken_back(
         *seq > given && gap.takes_away && gap.sender.is_none_or(|sender| sender == principal)
     }))
 }
+/// Whether `principal` may have taken something away before `message` without this device having read it.
+pub(crate) fn lacks_a_withdrawal_before(
+    tx: &Tx<'_>,
+    message: rtk_types::MessageRef,
+    principal: PrincipalId,
+) -> Result<bool> {
+    Ok(gaps(tx, message.space)?.iter().any(|(seq, gap)| {
+        *seq < message.seq && gap.takes_away && gap.sender.is_none_or(|sender| sender == principal)
+    }))
+}
 /// Whether anybody may have taken something back in `space` without this device having read it.
 pub(crate) fn lacks_a_withdrawal(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.values().any(|gap| gap.takes_away))

@@ -76,7 +76,7 @@ pub(crate) fn feedback_key(ctx: &mut Ctx<'_>) -> Result<rtk_crypto::X25519Public
 }
 
 /// A refusal is durable even if a request carried an unusable feedback key.
-pub(crate) fn refused(
+pub(crate) fn record_refusal_rule(
     ctx: &Ctx<'_>,
     message: MessageRef,
     payload: &RequestPayload,
@@ -246,6 +246,7 @@ fn carried(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<rtk_proto:
 /// endpoint's own storage where they are missing without a burn recorded
 /// ([`crate::store::kept`]) or differ from the ones its message carries.
 pub(crate) fn args(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<Zeroizing<Vec<u8>>> {
+    require_readable(tx, space, request)?;
     let args = crate::store::kept(
         tx.get_secret(kind::REQUEST, &key(space, request))?,
         "request arguments",
@@ -266,6 +267,7 @@ pub(crate) fn effect_key(
     space: SpaceId,
     request: RequestId,
 ) -> Result<rtk_crypto::EffectKey> {
+    require_readable(tx, space, request)?;
     let bytes = crate::store::kept(
         tx.get_secret(kind::EFFECT_KEY, &key(space, request))?,
         "effect key",
@@ -335,6 +337,53 @@ pub(crate) fn record(
         &record,
         Some(&payload.args),
     )
+}
+
+/// Record a sequenced request that only this member's own rules refuse. Its claims, its workflow, its
+/// result and its cancellation count for the others, and so they are followed here as well (§6.6). Kept
+/// is what stays of one whose content burned, and nothing here carries it out ([`refused`]).
+pub(crate) fn record_refused(
+    ctx: &crate::endpoint::Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    requester: PrincipalId,
+    deadline: Timestamp,
+    history_only: bool,
+) -> Result<()> {
+    let statement = &header.statement;
+    if load(ctx.tx, statement.space, statement.request_id)?.is_some() {
+        return Err(Outcome::CasConflict.into());
+    }
+    let record = RequestRecord {
+        space: statement.space,
+        header: header.clone(),
+        annotation: annotation.clone(),
+        requester,
+        op: String::new(),
+        deadline,
+        claim: None,
+        result: None,
+        history_only,
+    };
+    crate::request_lifecycle::submit(ctx.tx, &record)?;
+    store(ctx.tx, &record)?;
+    crate::safety::record_request(ctx, &record)
+}
+
+/// Whether this member refused `held` when it came. It keeps no content of it then.
+pub(crate) fn refused(tx: &Tx<'_>, held: &RequestRecord) -> Result<bool> {
+    let message = held.message();
+    Ok(crate::receive::message(tx, message.space, message.seq)?
+        .is_some_and(|held| matches!(held.status, crate::receive::MessageStatus::Denied(_))))
+}
+/// `not-visible` for a request that [`refused`] names.
+fn require_readable(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    if let Some(held) = load(tx, space, request)?
+        && refused(tx, &held)?
+    {
+        return Err(Outcome::NotVisible.into());
+    }
+    Ok(())
 }
 
 /// A sequenced claim-related state change on a request (`claim`, `renew`, `decline`): the

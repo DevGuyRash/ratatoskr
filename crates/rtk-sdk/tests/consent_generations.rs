@@ -2510,8 +2510,9 @@ async fn an_offline_bridge_withdrawal_survives_a_general_refusal() {
 /// away, Bob's controllers sign there that his messages may stay in the space, which takes back a part of
 /// what he allowed. The laptop renews the same decision meanwhile and gets the generation. What the phone's
 /// signed decision takes back ends in force all the same, and what it grants does not, whether the phone
-/// reads of the renewal before it sends or the decision was `underway` to the broker by then.
-async fn a_signed_decision_loses_its_generation(seed: u64, underway: bool) {
+/// reads of the renewal before it sends or the decision has left it by then. What the phone writes after
+/// that goes out.
+async fn a_signed_decision_loses_its_generation(seed: u64, left: Left) {
     let clock = common::OffClock::default();
     let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
     let mut t = Unconfirmed::undecided_by(pki, seed).await;
@@ -2525,10 +2526,9 @@ async fn a_signed_decision_loses_its_generation(seed: u64, underway: bool) {
     let signed = common::consent::as_it_reads(&phone, body.unwrap());
     let lost = phone.endpoint.widen_derivative_consent(signed).await;
     let lost = lost.unwrap();
-    let sealed = if underway {
-        phone.endpoint.outbox_batch(1).await.unwrap()
-    } else {
-        Vec::new()
+    let sealed = match left {
+        Left::No => Vec::new(),
+        Left::Arrives | Left::Unanswered => phone.endpoint.outbox_batch(1).await.unwrap(),
     };
     clock.advance(rtk_types::DurationMs::from_mins(31));
     eventually(&t.bob.endpoint, || async {
@@ -2539,16 +2539,16 @@ async fn a_signed_decision_loses_its_generation(seed: u64, underway: bool) {
         t.holds(&t.alice).await == (3, DerivativeValue::Allow, false)
     })
     .await;
-    for (_, message) in sealed {
+    let arrives = matches!(left, Left::Arrives);
+    for (_, message) in sealed.into_iter().filter(|_| arrives) {
         let taken = t.broker.sequence_raw(phone.device, message).await;
         assert!(taken.is::<rtk_proto::SendAccepted>());
     }
     let p = common::consent::online(&t.broker, &phone).await;
     let refused = p.wait_accepted(lost, WAIT).await.unwrap_err();
-    let expected = if underway {
-        rtk_types::Outcome::CasConflict
-    } else {
-        rtk_types::Outcome::PolicyDenied
+    let expected = match left {
+        Left::No => rtk_types::Outcome::PolicyDenied,
+        Left::Arrives | Left::Unanswered => rtk_types::Outcome::CasConflict,
     };
     assert_eq!(rtk_types::HasOutcome::outcome(&refused), expected);
     for member in [&t.alice, &t.bob] {
@@ -2558,18 +2558,38 @@ async fn a_signed_decision_loses_its_generation(seed: u64, underway: bool) {
         .await;
     }
     assert_eq!(t.holds(&phone).await.1, DerivativeValue::Deny);
+    let thread = phone
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let later = phone.endpoint.send_text(t.space, thread, "later".into());
+    p.wait_accepted(later.await.unwrap(), WAIT).await.unwrap();
     p.close().await;
     t.close().await;
+}
+/// Whether the phone's decision left it before it read of the other, and what the broker did with it.
+enum Left {
+    No,
+    Arrives,
+    Unanswered,
+}
+
+/// The broker never got the decision, or never said so. The phone cannot know which.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_decision_without_an_answer_holds_nothing_up() {
+    a_signed_decision_loses_its_generation(5331, Left::Unanswered).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_signed_decision_that_read_of_another_takes_back_what_it_would_have() {
-    a_signed_decision_loses_its_generation(5311, false).await;
+    a_signed_decision_loses_its_generation(5311, Left::No).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_signed_decision_sequenced_after_another_takes_back_what_it_would_have() {
-    a_signed_decision_loses_its_generation(5321, true).await;
+    a_signed_decision_loses_its_generation(5321, Left::Arrives).await;
 }
 
 /// Bob's controllers sign on two devices at once that his decision is widened, on the laptop to

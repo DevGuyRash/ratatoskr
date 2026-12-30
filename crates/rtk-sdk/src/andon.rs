@@ -172,10 +172,10 @@ pub(crate) fn in_doubt(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
         || crate::newcomer::doubted(ctx, space)?)
 }
 /// The andon on what this device itself starts or carries out in `space`: the one in force for its
-/// principal with the stops it keeps to, and both controls while the device may be behind. It says
-/// nothing about anybody else's work, and no shared event is judged by it.
+/// principal with the stops it keeps to, and both controls while the device may be behind, or knows of a
+/// later message than it came to. It says nothing about anybody else's work, and no shared event is judged by it.
 pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
-    if in_doubt(ctx, space)? {
+    if in_doubt(ctx, space)? || crate::receive::behind(ctx, space)? {
         return Ok(Andon {
             pause_dispatch: true,
             stop_execution: true,
@@ -194,7 +194,9 @@ pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
 /// Whether this device's agents are held in `space` by what only this device knows: it may be behind,
 /// or keeps to a stop that the member who let it in again does not know.
 pub(crate) fn held_here(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    Ok(in_doubt(ctx, space)? || !kept(ctx.tx, space)?.is_empty())
+    Ok(in_doubt(ctx, space)?
+        || crate::receive::behind(ctx, space)?
+        || !kept(ctx.tx, space)?.is_empty())
 }
 
 impl Endpoint {
