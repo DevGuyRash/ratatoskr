@@ -327,6 +327,12 @@ fn respond(status: StatusCode, content_type: &'static str, body: Bytes) -> Respo
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Include refusals and malformed requests. All unknown paths share the same response.
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
     rtk_net::tls::insert_hsts(headers);
     response
 }
@@ -1730,11 +1736,6 @@ fn locator_page() -> Response<Body> {
     );
     let headers = response.headers_mut();
     headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
-    headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'"),
     );
@@ -1908,11 +1909,6 @@ where
             if let Some(guide) = guide {
                 headers.insert(rtk_net::fetch::LINK_GUIDE, guide);
             }
-            headers.insert(
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
-            );
-            headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
             headers.insert(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(

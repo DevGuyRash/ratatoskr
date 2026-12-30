@@ -131,6 +131,11 @@ where
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         };
+        if matches!(request.frame.op.as_str(), READ | POST)
+            && !crate::links::permit_fetch(&shared, link)
+        {
+            return Err(BrokerError::not_found());
+        }
         crate::links::check_read(&shared, &request.caller, space).await?;
         let restore = rtk_store::RestoreDecision::Serve;
         let store = crate::links::store(&shared, space, &restore)?;

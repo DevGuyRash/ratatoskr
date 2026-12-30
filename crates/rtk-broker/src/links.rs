@@ -153,6 +153,31 @@ fn credential_key(link: LinkId, credential: [u8; 32]) -> BrokerResult<DedupKey> 
     )?))
 }
 
+/// Charge the same link across public, session and gateway requests. Do this before
+/// lookup so the limit cannot distinguish a live ID from a missing one.
+pub(super) fn permit_fetch<P, J>(shared: &Shared<P, J>, link: LinkId) -> bool
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let rate = shared.rates.link_fetches;
+    let allowed = shared.limiter.allow(
+        "links.fetch",
+        &[(crate::limits::Subject::Link(link), rate)],
+        shared.now(),
+    );
+    if !allowed {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Link,
+            "shared link fetch limit reached",
+            limit = rate.count,
+            window_ms = rate.per_ms
+        );
+    }
+    allowed
+}
+
 /// The link that `id` names in a URL, in its one canonical spelling.
 fn link_named(id: &str) -> Option<LinkId> {
     let bytes = data_encoding::BASE32_NOPAD.decode(id.as_bytes()).ok()?;
@@ -960,6 +985,12 @@ where
         // releasing the worker. A deposit timeout is no verdict on an earlier try.
         let deadline = tokio::time::Instant::now() + crate::server::LINK_LOOKUP;
         Box::pin(async move {
+            if let Some(link) = link_named(&request.id)
+                && let Ok(shared) = self.shared()
+                && !permit_fetch(&shared, link)
+            {
+                return LinkAnswer::NotFound;
+            }
             let deposit =
                 request.post && !request.body.is_empty() && request.authorization.is_some();
             rtk_links::serving::lookup_until(

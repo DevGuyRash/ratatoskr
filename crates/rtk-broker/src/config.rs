@@ -638,7 +638,7 @@ pub struct RateLimits {
     pub sessions: Rate,
     /// Push pings, per device.
     pub pings: Rate,
-    /// Link fetches, per address.
+    /// Link fetches, per address and independently per link across all readers.
     pub link_fetches: Rate,
     /// Link and paste creations, per identity and per org (§13.3).
     pub link_creations: Rate,
