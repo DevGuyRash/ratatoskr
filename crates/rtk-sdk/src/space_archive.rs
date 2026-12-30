@@ -126,7 +126,7 @@ impl Positions {
 }
 
 /// A member's retrieval of what the space sequenced while this device was not in it. Its
-/// receiving key is the row's secret.
+/// outstanding request alone has a receiving key in the row's secret column.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Fetch {
     /// Where that begins: the start of the space, or the last position before a restore.
@@ -318,7 +318,6 @@ pub(crate) fn joined(
             owed.insert(head.sender, known + 1, head.position);
         }
     }
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(ctx.random());
     ctx.tx.put_with_secret(
         FETCH,
         space.as_bytes(),
@@ -331,7 +330,7 @@ pub(crate) fn joined(
             answered: BTreeMap::new(),
             ask: None,
         },
-        Some(seed.as_slice()),
+        None,
     )
 }
 
@@ -768,10 +767,7 @@ fn unanswered(
     if fetch.declared != custodians && record.state == SpaceState::Active {
         fetch.declared = custodians.to_vec();
         fetch.first = there.iter().map(|(device, _)| *device).collect();
-        let seed = fetch_seed(ctx, record.space)?;
-        let key = record.space.as_bytes();
-        ctx.tx
-            .put_with_secret(FETCH, key, &fetch, Some(seed.as_slice()))?;
+        ctx.tx.put(FETCH, record.space.as_bytes(), &fetch)?;
     }
     let here: BTreeSet<DeviceId> = there.iter().map(|(device, _)| *device).collect();
     there.retain(|(device, _)| match fetch.answered.get(device) {
@@ -834,7 +830,9 @@ fn ask(
     attempts: u32,
 ) -> Result<()> {
     let request = RequestId::from_bytes(ctx.random());
-    let seed = fetch_seed(ctx, record.space)?;
+    // A retry or the next page retires the old key. Otherwise history
+    // could reopen a whole page after individual archive entries burn.
+    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(ctx.random());
     fetch.ask = Some(Ask {
         request,
         custodian,
@@ -995,7 +993,7 @@ pub(crate) fn receive_page(
             });
             fetch.answered.insert(sender.0, waited);
             ctx.tx
-                .put_with_secret(FETCH, space.as_bytes(), &fetch, Some(seed.as_slice()))
+                .put_with_secret(FETCH, space.as_bytes(), &fetch, None)
         }
     }
 }
