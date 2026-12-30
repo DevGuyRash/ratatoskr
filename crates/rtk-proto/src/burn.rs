@@ -359,9 +359,11 @@ impl Checkpoint {
             &(self.space, self.epoch, self.epoch_authenticator),
         )?;
         Ok(digest
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(8)
-            .map(|bytes| format!("{:05}", u16::from_be_bytes([bytes[0], bytes[1]])))
+            .map(|bytes| format!("{:05}", u16::from_be_bytes(*bytes)))
             .collect::<Vec<_>>()
             .join(" "))
     }
