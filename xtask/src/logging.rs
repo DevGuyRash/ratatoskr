@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, fs, path::Path};
 #[derive(Default, Debug)]
 pub struct Inventory {
     pub legacy: usize,
+    pub notes: Vec<usize>,
+    pub internal: Vec<usize>,
     pub detail: Vec<usize>,
     pub setups: Vec<usize>,
 }
@@ -29,7 +31,9 @@ pub fn inventory(source: &str) -> Result<Inventory, String> {
                         | "set_boxed_logger"
                         | "set_dispatcher"
                         | "set_global_subscriber" => found.setups.push(at),
+                        "note" if next('!') => found.notes.push(at),
                         "development_detail" => found.detail.push(at),
+                        "__write_note" => found.internal.push(at),
                         "tracing"
                             if next(':')
                                 || matches!(tokens.get(i.wrapping_sub(1)),Some(TokenTree::Ident(id)) if id=="use"||id=="crate") =>
@@ -90,8 +94,18 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
                 .replace('\\', "/");
             let source = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let found = inventory(&source).map_err(|error| format!("{name}: {error}"))?;
+            // The macro owns the literal/field grammar. Calling its expansion
+            // directly would admit arbitrary static strings.
+            if !matches!(
+                name.as_str(),
+                "crates/rtk-env/src/log/fields.rs" | "crates/rtk-env/src/log/mod.rs"
+            ) {
+                for line in found.internal {
+                    problems.push(format!("{name}:{line}: use note! for literal diagnostics"));
+                }
+            }
             for line in found.detail {
-                if name != "crates/rtk-env/src/log/mod.rs" {
+                if name != "crates/rtk-env/src/log/fields.rs" {
                     println!("{name}:{line}: development_detail");
                     if name.starts_with("crates/rtk-custodian/")
                         || name.starts_with("crates/rtk-crypto/")

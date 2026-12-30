@@ -957,7 +957,12 @@ impl Extensions {
         };
         if let Ok(logs) = logs {
             for log in logs {
-                rtk_env::log::development_detail(rtk_env::log::Step::Extension, || log.to_string());
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Extension,
+                    "extension emitted a diagnostic",
+                    development_detail = log.to_string()
+                );
             }
         }
         // Like the logs above: what the process hands over counts only under a grant this

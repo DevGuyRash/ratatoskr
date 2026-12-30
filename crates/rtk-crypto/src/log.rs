@@ -2,32 +2,63 @@
 //! The development wrapper has no generic Display or Debug implementation for credentials.
 //! ```compile_fail
 //! fn reject(effect_key: rtk_crypto::EffectKey) {
-//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || effect_key);
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", development_detail = effect_key);
 //! }
 //! ```
 //! ```compile_fail
 //! fn reject(private_key: rtk_crypto::SigningKey) {
-//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || private_key);
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", development_detail = private_key);
 //! }
 //! ```
 //! ```compile_fail
 //! fn reject(passphrase: rtk_crypto::Passphrase) {
-//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || passphrase);
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", development_detail = passphrase);
 //! }
 //! ```
 //! ```compile_fail
 //! fn reject(secret_key: rtk_crypto::AeadKey) {
-//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || secret_key);
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", development_detail = secret_key);
 //! }
 //! ```
 //! ```compile_fail
 //! fn reject(secret_value: zeroize::Zeroizing<Vec<u8>>) {
-//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || secret_value);
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", development_detail = secret_value);
 //! }
 //! ```
 //! ```compile_fail
 //! fn reject(token: zeroize::Zeroizing<String>) {
-//!     rtk_crypto::log::development_detail(rtk_crypto::log::Step::Client, || token);
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", development_detail = token);
+//! }
+//! ```
+//! The same credential types cannot be ordinary fields.
+//! ```compile_fail
+//! fn reject(effect_key: rtk_crypto::EffectKey) {
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", value = effect_key);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(private_key: rtk_crypto::SigningKey) {
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", value = private_key);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(passphrase: rtk_crypto::Passphrase) {
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", value = passphrase);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(secret_key: rtk_crypto::AeadKey) {
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", value = secret_key);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(secret_value: zeroize::Zeroizing<Vec<u8>>) {
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", value = secret_value);
+//! }
+//! ```
+//! ```compile_fail
+//! fn reject(token: zeroize::Zeroizing<String>) {
+//!     rtk_crypto::log::note!(Warn, rtk_crypto::log::Step::Client, "refused", value = token);
 //! }
 //! ```
 pub use rtk_env::log::*;
@@ -63,6 +94,7 @@ pub const PRIVATE: Files = Files {
     open: |p| crate::private_fs::open(p),
 };
 
+#[track_caller]
 pub fn init(program: Program, state: Option<PathBuf>) {
     start(program, state.map(|s| s.join(".ratatoskr-logs")), PRIVATE);
 }

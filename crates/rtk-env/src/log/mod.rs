@@ -1,21 +1,56 @@
 //! Local diagnostics (§§7.5, 7.11, 9.3, 16.2d, 17.5). No subscriber consumes arbitrary
 //! tracing fields. The only producer queue accepts the private Record type.
 //!
-//! Ordinary events have no text slot, even in a development build.
+//! The ordinary form accepts only literal sentences and individually admitted types.
 //! ```compile_fail
-//! use rtk_env::log::{failure, Step};
-//! failure(Step::Api, "message, title, file, query or external response");
+//! use rtk_env::log::{note, Step};
+//! let private = "runtime text";
+//! note!(Warn, Step::Api, private);
 //! ```
 //! ```compile_fail
-//! use rtk_env::log::{failure, Step};
-//! failure(Step::Api, [0u8; 32]);
+//! use rtk_env::log::{note, Step};
+//! note!(Warn, Step::Api, "refused", cause = "text");
 //! ```
 //! ```compile_fail
-//! use rtk_env::log::{failure, Step};
-//! failure(Step::Api, std::io::Error::other("a private error"));
+//! use rtk_env::log::{note, Step};
+//! note!(Warn, Step::Api, "refused", cause = String::new());
 //! ```
+//! ```compile_fail
+//! use rtk_env::log::{note, Step};
+//! note!(Warn, Step::Api, "refused", cause = [0u8; 32]);
+//! ```
+//! ```compile_fail
+//! use rtk_env::log::{note, Step};
+//! note!(Warn, Step::Api, "refused", cause = vec![0u8]);
+//! ```
+//! ```compile_fail
+//! use rtk_env::log::{note, Step};
+//! note!(Warn, Step::Api, "refused", cause = std::io::Error::other("private"));
+//! ```
+//! ```compile_fail
+//! use rtk_env::log::{note, Step};
+//! note!(Warn, Step::Api, "refused", cause = format_args!("{:?}", 1));
+//! ```
+//! ```compile_fail
+//! use rtk_env::log::{note, Step};
+//! note!(Warn, Step::Api, "refused", cause = format_args!("{}", 1));
+//! ```
+//! ```compile_fail
+//! use rtk_env::log::{note, Step};
+//! note!(Warn, Step::Api, "refused", cause = rtk_types::Kind::Text);
+//! ```
+//! ```compile_fail
+//! use rtk_env::log::{note, Step};
+//! fn reject(handle: rtk_types::SecretHandle) {
+//!     note!(Info, Step::Api, "handle selected", handle);
+//! }
+//! ```
+mod fields;
+pub use crate::note;
+#[doc(hidden)]
+pub use fields::{__write_note, Form};
 mod files;
-pub use files::{Files, Filter, read, select};
+pub use files::{Files, Filter, LEVELS, human, read, select};
 use rtk_types::{AttemptId, HasOutcome, MessageRef, Outcome, RequestId};
 use serde::Serialize;
 use std::{
@@ -131,7 +166,9 @@ enum Event {
     Link,
     Lost,
     Ready,
-    Detail,
+    Note,
+    Change,
+    Wait,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -155,17 +192,30 @@ struct Record {
     event: Event,
     operation: Option<&'static str>,
     outcome: Option<&'static str>,
-    rule: Option<Step>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sentence: Option<&'static str>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    fields: std::collections::BTreeMap<&'static str, fields::Value>,
     elapsed_us: Option<u64>,
     limit_us: Option<u64>,
     number: Option<u64>,
     request: Option<RequestId>,
     attempt: Option<AttemptId>,
     message: Option<MessageRef>,
+    file: String,
     line: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    detail_omitted: bool,
     dev: bool,
     #[cfg(feature = "dev-logs")]
     detail: Option<String>,
+}
+
+impl Record {
+    fn locate(&mut self, site: &std::panic::Location<'_>) {
+        self.file = source_file(site.file());
+        self.line = site.line();
+    }
 }
 
 fn micros(d: Duration) -> u64 {
@@ -293,6 +343,22 @@ enum Command {
 }
 static LOG: OnceLock<Logger> = OnceLock::new();
 
+// Cargo normally supplies a workspace-relative name. Strip any absolute or
+// remapped prefix. A panic in a dependency may only give us a basename.
+fn source_file(file: &str) -> String {
+    let file = file.replace('\\', "/");
+    for (offset, _) in file.rmatch_indices("crates/") {
+        let path = &file[offset..];
+        if (offset == 0 || file[..offset].ends_with('/'))
+            && path.starts_with("crates/rtk")
+            && !path.split('/').any(|p| p == "..")
+        {
+            return path.to_owned();
+        }
+    }
+    file.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
 impl Logger {
     #[track_caller]
     fn record(&self, step: Step, event: Event, level: Level) -> Record {
@@ -308,14 +374,17 @@ impl Logger {
             event,
             operation: context.operation,
             outcome: None,
-            rule: None,
+            sentence: None,
+            fields: Default::default(),
             elapsed_us: None,
             limit_us: None,
             number: None,
             request: None,
             attempt: None,
             message: None,
+            file: source_file(std::panic::Location::caller().file()),
             line: std::panic::Location::caller().line(),
+            detail_omitted: false,
             dev: DEVELOPMENT,
             #[cfg(feature = "dev-logs")]
             detail: None,
@@ -348,13 +417,6 @@ pub fn ready(step: Step) {
 #[track_caller]
 pub fn failure(step: Step, outcome: &Outcome) {
     emit(step, Event::Failed, Level::Error, |r| {
-        r.outcome = Some(outcome.diagnostic_name())
-    });
-}
-#[track_caller]
-pub fn refusal(rule: Step, outcome: &Outcome) {
-    emit(rule, Event::Refused, Level::Warn, |r| {
-        r.rule = Some(rule);
         r.outcome = Some(outcome.diagnostic_name())
     });
 }
@@ -399,34 +461,10 @@ pub fn causes(error: &(dyn std::error::Error + 'static)) -> String {
     }
 }
 
-/// Only reviewed non-credential sources. The ordinary implementation neither calls nor
-/// formats the input. A fragment is never part of a diagnostic, even in development.
-#[track_caller]
-pub fn development_detail(step: Step, text: impl FnOnce() -> String) {
-    #[cfg(not(feature = "dev-logs"))]
-    {
-        let _ = text;
-        emit(step, Event::Detail, Level::Debug, |_| {});
-    }
-    #[cfg(feature = "dev-logs")]
-    {
-        if LOG
-            .get()
-            .is_none_or(|l| matches!(l.program, Program::Custodian))
-        {
-            return;
-        }
-        emit(step, Event::Detail, Level::Debug, |r| {
-            let value = text();
-            let value = value.split('#').next().unwrap_or_default();
-            r.detail = Some(value[..value.floor_char_boundary(value.len().min(2048))].to_owned());
-        });
-    }
-}
-
 /// A start and exactly one completion, cancellation or unwind.
 pub struct Span {
     step: Step,
+    site: &'static std::panic::Location<'static>,
     start: Instant,
     limit: Option<u64>,
     context: Context,
@@ -435,28 +473,38 @@ pub struct Span {
 impl Span {
     #[track_caller]
     pub fn begin(step: Step, limit: Option<Duration>) -> Self {
+        Self::at(step, limit, std::panic::Location::caller())
+    }
+    fn at(
+        step: Step,
+        limit: Option<Duration>,
+        site: &'static std::panic::Location<'static>,
+    ) -> Self {
         let limit = limit.map(micros);
-        emit(step, Event::Start, Level::Info, |r| r.limit_us = limit);
+        emit(step, Event::Start, Level::Info, |r| {
+            r.locate(site);
+            r.limit_us = limit;
+        });
         Self {
             step,
+            site,
             start: Instant::now(),
             limit,
             context: Context::current(),
             done: false,
         }
     }
-    #[track_caller]
     fn close(&mut self, event: Event, level: Level, outcome: Option<&Outcome>) {
         self.done = true;
         self.context.enter(|| {
             emit(self.step, event, level, |r| {
+                r.locate(self.site);
                 r.elapsed_us = Some(micros(self.start.elapsed()));
                 r.limit_us = self.limit;
                 r.outcome = outcome.map(Outcome::diagnostic_name);
             })
         });
     }
-    #[track_caller]
     pub fn finish(mut self, outcome: Option<&Outcome>) {
         self.close(
             Event::Stop,
@@ -468,7 +516,6 @@ impl Span {
             outcome,
         );
     }
-    #[track_caller]
     pub fn result<T, E: HasOutcome>(self, result: Result<T, E>) -> Result<T, E> {
         self.finish(result.as_ref().err().map(HasOutcome::outcome).as_ref());
         result
@@ -490,12 +537,14 @@ impl Drop for Span {
     }
 }
 
-pub async fn observe<T, E: HasOutcome>(
+#[track_caller]
+pub fn observe<T, E: HasOutcome>(
     step: Step,
     limit: Option<Duration>,
     f: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    Span::begin(step, limit).result(f.await)
+) -> impl Future<Output = Result<T, E>> {
+    let site = std::panic::Location::caller();
+    async move { Span::at(step, limit, site).result(f.await) }
 }
 
 /// Preserve the typed result at a transaction boundary, including rollback.
@@ -507,10 +556,12 @@ pub fn transaction<T, E: HasOutcome>(result: Result<T, E>) -> Result<T, E> {
     result
 }
 
+#[track_caller]
 pub fn task<F: Future>(step: Step, f: F) -> impl Future<Output = F::Output> {
     let ctx = Context::current();
+    let site = std::panic::Location::caller();
     ctx.scope(async move {
-        let span = Span::begin(step, None);
+        let span = Span::at(step, None, site);
         let value = f.await;
         span.finish(None);
         value
@@ -552,6 +603,7 @@ pub fn directory() -> Option<PathBuf> {
         .map(|p| p.join(".ratatoskr-logs"))
 }
 
+#[track_caller]
 pub fn start(program: Program, directory: Option<PathBuf>, files: Files) {
     #[cfg(feature = "dev-logs")]
     {
@@ -585,7 +637,9 @@ pub fn start(program: Program, directory: Option<PathBuf>, files: Files) {
     std::panic::set_hook(Box::new(move |info| {
         if !Context::current().quiet && std::thread::current().name() != Some("rtk-diagnostics") {
             flush(Event::Panic, Level::Error, |r| {
-                r.line = info.location().map_or(0, |l| l.line())
+                if let Some(site) = info.location() {
+                    r.locate(site);
+                }
             });
         }
         old(info);
@@ -595,6 +649,7 @@ pub fn start(program: Program, directory: Option<PathBuf>, files: Files) {
 
 // The terminal record and the sync acknowledgement travel together. Even if ordinary
 // events have filled the queue it cannot sync successfully without the last record.
+#[track_caller]
 fn flush(event: Event, level: Level, fields: impl FnOnce(&mut Record)) {
     let Some(log) = LOG.get() else { return };
     if Context::current().quiet {
@@ -619,6 +674,7 @@ fn flush(event: Event, level: Level, fields: impl FnOnce(&mut Record)) {
 }
 
 /// Call before process::exit, which does not run destructors.
+#[track_caller]
 pub fn exit(success: bool) {
     let level = if success { Level::Info } else { Level::Error };
     flush(Event::Exit, level, |r| {
@@ -626,4 +682,50 @@ pub fn exit(success: bool) {
             r.outcome = Some(Outcome::Failed.diagnostic_name());
         }
     });
+}
+
+// Strip each address fragment separately. A hash in prose, a source location
+// or an issue number is ordinary text. Keep the rest of a chain of causes.
+#[cfg(feature = "dev-logs")]
+fn without_fragments(text: &str) -> String {
+    let mut result = String::new();
+    let mut start = 0;
+    let mut fragment = false;
+    for (i, ch) in text.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '"' | '<' | '>' | '`') {
+            start = i + ch.len_utf8();
+            fragment = false;
+        } else if ch == '#' && !fragment {
+            let prefix = &text[start..i];
+            fragment = prefix.contains("://")
+                || prefix.starts_with("//")
+                || prefix.to_ascii_lowercase().contains("ratatoskr:");
+            start = i + 1;
+        }
+        if !fragment {
+            if result.len() + ch.len_utf8() > 2048 {
+                break;
+            }
+            result.push(ch);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_repository_paths_retain_directories() {
+        for file in [
+            "crates/rtk-env/src/log/mod.rs",
+            "/build/root/crates/rtk-env/src/log/mod.rs",
+            r"C:\build\root\crates\rtk-env\src\log\mod.rs",
+        ] {
+            assert_eq!(super::source_file(file), "crates/rtk-env/src/log/mod.rs");
+        }
+        assert_eq!(
+            super::source_file("/build/cache/dependency/src/lib.rs"),
+            "lib.rs"
+        );
+    }
 }

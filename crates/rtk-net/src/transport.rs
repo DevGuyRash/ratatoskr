@@ -391,7 +391,13 @@ impl Network {
                 ErrorKind::Connect => Step::Connect,
                 _ => Step::Network,
             };
-            log::refusal(rule, &rtk_types::HasOutcome::outcome(error));
+            log::note!(
+                Refused,
+                rule,
+                "outbound connection did not pass the network checks",
+                outcome = rtk_types::HasOutcome::outcome(error),
+                first_byte_written = error.first_byte_written
+            );
         }
         span.result(result)
     }

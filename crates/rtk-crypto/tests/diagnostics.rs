@@ -10,11 +10,40 @@ fn record() {
     }
     log::init(Program::Cli, None);
     let rule = "outside-data".parse::<RuleId>().unwrap();
-    log::refusal(Step::Policy, &Outcome::ProhibitedCombination { rule });
-    log::development_detail(Step::Client, || "dev-canary#fragment-canary".into());
+    let mut evaluated = false;
+    log::note!(
+        Refused,
+        Step::Policy,
+        "combination prohibited",
+        outcome = Outcome::ProhibitedCombination { rule },
+        development_detail = {
+            evaluated = true;
+            "dev-canary#42 <https://invalid.test/path?q#fragment-canary> after #7\nratatoskr:loc/a#fragment-canary end".into()
+        }
+    );
+    assert_eq!(evaluated, log::DEVELOPMENT);
+    log::note!(
+        Info,
+        Step::Client,
+        "continuing",
+        actor = rtk_types::PrincipalId::from_bytes([1; 16]),
+        org = rtk_types::OrgId::from_bytes([2; 16]),
+        thread = rtk_types::ThreadId::from_bytes([3; 16]),
+        request = rtk_types::RequestId::from_bytes([4; 16]),
+        attempt = rtk_types::AttemptId::from_bytes([5; 16]),
+        effect = rtk_types::EffectId::from_bytes([6; 32]),
+        proposal = rtk_types::ProposalId::from_bytes([7; 16]),
+        handle = rtk_types::SecretHandleId::from_bytes([8; 16]),
+        registration = rtk_types::RegistrationId::from_bytes([9; 16])
+    );
     Context::current().sealed().enter(|| {
         log::failure(Step::Custodian, &Outcome::PolicyDenied);
-        log::development_detail(Step::Custodian, || "charged-canary".into());
+        log::note!(
+            Warn,
+            Step::Custodian,
+            "charged-canary",
+            development_detail = "charged-canary".into()
+        );
     });
     log::exit(true);
 }
@@ -40,7 +69,41 @@ fn private_records_and_sealed_scope() {
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[0]["event"], "start");
     assert_eq!(rows[1]["outcome"], "prohibited-combination");
+    assert_eq!(rows[1]["event"], "refused");
+    assert_eq!(rows[1]["sentence"], "combination prohibited");
+    if log::DEVELOPMENT {
+        assert_eq!(
+            rows[1]["detail"],
+            "dev-canary#42 <https://invalid.test/path?q> after #7\nratatoskr:loc/a end"
+        );
+    } else {
+        assert_eq!(rows[1]["detail_omitted"], true);
+        assert!(rows[1].get("detail").is_none());
+    }
+    assert_eq!(log::human(&rows[1]).lines().count(), 1);
+    assert_eq!(
+        log::human(&rows[1]).contains("dev-canary#42"),
+        log::DEVELOPMENT
+    );
+    let identifiers = rows[2]["fields"].as_object().unwrap();
+    assert_eq!(identifiers.len(), 9);
+    for id in identifiers.values() {
+        let mut selected = rows.clone();
+        log::select(
+            &mut selected,
+            Filter {
+                id: Some(id.as_str().unwrap()),
+                level: Some("warn"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(selected, [rows[1].clone()]);
+    }
     assert_eq!(rows[3]["event"], "exit");
+    for row in &rows {
+        assert_eq!(row["file"], "crates/rtk-crypto/tests/diagnostics.rs");
+        assert!(row["line"].as_u64().unwrap() > 0);
+    }
     let path = dir.read_dir().unwrap().next().unwrap().unwrap().path();
     let text = fs::read_to_string(&path).unwrap();
     assert_eq!(text.contains("dev-canary"), log::DEVELOPMENT);
@@ -153,7 +216,15 @@ fn panic_retains_typed_failure_without_the_payload() {
         rows.iter()
             .any(|r| r["step"] == "transaction" && r["outcome"] == "fenced")
     );
-    assert!(rows.iter().any(|r| r["event"] == "panic"));
+    let panic = rows.iter().find(|r| r["event"] == "panic").unwrap();
+    assert_eq!(panic["file"], "crates/rtk-crypto/tests/diagnostics.rs");
+    assert!(
+        include_str!("diagnostics.rs")
+            .lines()
+            .nth(panic["line"].as_u64().unwrap() as usize - 1)
+            .unwrap()
+            .contains("panic-payload-canary")
+    );
     assert!(
         rows.iter()
             .all(|r| !r.to_string().contains("panic-payload-canary"))

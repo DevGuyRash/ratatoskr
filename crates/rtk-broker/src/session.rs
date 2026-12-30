@@ -2474,7 +2474,14 @@ where
     };
     let outcome = result.as_ref().err().map(rtk_types::HasOutcome::outcome);
     if let Some(outcome) = &outcome {
-        rtk_env::log::refusal(rtk_env::log::Step::Broker, outcome);
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Broker,
+            "broker did not admit or complete the frame",
+            read,
+            sequenced,
+            outcome
+        );
     }
     span.finish(outcome.as_ref());
     if sequenced

@@ -2342,8 +2342,13 @@ async fn run(
         .join("authority/enrollment-broker.toml")
         .try_exists()
         .unwrap_or_else(|error| {
-            log::development_detail(Step::Enrollment, || rtk_env::log::causes(&error));
-            log::failure(Step::Enrollment, &Outcome::Failed);
+            log::note!(
+                Error,
+                Step::Enrollment,
+                "could not check for enrollment configuration",
+                outcome = Outcome::Failed,
+                development_detail = log::causes(&error)
+            );
             false
         });
     let enrollment_enabled = enrollment && cfg!(feature = "broker") && authority == Ok(true);
@@ -2353,7 +2358,14 @@ async fn run(
             required: false,
         });
     } else if enrollment {
-        log::refusal(Step::Enrollment, &Outcome::CapabilityAbsent);
+        log::note!(
+            Refused,
+            Step::Enrollment,
+            "enrollment requires broker support and a running authority",
+            broker = cfg!(feature = "broker"),
+            authority = authority == Ok(true),
+            outcome = Outcome::CapabilityAbsent
+        );
     }
     // With a remote custodian and no authority, nothing is supervised.
     let supervisor = if plan.children.is_empty() {

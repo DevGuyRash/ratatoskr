@@ -10,11 +10,15 @@ fn gate_sees_imports_nested_macros_setups_and_details() {
         tokio::select! { _ = wait() => tracing::info!("x") }
         log::warn!("x");
         let _ = "tracing::error!()";
-        log::development_detail(Step::Api, || text());
+        log::note!(Warn, Step::Api, "failed", development_detail = text());
+        log::note!(Change, Step::Api, "busy", from = false, to = true);
+        log::note!(Refused, Step::Api, "too large", bytes, limit);
+        log::note!(Wait, Step::Api, "reply", limit = limit, elapsed = elapsed);
     }"#;
     let found = logging::inventory(source).unwrap();
     assert_eq!(found.legacy, 3);
     assert_eq!(found.setups.len(), 1);
+    assert_eq!(found.notes.len(), 4);
     assert_eq!(found.detail.len(), 1);
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("crates/example/src");
@@ -23,11 +27,24 @@ fn gate_sees_imports_nested_macros_setups_and_details() {
     std::fs::write(&path, source).unwrap();
     assert_eq!(logging::check(root.path()).unwrap().len(), 2);
     std::fs::write(
-        path,
+        &path,
         "fn f() { rtk_env::log::failure(Step::Api,&Outcome::Failed); }",
     )
     .unwrap();
     assert!(logging::check(root.path()).unwrap().is_empty());
+    std::fs::write(
+        path,
+        "fn f() { log::__write_note(step, form, text, fill); }",
+    )
+    .unwrap();
+    let dir = root.path().join("crates/rtk-custodian/src");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.rs"),
+        r#"fn f() { log::note!(Debug, Step::Custodian, "no", development_detail = text()); }"#,
+    )
+    .unwrap();
+    assert_eq!(logging::check(root.path()).unwrap().len(), 2);
 }
 
 #[test]

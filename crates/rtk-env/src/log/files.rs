@@ -1,5 +1,6 @@
 //! Account-private segmented JSON lines (§§7.5, 9.3, 16.2d). Only this thread touches storage.
 use super::{Command, Event, LOG, Level, Logger, Record, Step, now};
+use serde_json::Value;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -171,7 +172,7 @@ pub struct Filter<'a> {
     pub since_us: u64,
 }
 
-pub fn read(files: Files, dir: &Path, filter: Filter<'_>) -> io::Result<Vec<serde_json::Value>> {
+pub fn read(files: Files, dir: &Path, filter: Filter<'_>) -> io::Result<Vec<Value>> {
     (files.directory)(dir)?;
     let mut rows = Vec::new();
     for (timestamp, path) in segments(dir)?.into_iter().rev().take(SEGMENTS) {
@@ -200,17 +201,52 @@ pub fn read(files: Files, dir: &Path, filter: Filter<'_>) -> io::Result<Vec<serd
     Ok(rows)
 }
 
+// A frequently shared identifier (space, device, generation) selects the
+// stories that mention it. It must never become a bridge between stories.
+fn mentions(value: &Value, id: &str) -> bool {
+    if id.contains(':') && value.as_str() == Some(id) {
+        return true;
+    }
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.iter().any(|(key, v)| match key.as_str() {
+        "header_digest" | "space" => v.as_str() == Some(id),
+        "seq" | "generation" => id.split_once(':').is_some_and(|(kind, number)| {
+            kind == key && v.as_u64().is_some_and(|n| number.parse() == Ok(n))
+        }),
+        _ => false,
+    })
+}
+
+/// Accepted minimum levels in increasing severity.
+pub const LEVELS: [&str; 4] = ["debug", "info", "warn", "error"];
+fn severity(level: &str) -> Option<usize> {
+    LEVELS.iter().position(|s| *s == level)
+}
+
 /// Join only explicit link events. A request can have several attempts and a retry can be
 /// in another process. Build the index before applying level or time constraints.
-pub fn select(rows: &mut Vec<serde_json::Value>, filter: Filter<'_>) {
+pub fn select(rows: &mut Vec<Value>, filter: Filter<'_>) {
     use std::collections::{HashMap, HashSet};
     let mut selected = HashSet::new();
     if let Some(id) = filter.id {
         let mut graph = HashMap::<&str, Vec<&str>>::new();
-        for row in rows.iter().filter(|r| r["event"] == "link") {
+        let mut pending = vec![id];
+        for row in rows.iter() {
             let Some(story) = row["story"].as_str() else {
                 continue;
             };
+            if mentions(&row["message"], id)
+                || row["fields"]
+                    .as_object()
+                    .is_some_and(|fields| fields.values().any(|v| mentions(v, id)))
+            {
+                pending.push(story);
+            }
+            if row["event"] != "link" {
+                continue;
+            }
             for key in [
                 &row["request"],
                 &row["attempt"],
@@ -222,7 +258,6 @@ pub fn select(rows: &mut Vec<serde_json::Value>, filter: Filter<'_>) {
                 }
             }
         }
-        let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             if selected.insert(id.to_owned())
                 && let Some(next) = graph.remove(id)
@@ -235,11 +270,80 @@ pub fn select(rows: &mut Vec<serde_json::Value>, filter: Filter<'_>) {
         row["time_us"]
             .as_u64()
             .is_some_and(|t| t >= filter.since_us)
-            && filter.level.is_none_or(|level| row["level"] == level)
+            && filter.level.is_none_or(|level| {
+                severity(level).is_some_and(|min| {
+                    row["level"]
+                        .as_str()
+                        .and_then(severity)
+                        .is_some_and(|n| n >= min)
+                })
+            })
             && (filter.id.is_none()
                 || row["story"]
                     .as_str()
                     .is_some_and(|id| selected.contains(id)))
     });
     rows.sort_by_key(|r| r["time_us"].as_u64());
+}
+
+/// Render the same selected row for a terminal. Even development text or a
+/// damaged service file must not inject a second line or terminal controls.
+pub fn human(row: &Value) -> String {
+    use std::fmt::Write;
+    let text = |key: &str| row[key].as_str().unwrap_or("?");
+    let us = row["time_us"].as_u64().unwrap_or_default();
+    let time = rtk_types::Timestamp::from_millis(us / 1000).rfc3339();
+    let mut line = format!(
+        "{}{:03}Z {}[{}] {} {}:{} {} {}",
+        time.trim_end_matches('Z'),
+        us % 1000,
+        text("program"),
+        row["pid"],
+        text("level"),
+        text("file"),
+        row["line"],
+        text("step"),
+        text("event")
+    );
+    if let Some(sentence) = row["sentence"].as_str() {
+        line.push(' ');
+        line.push_str(sentence);
+    }
+    for key in [
+        "operation",
+        "outcome",
+        "request",
+        "attempt",
+        "message",
+        "number",
+        "limit_us",
+        "elapsed_us",
+    ] {
+        if !row[key].is_null() {
+            let _ = write!(line, " {key}={}", row[key]);
+        }
+    }
+    if let Some(fields) = row["fields"].as_object() {
+        for (key, value) in fields {
+            let _ = write!(line, " {key}={value}");
+        }
+    }
+    if row["detail_omitted"] == true {
+        line.push_str(" detail=omitted");
+    } else if !row["detail"].is_null() {
+        let _ = write!(line, " detail={}", row["detail"]);
+    }
+    let _ = write!(line, " story={}", text("story"));
+    if !line.chars().any(char::is_control) {
+        return line;
+    }
+    let mut safe = String::new();
+    for ch in line.chars() {
+        if ch.is_control() {
+            safe.extend(ch.escape_debug());
+        } else {
+            safe.push(ch);
+        }
+    }
+    safe
 }

@@ -356,10 +356,13 @@ impl AgentState {
         let name = match std::fs::read_to_string(directory.join(AGENT_NAME)) {
             Ok(name) => Some(name),
             Err(error) => {
-                rtk_env::log::failure(rtk_env::log::Step::Agent, &Outcome::Failed);
-                rtk_env::log::development_detail(rtk_env::log::Step::Agent, || {
-                    rtk_env::log::causes(&error)
-                });
+                rtk_env::log::note!(
+                    Error,
+                    rtk_env::log::Step::Agent,
+                    "agent name could not be read",
+                    outcome = Outcome::Failed,
+                    development_detail = rtk_env::log::causes(&error)
+                );
                 None
             }
         };
@@ -433,10 +436,13 @@ impl AgentState {
 /// disk, the next start completes it again.
 fn finished(directory: &FsPath) {
     if let Err(error) = unmark(directory) {
-        rtk_env::log::failure(rtk_env::log::Step::Agent, &Outcome::Failed);
-        rtk_env::log::development_detail(rtk_env::log::Step::Agent, || {
-            rtk_env::log::causes(&error)
-        });
+        rtk_env::log::note!(
+            Error,
+            rtk_env::log::Step::Agent,
+            "could not remove the agent marker",
+            outcome = Outcome::Failed,
+            development_detail = rtk_env::log::causes(&error)
+        );
     }
 }
 
@@ -2352,7 +2358,12 @@ async fn execute<E: ApiExecutor>(
         .as_str()
         .and_then(|v| v.parse::<Outcome>().ok());
     if let Some(outcome) = &outcome {
-        rtk_env::log::refusal(rtk_env::log::Step::Policy, outcome);
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Policy,
+            "operation returned a refusal",
+            outcome
+        );
     }
     span.finish(outcome.as_ref());
     Ok(value)
@@ -2400,7 +2411,13 @@ async fn operation<E: ApiExecutor>(
                     StatusCode::INTERNAL_SERVER_ERROR => (Step::Api, Outcome::Failed),
                     _ => (Step::Api, Outcome::Malformed),
                 };
-                log::refusal(step, &outcome);
+                log::note!(
+                    Refused,
+                    step,
+                    "local API rejected the request",
+                    status = status.as_u16(),
+                    outcome
+                );
             }
             response
         })

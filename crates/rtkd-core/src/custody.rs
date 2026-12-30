@@ -1935,7 +1935,12 @@ impl Calls {
         }
         let answer = log::observe(Step::Custodian, None, self.answer_inner(command, bytes)).await?;
         if let Answer::Refused(outcome) = &answer {
-            log::refusal(Step::Custodian, outcome);
+            log::note!(
+                Refused,
+                Step::Custodian,
+                "custodian rejected the command",
+                outcome
+            );
         }
         Ok(answer)
     }
