@@ -1216,6 +1216,7 @@ pub struct KeyView {
         description = "Canonical RCE artifact: RoleBinding. Signatures and authority are verified by the executor."
     )]
     pub bindings: Vec<Rce<rtk_proto::RoleBinding>>,
+    pub attestations: Vec<rtk_labels::ux::KeyAttestation>,
     pub revoked: bool,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub external_status_checked_at: Option<Timestamp>,

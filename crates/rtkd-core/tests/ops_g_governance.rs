@@ -1796,6 +1796,13 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
         .unwrap();
     for card in [&observed, listed] {
         let json = serde_json::to_value(card).unwrap();
+        let pairs = json["attestations"].as_array().unwrap();
+        assert_eq!(pairs.len(), 1);
+        let pair = &pairs[0];
+        assert_eq!(pair["purpose"], "controller");
+        assert!(pair["controller_to_key"].as_str().unwrap().contains(&principal.to_string()));
+        assert!(pair["key_to_principal"].as_str().unwrap().contains(&principal.to_string()));
+        assert_eq!(pair["expiry"], serde_json::to_value(binding.expiry).unwrap());
         assert_eq!(
             json["external_status_warning"],
             "external-status-stale: An external revocation could be unseen."

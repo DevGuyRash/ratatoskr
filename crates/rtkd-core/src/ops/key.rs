@@ -102,6 +102,7 @@ pub(super) async fn views(
             revoked: false,
             external_status_checked_at: None,
             external_status_warning: None,
+            attestations: Vec::new(),
         });
     }
     if principal != runtime.principal() {
@@ -185,6 +186,7 @@ pub(super) async fn views(
                 revoked: false,
                 external_status_checked_at: None,
                 external_status_warning: None,
+            attestations: Vec::new(),
             });
             items
                 .last_mut()
@@ -194,6 +196,13 @@ pub(super) async fn views(
         // The authority's watch precedes the journal copy and knows its configured bound.
         if !item.bindings.contains(&encoded) {
             item.bindings.push(encoded);
+            item.attestations.push(rtk_labels::ux::KeyAttestation {
+                purpose: binding.role.kt_name().into(),
+                valid_from: binding.validity_start,
+                expiry: binding.expiry,
+                controller_to_key: format!("The controller of {principal} signed that this key belongs to the principal"),
+                key_to_principal: format!("This key signed that it belongs to {principal}"),
+            });
             item.external_status_checked_at = item.external_status_checked_at.max(checked_at);
             if !binding.status_sources.is_empty()
                 && checked_at.is_none_or(|at| !at.is_fresh(now, polling))

@@ -639,6 +639,7 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
         external_status_warning: None,
         revoked,
         two_way_attested: None,
+        attestations: Vec::new(),
     };
     let facts = endpoint
         .identity_facts(runtime.principal())
@@ -722,7 +723,8 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
             },
             revoked: view.revoked,
             // A binding is installed only after both directions verified (§4.11).
-            two_way_attested: external.then_some(!view.bindings.is_empty()),
+            two_way_attested: external.then_some(!view.attestations.is_empty()),
+            attestations: view.attestations,
             roles,
             key,
         });

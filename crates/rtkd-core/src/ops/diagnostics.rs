@@ -1080,6 +1080,7 @@ async fn explain_endpoint(
                 revoked: false,
                 external_status_checked_at: None,
                 external_status_warning: None,
+            attestations: Vec::new(),
             });
         }
         let external_key = result.key.as_ref().is_some_and(|key| {

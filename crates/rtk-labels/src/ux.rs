@@ -580,6 +580,18 @@ pub enum ExternalKeyStatus {
     CheckedAt(#[schemars(with = "u64")] Timestamp),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeyAttestation {
+    /// The purpose of the signed pair, separate from any current authority.
+    pub purpose: String,
+    #[schemars(with = "u64")]
+    pub valid_from: Timestamp,
+    #[schemars(with = "u64")]
+    pub expiry: Timestamp,
+    pub controller_to_key: String,
+    pub key_to_principal: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyMaterialView {
     /// The key's identifier, in hex.
     pub key: String,
@@ -591,6 +603,7 @@ pub struct KeyMaterialView {
     /// Whether both directions of its identity attestation were verified when it was bound.
     /// `null` for a native key, which needs none.
     pub two_way_attested: Option<bool>,
+    pub attestations: Vec<KeyAttestation>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyAnswer {
@@ -1095,6 +1108,9 @@ impl SecurityAnswer {
                         key.external_status_warning
                             .as_ref()
                             .map(|warning| format!(" ({warning})")),
+                        (!key.attestations.is_empty()).then(|| key.attestations.iter().map(|pair| {
+                            format!("\n  {} ({} to {}): {}. {}. Control at signing time only.", pair.purpose, when(pair.valid_from), when(pair.expiry), pair.controller_to_key, pair.key_to_principal)
+                        }).collect::<String>()),
                         (key.two_way_attested == Some(false))
                             .then(|| " (not attested in both directions)".to_owned()),
                     ]
