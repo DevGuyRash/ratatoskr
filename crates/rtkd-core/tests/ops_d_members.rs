@@ -3619,3 +3619,144 @@ async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
         broker.shutdown().await;
     }
 }
+
+/// §21.1 keeps the version at each delegation even after further edits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_explanation_keeps_per_hop_versions_and_lower_settlement() {
+    let team = Team::new().await;
+    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
+        unreachable!()
+    };
+    let endpoint = &team.alice.endpoint;
+    let space = team.space;
+    let mut requests = Vec::new();
+    for version in 0..3 {
+        let change = endpoint
+            .write_role(
+                space,
+                rtk_sdk::RoleWrite {
+                    role: "reviewers".into(),
+                    expected: Generation(version),
+                    rights: [Right::new("send").unwrap()].into(),
+                    holders: [team.alice.principal].into(),
+                    constraints: Default::default(),
+                    parents: Vec::new(),
+                    expires: None,
+                    reason: format!("review round {version}"),
+                    stop: Default::default(),
+                },
+                if version == 0 {
+                    rtk_sdk::RoleMutation::Create
+                } else {
+                    rtk_sdk::RoleMutation::Edit
+                },
+            )
+            .await
+            .unwrap();
+        team.a.wait_accepted(change, WAIT).await.unwrap();
+        eventually(endpoint, || async {
+            endpoint
+                .role_record(space, "reviewers".into())
+                .await
+                .is_ok_and(|role| role.version == Generation(version + 1))
+        })
+        .await;
+        let capability = endpoint
+            .request_capability(space, "send".into(), DurationMs::from_hours(2))
+            .await
+            .unwrap();
+        let (id, request) = endpoint
+            .request_with_budget(
+                rtk_sdk::RequestSpec {
+                    space,
+                    thread: team.thread,
+                    op: "send".into(),
+                    args: Vec::new(),
+                    capability,
+                    deadline: team.pki.now().saturating_add(DurationMs::from_hours(1)),
+                    parent: requests.last().copied(),
+                    audience: Audience::ThreadSubscribers,
+                    wake: WakeLevel::None,
+                    wake_targets: Default::default(),
+                },
+                (version == 2).then(|| rtk_proto::BudgetClaim {
+                    ledger: "tokens".into(),
+                    amount: 17,
+                }),
+            )
+            .await
+            .unwrap();
+        team.a.wait_accepted(id, WAIT).await.unwrap();
+        requests.push(request);
+    }
+    let request = requests[2];
+    let header = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|entry| entry.header.statement.request_id == request)
+        .unwrap()
+        .header
+        .statement;
+    let reservation = broker.signs(rtk_sdk::BudgetReservation {
+        space,
+        request,
+        ledger: "tokens".into(),
+        maximum: 17,
+        commitment: header.content_commitment,
+        policy_generation: endpoint.space_info(space).await.unwrap().policy_generation,
+        reserved_at: team.pki.now(),
+        expires: team.pki.now().saturating_add(DurationMs::from_hours(1)),
+    });
+    for member in [&team.alice, &team.bob] {
+        member
+            .endpoint
+            .record_budget_reservation(reservation.clone())
+            .await
+            .unwrap();
+    }
+    let seq = broker
+        .sequence_notice(
+            space,
+            rtk_broker::wire::Notice::BudgetSettled {
+                request,
+                ledger: "tokens".into(),
+                settlement: rtk_broker::budget::Settlement::Usage { actual: 7 },
+            },
+            None,
+        )
+        .await;
+    eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let (a, b) = team.sockets().await;
+    let trace = completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Request(request),
+            diagram: false,
+        })
+        .await,
+    );
+    assert_eq!(
+        trace.budgets,
+        vec![BudgetTrace {
+            request,
+            reserved: 17,
+            settled: Some(7),
+            unit: "tokens".into()
+        }]
+    );
+    assert_eq!(trace.role_version, Some(Generation(3)));
+    assert_eq!(trace.delegations.len(), 2);
+    for (index, hop) in trace.delegations.iter().enumerate() {
+        assert_eq!(hop.request, requests[index]);
+        assert_eq!(hop.principal, team.alice.principal);
+        assert_eq!(hop.generation, Generation(1));
+        assert_eq!(hop.role_version, Some(Generation(index as u64 + 1)));
+    }
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
