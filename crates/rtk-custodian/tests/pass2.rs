@@ -1961,6 +1961,7 @@ struct TwoOrigins {
     env: Env,
     custodian: Custodian,
     policy: UsePolicy,
+    value: String,
     fake: Fake,
     other: Fake,
     session: LiveSession,
@@ -1987,6 +1988,7 @@ impl TwoOrigins {
             env,
             custodian,
             policy,
+            value,
             fake,
             other,
             session,
@@ -2048,8 +2050,30 @@ async fn only_requests_for_the_credential_say_how_a_tool_ended() {
     two.session.tasks.shutdown().await;
 }
 
-/// §7.11, §10.2. Of two requests that overlap, the one that reaches the gate last counts,
-/// whichever check ended first. The pause belongs to the process, so this runs in one of its own.
+/// §7.11, §10.2. A request refused because it carries the value stays visible, also to somebody
+/// who reads a silent tool. It ends the run only while no use was made; beside one it is listed,
+/// once however often it came, and the tool's output is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_in_between_is_listed_beside_the_use_that_was_made() {
+    let mut two = TwoOrigins::start().await;
+    let denied = Outcome::SecretUseDenied { reason: None };
+    let carrying = format!("/use?v={}", two.value);
+    assert_eq!(two.session.request(&two.fake.origin, &carrying).await, 403);
+    assert_eq!(two.refused().await, Some(denied.clone()));
+    assert_eq!(two.session.request(&two.fake.origin, "/use").await, 200);
+    assert_eq!(two.session.request(&two.fake.origin, &carrying).await, 403);
+    let collected = two.session.collector.collect(&b"done"[..]).await.unwrap();
+    assert_eq!(collected.output, b"done");
+    assert_eq!(
+        (collected.refused, collected.refusals),
+        (None, vec![denied])
+    );
+    assert_eq!(two.fake.seen().len(), 1);
+    two.session.tasks.shutdown().await;
+}
+
+/// §7.11, §10.2. Of two requests that overlap, the one that reaches the gate last decides how the
+/// run ends, whichever check ended first, and the refusal stays listed. The pause belongs to the process, so this runs in one of its own.
 #[cfg(feature = "remote-custodian")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_use_that_reaches_the_gate_after_a_refused_one_takes_its_place() {
@@ -2091,8 +2115,11 @@ async fn a_use_that_reaches_the_gate_after_a_refused_one_takes_its_place() {
     release.send(()).unwrap();
     assert_eq!(first.await.unwrap(), 200);
     let collected = two.session.collector.collect(&b"done"[..]).await.unwrap();
-    let ended = (collected.output, collected.refused);
-    assert_eq!(ended, (b"done".to_vec(), None));
+    let ended = (collected.output, collected.refused, collected.refusals);
+    assert_eq!(
+        ended,
+        (b"done".to_vec(), None, vec![Outcome::PolicyInputStale])
+    );
     two.session.tasks.shutdown().await;
 }
 
@@ -2601,6 +2628,15 @@ async fn a_tier_l_typed_use_returns_its_projection_and_output() {
             emitted,
             "refused before the gate"
         );
+        // A silent tool's run does not hide it, nor the refusal of the value before it.
+        let spent = Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry,
+        };
+        let collected = session.collector.collect(&b""[..]).await.unwrap();
+        assert_eq!(collected.refused, Some(spent.clone()));
+        let carried = carried.then_some(Outcome::SecretUseDenied { reason: None });
+        let reasons: Vec<_> = carried.into_iter().chain([spent]).collect();
+        assert_eq!(collected.refusals, reasons);
     }
     assert_eq!(fake.seen().len(), 1);
 }

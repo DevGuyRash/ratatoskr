@@ -985,6 +985,11 @@ async fn transformed_echo(backend: common::Backend) {
     );
     let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
     assert!(run.output.contains("SECOND"), "tool output: {}", run.output);
+    assert_eq!(
+        run.refusals,
+        [rtk_types::Outcome::SecretUseDenied { reason: None }],
+        "the run names the request that was refused after its use"
+    );
     assert!(scanner.scan(run.output.as_bytes()).is_empty());
     assert_eq!(
         (fixture.api.authorized(), fixture.api.refused()),

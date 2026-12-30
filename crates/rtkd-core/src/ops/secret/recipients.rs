@@ -123,6 +123,23 @@ pub(super) async fn admit(
         .map(drop)
 }
 
+/// What other people's devices said yes to. Everything between the yes and the sealing may wait, so
+/// whoever seals asks [`Self::stands`] right before.
+pub(super) struct Agreed {
+    space: SpaceId,
+    devices: Vec<(PrincipalId, rtk_types::DeviceId)>,
+    offered: rtk_sdk::OfferedSecret,
+}
+impl Agreed {
+    pub(super) async fn stands(&self, sdk: &rtk_sdk::Endpoint) -> Result<()> {
+        sdk.secret_consents_stand(self.space, self.devices.clone(), self.offered.clone())
+            .await
+            .map_err(|error| {
+                Error::refused(error.outcome(), "secret recipient consent, before sealing")
+            })
+    }
+}
+
 async fn consents(
     client: &rtk_sdk::BrokerClient,
     space: SpaceId,
@@ -131,7 +148,7 @@ async fn consents(
     devices: Vec<(PrincipalId, rtk_types::DeviceId)>,
     transfer: Option<rtk_types::RequestId>,
     authority: Option<rtk_proto::Signed<rtk_proto::SecretAuthority>>,
-) -> Result<Vec<rtk_sdk::SecretConsent>> {
+) -> Result<(Vec<rtk_sdk::SecretConsent>, Agreed)> {
     let offered = rtk_sdk::OfferedSecret {
         carried_from: policy
             .carry_key
@@ -161,8 +178,8 @@ async fn consents(
             .map(|clause| (clause.name.clone(), clause.class))
             .collect(),
     };
-    let consents = client
-        .secret_consents(space, devices, offered, ANSWER)
+    let (space, consents) = client
+        .secret_consents_with_space(space, devices.clone(), offered.clone(), ANSWER)
         .await
         .map_err(|error| {
             if policy.carry_key.is_some() && error.outcome() == Outcome::PolicyInputStale {
@@ -177,7 +194,17 @@ async fn consents(
             "The recipient already has this generation or another transfer is pending. No uses moved.",
         )),
         Some(outcome) => Err(Error::refused(outcome, "secret recipient consent")),
-        None => Ok(consents),
+        None => {
+            rtk_env::failpoints::rendezvous("secret.recipient.agreed").await;
+            Ok((
+                consents,
+                Agreed {
+                    space,
+                    devices,
+                    offered,
+                },
+            ))
+        }
     }
 }
 
@@ -262,12 +289,13 @@ pub(crate) async fn evidence(
 
 /// Evidence for the deciding device and each remote recipient. An installed
 /// custodian can use its own admission for imports that stay with the creator.
+/// Recheck the recipients’ consent immediately before sealing.
 pub(super) async fn activation_evidence(
     endpoint: &crate::endpoint::EndpointRuntime,
     custodian: &crate::custody::CustodianPeer,
     record: &crate::secret_state::Record,
     device: rtk_types::DeviceId,
-) -> Result<rtk_custodian::ingest::Delivery> {
+) -> Result<(rtk_custodian::ingest::Delivery, Option<Agreed>)> {
     let mut delivery = rtk_custodian::ingest::Delivery::default();
     let policy = &record.policy;
     let own = custodian.describe().await?.identity;
@@ -290,7 +318,7 @@ pub(super) async fn activation_evidence(
                 IngestOrigin::Import | IngestOrigin::ImportFromDevice
             )
         {
-            return Ok(delivery);
+            return Ok((delivery, None));
         }
         check_import_device(endpoint, custodian).await?;
     }
@@ -305,14 +333,15 @@ pub(super) async fn activation_evidence(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut agreed = BTreeMap::new();
+    let mut proofs = BTreeMap::new();
+    let mut agreed = None;
     if !devices.is_empty() {
         let authority = record
             .authority
             .as_ref()
             .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "missing secret authority"))?;
         let client = endpoint.sequencer().await?;
-        for consent in consents(
+        let (answers, yes) = consents(
             &client,
             record.space,
             policy,
@@ -321,10 +350,11 @@ pub(super) async fn activation_evidence(
             None,
             None,
         )
-        .await?
-        {
+        .await?;
+        agreed = Some(yes);
+        for consent in answers {
             if let Some(proof) = consent.acceptance {
-                agreed.insert((proof.statement.recipient, proof.statement.device), proof);
+                proofs.insert((proof.statement.recipient, proof.statement.device), proof);
             }
         }
     }
@@ -379,7 +409,7 @@ pub(super) async fn activation_evidence(
         }
         if custodian.stands_apart() {
             let mut proof = evidence(endpoint, recipient.principal, device).await?;
-            proof.acceptance = agreed.remove(&(recipient.principal, device));
+            proof.acceptance = proofs.remove(&(recipient.principal, device));
             delivery.named.push(proof);
         } else {
             delivery.local.push(CustodianRecipient {
@@ -389,7 +419,10 @@ pub(super) async fn activation_evidence(
             });
         }
     }
-    Ok(delivery)
+    if let Some(agreed) = &agreed {
+        agreed.stands(endpoint.endpoint()).await?;
+    }
+    Ok((delivery, agreed))
 }
 
 /// Require consent to the child, with the original maker and this relayer
@@ -402,9 +435,9 @@ pub(super) async fn relay_evidence(
     recipient: &SecretRecipient,
     request_id: rtk_types::RequestId,
     authority: rtk_proto::Signed<rtk_proto::SecretAuthority>,
-) -> Result<Option<Box<rtk_custodian::KeyEvidence>>> {
+) -> Result<(Option<Box<rtk_custodian::KeyEvidence>>, Agreed)> {
     floor(child, recipient)?;
-    let answers = consents(
+    let (answers, agreed) = consents(
         client,
         authority.statement.space,
         child,
@@ -420,11 +453,11 @@ pub(super) async fn relay_evidence(
         .and_then(|a| a.acceptance)
         .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "relay consent"))?;
     if !peer.stands_apart() {
-        return Ok(None);
+        return Ok((None, agreed));
     }
     let mut proof = evidence(endpoint, recipient.principal, recipient.device).await?;
     proof.acceptance = Some(acceptance);
-    Ok(Some(Box::new(proof)))
+    Ok((Some(Box::new(proof)), agreed))
 }
 
 /// An S1 recipient outside the source answers privately, with the same

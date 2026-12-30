@@ -32861,6 +32861,13 @@
             "description": "The tool's stdout and stderr as one stream, with the value and its common encodings\nreplaced by the handle, decoded as UTF-8 with replacement characters.",
             "type": "string"
           },
+          "refusals": {
+            "description": "Why requests of the tool for the secret were refused before they became a use, each reason\nonce. The run completed because another request was admitted; empty when none was refused.",
+            "items": {
+              "$ref": "#/components/schemas/Outcome"
+            },
+            "type": "array"
+          },
           "request": {
             "$ref": "#/components/schemas/RequestId"
           }

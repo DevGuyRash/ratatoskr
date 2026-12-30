@@ -2846,7 +2846,7 @@ async fn ceremony_inner(
         // An import becomes usable only through the custodian's own check of this ceremony.
         None => {
             let custodian = peer(&context)?;
-            let evidence = recipients::activation_evidence(
+            let (evidence, _) = recipients::activation_evidence(
                 &endpoint,
                 custodian,
                 &record,

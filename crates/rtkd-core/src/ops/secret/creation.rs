@@ -172,20 +172,24 @@ pub(super) async fn create(
         recipients: record.recipients.clone(),
         value_len: 0,
     };
-    let approval = if let Some(activation) = activation {
+    let (approval, agreed) = if let Some(activation) = activation {
         let device = activation.confirmation.statement.device;
-        Some(rtk_custodian::ingest::CreationApproval {
+        let device_key = endpoint
+            .endpoint()
+            .secret_confirming_device(device)
+            .await
+            .map_err(domain)?;
+        let (delivery, agreed) =
+            recipients::activation_evidence(&endpoint, custodian, record, device).await?;
+        let approval = rtk_custodian::ingest::CreationApproval {
             confirmation: activation.confirmation.clone(),
-            device_key: endpoint
-                .endpoint()
-                .secret_confirming_device(device)
-                .await
-                .map_err(domain)?,
+            device_key,
             grants: activation.signed.clone(),
-            delivery: recipients::activation_evidence(&endpoint, custodian, record, device).await?,
-        })
+            delivery,
+        };
+        (Some(approval), agreed)
     } else {
-        None
+        Default::default()
     };
     match decision.creation {
         Creation::Generate(spec) => {
@@ -196,7 +200,15 @@ pub(super) async fn create(
         Creation::Exchange(target) => {
             let activation = activation
                 .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret exchange"))?;
-            exchange(record, request, target, context, activation, approval).await
+            exchange(
+                record,
+                request,
+                target,
+                context,
+                activation,
+                (approval, agreed),
+            )
+            .await
         }
     }
 }
@@ -561,7 +573,10 @@ async fn exchange(
     target: ExchangeTarget,
     context: &Arc<DispatchContext>,
     activation: &Activation,
-    approval: Option<rtk_custodian::ingest::CreationApproval>,
+    (approval, agreed): (
+        Option<rtk_custodian::ingest::CreationApproval>,
+        Option<recipients::Agreed>,
+    ),
 ) -> Result<IngestAnswer> {
     let endpoint = context.endpoint()?;
     if let Some(earlier) = &record.exchanging {
@@ -662,12 +677,15 @@ async fn exchange(
     let system = Issuer {
         companion,
         approval,
+        agreed,
+        sdk: sdk.clone(),
         sealed: std::sync::OnceLock::new(),
         peer: peer(context)?,
         creator: record.creator.clone(),
         request,
         target,
     };
+    rtk_env::failpoints::rendezvous("secret.exchange.claimed").await;
     let outcome = Box::pin(runner.run(&client, record.space, id, &system))
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret exchange effect"))?;
@@ -708,6 +726,9 @@ async fn exchange(
 struct Issuer<'a> {
     companion: Option<Box<IngestRequest>>,
     approval: Option<rtk_custodian::ingest::CreationApproval>,
+    /// The recipients' yes, and where it is looked at again right before the call.
+    agreed: Option<recipients::Agreed>,
+    sdk: rtk_sdk::Endpoint,
     // Only the custodian persists the sealed recovery result. The effect journal
     // and the completion message need the outcome alone.
     sealed: std::sync::OnceLock<IngestAnswer>,
@@ -735,6 +756,13 @@ impl ExternalSystem for Issuer<'_> {
             status: None,
             body: rtk_codec::to_vec(answer).unwrap_or_default(),
         };
+        // The space sequenced the request, its claim and this attempt since the recipients said
+        // yes. Nothing has reached the custodian or the issuer yet.
+        if let Some(agreed) = &self.agreed
+            && let Err(error) = agreed.stands(&self.sdk).await
+        {
+            return CallResult::Refused(response(&IngestAnswer::Refused(error.outcome())));
+        }
         match self
             .peer
             .exchange(

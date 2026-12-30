@@ -1114,7 +1114,7 @@ pub(crate) mod implementation {
                 }
             };
             tokio::pin!(ended);
-            let output = loop {
+            let (output, refusals) = loop {
                 tokio::select! {
                     // A use that is under way is finished and recorded first.
                     () = &mut ended => return Err(Error::denied("the delegate has ended")),
@@ -1128,18 +1128,19 @@ pub(crate) mod implementation {
                         ProxyEvent::Output(scrubbed) => {
                             let scrubbed = (*scrubbed).map_err(|outcome| binding.withheld(outcome))?;
                             for ledger in scrubbed.echoes { binding.ledger(ledger, &client).await?; }
-                            // The custodian refused the tool's last request before this gate saw it.
+                            // The custodian refused, before this gate saw it, the tool's last
+                            // request or all of them.
                             if let Some(outcome) = scrubbed.refused {
                                 binding.next_request();
                                 return Err(binding.peer.refusal(outcome));
                             }
-                            break scrubbed.output;
+                            break (scrubbed.output, scrubbed.refusals);
                         }
                     },
                 }
             };
             let status = child.wait()?;
-            Ok((status.code(), String::from_utf8_lossy(&output).into_owned()))
+            Ok((status.code(), String::from_utf8_lossy(&output).into_owned(), refusals))
         }.await;
         let terminated = child.terminate();
         let destroyed = peer.gate(GateCall::DestroyCell { cell }).await;
@@ -1155,7 +1156,7 @@ pub(crate) mod implementation {
         });
         // Whoever reads a refusal runs the tool again. After a use that may have happened, that would
         // be a second one (§10.2).
-        let (exit, output) = ended.map_err(|error| {
+        let (exit, output, refusals) = ended.map_err(|error| {
             let known = matches!(error.outcome(), Outcome::OutcomeUnknown { .. });
             if known {
                 return error;
@@ -1185,6 +1186,7 @@ pub(crate) mod implementation {
                 enforcement: report.x.class,
                 exit,
                 output,
+                refusals,
             },
         )
     }

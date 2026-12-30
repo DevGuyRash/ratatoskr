@@ -985,6 +985,29 @@ impl Endpoint {
         .await
     }
 
+    /// Refuse unless every one of `recipients` still stands by the yes it gave to `secret`, as this
+    /// device holds it now. It asks nobody: what is about to seal calls it after everything that
+    /// waited, since the mechanism, a device's key or the answer's age may have ended meanwhile.
+    pub async fn secret_consents_stand(
+        &self,
+        space: SpaceId,
+        recipients: Vec<(PrincipalId, DeviceId)>,
+        secret: OfferedSecret,
+    ) -> Result<()> {
+        let offered = secret.digest()?;
+        self.run(move |ctx| {
+            for (principal, device) in recipients {
+                let held = standing(ctx, space, device, &offered, principal, &secret)?
+                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+                if let Some(refusal) = held.refusal {
+                    return Err(refusal.into());
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Refuse the secret `message` gave unless this principal takes from its creator one that
     /// allows `uses` (§12.9): the policy the custodian takes in decides, not what the handle says
     /// of it.
@@ -1089,6 +1112,20 @@ impl BrokerClient {
         secret: OfferedSecret,
         wait: Duration,
     ) -> Result<Vec<SecretConsent>> {
+        self.secret_consents_with_space(space, recipients, secret, wait)
+            .await
+            .map(|(_, answers)| answers)
+    }
+
+    /// Return the actual conversation holding the answers for a final check
+    /// before sealing. A carried gift uses the direct conversation.
+    pub async fn secret_consents_with_space(
+        &self,
+        space: SpaceId,
+        recipients: Vec<(PrincipalId, DeviceId)>,
+        secret: OfferedSecret,
+        wait: Duration,
+    ) -> Result<(SpaceId, Vec<SecretConsent>)> {
         if !secret.well_formed() {
             return Err(Outcome::Malformed.into());
         }
@@ -1133,7 +1170,10 @@ impl BrokerClient {
                 .map(|(principal, _)| *principal)
                 .collect();
             if missing.is_empty() {
-                return Ok(held.into_iter().filter_map(|(_, answer)| answer).collect());
+                return Ok((
+                    space,
+                    held.into_iter().filter_map(|(_, answer)| answer).collect(),
+                ));
             }
             if !asked {
                 asked = true;

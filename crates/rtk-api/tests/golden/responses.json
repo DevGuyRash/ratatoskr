@@ -9925,6 +9925,9 @@
         "enforcement": "X1",
         "exit": 0,
         "output": "",
+        "refusals": [
+          "secret-use-denied"
+        ],
         "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"

@@ -1791,6 +1791,11 @@ pub struct RunResult {
     /// The tool's stdout and stderr as one stream, with the value and its common encodings
     /// replaced by the handle, decoded as UTF-8 with replacement characters.
     pub output: String,
+    /// Why requests of the tool for the secret were refused before they became a use, each reason
+    /// once. The run completed because another request was admitted; empty when none was refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<Outcome>>")]
+    pub refusals: Vec<Outcome>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
