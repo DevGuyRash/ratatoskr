@@ -267,7 +267,8 @@ impl OperationSpec {
             SecretPut => result.push(F::BurnConflictsRetentionFloor),
             SecretRelay => result.extend([F::DecryptFailed, F::BurnConflictsRetentionFloor]),
             // A custodian that is changing its verifiers answers none of these.
-            SecretList => result.push(F::EpochStale),
+            SecretList => result.extend([F::EpochStale, F::SignatureInvalid]),
+            CustodianGet => result.push(F::SignatureInvalid),
             SecretGet => result.extend([
                 F::EpochStale,
                 // Of one that is over here, or was given and refused here: with that reason (§7.11).
@@ -354,6 +355,10 @@ impl OperationSpec {
                 | SpaceClose
                 | SpaceInviteWithdraw
                 | ReportDeclare
+                | SecretPut
+                | SecretRelay
+                | SecretReveal
+                | SecretBackup
                 | SecretRevoke
                 | DeviceRevoke
         ) {
@@ -418,6 +423,13 @@ impl OperationSpec {
         }
         if matches!(self.id, ReportRead | ReportPreserve) {
             result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]);
+        }
+        if matches!(self.id, SecretPut | Confirm | Run) {
+            result.push(F::DecryptFailed);
+        }
+        // Exchanges and backups use the same effect runner and target checks.
+        if matches!(self.id, SecretPut | Confirm | SecretBackup) {
+            result.extend([F::TargetBurned, F::TargetMismatch, F::BudgetDenied]);
         }
         if self.id == Run {
             // A provider adapter's call reserves its maximum against the run's ledger (§14.3).
