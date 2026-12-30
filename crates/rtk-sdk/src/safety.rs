@@ -852,7 +852,12 @@ fn queue_control(ctx: &mut Ctx<'_>, space: SpaceId, command: Command) -> Result<
 pub(crate) fn pause(ctx: &mut Ctx<'_>) -> Result<bool> {
     let mut stopped = false;
     for (key, (interrupt, deadline)) in ctx.tx.scan::<(MessageRef, Timestamp)>(PENDING, &[])? {
-        if ctx.now < deadline {
+        // A device may have left since dispatch. A stop it can no longer
+        // answer must not roll back the reports for its remaining spaces.
+        if ctx.now < deadline
+            && let Some(record) = crate::space::find(ctx.tx, interrupt.space)?
+            && crate::space::require_sendable(&record).is_ok()
+        {
             queue_control(ctx, interrupt.space, Command::SafePoint { interrupt })?;
             stopped = true;
         }

@@ -1334,6 +1334,40 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
             .outcome(),
         Outcome::TimedOut
     );
+    // Losing membership before the next boundary invalidates the outstanding stop.
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Interrupt(rtk_proto::InterruptPayload {
+            request: None,
+            reason: "about to leave".into(),
+            deadline: pki.now().saturating_add(DurationMs::from_secs(30)),
+        }),
+    );
+    compose.audience = Audience::Principals([bob.principal].into());
+    compose.wake = WakeLevel::Interrupt;
+    compose.wake_targets.insert(bob.principal);
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let last = alice.endpoint.sent_ref(id).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(last).await.unwrap().is_some()
+    })
+    .await;
+    let dispatched = bob.endpoint.next_dispatch().await.unwrap().unwrap();
+    assert_eq!(dispatched.message, last);
+    assert_eq!(dispatched.level, WakeLevel::Interrupt);
+    let removal = alice
+        .endpoint
+        .remove_device(space, bob.device)
+        .await
+        .unwrap();
+    a.wait_accepted(removal, WAIT).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    assert_eq!(bob.endpoint.native_call(async { 42 }).await.unwrap(), 42);
     a.close().await;
     b.close().await;
 }
