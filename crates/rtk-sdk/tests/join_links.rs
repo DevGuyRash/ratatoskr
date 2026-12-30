@@ -2056,3 +2056,114 @@ async fn reissued_guest() {
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
+
+#[test]
+fn a_projection_guest_reads_the_selected_seed_after_the_add() {
+    join_runtime::on_stack(projection_seed);
+}
+
+async fn projection_seed() {
+    let world = world().await;
+    let host = &world.alice.endpoint;
+    let creator = world.alice.principal;
+    let source = bare_space(&world).await;
+    let thread = host.space_info(source).await.unwrap().main_thread;
+    let authority = |export_grants| rtk_sdk::AuthorityRules {
+        rights: Some(rights(&[
+            "send",
+            "read",
+            "project",
+            "declassify",
+            "space:admin",
+            "invite",
+            "admit",
+        ])),
+        export_grants,
+        ..Default::default()
+    };
+    let id = host
+        .publish_authority(source, creator, authority(vec![]))
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    let id = host
+        .publish_derivative_consent(source, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    let mut compose = text(source, thread, "selected before the guest joined");
+    compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
+    let id = host.send(compose).await.unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    let selected = host.sent_ref(id).await.unwrap();
+    let destination = host
+        .fork_space(
+            vec![selected],
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::space_management::CreationOptions {
+                name: "projected".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
+                retention: None,
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    host.publish_space(&world.client, destination)
+        .await
+        .unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    eventually(host, || async {
+        !host
+            .projection_inventory(source, None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    let first = host.projection_inventory(source, None, 1).await.unwrap()[0].message;
+    let main = host.space_info(destination).await.unwrap().main_thread;
+    let mut input = request(&world, destination, &[main], true);
+    input.join.as_mut().unwrap().projection = Some(first);
+    let (link, url) = create(&world, input).await;
+    let (guest, client) = stranger(&world, 359).await;
+    let audience = BTreeSet::from([creator, guest.principal]);
+    let grants = rights(&["project", "declassify"])
+        .into_iter()
+        .map(|right| rtk_sdk::ExportGrant {
+            right,
+            source_thread: Some(thread),
+            destination,
+            audience: audience.clone(),
+            issued_at: world.pki.now(),
+            expiry: world.pki.now().saturating_add(DurationMs::from_mins(10)),
+        })
+        .collect();
+    let id = host
+        .publish_authority(source, creator, authority(grants))
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    admit(&world, link, &url, &guest, &client).await;
+    assert!(guest.endpoint.body(first).await.is_err());
+    eventually(&guest.endpoint, || async {
+        for entry in guest.endpoint.history(destination).await.unwrap() {
+            let Ok(manifest) = guest.endpoint.projection_manifest(entry.message).await else {continue};
+            assert_eq!(manifest.statement.selection.audience, audience);
+            assert_eq!(manifest.statement.selection.sources, [selected]);
+            let Payload::External(value) = guest.endpoint.body(entry.message).await.unwrap().payload else {panic!("copy")};
+            let content: rtk_sdk::DerivedContent = rtk_codec::from_slice(&value.content).unwrap();
+            return matches!(content.payloads.as_slice(), [Payload::Text(message)] if message.text == "selected before the guest joined");
+        }
+        false
+    }).await;
+    client.stop().await.ok();
+    shutdown(world).await;
+}

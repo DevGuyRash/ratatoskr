@@ -2013,64 +2013,94 @@ pub(crate) fn seed_fork(
             audience: BTreeSet::from([ctx.principal()?]),
             projection: true,
         };
-        let (payloads, manifest) = prepare(ctx, &plan, true, true)?;
-        let has_attachments = !manifest.attachments.is_empty();
-        let carrier = {
-            // This E1 projection queues local state atomically. Its actual signed attempt
-            // and intent commit before any queued ciphertext can leave for the other group.
-            let expiry = if manifest.host_operated {
-                None
-            } else {
-                manifest
-                    .retention
-                    .ceiling()
-                    .map(|ceiling| ctx.now.saturating_add(ceiling))
-            };
-            disclose_object_locally(
-                ctx,
-                LocalDisclosure {
-                    space: source,
-                    path: DisclosurePath::Projection,
-                    recipient_class: RecipientClass::NamedSink,
-                    host_operated: manifest.host_operated,
-                    expiry,
-                    operation: "projection",
-                },
-                match plan.sources.as_slice() {
-                    [one] => DisclosedObject::Message(*one),
-                    _ => DisclosedObject::Space,
-                },
-                &plan,
-                &destination,
-            )?
-        };
         ctx.tx.put(
             "fork-source-selection",
             &rtk_codec::to_vec(&(destination, source))?,
             &plan,
         )?;
-        let burn = manifest.burn.clone();
-        let binding = manifest.binding.ok_or(Outcome::Malformed)?;
-        let event = rtk_types::RequestId::from_bytes(ctx.random()).to_string();
-        let copy = carry(ctx, manifest, payloads, source, event)?;
-        let mut compose = Compose::new(destination, thread, Payload::External(copy));
-        bind_burn(binding, &mut compose, &plan.sources)?;
-        compose.inherit(burn);
-        let id = crate::outbox::queue(ctx, compose)?;
-        if has_attachments {
-            // The draft cannot be encrypted or sent until its independently keyed blobs
-            // exist in the destination. This hold survives publication and process restart.
-            ctx.tx
-                .put(FORK_ATTACHMENTS, &fork_attachment_key(destination, id), &id)?;
-        }
-        ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
-        declare_projection(ctx, source, destination, id)?;
-        for source in &plan.sources {
-            track_draft(ctx, id, *source)?;
-        }
-        last = Some(id);
+        last = Some(queue_seed(ctx, plan, true)?);
     }
     last.ok_or_else(|| Outcome::Malformed.into())
+}
+
+/// Admission widens the audience. Only a scoped grant over that exact roster permits a
+/// fresh copy (§7.9, §13.5). Never give a newcomer the keys of a previous epoch.
+pub(crate) fn projection_guest(
+    ctx: &mut Ctx<'_>,
+    link: rtk_types::LinkId,
+    candidate: Option<&rtk_proto::DeviceCertificate>,
+) -> Result<()> {
+    let Some(mut plan) = crate::links::projection_seed(ctx, link)? else {
+        return Ok(());
+    };
+    plan.audience = crate::space::roster(ctx, plan.destination)?
+        .into_iter()
+        .map(|device| device.principal)
+        .collect();
+    if let Some(guest) = candidate {
+        plan.audience.insert(guest.principal);
+        prepare_for(ctx, &plan, true, false, Some(guest))?;
+    } else {
+        queue_seed(ctx, plan, false)?;
+    }
+    Ok(())
+}
+
+fn queue_seed(ctx: &mut Ctx<'_>, plan: ExportSelection, new_fork: bool) -> Result<OutboxId> {
+    let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
+    let destination = plan.destination;
+    let thread = plan.thread;
+    let (payloads, manifest) = prepare(ctx, &plan, true, new_fork)?;
+    let has_attachments = !manifest.attachments.is_empty();
+    let carrier = {
+        // This E1 projection queues local state atomically. Its actual signed attempt
+        // and intent commit before any queued ciphertext can leave for the other group.
+        let expiry = if manifest.host_operated {
+            None
+        } else {
+            manifest
+                .retention
+                .ceiling()
+                .map(|ceiling| ctx.now.saturating_add(ceiling))
+        };
+        disclose_object_locally(
+            ctx,
+            LocalDisclosure {
+                space: source,
+                path: DisclosurePath::Projection,
+                recipient_class: RecipientClass::NamedSink,
+                host_operated: manifest.host_operated,
+                expiry,
+                operation: "projection",
+            },
+            match plan.sources.as_slice() {
+                [one] => DisclosedObject::Message(*one),
+                _ => DisclosedObject::Space,
+            },
+            &plan,
+            &destination,
+        )?
+    };
+    let burn = manifest.burn.clone();
+    let binding = manifest.binding.ok_or(Outcome::Malformed)?;
+    let event = rtk_types::RequestId::from_bytes(ctx.random()).to_string();
+    let copy = carry(ctx, manifest, payloads, source, event)?;
+    let mut compose = Compose::new(destination, thread, Payload::External(copy));
+    bind_burn(binding, &mut compose, &plan.sources)?;
+    compose.inherit(burn);
+    let id = crate::outbox::queue(ctx, compose)?;
+    if has_attachments {
+        // The draft cannot be encrypted or sent until its independently keyed blobs
+        // exist in the destination. This hold survives publication and process restart.
+        ctx.tx
+            .put(FORK_ATTACHMENTS, &fork_attachment_key(destination, id), &id)?;
+    }
+    ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
+    declare_projection(ctx, source, destination, id)?;
+    for source in &plan.sources {
+        track_draft(ctx, id, *source)?;
+    }
+    Ok(id)
 }
 
 // Two drafts can have identical public statements, including the timestamp.
@@ -2379,6 +2409,16 @@ fn prepare(
     with_attachments: bool,
     new_fork: bool,
 ) -> Result<(Vec<Payload>, ProjectionManifest)> {
+    prepare_for(ctx, plan, with_attachments, new_fork, None)
+}
+
+fn prepare_for(
+    ctx: &mut Ctx<'_>,
+    plan: &ExportSelection,
+    with_attachments: bool,
+    new_fork: bool,
+    candidate: Option<&rtk_proto::DeviceCertificate>,
+) -> Result<(Vec<Payload>, ProjectionManifest)> {
     check_selection(plan)?;
     let source = plan.sources[0].space;
     if source == plan.destination || plan.sources.iter().any(|m| m.space != source) {
@@ -2416,7 +2456,8 @@ fn prepare(
         &plan.audience,
     )?;
     export_floor(ctx, &record, plan.projection, !new_fork || weaker)?;
-    let members = crate::space::roster(ctx, plan.destination)?;
+    let mut members = crate::space::roster(ctx, plan.destination)?;
+    members.extend(candidate.cloned());
     // A third party's relationship to the source operator needs the operator inventory
     // supplied by the service assembler. Unknown provenance cannot be asserted independent.
     if members
