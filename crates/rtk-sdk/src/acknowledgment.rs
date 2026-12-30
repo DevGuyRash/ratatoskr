@@ -187,7 +187,7 @@ pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 pub(crate) fn report_read(ctx: &Ctx<'_>, held: &MessageRecord) -> Result<bool> {
     let message = held.reference();
     let header = &held.header.statement;
-    if header.kind == rtk_proto::Kind::Request
+    if header.kind == rtk_types::Kind::Request
         || header.burn_class.is_per_principal()
         || awaits(held)
         || ctx

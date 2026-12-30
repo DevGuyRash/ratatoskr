@@ -209,6 +209,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>, items: &mut Vec<AirlockItem>) -> Result<()
             inviter: inquiry.sender,
             who: crate::Who::of(ctx, inquiry.sender)?,
             introduction: false,
+            solo: matches!(record.group.membership, rtk_mls::MembershipLock::Solo(_)),
             direct: matches!(record.group.membership, rtk_mls::MembershipLock::Pair(..)),
             name: record.policy.name,
             label: record.policy.label,
