@@ -810,7 +810,7 @@ where
         tokio_util::task::TaskTracker::new(),
     );
     journals
-        .restore(false, false, None, SystemClock.now())
+        .restore(false, false, false, None, SystemClock.now())
         .await?;
     if journals.mode() != ServingMode::Serving {
         return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
