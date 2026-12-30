@@ -324,10 +324,16 @@ pub enum Body {
 
 impl BriefingMessage {
     fn own(&self) -> Own {
-        let mut own = Own::new(if self.wake { "wake, " } else if self.context_only { "context only, " } else { "" })
-            .fact(&self.kind)
-            .say(" from ")
-            .fact(&self.sender);
+        let mut own = Own::new(if self.wake {
+            "wake, "
+        } else if self.context_only {
+            "context only, "
+        } else {
+            ""
+        })
+        .fact(&self.kind)
+        .say(" from ")
+        .fact(&self.sender);
         if let Some(delegate) = &self.on_behalf_of {
             own = own.say(", written by its delegate ").fact(delegate);
         }

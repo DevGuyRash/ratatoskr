@@ -389,7 +389,8 @@ pub(crate) fn enqueue(
             thread: header.thread,
             kind: header.kind.clone(),
             state,
-            addressed: reply_to_me || header.wake_targets.contains(&me)
+            addressed: reply_to_me
+                || header.wake_targets.contains(&me)
                 || matches!(&header.audience, rtk_proto::Audience::Principals(names) if names.contains(&me)),
             mentioned,
             replied_to,
@@ -1873,9 +1874,11 @@ impl InboxEntry {
 const ADDRESSED_ONLY: &str = "respond-only-when-addressed";
 
 pub(crate) fn addressed_only(ctx: &Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
-    Ok(ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent
-        && (record.policy.policy.respond_only_when_addressed
-            || ctx.tx.exists(ADDRESSED_ONLY, record.space.as_bytes())?))
+    Ok(
+        ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent
+            && (record.policy.policy.respond_only_when_addressed
+                || ctx.tx.exists(ADDRESSED_ONLY, record.space.as_bytes())?),
+    )
 }
 
 impl Endpoint {
@@ -1885,7 +1888,8 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent
-                || !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+                || !record.policy.holds_at(ctx.principal()?, "read", ctx.now)
+            {
                 return Err(Outcome::PolicyDenied.into());
             }
             if enabled {
@@ -1893,7 +1897,8 @@ impl Endpoint {
             } else {
                 ctx.tx.delete(ADDRESSED_ONLY, space.as_bytes())
             }
-        }).await
+        })
+        .await
     }
 
     /// The next message whose dispatch level warrants a model run, cleared through every gate.

@@ -295,7 +295,11 @@ fn reclaim(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn unread_at(tx: &Tx<'_>, key: &[u8], addressed_only: impl FnOnce(SpaceId) -> bool) -> Result<Option<Unread>> {
+fn unread_at(
+    tx: &Tx<'_>,
+    key: &[u8],
+    addressed_only: impl FnOnce(SpaceId) -> bool,
+) -> Result<Option<Unread>> {
     let Some(entry) = tx.get::<InboxEntry>(kind::INBOX, key)? else {
         return Ok(None);
     };
@@ -832,14 +836,19 @@ impl Endpoint {
                         page.presented += 1;
                         continue;
                     }
-                    let Some(unread) = unread_at(ctx.tx, &key, |space| spaces.get(&space).copied().unwrap_or(false))? else {
+                    let Some(unread) = unread_at(ctx.tx, &key, |space| {
+                        spaces.get(&space).copied().unwrap_or(false)
+                    })?
+                    else {
                         continue;
                     };
                     let message = unread.entry.message;
                     if given(&message) {
                         continue;
                     }
-                    page.fresh |= !unread.context_only && !unread.limited_views && spaces.contains_key(&message.space);
+                    page.fresh |= !unread.context_only
+                        && !unread.limited_views
+                        && spaces.contains_key(&message.space);
                     if page.messages.len() >= limit || !spaces.contains_key(&message.space) {
                         page.more += 1;
                         continue;

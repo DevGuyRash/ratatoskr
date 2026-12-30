@@ -156,7 +156,12 @@ impl World {
         self.send_with_grant(text, wake, view_once).await.0
     }
 
-    async fn send_with_grant(&self, text: &str, wake: WakeLevel, view_once: bool) -> (MessageRef, WakeLevel) {
+    async fn send_with_grant(
+        &self,
+        text: &str,
+        wake: WakeLevel,
+        view_once: bool,
+    ) -> (MessageRef, WakeLevel) {
         let endpoint = self.sender.endpoint();
         let thread = endpoint.space_info(self.space).await.unwrap().main_thread;
         let mut compose = Compose::new(
@@ -185,7 +190,10 @@ impl World {
             .wait_accepted(id, governance::WAIT)
             .await
             .unwrap();
-        (endpoint.sent_ref(id).await.unwrap(), endpoint.wake_granted(id).await.unwrap())
+        (
+            endpoint.sent_ref(id).await.unwrap(),
+            endpoint.wake_granted(id).await.unwrap(),
+        )
     }
 
     async fn status(&self) -> AdapterView {
@@ -727,21 +735,35 @@ async fn an_agent_is_confined_unless_the_operator_says_otherwise() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn polling_only_agent_receives_no_unattended_dispatch_even_with_a_grant() {
     let mut w = World::new().await;
-    w.start("[agent]\nwake_tier = \"E\"\nwake = \"normal\"\n", None).await;
+    w.start("[agent]\nwake_tier = \"E\"\nwake = \"normal\"\n", None)
+        .await;
     let view = w.status().await;
     assert_eq!(view.wake_tier, WakeTier::E);
     assert!(view.activation.is_none());
-    let (message, granted) = w.send_with_grant("waiting for a poll", WakeLevel::Normal, false).await;
+    let (message, granted) = w
+        .send_with_grant("waiting for a poll", WakeLevel::Normal, false)
+        .await;
     assert_eq!(granted, WakeLevel::Normal);
     let sender = w.sender.endpoint();
-    until(async || sender.receipts(message).await.unwrap().iter()
-        .any(|receipt| receipt.kind() == ReceiptKind::Validated)).await;
+    until(async || {
+        sender
+            .receipts(message)
+            .await
+            .unwrap()
+            .iter()
+            .any(|receipt| receipt.kind() == ReceiptKind::Validated)
+    })
+    .await;
     // Observe from the sender only, beyond the broker's wake window.
     next_wake_window().await;
     assert!(w.told(message).await.is_empty());
     let poll = w.cli(&["--json", "inbox"]).output().unwrap();
     assert!(poll.status.success(), "{poll:?}");
-    assert!(String::from_utf8(poll.stdout).unwrap().contains("waiting for a poll"));
+    assert!(
+        String::from_utf8(poll.stdout)
+            .unwrap()
+            .contains("waiting for a poll")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1115,7 +1137,10 @@ async fn installed_hooks_brief_a_running_agent_at_its_turn_boundaries() {
         // A personal rule keeps ordinary team traffic as context until addressed.
         let preference = |enabled: bool| {
             let input = json!({"space": w.space, "enabled": enabled}).to_string();
-            let output = w.cli(&["wake", "respond-only-when-addressed", "--args", &input]).output().unwrap();
+            let output = w
+                .cli(&["wake", "respond-only-when-addressed", "--args", &input])
+                .output()
+                .unwrap();
             assert!(output.status.success(), "{output:?}");
         };
         preference(true);

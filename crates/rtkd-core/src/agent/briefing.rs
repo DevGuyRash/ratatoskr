@@ -301,7 +301,13 @@ pub(super) struct Content {
 }
 
 impl Content {
-    fn shown(self, entry: &InboxEntry, wake: bool, context_only: bool, body: Body) -> BriefingMessage {
+    fn shown(
+        self,
+        entry: &InboxEntry,
+        wake: bool,
+        context_only: bool,
+        body: Body,
+    ) -> BriefingMessage {
         BriefingMessage {
             message: entry.message,
             sender: entry.sender,

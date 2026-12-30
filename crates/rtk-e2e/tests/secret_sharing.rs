@@ -370,10 +370,13 @@ async fn giving_and_ending() {
     .await;
     // A fresh session uses the same briefing as activation. Only the recipient
     // record exists here, and the class comes from the accepted policy.
-    let hook = b.daemon.call::<ops::InboxHook>(&InboxHookRequest {
-        event: HookEvent::SessionStart,
-        stop_hook_active: false,
-    }).await;
+    let hook = b
+        .daemon
+        .call::<ops::InboxHook>(&InboxHookRequest {
+            event: HookEvent::SessionStart,
+            stop_hook_active: false,
+        })
+        .await;
     let Reply::Completed { result } = hook.reply else {
         panic!("recipient session did not start");
     };

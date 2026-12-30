@@ -1063,9 +1063,15 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
         bob.endpoint.notices(space).await.unwrap().len() == 1
     })
     .await;
-    let mut native = pki.posture(&bob.endpoint, 2, rtk_types::EnforcementClass::X1).await.statement;
+    let mut native = pki
+        .posture(&bob.endpoint, 2, rtk_types::EnforcementClass::X1)
+        .await
+        .statement;
     native.declaration.wake_tier = rtk_types::WakeTier::A;
-    bob.endpoint.record_posture(rtk_proto::Signed::sign(native, &pki.root).unwrap()).await.unwrap();
+    bob.endpoint
+        .record_posture(rtk_proto::Signed::sign(native, &pki.root).unwrap())
+        .await
+        .unwrap();
     bob.endpoint.set_wake_ceiling(WakeLevel::Interrupt);
     let mut compose = Compose::new(
         space,
