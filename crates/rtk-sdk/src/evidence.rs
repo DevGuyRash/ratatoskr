@@ -48,7 +48,17 @@ impl crate::BrokerClient {
     /// Stage only decoded evidence, checking every link before using the signed end.
     /// Bound the disposable copy independently of the durable recovery path.
     pub(crate) async fn diagnostic_replay(&self, space: SpaceId) -> Result<DiagnosticReplay> {
-        let nonce = self.endpoint.run(move |ctx| Ok(ctx.random())).await?;
+        let (nonce, heads) = self
+            .endpoint
+            .run(move |ctx| Ok((ctx.random(), appointed(ctx.tx, space)?)))
+            .await?;
+        // Keep only the voted positions and their immediate successors. Recheck
+        // the current appointments at application, as with durable replay.
+        let needed: std::collections::BTreeSet<_> = heads
+            .iter()
+            .flat_map(|head| [head.position, head.position.saturating_add(1)])
+            .collect();
+        let mut checkpoints = std::collections::BTreeMap::new();
         let mut cursor = JournalHead::genesis(Scope::Space(space));
         let mut events = Vec::new();
         let mut remaining = 64 * 1024 * 1024_usize;
@@ -59,6 +69,9 @@ impl crate::BrokerClient {
             }
             cursor = rtk_proto::verify_chain(&cursor, &entries)?;
             for entry in &entries {
+                if needed.contains(&entry.position()) {
+                    checkpoints.insert(entry.position(), entry.head());
+                }
                 if let Some(event) =
                     rtk_broker::endpoint_evidence::evidence_event(entry).map_err(|_| gap())?
                 {
@@ -74,6 +87,7 @@ impl crate::BrokerClient {
                     cursor,
                     proof,
                     events,
+                    checkpoints,
                 });
             }
             if entries.is_empty() || cursor.position > proof.statement.head.position {
@@ -291,42 +305,26 @@ pub(crate) fn install_appointment(
 /// The staging rows are an authenticated consecutive chain from genesis.
 /// Its length and final signature cannot establish that it contains an
 /// earlier head. Compare the actual row at each retained position.
-fn verify_prefix(ctx: &Ctx<'_>, value: &EvidenceHead) -> Result<()> {
+fn verify_prefix(
+    ctx: &Ctx<'_>,
+    value: &EvidenceHead,
+    entry: impl Fn(u64) -> Result<JournalHead>,
+) -> Result<()> {
     let space = value.space;
-    let last = ctx
-        .tx
-        .get::<EvidenceHead>(LAST_COMPLETE, space.as_bytes())?;
-    // Ordinary restore has its own per-attempt evidence-gap procedure.
-    // Succession additionally commits to particular, immutable prefixes.
-    if let Some(old) = last
-        && (old.head.position > value.head.position
-            || old.head.generation > value.head.generation
-            || (old.head.position == value.head.position && old.head.hash != value.head.hash))
-    {
-        return Err(gap());
-    }
     for head in appointed(ctx.tx, space)? {
         if head.position > value.head.position || head.generation > value.head.generation {
             return Err(gap());
         }
-        let entry = |position| -> Result<JournalEntry> {
-            ctx.tx
-                .get(
-                    PENDING,
-                    &crate::store::seq_key(space, rtk_types::Seq(position)),
-                )?
-                .ok_or_else(gap)
-        };
         if head.position != 0 {
             let prior = entry(head.position)?;
-            if prior.hash() != head.hash || prior.generation() > head.generation {
+            if prior.hash != head.hash || prior.generation > head.generation {
                 return Err(gap());
             }
         } else if head.hash != rtk_proto::EntryHash::GENESIS {
             return Err(gap());
         }
         if head.position < value.head.position
-            && entry(head.position + 1)?.generation() < head.generation
+            && entry(head.position + 1)?.generation < head.generation
         {
             return Err(gap());
         }
@@ -486,7 +484,15 @@ impl Endpoint {
                     .get(CURSOR, value.space.as_bytes())?
                     .ok_or_else(gap)?;
                 check_head(ctx, value, nonce, cursor)?;
-                verify_prefix(ctx, value)?;
+                verify_prefix(ctx, value, |position| {
+                    ctx.tx
+                        .get::<JournalEntry>(
+                            PENDING,
+                            &crate::store::seq_key(value.space, rtk_types::Seq(position)),
+                        )?
+                        .map(|entry| entry.head())
+                        .ok_or_else(gap)
+                })?;
                 if let Some(witnessed) = witnessed {
                     // A journal is witnessed by the witnesses of its own broker's log.
                     let log = match crate::sequencer::partner(ctx.tx, value.space)? {
@@ -599,6 +605,7 @@ pub(crate) struct DiagnosticReplay {
     cursor: JournalHead,
     proof: Signed<EvidenceHead>,
     events: Vec<(rtk_types::Seq, EvidenceEvent)>,
+    checkpoints: std::collections::BTreeMap<u64, JournalHead>,
 }
 
 impl DiagnosticReplay {
@@ -608,6 +615,9 @@ impl DiagnosticReplay {
             return Err(gap());
         }
         check_head(ctx, value, Some(self.nonce), self.cursor)?;
+        verify_prefix(ctx, value, |position| {
+            self.checkpoints.get(&position).copied().ok_or_else(gap)
+        })?;
         ctx.tx.delete(COMPLETE, space.as_bytes())?;
         ctx.tx.put(NONCE, space.as_bytes(), &value.nonce)?;
         for (position, event) in self.events {

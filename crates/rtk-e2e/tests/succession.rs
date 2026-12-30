@@ -2980,6 +2980,13 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     )
     .await;
     b.client.synchronize_evidence(space).await.unwrap();
+    // Live explanations check the voted prefix from the disposable replay.
+    // The durable staging rows have already been cleared.
+    b.member
+        .endpoint
+        .diagnose_message(attached, false, None, Some(&b.client))
+        .await
+        .unwrap();
     // A longer, freshly signed replay also has to extend the appointment.
     // Two real attempts presented in reverse order, then one more.
     let mut previous = rtk_proto::JournalHead::genesis(scope);
