@@ -636,3 +636,5 @@ Use `rtk bundle export` on the disconnected device and `rtk bundle import` on a 
 If the inbox or a message shows `offline-stale`, this device is missing authoritative information. Ordinary text remains readable. Reconnect and let the device synchronize before taking a counted view. The warning clears automatically for each synchronized space. Content marked `history-only` stays history.
 
 If import reports `epoch-stale`, reconnect the original sending device. Its outbox can encrypt the message again after learning the winning membership change. Carrying the old file again cannot update it. Check the membership before repeating a refused admission.
+
+For conditional register writes, the sequencer’s order decides which write wins. A courier can successfully deliver both files. On reconnect, the losing writer sees `cas-conflict` and should read the current value before deciding whether to write again.

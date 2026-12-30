@@ -758,3 +758,86 @@ async fn a_losing_offline_commit_is_refused_and_the_sender_reseals_the_message_o
     drop(a);
     f.close().await;
 }
+
+/// §5.1 T-BUN-17. The broker orders both encrypted writes. The losing
+/// writer learns the conditional outcome when it reads that order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_offline_writers_learn_the_register_order_chosen_by_bundle_delivery() {
+    let f = governance::Fixture::new().await;
+    let (carrier, first, second) = (&f.members[0], &f.members[1], &f.members[2]);
+    governance::admit(carrier, second, first, f.space).await;
+    let thread = carrier
+        .endpoint()
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let name = || "owner".to_owned();
+    let initial = carrier
+        .endpoint()
+        .write_register(f.space, thread, name(), vec![0], None)
+        .await
+        .unwrap();
+    let base = carrier
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(initial, governance::WAIT)
+        .await
+        .unwrap();
+    for writer in [first, second] {
+        governance::until(async || {
+            writer
+                .endpoint()
+                .register(f.space, name())
+                .await
+                .unwrap()
+                .is_some_and(|value| value.seq == base)
+        })
+        .await;
+        writer.sequencer().await.unwrap().stop().await.unwrap();
+    }
+    let losing = first
+        .endpoint()
+        .write_register(f.space, thread, name(), vec![1], Some(base))
+        .await
+        .unwrap();
+    let winning = second
+        .endpoint()
+        .write_register(f.space, thread, name(), vec![2], Some(base))
+        .await
+        .unwrap();
+    let earlier = queued_file(&f, 1).await;
+    let later = queued_file(&f, 2).await;
+    let courier = api::Api::start(f.dirs[0].path(), carrier.clone()).await;
+    assert_eq!(import(&courier, 41, &later).await.accepted, 1);
+    assert_eq!(import(&courier, 42, &earlier).await.accepted, 1);
+    let b = reconnect(&f, 1).await;
+    let c = reconnect(&f, 2).await;
+    let won = c.wait_accepted(winning, governance::WAIT).await.unwrap();
+    assert_eq!(
+        b.wait_accepted(losing, governance::WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    for member in &f.members {
+        governance::until(async || {
+            member.endpoint().space_info(f.space).await.unwrap().cursor > won
+        })
+        .await;
+        let current = member
+            .endpoint()
+            .register(f.space, name())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.seq, won);
+        assert_eq!(current.value, vec![2]);
+    }
+    b.close().await;
+    c.close().await;
+    courier.close().await;
+    f.close().await;
+}
