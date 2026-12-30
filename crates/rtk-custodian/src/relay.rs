@@ -115,7 +115,7 @@ impl Custodian {
     fn decide_relay(
         &self,
         record: &HandleRecord,
-        ledger: Option<&LeakageLedger>,
+        state: &crate::state::State,
         call: &RelayCall,
         child: &UsePolicy,
         child_leak: SliceId,
@@ -151,11 +151,11 @@ impl Custodian {
             .iter()
             .find(|s| s.custodian == me)
             .map_or(SliceId([0; 16]), |s| s.id);
-        let mut ledger = ledger
+        let mut ledger = state.registry.ledgers().get(&record.lineage)
             .cloned()
             .ok_or_else(|| Error::denied("lineage ledger missing"))?;
-        self.inner.designations.require_signed(child)?;
-        let observed = self.observed_capabilities(parent);
+        self.inner.designations.require_signed_version(state, child)?;
+        let observed = self.held_capabilities(state, record);
         let winner = match &record.spend {
             Some(log) => log.winner(&child.digest()?),
             None => None,
@@ -246,8 +246,7 @@ impl Custodian {
                 if policy.budget.mode != BudgetMode::Sequenced {
                     return Err(Error::policy("a relay reserves only a sequenced budget"));
                 }
-                let ledger = state.registry.ledgers().get(&record.lineage);
-                match self.decide_relay(record, ledger, call, &child, leak, now) {
+                match self.decide_relay(record, state, call, &child, leak, now) {
                     Ok(_) => Ok(None),
                     Err(error) if error.outcome == Outcome::SecretBudgetUnreachable => {
                         let uses = u64::from(call.request.uses.unwrap_or(0));
@@ -323,6 +322,7 @@ impl Custodian {
                     if saved.binding != binding || saved.intent != call.intent {
                         return Err(Error::policy("relay request changed"));
                     }
+                    self.inner.designations.require_signed_version(&durable.state, &narrowing)?;
                     let payload = saved
                         .payload
                         .clone()
@@ -342,7 +342,7 @@ impl Custodian {
                 let record = txn.handle(&handle).cloned().ok_or_else(unknown)?;
                 let decided = self.decide_relay(
                     &record,
-                    txn.registry().ledgers().get(&record.lineage),
+                    &durable.state,
                     &call,
                     &narrowing,
                     leak,

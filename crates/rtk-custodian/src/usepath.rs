@@ -849,7 +849,7 @@ impl Custodian {
         let keys = &self.inner.keys;
         let passport_key = passport_id(request)?;
         let passport_digest = reserve_passport_digest(&call.passport)?;
-        self.transact(|txn, _| {
+        self.transact(|txn, durable| {
             let record = txn
                 .handle(&request.handle)
                 .cloned()
@@ -1043,7 +1043,7 @@ impl Custodian {
             } else {
                 prepared.operation.map_or(EffectClass::E1, |op| op.effect)
             };
-            let mut observed_capabilities = self.observed_capabilities(policy);
+            let mut observed_capabilities = self.held_capabilities(&durable.state, &record);
             observed_capabilities.policy_mints |= prepared
                 .adapter
                 .as_ref()

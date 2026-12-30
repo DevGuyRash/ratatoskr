@@ -30,7 +30,7 @@ const TOKEN_PREFIXES: &[&str] = &[
 ];
 
 /// What the custodian recognizes in a value: the kinds its format is compatible with.
-pub(crate) fn recognize(value: &[u8]) -> Option<&'static [SecretKind]> {
+fn recognize(value: &[u8]) -> Option<&'static [SecretKind]> {
     let text = std::str::from_utf8(value).ok()?.trim();
     let armor = |label: &str| text.starts_with(&["-----BEGIN ", label].concat());
     if armor("OPENSSH PRIVATE KEY-----") {
@@ -62,6 +62,17 @@ pub(crate) fn recognize(value: &[u8]) -> Option<&'static [SecretKind]> {
         return Some(&[SecretKind::Token]);
     }
     None
+}
+
+/// A compatible format corroborates the declaration only if it identifies a single kind.
+pub(crate) fn corroborates(value: &[u8], kind: SecretKind) -> crate::Result<bool> {
+    match recognize(value) {
+        Some(kinds) if !kinds.contains(&kind) => Err(crate::Error::policy(
+            "declared kind contradicts a recognizable key format",
+        )),
+        Some([_]) => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 /// Estimate min-entropy in bits. Generated values pass their exact entropy instead.
