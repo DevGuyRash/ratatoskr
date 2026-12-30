@@ -155,6 +155,8 @@ impl Doubt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    archive_periods: crate::space_archive::Periods,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     requests: crate::request_close::Snapshot,
     /// Later devices inherit the original pair opening, even on readmission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,6 +322,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         }
     }
     Ok(State {
+        archive_periods: crate::space_archive::periods(ctx.tx, space)?,
         requests: crate::request_close::snapshot(ctx.tx, space)?,
         paired_at: record.paired_at,
         pending: crate::space_management::pending_changes(ctx.tx, space)?,
@@ -379,6 +382,7 @@ pub(crate) fn restore(ctx: &mut Ctx<'_>, space: SpaceId, cut: &Cut) -> Result<()
 }
 /// Hold `state` from now on, but for its bridges, its call and its admissions.
 fn install(ctx: &mut Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
+    crate::space_archive::install(ctx.tx, space, &state.archive_periods)?;
     crate::andon::replace(ctx.tx, space, &state.andons)?;
     crate::space_management::replace_pending(ctx.tx, space, &state.pending)?;
     for (name, audit) in &state.audits {

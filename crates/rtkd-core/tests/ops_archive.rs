@@ -207,3 +207,60 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
     drop((alice, bob, carol, client));
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_upkeep_obeys_the_policy_at_send_and_a_later_burn_is_final() {
+    let fixture = governance::Fixture::new().await;
+    let owner = &fixture.members[0];
+    let space = fixture.space;
+    let api = api::Api::start(fixture.dirs[0].path(), owner.clone()).await;
+    let sdk = owner.endpoint();
+    let before = say(owner, space, "before opt-in", |_| {}).await;
+    let retention =
+        |days| RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(days))).unwrap();
+    for days in [7, 2] {
+        let update: SpaceUpdateRequest = serde_json::from_value(serde_json::json!({
+            "space": space,
+            "if_generation": sdk.space_info(space).await.unwrap().policy_generation,
+            "history_policy": HistoryPolicy::Archive,
+            "archive_custodians": [owner.principal()],
+            "retention": retention(days)
+        }))
+        .unwrap();
+        api::completed(api.call::<ops::SpaceUpdate>(&update).await);
+        if days == 7 {
+            say(owner, space, "too short when sent", |compose| {
+                compose.retention = Some(retention(3));
+            })
+            .await;
+        }
+    }
+    say(owner, space, "eligible now", |_| {}).await;
+    assert!(sdk.body(before).await.is_ok());
+    sdk.maintain_archives().await.unwrap();
+    assert_eq!(texts(&read(&api, space, None, 16).await), ["eligible now"]);
+
+    let mut envelope = EnvelopeRequest {
+        space,
+        if_generation: sdk.space_info(space).await.unwrap().policy_generation,
+        retention: retention(2),
+        allowed_triggers: vec![BurnTriggerKind::AfterDuration],
+        default_burn: Some(BurnTrigger::AfterDuration {
+            after: DurationMs::from_days(1),
+        }),
+        compact_tombstones: false,
+        force_mls_update: false,
+        reporting: true,
+        auditor: None,
+    };
+    let changed = api::completed(api.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
+    assert!(read(&api, space, None, 16).await.messages.is_empty());
+    envelope.if_generation = changed.generation;
+    envelope.default_burn = None;
+    api::completed(api.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
+    say(owner, space, "after removal", |_| {}).await;
+    sdk.maintain_archives().await.unwrap();
+    assert_eq!(texts(&read(&api, space, None, 16).await), ["after removal"]);
+    api.close().await;
+    fixture.close().await;
+}

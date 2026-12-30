@@ -1312,6 +1312,7 @@ pub(crate) fn apply(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     author: &Author,
+    seq: rtk_types::Seq,
     body: &[u8],
     claim: Option<rtk_proto::StateChange>,
 ) -> Result<()> {
@@ -1330,6 +1331,7 @@ pub(crate) fn apply(
     let next = keep_governance(&record.policy, change.policy.clone());
     require_author(&record, &next, &change.group, sender, ctx.now)?;
     if change.group == record.group {
+        crate::space_archive::changed(&record, ctx.tx, seq, &next, &change.group.history)?;
         crate::transparent::policy_changed(ctx, space, (&record.policy, &next), device)?;
         record.policy = next;
         record.policy_statement = change.statement;
@@ -1484,6 +1486,7 @@ pub(crate) fn commit_applied(
     ctx: &Ctx<'_>,
     record: &mut SpaceRecord,
     device: DeviceId,
+    seq: rtk_types::Seq,
     group: &GroupPolicy,
 ) -> Result<()> {
     let key = pending_key(record.space, device);
@@ -1494,6 +1497,7 @@ pub(crate) fn commit_applied(
             return Err(Outcome::PolicyInputStale.into());
         }
         let next = keep_governance(&record.policy, change.policy);
+        crate::space_archive::changed(record, ctx.tx, seq, &next, &change.group.history)?;
         crate::transparent::policy_changed(ctx, record.space, (&record.policy, &next), device)?;
         record.policy = next;
         record.group = change.group;

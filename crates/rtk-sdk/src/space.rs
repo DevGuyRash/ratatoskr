@@ -5663,7 +5663,7 @@ pub(crate) fn commit_accepted(
         CommitPurpose::Rotate(_) => crate::device_rotation::rotated(ctx.tx, space)?,
     }
     let actual_group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.policy))?;
-    crate::space_management::commit_applied(ctx, &mut record, me.device, &actual_group)?;
+    crate::space_management::commit_applied(ctx, &mut record, me.device, seq, &actual_group)?;
     store(ctx.tx, &record)?;
     if record.state != SpaceState::Removed {
         let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
@@ -5946,6 +5946,7 @@ pub(crate) fn record_commit(
         ctx,
         &mut record,
         summary.committer.device,
+        seq,
         &summary.policy,
     )?;
     let adds: Vec<DeviceId> = summary.adds.iter().map(|a| a.certificate.device).collect();

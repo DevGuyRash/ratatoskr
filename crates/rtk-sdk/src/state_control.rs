@@ -347,6 +347,7 @@ pub(crate) fn apply(
                 ctx,
                 space,
                 &author,
+                seq,
                 bytes,
                 header.statement.claimed_state_change,
             )?;
