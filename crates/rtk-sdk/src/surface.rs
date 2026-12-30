@@ -6,12 +6,11 @@ use crate::arguments::{self, DecodedValue};
 use crate::dispatch::{InboxState, inbox_entry, readable, sealed_view, views_limited};
 use crate::endpoint::Ctx;
 use crate::receive::{MessageRecord, MessageStatus};
-use crate::{Endpoint, MentionResult, Quoted, ReplyMeta, ReplyState, Result, SdkError};
+use crate::{Endpoint, Quoted, ReplyMeta, ReplyState, Result, SdkError};
 use crate::{SealedBodyView, receive};
 use rtk_api::dto::{
-    self, ApprovalRequestCheck, ControlView, MentionStateView, MessageContent, MessageStateView,
-    MessageView, QuoteView, ReplyTargetState, ReplyView, ReportedMessage, TrustFloorView,
-    ValueView,
+    self, ApprovalRequestCheck, ControlView, MessageContent, MessageStateView, MessageView,
+    QuoteView, ReplyTargetState, ReplyView, ReportedMessage, TrustFloorView, ValueView,
 };
 use rtk_proto::{ControlPayload, ExternalPayload, Payload, PublicHeader};
 use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId};
@@ -933,12 +932,12 @@ pub(crate) fn scoped_mentions(
     let threads = [held.header.statement.thread].into();
     for mention in &mut view.mentions {
         if let rtk_proto::MentionTarget::Principal(principal) = mention.target
-            && mention.state != MentionStateView::MentionUnresolved
+            && mention.state != dto::MentionStateView::MentionUnresolved
             && crate::mention::scoped(ctx, held.reference().space, &threads, principal)?
-                == MentionResult::Unresolved
+                == crate::MentionResult::Unresolved
         {
             mention.org = None;
-            mention.state = MentionStateView::MentionUnresolved;
+            mention.state = dto::MentionStateView::MentionUnresolved;
         }
     }
     Ok(())
