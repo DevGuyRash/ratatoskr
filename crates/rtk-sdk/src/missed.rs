@@ -337,7 +337,7 @@ fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, MissingRestric
 fn missing_restrictions(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, MissingRestriction>> {
     let mut found = inherited(tx, space)?;
     for (seq, gap) in gaps(tx, space)? {
-        if gap.takes_away
+        if gap.takes_away && !gap.partial
             && let Some(author) = gap.sender
             && let Some(message) = receive::message(tx, space, seq)?
         {
@@ -361,6 +361,10 @@ struct Gap {
     sender: Option<PrincipalId>,
     /// Whether it may have taken something away.
     takes_away: bool,
+    /// A signed audience omitted a member at this position. A copy restriction
+    /// must reach the whole roster. Older records stay conservative.
+    #[serde(default)]
+    partial: bool,
     /// Whether its sender could restrict others there, by what this device knows of the state before it.
     restricts: bool,
     /// Whether it may have taken something from somebody else than its sender gave it to: it takes away,
@@ -767,7 +771,7 @@ pub(crate) fn may_have_forbidden_copies(
     }
     for (seq, gap) in gaps(tx, space)? {
         let counts = match gap.sender {
-            _ if !gap.takes_away => false,
+            _ if !gap.takes_away || gap.partial => false,
             None => leaves,
             Some(sender) if sender == author => match receive::message(tx, space, seq)? {
                 Some(held) => {
@@ -838,9 +842,8 @@ pub(crate) fn note(
     }
     let takes_away = sender.is_none() || header.statement.op_class == OpClass::Control;
     // What is of the space's state goes to every member, though it may name each of them.
-    if !takes_away
-        && !state_control::is_for_all(&header.statement.audience, &space::roster(ctx, space)?)
-    {
+    let partial = signed && !state_control::is_for_all(&header.statement.audience, &space::roster(ctx, space)?);
+    if !takes_away && partial {
         return Ok(());
     }
     let restricts = restricts(&record, sender, at);
@@ -849,6 +852,7 @@ pub(crate) fn note(
         epoch: with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?,
         sender,
         takes_away,
+        partial,
         restricts,
         hole,
         by_sender: received,
@@ -861,6 +865,7 @@ pub(crate) fn note(
         let before = (seq, crate::newcomer::cut(ctx, space)?);
         ctx.tx.put(BEFORE, space.as_bytes(), &before)?;
     }
+    rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "control missing at the original audience", space, seq, partial, hole);
     ctx.tx.put(MISSED, &seq_key(space, seq), &gap)?;
     if hole && !behind {
         share(ctx.tx, &record, seq)?;
@@ -1038,6 +1043,7 @@ pub(crate) fn replace(
             epoch: 0,
             sender: None,
             takes_away: hole,
+            partial: false,
             restricts: hole,
             hole,
             by_sender: true,
@@ -1135,6 +1141,7 @@ pub(crate) fn due(
             // when nobody can send the message itself any longer.
             if !gap.by_sender
                 && gap.takes_away
+                && !gap.partial
                 && gap.sender.is_some()
                 && crate::governance::published(ctx.tx, space, *seq)?.is_none()
             {

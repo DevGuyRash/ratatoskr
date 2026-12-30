@@ -117,6 +117,8 @@ pub(crate) fn takes_away(payload: &Payload) -> bool {
 /// something away. Members hand each other copies of nothing else.
 pub(crate) fn leaves_behind(payload: &Payload) -> bool {
     of(payload).is_some() || takes_away(payload)
+        || matches!(payload, Payload::Control(ControlPayload::Domain { name, .. })
+            if name == crate::request_lifecycle::CONTROL || name == crate::acceptance::CONTROL)
 }
 /// Whether every member has to be able to read `payload` for as long as the space keeps anything: what
 /// [`leaves_behind`], and what an Add is checked against.

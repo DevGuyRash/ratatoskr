@@ -8096,6 +8096,19 @@ async fn a_missing_control_that_names_every_member_is_asked_for() {
         common::confirm_growth(member, t.space).await;
     }
     c.close().await;
+    let bob = &t.bob;
+    let thread = bob.endpoint.space_info(t.space).await.unwrap().main_thread;
+    let said = says(&t, (bob, t.b.as_ref().unwrap()), thread).await;
+    let subset = t.bob_sends("rtk-sdk.of-a-later-build/1", vec![0], |sent| {
+        sent.audience = rtk_proto::Audience::Principals([bob.principal, carol.principal].into());
+        sent.request = Some(rtk_sdk::RequestHeader {
+            request_id: rtk_types::RequestId::from_bytes([77;16]),
+            parent: None, op_class: rtk_types::OpClass::Control,
+            effect_class: None, capability: None, effect_key: None,
+        });
+    }, |_| ()).await.unwrap();
+    deliver_altered(&t, &carol, &[subset], withhold).await;
+    quotes(&t, &carol, said).await.unwrap();
     let everybody = all.map(|member| member.principal).into();
     let to_everybody =
         |sent: &mut Compose| sent.audience = rtk_proto::Audience::Principals(everybody);

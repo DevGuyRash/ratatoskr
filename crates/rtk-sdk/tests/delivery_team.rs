@@ -837,6 +837,36 @@ async fn an_interrupt_write_failure_preserves_the_delivery_for_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_acceptance_is_recovered_from_a_member() {
+    let mut team = Team::new(7925).await;
+    let request = team.submit().await;
+    team.complete(request).await;
+    team.c.close().await;
+    let evidence = vec![AcceptanceEvidence::ArtifactHash([17;32])];
+    let id = team.alice.endpoint.accept_request(team.space, request, evidence.clone()).await.unwrap();
+    let seq = team.a.wait_accepted(id, WAIT).await.unwrap();
+    let carol = &team.carol.endpoint;
+    let cursor = carol.space_info(team.space).await.unwrap().cursor;
+    for mut item in team.broker.log(team.space).await {
+        if item.annotation.statement.seq > cursor {
+            if item.annotation.statement.seq == seq {
+                item.mls.clear();
+            }
+            carol.process_delivery(item).await.unwrap();
+        }
+    }
+    assert!(carol.acceptance_evidence(team.space, request).await.unwrap().is_none());
+    team.c = BrokerClient::start(carol.clone(), team.broker.connector());
+    team.c.connected(WAIT).await.unwrap();
+    carol.request_state_confirmations().await.unwrap();
+    eventually(carol, || async {
+        carol.acceptance_evidence(team.space, request).await.unwrap()
+            .is_some_and(|proof| proof.statement.statement.evidence == evidence)
+    }).await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acceptance_controls_share_evidence_and_dispute_state() {
     let team = Team::new(7920).await;
     for control in 0..3 {
