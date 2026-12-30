@@ -184,6 +184,7 @@ impl RawDevice {
                 .unwrap()
         });
         JoinOffer {
+            certification: None,
             egress: None,
             permission,
             invitation,

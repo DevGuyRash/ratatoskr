@@ -1310,6 +1310,8 @@ impl Statement for Invitation {
 /// join-consent bound to it, signed before any commit or Welcome exists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinOffer {
+    /// Identity certificate offered only for a named certifier criterion (§4.11).
+    pub certification: Option<String>,
     pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     /// The invitation answered.
     pub invitation: Signed<Invitation>,
@@ -1328,6 +1330,8 @@ pub struct JoinOffer {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "JoinOffer")]
 struct JoinOfferFieldsV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certification: Option<String>,
     egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
 
     invitation: Signed<Invitation>,
@@ -1720,6 +1724,8 @@ pub(crate) const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
 /// What a committer sends the members before an Add so each can run checks (a)–(f).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmissionData {
+    /// Identity certificate offered only for a named certifier criterion (§4.11).
+    pub certification: Option<String>,
     pub bridge: Option<rtk_types::RegistrationId>,
     pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     pub consent: Signed<JoinConsent>,
@@ -1743,6 +1749,8 @@ pub(crate) struct AdmissionData {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "AdmissionData")]
 struct AdmissionDataFieldsV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certification: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bridge: Option<rtk_types::RegistrationId>,
     egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
@@ -3404,6 +3412,7 @@ pub(crate) fn readmit(
     admit_device(
         ctx,
         JoinOffer {
+            certification: request.certification,
             egress,
             permission: request.permission,
             invitation,
@@ -4252,6 +4261,10 @@ pub(crate) fn join_offer(
     )?;
     let permission = journal_permission(ctx, &invitation, &consent)?;
     Ok(JoinDecision::Offer(Box::new(JoinOffer {
+        certification: crate::identity_bindings::certification(
+            ctx,
+            &invitation.statement.policy.policy,
+        )?,
         egress,
         permission,
         invitation,
@@ -4267,6 +4280,10 @@ fn offer_of(ctx: &Ctx<'_>, pending: PendingJoin) -> Result<Option<JoinOffer>> {
         return Ok(None);
     };
     Ok(Some(JoinOffer {
+        certification: crate::identity_bindings::certification(
+            ctx,
+            &invitation.statement.policy.policy,
+        )?,
         egress: crate::egress::prepared_for(ctx, &invitation.statement)?,
         permission: journal_permission(ctx, &invitation, &pending.consent)?,
         invitation,
@@ -4700,12 +4717,18 @@ pub(crate) fn check_admission(
     check_client_floor(&record.policy, candidate)?;
     let label = required_label(&record.policy, current);
     let (log, witness_k) = crate::partner::admission_log(tx, trust, record, org, current)?;
-    let kt = candidate_facts.kt_evidence_at(
+    let (kt, entry_at_admission) = candidate_facts.kt_evidence_at(
         data.candidate.as_ref().map(IdentityCard::lookups),
         &certificate,
         &log,
         (now, at),
         record.policy.kt_max_staleness,
+    )?;
+    crate::identity_bindings::require_certification(
+        &record.policy.policy,
+        data.certification.as_deref(),
+        entry_at_admission,
+        at,
     )?;
     let committer_facts = facts::load(tx, committer.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
@@ -5123,6 +5146,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     #[cfg(feature = "test-support")]
     let card = card.filter(|_| !matches!(ctx.tx.exists(CARDLESS, space.as_bytes()), Ok(true)));
     let admission = AdmissionData {
+        certification: offer.certification.clone(),
         bridge: None,
         redemption,
         approval,

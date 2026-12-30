@@ -939,14 +939,14 @@ impl PrincipalFacts {
     /// KT evidence for `certificate` as an item sequenced at `at` needs it (§4.3 check (b)), from
     /// what is held here and the lookups `presented` with the item: one that was fresh then,
     /// whenever this endpoint reads the item, or one made later that still shows the certificate.
-    pub(crate) fn kt_evidence_at(
-        &self,
-        presented: Option<&[KtProof]>,
+    pub(crate) fn kt_evidence_at<'a>(
+        &'a self,
+        presented: Option<&'a [KtProof]>,
         certificate: &DeviceCertificate,
         trust: &KtTrust,
         (now, at): (Timestamp, Timestamp),
         max_age: rtk_types::DurationMs,
-    ) -> Result<KtAdmissionEvidence> {
+    ) -> Result<(KtAdmissionEvidence, &'a rtk_kt::KtEntry)> {
         // The clocks of the witnesses, the broker and this machine differ by a little.
         const SKEW: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
         let mut proofs: Vec<_> = self
@@ -968,10 +968,13 @@ impl PrincipalFacts {
             for judged in std::iter::once(at).chain(later) {
                 match evidence(proof, certificate, trust, judged, max_age) {
                     Ok(evidence) => {
-                        return Ok(KtAdmissionEvidence {
-                            head_at: evidence.head_at.min(at),
-                            ..evidence
-                        });
+                        return Ok((
+                            KtAdmissionEvidence {
+                                head_at: evidence.head_at.min(at),
+                                ..evidence
+                            },
+                            &proof.lookup.entry,
+                        ));
                     }
                     Err(error) => refused = error,
                 }

@@ -244,11 +244,21 @@ pub(super) async fn views(
                 .map(rtk_authority::ForgeObservation::advisory),
         );
     }
+    #[cfg(feature = "openpgp")]
+    for (key, issuers) in endpoint.certification_claims().await.map_err(domain)? {
+        if let Some(item) = items
+            .iter_mut()
+            .find(|item| item.key == rtk_api::dto::ControllerKeyId::from(key))
+        {
+            item.certification_statements.extend(issuers.into_iter().map(|fp|format!("Certification attributed to {}. Unverified issuer claim. Admission requires verification against the key named by the space.",data_encoding::HEXUPPER.encode(&fp))));
+        }
+    }
     Ok((items, status))
 }
 
 fn key_view(material: &rtk_proto::KeyMaterial) -> Result<rtk_api::dto::KeyView> {
     Ok(rtk_api::dto::KeyView {
+        certification_statements: Vec::new(),
         key: material.id().map_err(domain)?.into(),
         forge_advisories: Vec::new(),
         signer_disclosure: material.signer_disclosure(None),

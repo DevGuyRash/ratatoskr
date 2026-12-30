@@ -1509,6 +1509,10 @@ impl Endpoint {
                         }
                         if let Some(pending) = accepted(ctx, &invitation)? {
                             let offer = crate::JoinOffer {
+                                certification: crate::identity_bindings::certification(
+                                    ctx,
+                                    &invitation.statement.policy.policy,
+                                )?,
                                 egress: crate::egress::prepared_for(ctx, &invitation.statement)?,
                                 permission: space::journal_permission(
                                     ctx,

@@ -9,3 +9,9 @@ Choose the agent on the separate device. A local JSON file contains either `{"ag
 - `rtkd device sign --signer FILE` adds the selected controller's signature to a controller statement if it belongs to the current set. Existing threshold, role, freshness, objection and verification rules still apply. The agent sees only the canonical statement in its signature domain.
 
 A missing agent or disconnected token reports `target-unavailable`. A build without OpenPGP refuses that selection. No daemon request chooses the agent configuration.
+
+## Named certification (§4.11)
+
+Checked 2026-12-30 against [RFC 9580 §5.2](https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2) and [rPGP 0.23.1 signature source](https://docs.rs/crate/pgp/0.23.1/source/src/packet/signature/types.rs) in the locked distribution. The sealed template's optional `admission_certifier` is an armored public certificate. The member must have a two-way OpenPGP identity attestation. Its public certificate, including user IDs, travels in the offer and admission data only for this criterion. Both certificates must fit 32 KiB each. The named primary must have certification authority and a current certification of a self-bound user ID. Verified revocations in either certificate disqualify the affected key or user ID. Administrators must replace the pinned public certificate when its status changes.
+
+The keys shown as certification issuers by key list are unverified claims until checked against the named certificate. An accepted signature is that issuer's statement about that key. It implies no trust in any other signer. The same lookup as the admission's device check must cover the candidate's attested signing fingerprint and unrevoked role. A build without OpenPGP returns `capability-absent` for this criterion.

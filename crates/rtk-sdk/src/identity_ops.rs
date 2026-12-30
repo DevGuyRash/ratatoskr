@@ -121,7 +121,7 @@ impl IdentityDecision {
                     return Err(Outcome::Malformed.into());
                 };
                 format!(
-                    "Bind external key {:?} as {:?} for principal {owner}, valid from {} until {} milliseconds since the epoch. The external key and controller set must both sign the binding, which takes effect only when recorded in fresh key transparency.\n",
+                    "Bind external key {:?} as {:?} for principal {owner}, valid from {} until {} milliseconds since the epoch. The external key and controller set must both sign the binding, which takes effect only when recorded in fresh key transparency. An OpenPGP identity attestation shares its public certificate and user IDs when joining a space that requires its certifier.\n",
                     binding.key.id()?,
                     binding.role,
                     binding.validity_start.as_millis(),

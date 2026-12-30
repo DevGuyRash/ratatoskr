@@ -787,6 +787,62 @@ async fn a_snapshot_takes_no_control() {
 /// The rights ceiling (§13.5): no link can grant `invite`, and every link expires within its
 /// level's maximum (§13.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_openpgp_certifier_is_required_on_an_existing_invitation() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (who, client) = {
+        let member = Member::enroll(&world.pki, 741, PrincipalKind::Human).await;
+        let client = session(&world, &member).await;
+        (member, client)
+    };
+    common::introduce(&world.alice, &who).await;
+    let endpoint = &world.alice.endpoint;
+    let mut policy = endpoint.managed_policy(space).await.unwrap().policy;
+    policy.admission_certifier =
+        Some(include_str!("../../rtk-identity/tests/fixtures/openpgp.asc").into());
+    let (outbox, next) = endpoint
+        .change_space_policy(
+            space,
+            endpoint.space_info(space).await.unwrap().policy_generation,
+            rtk_sdk::space_management::PolicyChange {
+                policy: Some(policy),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(outbox, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().policy_generation == next
+    })
+    .await;
+    let invitation = endpoint.invite(space, who.principal).await.unwrap();
+    assert!(
+        invitation
+            .statement
+            .policy
+            .policy
+            .admission_certifier
+            .is_some()
+    );
+    // The member has a valid device and KT evidence but no third-party certification.
+    let result = match who.endpoint.consider_invitation(invitation).await {
+        Ok(rtk_sdk::JoinDecision::Held { .. }) => {
+            who.endpoint
+                .accept_from_airlock(space, common::confirm_airlock(&who, space).await)
+                .await
+        }
+        answer => answer,
+    };
+    assert!(matches!(
+        result.unwrap_err().outcome(),
+        Outcome::NotAdmitted | Outcome::CapabilityAbsent
+    ));
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_space_can_disable_one_level_and_tighten_the_age_of_old_sources() {
     let world = world().await;
     let (space, message) = space_with_message(&world, "earlier").await;
@@ -5248,7 +5304,7 @@ async fn identifiers_are_distinct_and_not_counters_across_kinds() {
             .principal
             .unwrap();
         let mut nonce = [0; 32];
-        rtk_crypto::OsRng.fill_bytes(&mut nonce);
+        (&mut rtk_crypto::OsRng as &mut dyn Rng).fill_bytes(&mut nonce);
         let secret = rtk_proto::secret_handle_id(world.alice.principal, &nonce).unwrap();
         let ids = [
             *space.as_bytes(),

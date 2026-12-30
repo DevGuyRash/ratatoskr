@@ -1230,6 +1230,9 @@ pub struct IdentityVetoRequest {
 /// Public key material and its declared roles, never private material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyView {
+    /// Claimed OpenPGP issuers. Only the space's exact named key may satisfy admission.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certification_statements: Vec<String>,
     pub forge_advisories: Vec<String>,
     pub signer_disclosure: Option<String>,
     pub fingerprint: Option<String>,

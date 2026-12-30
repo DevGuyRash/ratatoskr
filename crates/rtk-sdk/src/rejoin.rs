@@ -399,6 +399,9 @@ fn rejoin_anew(tx: &Tx<'_>, mut record: space::SpaceRecord) -> Result<()> {
 /// A restored device's request to be admitted again with a fresh leaf.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RejoinRequest {
+    /// Proof for a named certifier requirement (§4.11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certification: Option<String>,
     /// The space.
     pub space: SpaceId,
     /// The fresh KeyPackage.
@@ -421,6 +424,8 @@ impl<'de> Deserialize<'de> for RejoinRequest {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            #[serde(default)]
+            certification: compat::Newer<Option<String>>,
             space: SpaceId,
             #[serde(with = "serde_bytes")]
             key_package: Vec<u8>,
@@ -432,6 +437,7 @@ impl<'de> Deserialize<'de> for RejoinRequest {
         }
         let f: Fields = compat::fields(deserializer)?;
         Ok(Self {
+            certification: f.certification.0,
             space: f.space,
             key_package: f.key_package,
             consent: f.consent,
@@ -579,6 +585,7 @@ impl Endpoint {
                 ctx.inner.keys().signing(),
             )?;
             Ok(RejoinRequest {
+                certification: crate::identity_bindings::certification(ctx, &record.policy.policy)?,
                 permission: Some(permission),
                 space,
                 key_package,

@@ -775,12 +775,59 @@ mod openpgp {
     }
 
     #[test]
+    fn only_the_named_third_party_can_certify_a_bound_identity() {
+        use pgp::composed::{KeyType, SecretKeyParamsBuilder};
+        use pgp::packet::SignatureType;
+        use pgp::ser::Serialize;
+        use pgp::types::Password;
+        let generate = |seed| {
+            SecretKeyParamsBuilder::default()
+                .key_type(KeyType::Ed25519)
+                .can_certify(true)
+                .can_sign(true)
+                .primary_user_id("Admission test".to_owned())
+                .build()
+                .unwrap()
+                .generate(&mut rtk_crypto::SeededRng::from_u64(seed))
+                .unwrap()
+        };
+        let signer = generate(201);
+        let named = OpenPgpCert::from_binary(&signer.to_public_key().to_bytes().unwrap()).unwrap();
+        let other =
+            OpenPgpCert::from_binary(&generate(202).to_public_key().to_bytes().unwrap()).unwrap();
+        let mut subject = generate(203).to_public_key();
+        let signed = subject.details.users[0]
+            .id
+            .sign_third_party(
+                &mut rtk_crypto::SeededRng::from_u64(204),
+                &signer.primary_key,
+                &Password::empty(),
+                &subject.primary_key,
+                SignatureType::CertPositive,
+            )
+            .unwrap();
+        subject.details.users[0]
+            .signatures
+            .extend(signed.signatures);
+        let subject = OpenPgpCert::from_binary(&subject.to_bytes().unwrap()).unwrap();
+        let at = std::time::SystemTime::now();
+        assert_eq!(subject.certification_issuers(), vec![named.fingerprint()]);
+        assert!(subject.certified_by(&named, at));
+        assert!(!subject.certified_by(&other, at));
+        assert!(!subject.certified_by(&named, UNIX_EPOCH));
+    }
+
+    #[test]
     fn signatures_by_the_primary_or_a_cross_certified_signing_subkey_verify() {
         let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
         let [primary, signing_subkey, _, _, _] = fingerprints().try_into().unwrap();
         assert_eq!(cert.fingerprint(), primary);
         assert!(cert.subkey_fingerprints().contains(&signing_subkey));
 
+        assert!(!cert.certified_by(
+            &cert,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000)
+        ));
         let by_primary = fixture("openpgp-sig-primary.asc");
         assert_eq!(
             verify_openpgp_detached(&cert, &primary, CONTROLLER_TEST, &statement(), &by_primary),
