@@ -117,6 +117,7 @@ impl Language {
     fn file(self, fixed: &str) -> String {
         let version = rtk_ffi::ABI_VERSION;
         let mut text = fixed.to_owned();
+        text.push('\n');
         match self {
             // The methods continue the class that ends the fixed part.
             Self::Python => {}
