@@ -102,10 +102,8 @@ impl Endpoint {
                     manifest
                         .verify(key, &verified.digest, &config)
                         .is_ok_and(|checked| {
-                            checked.manifest().capabilities.values().any(|row| {
-                                row.capability.as_str() == "ceremony.frontend"
-                                    && row.meets_requirement()
-                            })
+                            rtk_labels::require_capability("ceremony.frontend", Some(&checked))
+                                .is_ok()
                         })
                 })
             });

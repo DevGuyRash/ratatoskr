@@ -1173,12 +1173,11 @@ pub fn sign_evidence(
     manifest
         .verify(&verification_key, &build, configuration)
         .map_err(domain)?;
-    if manifest.results.iter().any(|record| {
-        matches!(
-            record.run().kind,
-            rtk_labels::evidence::EvidenceKind::IndependentReview { .. }
-        )
-    }) {
+    if manifest
+        .results
+        .iter()
+        .any(rtk_labels::evidence::ResultRecord::requires_review_authority)
+    {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "review in test results",
@@ -1191,7 +1190,9 @@ pub fn sign_evidence(
         let now = rtk_env::SystemClock.now();
         let mut records = manifest.results;
         for (index, run) in runs.into_iter().enumerate() {
-            if !matches!(run.kind, EvidenceKind::IndependentReview { .. })
+            let inventory = matches!(&run.kind, EvidenceKind::Interoperability { implementations, required_implementations }
+                if implementations.is_empty() && !required_implementations.is_empty());
+            if !(inventory || matches!(run.kind, EvidenceKind::IndependentReview { .. }))
                 || !matches!(run.target, ResultTarget::Capability(_))
                 || run.completed_at > now
             {

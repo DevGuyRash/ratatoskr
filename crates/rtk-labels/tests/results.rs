@@ -535,3 +535,34 @@ fn claims_require_their_own_measurement_drill_and_reflection_review() {
         assert!(!manifest.capabilities[&adapter].meets_requirement());
     }
 }
+
+#[test]
+fn the_peer_list_must_be_independent_of_observations_and_complete() {
+    let id: rtk_types::CapabilityId = "interop.age".parse().unwrap();
+    let record = |case: &str, peers: &[&str], required: &[&str]| {
+        artifact(
+            "test",
+            case,
+            ResultTarget::Capability(id.clone()),
+            EvidenceKind::Interoperability {
+                implementations: peers.iter().map(|s| s.to_string()).collect(),
+                required_implementations: required.iter().map(|s| s.to_string()).collect(),
+            },
+            RunOutcome::Passed,
+        )
+    };
+    let key = SigningKey::generate(&mut SeededRng::from_u64(522), KeyClass::ReleaseSigner);
+    let proven = |records| {
+        let mut manifest = EvidenceManifest::from_results([1; 32], "test", records).unwrap();
+        sign(&mut manifest, &key);
+        let verified = manifest
+            .verify(&key.verifying_key(), &[1; 32], "test")
+            .unwrap();
+        rtk_labels::require_capability("interop.age", Some(&verified)).is_ok()
+    };
+    let roster = record("inventory", &[], &["a", "b"]);
+    let first = record("first", &["a"], &[]);
+    assert!(!proven(vec![record("self", &["a"], &["a"])]));
+    assert!(!proven(vec![first.clone(), roster.clone()]));
+    assert!(proven(vec![first, roster, record("second", &["b"], &[])]));
+}

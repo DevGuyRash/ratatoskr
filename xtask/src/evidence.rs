@@ -37,7 +37,7 @@ fn read_records(directory: &Path, skipped_backend: bool) -> Result<Vec<ResultRec
             .map_err(|e| e.to_string())?;
         let record = ResultRecord::from_artifact(entry.file_name().to_string_lossy(), &bytes)
             .map_err(|e| e.to_string())?;
-        if matches!(record.run().kind, EvidenceKind::IndependentReview { .. }) {
+        if record.requires_review_authority() {
             return Err("test results cannot grant independent reviewed status".into());
         }
         records.push(record);
@@ -233,6 +233,24 @@ fn after_tests(
 /// Explicit capability bindings for behavioral suites. A name is included only when the test
 /// exercises that capability's public contract; a passing crate never proves all its features.
 const CASES: &[(&str, &str, &str, &str)] = &[
+    (
+        "rtk-links",
+        "boxes_locators",
+        "stock_age_and_openssl_open_the_documented_nested_format",
+        "interop.age",
+    ),
+    (
+        "rtk-links",
+        "dropbox_tools",
+        "curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext",
+        "interop.age",
+    ),
+    (
+        "rtk-links",
+        "dropbox_tools",
+        "curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext",
+        "interop.tls",
+    ),
     (
         "rtk-types",
         "bounds",
@@ -529,7 +547,17 @@ fn test_result(
                     .map_err(|e: rtk_types::ParseError| e.to_string())?,
             )
         },
-        kind: if DRILLS
+        kind: if matches!(target, "interop.age" | "interop.tls") {
+            let peer = if target == "interop.age" {
+                "Go age"
+            } else {
+                "curl"
+            };
+            EvidenceKind::Interoperability {
+                implementations: [peer.into()].into(),
+                required_implementations: Default::default(),
+            }
+        } else if DRILLS
             .iter()
             .any(|(_, _, name, id)| *name == case && *id == target)
         {

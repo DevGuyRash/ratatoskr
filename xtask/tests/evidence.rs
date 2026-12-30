@@ -602,3 +602,46 @@ fn a_promotion_drill_does_not_credit_a_filtered_out_fencing_case() {
         );
     }
 }
+
+#[test]
+fn the_stock_age_process_supplies_an_observation_but_no_peer_inventory() {
+    let room = tempfile::tempdir().unwrap();
+    evidence::run_tests(
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "rtk-links",
+            "--test",
+            "boxes_locators",
+            "stock_age_and_openssl_open_the_documented_nested_format",
+        ],
+        room.path(),
+        "peer",
+    )
+    .unwrap();
+    let scope = std::fs::read_dir(room.path().join("capability-runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = std::fs::read_dir(scope)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record =
+        rtk_labels::evidence::ResultRecord::from_artifact("case", &std::fs::read(path).unwrap())
+            .unwrap();
+    assert_eq!(
+        record.run().target,
+        ResultTarget::Capability("interop.age".parse().unwrap())
+    );
+    assert_eq!(record.run().outcome, RunOutcome::Passed);
+    assert!(!record.requires_review_authority());
+    assert!(
+        matches!(&record.run().kind, EvidenceKind::Interoperability {implementations, required_implementations} if implementations.contains("Go age") && required_implementations.is_empty())
+    );
+}

@@ -325,17 +325,13 @@ pub fn require_capability(id: &str, manifest: Option<&VerifiedManifest>) -> Resu
             "capability withdrawn",
         ));
     }
-    let (status, proven) = manifest.map_or((EvidenceStatus::Unimplemented, false), |manifest| {
-        manifest.evidence_for(id, EvidenceRequirement::SecurityGuarantee)
-    });
-    if proven
-        && !matches!(
-            status,
-            EvidenceStatus::Unimplemented
-                | EvidenceStatus::ImplementedUnproven
-                | EvidenceStatus::Unreviewed
-        )
-    {
+    if manifest.is_some_and(|checked| {
+        checked
+            .manifest()
+            .capabilities
+            .get(&definition.capability_id())
+            .is_some_and(CapabilityEvidence::meets_requirement)
+    }) {
         Ok(())
     } else {
         Err(Error::new(
@@ -477,6 +473,7 @@ impl EvidenceManifest {
             let mut evidence = CapabilityEvidence::new(
                 id.clone(),
                 match id.as_str() {
+                    name if name.starts_with("interop.") => EvidenceRequirement::Interoperability,
                     "ceremony.frontend" | "ceremony.cli" => EvidenceRequirement::Ceremony,
                     "store.restore" | "store.succession" | "tls.renewal" | "identity.recovery" => {
                         EvidenceRequirement::StorageRecovery

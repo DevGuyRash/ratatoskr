@@ -72,3 +72,15 @@ store.restore | optional | active | bounds: [] | Restoration from backup includi
 store.succession | optional | active | bounds: [] | Sequencer succession with minority fencing and majority takeover (§18.3).
 identity.recovery | optional | active | bounds: [] | Recovery after loss of every device (§4.6).
 tls.renewal | optional | active | bounds: [] | Certificate renewal failure, replacement and restart (§4.9).
+interop.mls | optional | active | bounds: [] | Interoperability with every independent implementation of mls (§21.4).
+interop.tls | optional | active | bounds: [] | Interoperability with every independent implementation of tls (§21.4).
+interop.webauthn | optional | active | bounds: [] | Interoperability with every independent implementation of webauthn (§21.4).
+interop.biscuit | optional | active | bounds: [] | Interoperability with every independent implementation of biscuit (§21.4).
+interop.kt | optional | active | bounds: [] | Interoperability with every independent implementation of kt (§21.4).
+interop.age | optional | active | bounds: [] | Interoperability with every independent implementation of age (§21.4).
+interop.standard-webhooks | optional | active | bounds: [] | Interoperability with every independent implementation of standard-webhooks (§21.4).
+interop.openpgp-hp | optional | active | bounds: [] | Interoperability with every independent implementation of openpgp-hp (§21.4).
+interop.ssh-signatures | optional | active | bounds: [] | Interoperability with every independent implementation of ssh-signatures (§21.4).
+interop.opaque | optional | active | bounds: [] | Interoperability with every independent implementation of opaque (§21.4).
+interop.sframe | optional | active | bounds: [] | Interoperability with every independent implementation of sframe (§21.4).
+interop.ohttp | optional | active | bounds: [] | Interoperability with every independent implementation of ohttp (§21.4).
