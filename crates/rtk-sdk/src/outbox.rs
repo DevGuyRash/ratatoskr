@@ -924,13 +924,9 @@ pub(crate) fn check_mechanisms(
 ) -> Result<()> {
     if let Payload::Notice(notice) = payload
         && notice.safety
+        && !crate::ops::may_post(&record.policy, ctx.principal()?, notice, ctx.now)
     {
-        let me = ctx.principal()?;
-        if !record.policy.holds_at(me, "space:admin", ctx.now)
-            || !record.policy.holds_at(me, "notice:post", ctx.now)
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
+        return Err(Outcome::PolicyDenied.into());
     }
     if matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == crate::SUMMARY_CONTROL)
         && !crate::summary::declared(ctx, &record.policy, ctx.principal()?, ctx.now)?

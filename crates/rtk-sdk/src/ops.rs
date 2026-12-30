@@ -107,6 +107,19 @@ pub(crate) fn consent_config(
     ))
 }
 
+pub(crate) fn may_post(
+    policy: &crate::SpacePolicy,
+    sender: PrincipalId,
+    notice: &NoticePayload,
+    at: Timestamp,
+) -> bool {
+    rtk_delivery::NoticeBoard::may_post(
+        notice,
+        policy.holds_at(sender, "notice:post", at),
+        policy.holds_at(sender, "space:admin", at),
+    )
+}
+
 fn keep_notice(
     tx: &Tx<'_>,
     message: MessageRef,
@@ -142,12 +155,11 @@ pub(crate) fn briefing_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Noti
         Some(_) => false,
         None => true,
     });
-    notices.sort_by_key(|notice| !notice.safety);
     Ok(notices)
 }
 
 /// The welcome carries only the standing notice itself, never ordinary conversation,
-/// quoted history, delegated content or attachment keys. Keep its original signatures
+/// quoted history or attachment keys. Keep its original signatures
 /// and dates so all subsequent reads and burns use the ordinary message path.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct StandingNotice {
@@ -1327,10 +1339,8 @@ pub(crate) fn apply_sequenced(
             ctx.tx.put(kind::REACTION, &key, &reaction.token)?;
         }
         Payload::Notice(notice) => {
-            if notice.safety
-                && !(record.policy.holds_at(sender, "space:admin", at)
-                    && record.policy.holds_at(sender, "notice:post", at))
-            {
+            let allowed = may_post(&record.policy, sender, notice, at);
+            if notice.safety && !allowed {
                 return Ok(Some(Outcome::PolicyDenied));
             }
             match notice.supersedes {
@@ -1347,15 +1357,13 @@ pub(crate) fn apply_sequenced(
                         ctx.tx
                             .put(kind::TOOK_EFFECT, &seq_key(record.space, message.seq), &())?;
                         // Cancellation is encoded by an empty payload, independent of clock skew.
-                        if !notice.text.is_empty()
-                            && record.policy.holds_at(sender, "notice:post", at)
-                        {
+                        if !notice.text.is_empty() && allowed {
                             keep_notice(ctx.tx, message, sender, notice)?;
                         }
                     }
                 }
                 Some(_) => {}
-                None if record.policy.holds_at(sender, "notice:post", at) => {
+                None if allowed => {
                     keep_notice(ctx.tx, message, sender, notice)?;
                 }
                 None => {}
@@ -3196,7 +3204,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !record.policy.holds_at(me, "notice:post", ctx.now) {
+            if !may_post(&record.policy, me, &notice, ctx.now) {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
             if let Some(target) = notice.supersedes {

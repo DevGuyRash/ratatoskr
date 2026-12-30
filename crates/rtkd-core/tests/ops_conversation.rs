@@ -337,7 +337,7 @@ async fn a_notice_is_unpinned_and_the_locator_key_rotated_by_those_who_may() {
     let notice = NoticeRequest {
         space: p.space,
         notice: rtk_proto::NoticePayload {
-            safety: false,
+            safety: true,
             text: "maintenance at noon".into(),
             scope: "space".into(),
             expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
@@ -346,12 +346,20 @@ async fn a_notice_is_unpinned_and_the_locator_key_rotated_by_those_who_may() {
         },
     };
     assert_eq!(
+        outcome(p.bob.call::<ops::NoticePost>(&notice).await),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
         outcome(p.alice.call::<ops::NoticePost>(&notice).await),
         Outcome::DurablyQueued
     );
     let pins =
         async |member: &Api| completed(member.call::<ops::NoticeList>(&page(p.space)).await).items;
     let pinned = eventually(async || pins(&p.bob).await.into_iter().next()).await;
+    assert!(matches!(
+        pinned.content,
+        Some(MessageContent::Notice { safety: true, .. })
+    ));
     let cancel = MessageRequest {
         message: pinned.message,
     };
