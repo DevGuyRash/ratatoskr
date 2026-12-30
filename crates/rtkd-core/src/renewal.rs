@@ -109,7 +109,7 @@ async fn founded_here(runtime: &EndpointRuntime) -> bool {
 const REVIEW: &str = "it accepts no new conversations, invitations or requests by itself after that, until a person reviews what it accepts: `rtk consent review`, with `--agent NAME` for a further agent";
 
 /// What this daemon's principal works with, should have been renewed by now and was not.
-pub(crate) async fn overdue(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expiring> {
+pub async fn overdue(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expiring> {
     let endpoint = runtime.endpoint();
     let review = endpoint.consent_review_needed().await.ok().flatten();
     let review = review.map(|expires| rtk_api::dto::Expiring {

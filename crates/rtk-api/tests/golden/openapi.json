@@ -5634,6 +5634,16 @@
             ],
             "description": "How far this machine's clock is from its broker's. Absent while they agree."
           },
+          "device_checkpoint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceCheckpoint"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "expiring": {
             "description": "What certifies an agent of this installation, should have been renewed by now and was not\n(PRD §4.1, §4.7). Absent while every renewal happens when it is due.",
             "items": {
@@ -6423,6 +6433,43 @@
           "thread",
           "sources",
           "text"
+        ],
+        "type": "object"
+      },
+      "DeviceCheckpoint": {
+        "description": "Device generation comparison (§4.6). An absent count means no such evidence.",
+        "properties": {
+          "broker": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "local": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "member": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "regressed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "local",
+          "regressed"
         ],
         "type": "object"
       },
