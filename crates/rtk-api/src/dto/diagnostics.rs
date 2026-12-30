@@ -231,6 +231,9 @@ pub struct PreflightRequest {
 /// Advisory, side-effect-free assessment of a named snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PreflightResult {
+    /// The maximum covered by a proposed monetary reservation, in ledger units (§14.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_maximum: Option<u64>,
     /// In the proposed action's space, by guarantee and condition. Null means unobserved.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub conditions: rtk_labels::guarantees::GuaranteeStates,
@@ -410,6 +413,9 @@ pub enum ExplainTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "operation", content = "arguments", deny_unknown_fields)]
 pub enum PreflightAction {
+    // Only the Reserve command is a spend.
+    #[serde(rename = "budget.apply")]
+    Budget(BudgetRequest),
     #[serde(rename = "message.send")]
     Send(MessageSendRequest),
     #[serde(rename = "link.create")]
@@ -438,6 +444,7 @@ impl<'de> Deserialize<'de> for PreflightAction {
         let envelope = <RequestEnvelope as Deserialize>::deserialize(deserializer)?;
         let arguments = envelope.arguments.get();
         match envelope.operation {
+            OperationId::BudgetApply => serde_json::from_str(arguments).map(Self::Budget),
             OperationId::MessageSend => serde_json::from_str(arguments).map(Self::Send),
             OperationId::LinkCreate => serde_json::from_str(arguments).map(Self::Link),
             OperationId::WebhookRegister => serde_json::from_str(arguments).map(Self::Webhook),

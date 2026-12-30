@@ -859,20 +859,26 @@ type Included = (
     rtk_proto::SealedBody,
 );
 
-struct Sources {
-    sources: Vec<rtk_links::machine::SnapshotSource>,
+pub(crate) struct Sources {
+    pub(crate) withheld: BTreeSet<PrincipalId>,
+    pub(crate) sources: Vec<rtk_links::machine::SnapshotSource>,
     messages: Vec<Included>,
 }
 
 /// Resolve the included messages to the facts `prepare` decides on, and the content to seal.
-fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
+pub(crate) fn resolve_sources(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    references: &[MessageRef],
+) -> Result<Sources> {
+    let mut withheld = BTreeSet::new();
     let mut sources = Vec::new();
     let mut messages = Vec::new();
-    for reference in &input.messages {
-        if reference.space != input.space {
+    for reference in references {
+        if reference.space != space {
             return Err(Outcome::TargetMismatch.into());
         }
-        let held = crate::receive::message(ctx.tx, input.space, reference.seq)?
+        let held = crate::receive::message(ctx.tx, space, reference.seq)?
             .filter(|held| held.reference() == *reference && held.has_content())
             .ok_or(Outcome::NotVisible)?;
         let per_principal = held.header.statement.burn_class.is_per_principal();
@@ -881,7 +887,7 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             return Err(Outcome::PolicyDenied.into());
         }
         crate::dispatch::retention_gate(ctx, *reference)?.map_err(SdkError::from)?;
-        let bytes = crate::receive::message_body(ctx.tx, input.space, reference.seq)?
+        let bytes = crate::receive::message_body(ctx.tx, space, reference.seq)?
             .ok_or(Outcome::TargetBurned)?;
         let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
         if body.has_timed_attachments() {
@@ -897,6 +903,7 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
                         | Outcome::QuoteDeniedByAuthor
                 ) =>
             {
+                withheld.insert(held.sender);
                 false
             }
             Err(error) => return Err(error),
@@ -946,7 +953,11 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             ));
         }
     }
-    Ok(Sources { sources, messages })
+    Ok(Sources {
+        sources,
+        messages,
+        withheld,
+    })
 }
 
 /// The manifest of the projection a join link opens, as this endpoint made it.
@@ -1013,7 +1024,7 @@ fn plan(
     let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
     let creator_revocation_ids =
         token.revocation_ids(crate::capability::issuer(ctx, &record, &token)?.root)?;
-    let resolved = resolve_sources(ctx, input)?;
+    let resolved = resolve_sources(ctx, input.space, &input.messages)?;
     let info = crate::space::info(ctx, input.space)?;
     let gateway: Option<rtk_links::machine::NamedGateway> = ctx.tx.get(GATEWAY, link.as_bytes())?;
     let gateway_accepted = gateway.is_some();

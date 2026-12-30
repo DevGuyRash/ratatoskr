@@ -883,6 +883,24 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(created.level, LinkLevel::L3);
+    let preview = completed(
+        api.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Link(request.clone()),
+            cached_only: true,
+        })
+        .await,
+    );
+    assert_eq!(
+        preview.registration.as_ref().unwrap().readers,
+        vec![runtime.principal()]
+    );
+    assert!(
+        !preview
+            .unavailable
+            .iter()
+            .any(|item| item.condition == "action policy" && item.outcome == Outcome::PolicyDenied),
+        "{preview:?}"
+    );
     let bytes = take(
         &api,
         created.credential_transfer.unwrap(),

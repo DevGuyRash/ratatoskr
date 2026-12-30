@@ -15664,6 +15664,23 @@
             "additionalProperties": false,
             "properties": {
               "arguments": {
+                "$ref": "#/components/schemas/BudgetRequest"
+              },
+              "operation": {
+                "const": "budget.apply",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "arguments"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "arguments": {
                 "$ref": "#/components/schemas/MessageSendRequest"
               },
               "operation": {
@@ -15945,6 +15962,16 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "reservation_maximum": {
+            "description": "The maximum covered by a proposed monetary reservation, in ledger units (§14.3).",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
             ]
           },
           "secrets": {

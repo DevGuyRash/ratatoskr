@@ -223,7 +223,12 @@ impl Endpoint {
                         let rules = crate::consent::published_rules(ctx, record.space, principal)?;
                         let facts = crate::facts::load(ctx.tx, principal)?
                             .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                        let world = crate::consent::world(ctx, &record, me, None)?;
+                        let mut world = crate::consent::world(ctx, &record, me, None)?;
+                        world.sender_roles = crate::consent::roles_for(
+                            ctx,
+                            me,
+                            rules.as_ref().and_then(|r| r.manifest()),
+                        )?;
                         let view = rtk_explain::consent::ConsentView::evaluate(
                             principal,
                             rules.as_ref(),

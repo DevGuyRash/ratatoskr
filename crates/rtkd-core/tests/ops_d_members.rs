@@ -1249,6 +1249,10 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
     let message = team.alice.endpoint.sent_ref(id).await.unwrap();
     let (a, b) = team.sockets().await;
     let before = team.bob.endpoint.history(team.space).await.unwrap().len();
+    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
+        unreachable!()
+    };
+    let accepted = broker.accepted();
     let preview = completed(
         b.call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Send(send(team.space, "not submitted")),
@@ -1284,9 +1288,6 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         "expiry decisions use the captured time"
     );
     // The same negotiated session loses E1 when the primary stops waiting for copies.
-    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
-        unreachable!()
-    };
     let sessions = broker.session_counter();
     let e1 = |answer: &PreflightResult| {
         answer
@@ -1324,6 +1325,7 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
     );
     assert_eq!(e1(&restored), None);
     assert_eq!(broker.session_counter(), sessions);
+    assert_eq!(broker.accepted(), accepted);
     let device = completed(
         b.call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::Device(team.alice.device),
@@ -1425,14 +1427,10 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         .unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
     team.settle().await;
-    refused(
-        b.call::<ops::Preflight>(&PreflightRequest {
+    assert!(matches!(b.call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Send(send(team.space, "not authorized")),
             cached_only: true,
-        })
-        .await,
-        Outcome::PolicyDenied,
-    );
+        }).await.reply, Reply::Reported {outcome: Outcome::PolicyDenied, result: Some(report), ..} if report.snapshot.0 != [0; 32] && report.recipients.is_empty()));
     refused(
         b.call::<ops::MessageSend>(&send(team.space, "not authorized"))
             .await,
@@ -3383,13 +3381,24 @@ async fn webhook_registration_and_preflight_refuse_missing_rights_without_contac
             approval: None,
             age_recipient: None,
         };
-        refused(
-            b.call::<ops::Preflight>(&PreflightRequest {
+        let preview = b
+            .call::<ops::Preflight>(&PreflightRequest {
                 action: PreflightAction::Webhook(request.clone()),
                 cached_only: true,
             })
-            .await,
-            Outcome::PolicyDenied,
+            .await;
+        let Reply::Reported {
+            outcome: Outcome::PolicyDenied,
+            result: Some(report),
+            ..
+        } = preview.reply
+        else {
+            panic!("expected denial with snapshot: {:?}", preview.reply)
+        };
+        assert_ne!(report.snapshot.0, [0; 32]);
+        assert_eq!(
+            report.registration.unwrap().forbidding_rule.as_deref(),
+            Some("webhook registration authority")
         );
         refused(
             b.call::<ops::WebhookRegister>(&request).await,

@@ -32,14 +32,67 @@ pub struct SendPreviewInput {
     pub quote: Option<rtk_proto::Quote>,
 }
 
+fn policy_snapshot(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    info: &SpaceInfo,
+) -> Result<[u8; 32]> {
+    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        &record.policy,
+        ctx.now,
+        info.epoch,
+        info.cursor,
+    ))?))
+}
+
 impl Endpoint {
+    /// The readable policy when a retry or an early refusal has no new delivery to evaluate.
+    pub async fn preflight_space_snapshot(
+        &self,
+        space: SpaceId,
+    ) -> Result<([u8; 32], rtk_types::ConfidentialityLabel)> {
+        self.inspect(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+                return Err(Outcome::NotVisible.into());
+            }
+            let info = crate::space::info(ctx, space)?;
+            Ok((policy_snapshot(ctx, &record, &info)?, info.label))
+        })
+        .await
+    }
+
     /// Source metadata is read without claiming a view, creating a disclosure, or exporting.
     pub async fn preflight_link_inputs(
         &self,
         space: SpaceId,
         references: Vec<MessageRef>,
-        mut input: rtk_policy::LinkRequest,
+        input: rtk_policy::LinkRequest,
     ) -> Result<rtk_policy::LinkRequest> {
+        // The single-source consent probe also serves callers checking if any content can leave.
+        let mut refused = input.clone();
+        match self.preview_link(space, references, input).await {
+            Ok((request, _)) => Ok(request),
+            Err(error)
+                if matches!(
+                    rtk_types::HasOutcome::outcome(&error),
+                    Outcome::PolicyInputStale | Outcome::PolicyStaleSyncRequired
+                ) =>
+            {
+                refused.author_allows = false;
+                Ok(refused)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Resolve the exact snapshot sources creation would retain and the authors of skipped messages.
+    pub async fn preview_link(
+        &self,
+        space: SpaceId,
+        references: Vec<MessageRef>,
+        mut input: rtk_policy::LinkRequest,
+    ) -> Result<(rtk_policy::LinkRequest, BTreeSet<rtk_types::PrincipalId>)> {
         self.inspect(move |ctx| {
             crate::links::require_level(ctx.tx, input.level)?;
             let record = crate::space::load(ctx.tx, space)?;
@@ -52,58 +105,27 @@ impl Endpoint {
                 info.label == rtk_types::ConfidentialityLabel::HostConfidential;
             input.target_locked = info.kind != crate::SpaceKind::Group;
             input.now = ctx.now;
-            input.author_allows = true;
-            for reference in references {
-                if reference.space != space {
-                    return Err(Outcome::TargetMismatch.into());
+            let resolved = crate::links::resolve_sources(ctx, space, &references)?;
+            input.author_allows =
+                references.is_empty() || resolved.sources.iter().any(|s| s.derivative_allowed);
+            input.earliest_trigger = record
+                .policy
+                .retention_ceiling
+                .map(|duration| ctx.now.saturating_add(duration));
+            for source in resolved
+                .sources
+                .into_iter()
+                .filter(|s| s.derivative_allowed)
+            {
+                for cap in [source.burn_at, source.ceiling_at].into_iter().flatten() {
+                    input.earliest_trigger =
+                        Some(input.earliest_trigger.map_or(cap, |old| old.min(cap)));
                 }
-                let held = crate::receive::message(ctx.tx, space, reference.seq)?
-                    .filter(|held| held.reference() == reference)
-                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                input.contains_view_once |= held
-                    .header
-                    .statement
-                    .burn_class
-                    .triggers
-                    .triggers()
-                    .iter()
-                    .any(rtk_types::BurnTrigger::is_per_principal);
-                input.contains_secret |= held.header.statement.kind == rtk_types::Kind::Secret;
-                for trigger in held.header.statement.burn_class.triggers.triggers() {
-                    let time = match trigger {
-                        rtk_types::BurnTrigger::AtTime { at } => Some(*at),
-                        rtk_types::BurnTrigger::AfterDuration { after } => Some(
-                            held.annotation
-                                .statement
-                                .delivered_at
-                                .saturating_add(*after),
-                        ),
-                        _ => None,
-                    };
-                    if let Some(time) = time {
-                        input.earliest_trigger =
-                            Some(input.earliest_trigger.map_or(time, |old| old.min(time)));
-                    }
-                }
-                if input.contains_view_once || input.contains_secret {
-                    continue;
-                }
-                let body = crate::receive::held_body(ctx.tx, &held)?;
-                if body.has_timed_attachments() {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                // The author's consent is a verdict; a fault of this endpoint's own storage in
-                // reading it is not the author's refusal.
-                input.author_allows &= crate::receive::verdict(crate::derivation::author_consent(
-                    ctx,
-                    reference,
-                    held.sender,
-                    &body,
-                    rtk_policy::DerivativeKind::Snapshot,
-                ))?
-                .is_ok();
             }
-            Ok(input)
+            if let Some(cap) = input.earliest_trigger {
+                input.expiry = input.expiry.map(|expiry| expiry.min(cap));
+            }
+            Ok((input, resolved.withheld))
         })
         .await
     }
@@ -355,12 +377,7 @@ fn send_in(
                 .map(|destination| destination.name)
         })
         .collect();
-    let snapshot = rtk_crypto::sha256(&rtk_codec::to_vec(&(
-        &record.policy,
-        ctx.now,
-        info.epoch,
-        info.cursor,
-    ))?);
+    let snapshot = policy_snapshot(ctx, &record, &info)?;
     Ok((
         SendPreview {
             snapshot,
@@ -435,11 +452,18 @@ impl Endpoint {
         operation: rtk_policy::OperationRequest,
         kind: rtk_explain::preflight::ActionKind,
         capability: Option<rtk_proto::CapabilityRef>,
-        request: Option<(rtk_proto::Audience, rtk_types::Timestamp, bool)>,
+        request: Option<RequestPreviewInput>,
     ) -> Result<EndpointPreview> {
         self.inspect(move |ctx| {
             let mut delivery = Delivery::default();
-            if let Some((audience, deadline, reproducible)) = request {
+            if let Some(RequestPreviewInput {
+                audience,
+                deadline,
+                reproducible,
+                parent,
+                claim,
+            }) = request
+            {
                 if deadline <= ctx.now {
                     return Err(Outcome::TimedOut.into());
                 }
@@ -457,6 +481,15 @@ impl Endpoint {
                 ) {
                     return Err(Outcome::PolicyDenied.into());
                 }
+                crate::budget::check_claim(
+                    ctx,
+                    &record,
+                    true,
+                    &audience,
+                    thread,
+                    parent,
+                    claim.as_ref(),
+                )?;
                 delivery.audience = audience;
                 delivery.acceptance = Some(crate::acceptance::contract(deadline, reproducible));
             }
@@ -464,6 +497,15 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// Proposed request routing, acceptance and spending facts (§6.5, §14.3).
+pub struct RequestPreviewInput {
+    pub audience: rtk_proto::Audience,
+    pub deadline: rtk_types::Timestamp,
+    pub reproducible: bool,
+    pub parent: Option<rtk_types::RequestId>,
+    pub claim: Option<rtk_proto::BudgetClaim>,
 }
 
 #[derive(Default)]
@@ -656,11 +698,19 @@ fn evaluate_in(
                     .credential
                     .statement
                     .kind;
+                let published = crate::consent::published_rules(ctx, space, *principal)?;
+                if let Some(recipient) = recipients.get_mut(principal) {
+                    recipient.world.sender_roles = crate::consent::roles_for(
+                        ctx,
+                        me,
+                        published.as_ref().and_then(|rules| rules.manifest()),
+                    )?;
+                }
                 Ok((
                     *principal,
                     RecipientPolicy {
                         kind,
-                        published: crate::consent::published_rules(ctx, space, *principal)?,
+                        published,
                         quiet_hours_ceiling: WakeLevel::Interrupt,
                         local_policy_ceiling: if *principal == me {
                             wake.ceiling

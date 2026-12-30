@@ -891,10 +891,36 @@ async fn giving_and_ending() {
         matches!(taken_back, Reply::Completed { .. }),
         "{taken_back:?}"
     );
+    // A supported custody class cannot predict the recipient's private answer.
+    let proposal = credential(space, VALUE_LEN, &[(who(&c), 1)], &[]);
+    let preview = person
+        .daemon
+        .call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Secret(SecretPutRequest {
+                source: Default::default(),
+                metadata: serde_json::from_value(proposal.clone()).unwrap(),
+                generate: None,
+                exchange: None,
+                rotates: None,
+            }),
+            cached_only: true,
+        })
+        .await
+        .reply;
+    let Reply::Completed { result } = preview else {
+        panic!("{preview:?}")
+    };
+    assert_eq!(result.secrets.len(), 1);
+    assert_eq!(result.secrets[0].principal, who(&c));
+    assert_eq!(result.secrets[0].outcome, Some(Outcome::Unknown));
+    assert!(
+        result
+            .unknown
+            .iter()
+            .any(|reason| reason.contains("consent"))
+    );
     assert_eq!(
-        put(&person, credential(space, VALUE_LEN, &[(who(&c), 1)], &[]))
-            .await
-            .err(),
+        put(&person, proposal).await.err(),
         Some(Outcome::DeclinedByRecipientPolicy)
     );
 

@@ -4835,6 +4835,17 @@ async fn spending_on_own_request_requires_current_right_and_class_even_at_provid
             tool_cost: Some(0),
         },
     };
+    let Budget::Reserve { input, .. } = reserve(first) else {
+        unreachable!()
+    };
+    let preview = async || {
+        endpoint
+            .preview_reservation(ledger, space, first, input, None)
+            .await
+            .unwrap()
+            .1
+    };
+    assert_eq!(preview().await, Err(Outcome::PolicyDenied));
     assert_eq!(
         endpoint
             .monetary_budget(reserve(first))
@@ -4844,6 +4855,15 @@ async fn spending_on_own_request_requires_current_right_and_class_even_at_provid
         Outcome::PolicyDenied
     );
     common::permit_spend(&team.alice, &team.a, space).await;
+    assert_eq!(preview().await, Ok(Some(18)));
+    assert_eq!(
+        endpoint
+            .monetary_budget_view(ledger)
+            .await
+            .unwrap()
+            .reserved,
+        0
+    );
     assert_eq!(
         endpoint
             .monetary_budget(reserve(first))

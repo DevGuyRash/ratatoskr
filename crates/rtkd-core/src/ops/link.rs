@@ -534,7 +534,7 @@ async fn refresh_card(endpoint: &EndpointRuntime) {
 /// gives, before anything is created. Whether the request itself is well formed is decided
 /// first, so a ticket or a handle with a shortener is refused as the policy refuses it,
 /// whatever the custody.
-fn shortener_of(
+pub(super) fn shortener_of(
     input: &rtk_api::dto::LinkCreateRequest,
     classes: &rtk_api::dto::ClassReport,
 ) -> Result<Option<rtk_sdk::links::ShortenSpec>> {
@@ -708,7 +708,7 @@ async fn hold_org_ticket(
 }
 
 /// The gateway an L3 request names, with the declaration its creator gives (§13.8).
-fn gateway_of(
+pub(super) fn gateway_of(
     input: &rtk_api::dto::LinkCreateRequest,
 ) -> Result<Option<rtk_sdk::links::NamedGateway>> {
     match (input.level, input.gateway, &input.gateway_endpoint) {

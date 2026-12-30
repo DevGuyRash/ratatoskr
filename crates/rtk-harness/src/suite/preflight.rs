@@ -107,19 +107,36 @@ fn action() -> Action {
     }
 }
 
+/// AT-PRE-02. Exercise the same snapshot one hundred times before the single real use.
+fn repeated(s: &PolicySnapshot, a: &Action) -> std::result::Result<PreflightReport, Error> {
+    let first = evaluate(s, a);
+    for _ in 1..100 {
+        let next = evaluate(s, a);
+        if next.snapshot_id != first.snapshot_id
+            || next.decision != first.decision
+            || next.effect.approval != first.effect.approval
+            || next.action != first.action
+            || next.burn_conflicts != first.burn_conflicts
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+    }
+    Ok(first)
+}
+
 pub(super) fn preview(
     now: Timestamp,
     kind: ActionKind,
     burn: Option<BurnInput>,
 ) -> std::result::Result<PreflightReport, Error> {
-    Ok(evaluate(
+    repeated(
         &snapshot(now)?,
         &Action {
             kind,
             burn,
             ..action()
         },
-    ))
+    )
 }
 
 pub(super) fn run(
@@ -143,7 +160,7 @@ pub(super) fn run(
         decision_digest: [7; 32],
     });
     let checks = results.entry("H-APR-4").or_default();
-    let before = evaluate(&s, &a);
+    let before = repeated(&s, &a)?;
     let untouched = !s.approvals.consumed(digest);
     let plan = s.approvals.evaluate(&context, &[candidate], now)?;
     s.approvals
@@ -166,7 +183,7 @@ pub(super) fn run(
         holder: d(2),
         lease,
     };
-    let predicted = evaluate(&s, &a);
+    let predicted = repeated(&s, &a)?;
     let mut claim = s.claims.remove(&request).ok_or(Error::Malformed)?;
     checks.push(check(
         "preflight leaves the claim available for its first acquisition",
@@ -209,7 +226,7 @@ pub(super) fn run(
                 1,
             ),
         );
-        let predicted = evaluate(&s, &a);
+        let predicted = repeated(&s, &a)?;
         let mut budget = s.budgets.remove(&ledger).ok_or(Error::Malformed)?;
         let untouched = budget.reservation(attempt).is_none();
         let actual = budget.reserve(attempt, effect, maximum, Ok(()), now);

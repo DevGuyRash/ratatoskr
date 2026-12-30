@@ -286,8 +286,8 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
     };
     assert!(
         matches!(api.call::<ops::Preflight>(&preview(&staged)).await.reply,
-        Reply::Reported { outcome: rtk_types::Outcome::Unknown, reason: Some(reason), .. }
-            if reason.contains("reuses an existing submission"))
+        Reply::Reported { outcome: rtk_types::Outcome::Unknown, reason: Some(reason), result: Some(report), .. }
+            if reason.contains("reuses an existing submission") && report.snapshot.0 != [0;32] && report.recipients.is_empty())
     );
     let mut changed = staged.clone();
     changed.attachments[0].name.push('x');

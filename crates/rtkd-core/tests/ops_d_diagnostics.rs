@@ -98,6 +98,42 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
             .any(|item| item.contains("published consent refresh"))
     );
     assert!(!live.label_history.is_empty());
+    // Isolate cached calls from the session's own writes. Each observer stays open
+    // throughout, so data_version detects even a commit subsequently undone.
+    runtime.shutdown().await;
+    let stores = [
+        "endpoint.db",
+        "broker/primary.db",
+        "broker/authority.db",
+        "broker/evidence.db",
+    ]
+    .map(|name| {
+        let path = state.path().join(name);
+        let db = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        (path, db)
+    });
+    let persisted = || {
+        stores.each_ref().map(|(path, db)| {
+            let version: i64 = db
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            let wal = std::fs::read(path.with_extension("db-wal")).unwrap_or_else(|error| {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                Vec::new()
+            });
+            (
+                version,
+                rtk_crypto::sha256(&bytes),
+                rtk_crypto::sha256(&wal),
+            )
+        })
+    };
+    let before_cached = persisted();
     let mut bad_reply = send.clone();
     bad_reply.automatic = Some(true);
     bad_reply.reply_to = None;
@@ -158,6 +194,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                 let result = completed(response);
                 let registration = result.registration.unwrap();
                 assert_eq!(registration.kind, Some(RegistrationKind::Bridge));
+                assert!(registration.forbidding_rule.is_some());
                 assert!(result.approval_required && result.ceremony_required);
                 assert_eq!(result.effect, EffectClass::E3);
                 assert!(
@@ -233,6 +270,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
             }
         }
     }
+    assert_eq!(before_cached, persisted());
     assert_eq!(
         before_heads,
         (

@@ -4728,12 +4728,26 @@ async fn a_rate_refusal_identifies_the_limit_and_keeps_the_next_ordinal() {
             ..
         }
     ));
+    let preview = world.custodian.explain(policy.handle).await.unwrap();
     let refused = world.custodian.use_secret(call()).await;
     let reason = refusal(&refused);
     assert_eq!(reason.to_string(), "secret-use-denied: rate-limit");
+    assert_eq!(
+        preview.rate_refusals,
+        vec![("bound:acme-http:create_order".to_owned(), reason.clone())]
+    );
     assert_eq!(refused.ledger.unwrap().statement.outcome, Some(reason));
     assert_eq!(world.orders_sent(), 1);
     world.env.clock.advance(DurationMs::from_mins(1));
+    assert!(
+        world
+            .custodian
+            .explain(policy.handle)
+            .await
+            .unwrap()
+            .rate_refusals
+            .is_empty()
+    );
     let next = world.custodian.use_secret(call()).await;
     assert!(matches!(
         next.result,

@@ -851,7 +851,61 @@ async fn owner_confirmation_survives_restart_and_only_releases_concurrency() {
             tool_cost: Some(0),
         },
     };
-    apply(&daemon, reserve(first)).await;
+    let preview = async |command: C| {
+        let input: PreflightRequest = serde_json::from_value(serde_json::json!({
+            "action": {"operation":"budget.apply", "arguments":BudgetRequest { command: Rce::new(&command).unwrap() }},
+            "cached_only":true
+        })).unwrap();
+        completed(daemon.call::<ops::Preflight>(&input).await)
+    };
+    let read = async || {
+        completed(
+            daemon
+                .call::<ops::BudgetGet>(&BudgetGetRequest {
+                    ledger: Rce::new(&ledger).unwrap(),
+                })
+                .await,
+        )
+        .decode()
+        .unwrap()
+    };
+    let before = read().await;
+    let allowed = preview(reserve(first)).await;
+    assert_eq!(
+        serde_json::to_value(&allowed).unwrap()["reservation_maximum"],
+        10
+    );
+    assert_eq!(
+        rtk_codec::to_vec(&read().await).unwrap(),
+        rtk_codec::to_vec(&before).unwrap()
+    );
+    let held = apply(&daemon, reserve(first)).await;
+    assert_eq!(held.reserved, 10);
+    let blocked = request(&daemon, space, thread, 212).await.request;
+    let denied = preview(reserve(blocked)).await;
+    assert_ne!(denied.snapshot, allowed.snapshot);
+    assert!(
+        denied
+            .unavailable
+            .iter()
+            .any(|item| item.outcome == rtk_types::Outcome::BudgetDenied)
+    );
+    assert_eq!(
+        rtk_codec::to_vec(&read().await).unwrap(),
+        rtk_codec::to_vec(&held).unwrap()
+    );
+    let refusal = daemon
+        .call::<ops::BudgetApply>(&BudgetRequest {
+            command: Rce::new(&reserve(blocked)).unwrap(),
+        })
+        .await;
+    assert!(matches!(
+        refusal.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::BudgetDenied,
+            ..
+        }
+    ));
     apply(
         &daemon,
         C::Ambiguous {

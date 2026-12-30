@@ -206,13 +206,19 @@ pub(crate) fn published(
         .tx
         .get(PUBLISHED, &rtk_codec::to_vec(&(space, principal))?)?;
     let facts = facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    let mut world = world.clone();
+    world.sender_roles = roles_for(
+        ctx,
+        ctx.principal()?,
+        projection.as_ref().and_then(|p| p.manifest.as_ref()),
+    )?;
     let decision = rtk_policy::evaluate_published_consent(
         ctx.now,
         projection
             .as_ref()
             .map(|projection| rtk_policy::PublishedConsent::new(projection.manifest.as_ref())),
         action,
-        world,
+        &world,
         facts.credential.statement.kind,
         projection
             .as_ref()
@@ -268,8 +274,17 @@ pub(crate) fn named_roles(
     ctx: &Ctx<'_>,
     sender: PrincipalId,
 ) -> Result<std::collections::BTreeSet<(SpaceId, String)>> {
+    roles_for(ctx, sender, crate::ops::consent_config(ctx.tx)?.0.as_ref())
+}
+
+/// Resolve the subjects of the rules being evaluated, including roles named only by the recipient.
+pub(crate) fn roles_for(
+    ctx: &Ctx<'_>,
+    sender: PrincipalId,
+    manifest: Option<&ConsentManifest>,
+) -> Result<std::collections::BTreeSet<(SpaceId, String)>> {
     let mut held = std::collections::BTreeSet::new();
-    let Some(manifest) = crate::ops::consent_config(ctx.tx)?.0 else {
+    let Some(manifest) = manifest else {
         return Ok(held);
     };
     for rule in &manifest.rules {

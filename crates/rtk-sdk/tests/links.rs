@@ -733,6 +733,22 @@ async fn a_message_its_author_did_not_allow_is_skipped_and_the_snapshot_says_so(
         .await;
         slot.into_inner().unwrap().unwrap()
     };
+    let preview = endpoint
+        .preflight_link_inputs(
+            space,
+            input.messages.clone(),
+            rtk_policy::LinkRequest {
+                level: LinkLevel::L1,
+                expiry: Some(input.expiry),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        preview.author_allows,
+        "one withheld message cannot veto the other"
+    );
     assert_eq!(prepared.declaration.skipped, vec![withheld]);
     let created = world.client.create_link(prepared.link).await.unwrap();
     let made = Made {

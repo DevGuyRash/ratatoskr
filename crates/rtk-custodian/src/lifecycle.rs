@@ -25,6 +25,8 @@ pub const ROTATE_AT_SOURCE: &str = "rotate the credential at its source";
 /// What `rtk explain secret` shows. It never contains the value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Explanation {
+    /// Per-clause rate checks from the held state, without disclosing window timestamps.
+    pub rate_refusals: Vec<(String, Outcome)>,
     /// The recipient whose custody and usage this panel describes.
     pub held_for: rtk_types::PrincipalId,
     /// Owner-signed metadata; the capability token and secret envelope are absent.
@@ -530,6 +532,11 @@ impl Custodian {
                 .push("T-DNR: mediated writes/twinless reads: reviewed, not tested".to_owned());
         }
         Ok(Explanation {
+            rate_refusals: record.state.rate_refusals(
+                &record.bundle.policy,
+                self.inner.keys.named_in(&record.bundle.policy),
+                self.now(),
+            ),
             held_for: self
                 .inner
                 .keys

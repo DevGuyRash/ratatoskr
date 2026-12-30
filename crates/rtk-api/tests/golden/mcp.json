@@ -16495,6 +16495,19 @@
             "relay-sealed"
           ]
         },
+        "BudgetRequest": {
+          "additionalProperties": false,
+          "description": "Administrative local monetary-ledger decision (PRD §14.3).",
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Rce"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
         "BurnChoice": {
           "additionalProperties": false,
           "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
@@ -17579,6 +17592,23 @@
         "PreflightAction": {
           "description": "Reuses the exact execution DTO. No second preflight argument grammar exists.",
           "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/BudgetRequest"
+                },
+                "operation": {
+                  "const": "budget.apply",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operation",
+                "arguments"
+              ],
+              "type": "object"
+            },
             {
               "additionalProperties": false,
               "properties": {

@@ -68,10 +68,30 @@ pub(crate) fn admit_claim(
     record: &crate::space::SpaceRecord,
     meta: &crate::outbox::SendMeta,
 ) -> Result<()> {
-    let Some(claim) = &meta.budget_claim else {
-        if meta.kind == rtk_types::Kind::Request
+    check_claim(
+        ctx,
+        record,
+        meta.kind == rtk_types::Kind::Request,
+        &meta.audience,
+        meta.thread,
+        meta.parent_request,
+        meta.budget_claim.as_ref(),
+    )
+}
+
+pub(crate) fn check_claim(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    request: bool,
+    audience: &rtk_proto::Audience,
+    thread: rtk_types::ThreadId,
+    parent: Option<RequestId>,
+    claim: Option<&rtk_proto::BudgetClaim>,
+) -> Result<()> {
+    let Some(claim) = claim else {
+        if request
             && record.policy.policy.swarm_budget.is_some()
-            && !to_itself(&meta.audience, Some(ctx.principal()?))
+            && !to_itself(audience, Some(ctx.principal()?))
         {
             return Err(Outcome::BudgetDenied.into());
         }
@@ -89,8 +109,8 @@ pub(crate) fn admit_claim(
         record,
         ctx.principal()?,
         Some(ctx.inner.device),
-        Some(meta.thread),
-        meta.parent_request,
+        Some(thread),
+        parent,
         &claim.ledger,
     )
 }

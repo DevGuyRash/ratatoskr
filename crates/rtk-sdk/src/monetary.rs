@@ -217,14 +217,23 @@ fn authorize_spend(
     held: &crate::request::RequestRecord,
     ledger: BudgetId,
 ) -> Result<()> {
+    check_spend(ctx, held.space, Some(held), ledger)
+}
+
+fn check_spend(
+    ctx: &Ctx<'_>,
+    space: rtk_types::SpaceId,
+    held: Option<&crate::request::RequestRecord>,
+    ledger: BudgetId,
+) -> Result<()> {
     let principal = ctx.principal()?;
-    crate::facts::require_fresh_in(ctx, held.space)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     crate::identity_journal::require_high_risk(ctx)?;
     if ctx.delegate.is_some() || !crate::facts::is_active(ctx, principal, ctx.inner.device)? {
         return Err(Outcome::PolicyDenied.into());
     }
-    let record = crate::space::load(ctx.tx, held.space)?;
-    if crate::andon::on_own_work(ctx, held.space)?.engaged() {
+    let record = crate::space::load(ctx.tx, space)?;
+    if crate::andon::on_own_work(ctx, space)?.engaged() {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::budget::spend(
@@ -232,8 +241,8 @@ fn authorize_spend(
         &record,
         principal,
         Some(ctx.inner.device),
-        Some(held.header.statement.thread),
-        Some(held.request_id()),
+        Some(held.map_or(record.main_thread, |h| h.header.statement.thread)),
+        held.map(|h| h.request_id()),
         &data_encoding::HEXLOWER.encode(&ledger.0),
     )
 }
@@ -403,7 +412,65 @@ fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
         generation_ended: None,
     })
 }
+
 impl Endpoint {
+    /// §21.5. Preview the local ledger and all ancestor slots. A new provider call has
+    /// no accepted request yet, so its authority and eventual binding remain conditional.
+    pub async fn preview_reservation(
+        &self,
+        id: BudgetId,
+        space: rtk_types::SpaceId,
+        request: RequestId,
+        input: rtk_delivery::CostInput,
+        model: Option<ProviderModel>,
+    ) -> Result<([u8; 32], std::result::Result<Option<u64>, Outcome>)> {
+        self.inspect(move |ctx| {
+            let mut ledger = load(ctx, id)?;
+            let tariff = model
+                .as_ref()
+                .map(|m| ctx.tx.get::<Tariff>(PROVIDER, &tariff_key(id, m)?))
+                .transpose()?
+                .flatten();
+            let prices = ctx.tx.get::<PriceTable>(PRICES, &id.0)?;
+            let path = slots(ctx, id)?;
+            let previous = ctx
+                .tx
+                .get::<ModelCostBinding>(BINDING, &binding_key(id, request))?;
+            let snapshot = rtk_proto::tagged_digest(
+                "ratatoskr.preflight.monetary/1",
+                &(&ledger, prices, &path, &previous, &model, &tariff, input),
+            )?;
+            let mut decide = || -> Result<Option<rtk_delivery::Reservation>> {
+                if model.is_none() || crate::request::load(ctx.tx, space, request)?.is_some() {
+                    let content = reservation_content(ctx, id, space, request)?;
+                    if let Some(previous) = &previous {
+                        check_binding(previous, space, content, input, model.as_ref())?;
+                        return Ok(previous.reservation.clone());
+                    }
+                } else {
+                    if previous.is_some() {
+                        return Err(Outcome::Unknown.into());
+                    }
+                    check_spend(ctx, space, None, id)?;
+                }
+                Ok(
+                    decide_reservation(ctx, &mut ledger, space, request, input, model.as_ref())?
+                        .reservation,
+                )
+            };
+            Ok((
+                snapshot,
+                decide()
+                    .map(|row| {
+                        row.filter(|r| !r.maximum.unpriced())
+                            .map(|r| r.maximum.amount())
+                    })
+                    .map_err(|e| e.outcome()),
+            ))
+        })
+        .await
+    }
+
     /// Persist one monetary ledger decision. The daemon restricts configuration/allocation to its administrative principal.
     pub async fn monetary_budget(&self, command: Command) -> Result<BudgetView> {
         self.apply_budget(command, None).await

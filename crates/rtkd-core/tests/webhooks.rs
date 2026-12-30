@@ -1300,6 +1300,8 @@ async fn local_use() {
     )
     .await;
     let raw = random();
+    let mut verify = verdicts(&origin);
+    verify.rate.as_mut().unwrap().count = 2;
     let handle = custody
         .secret(
             &r.alice.context.state_dir,
@@ -1307,7 +1309,7 @@ async fn local_use() {
             r.base.space,
             rtk_types::SecretKind::MacKey,
             shared_secret(&raw).as_bytes(),
-            vec![deliveries(&origin, "/hook"), verdicts(&origin)],
+            vec![deliveries(&origin, "/hook"), verify],
         )
         .await;
     // Before the daemon opens its key store, which then is its own.
@@ -1411,7 +1413,7 @@ async fn local_use() {
     };
     let answer = rtkd_core::ops::dispatch(
         rtk_api::OperationId::Preflight,
-        rtk_api::Request::Preflight(preview),
+        rtk_api::Request::Preflight(preview.clone()),
         context.clone(),
     )
     .await
@@ -1451,6 +1453,26 @@ async fn local_use() {
         assert_eq!(result.attempt, None);
         assert!(result.reveal_equivalent, "no adapter here is reviewed");
     }
+
+    // The same new internal call now sees the full per-operation window.
+    let answer = rtkd_core::ops::dispatch(
+        rtk_api::OperationId::Preflight,
+        rtk_api::Request::Preflight(preview),
+        context.clone(),
+    )
+    .await
+    .unwrap();
+    let response: rtk_api::dto::Response<rtk_api::dto::PreflightResult> =
+        serde_json::from_value(answer).unwrap();
+    let Reply::Completed { result } = response.reply else {
+        panic!("rate preview")
+    };
+    assert_eq!(
+        result.secrets[0].outcome,
+        Some(Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::RateLimit),
+        })
+    );
 
     // An external effect, once, whoever asks again.
     let deliver = async |id: u8, body: &[u8]| {
@@ -4289,6 +4311,31 @@ async fn provider_call() {
         (view.reserved, view.settled, view.disputed)
     };
 
+    let preview = rtk_api::dto::PreflightRequest {
+        action: rtk_api::dto::PreflightAction::SecretUse(rtk_api::dto::SecretUseRequest {
+            space,
+            request: rtk_types::RequestId::from_bytes([3; 16]),
+            handle,
+            use_name: "bound:openai:generate".into(),
+            args: arguments(true),
+            deadline: endpoint.now().saturating_add(DurationMs::from_mins(5)),
+        }),
+        cached_only: true,
+    };
+    let answer = rtkd_core::ops::dispatch(
+        rtk_api::OperationId::Preflight,
+        rtk_api::Request::Preflight(preview),
+        context.clone(),
+    )
+    .await
+    .unwrap();
+    let quote = completed(
+        serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::PreflightResult>>(answer)
+            .unwrap()
+            .reply,
+    );
+    assert_eq!(quote.reservation_maximum, Some(262_144 + 64 * 10));
+    assert_eq!(amounts().await, (0, 0, 0));
     assert_eq!(outcome(call(1, false).await), Outcome::BudgetDenied);
     assert!(api.completions().is_empty(), "no ledger, no call");
 
@@ -4314,6 +4361,7 @@ async fn provider_call() {
         amounts().await
     });
     assert_eq!(in_flight, (maximum, usage, 0));
+    assert_eq!(Some(in_flight.0), quote.reservation_maximum);
     assert!(matches!(outcome(lost), Outcome::OutcomeUnknown { .. }));
     let held = (0, usage + maximum, maximum);
     assert_eq!(amounts().await, held);
