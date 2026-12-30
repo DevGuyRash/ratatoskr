@@ -43,7 +43,6 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         label_history: "sealed since publication".into(),
         egress: Some(Default::default()),
         availability: Some(rtk_proto::CardAvailability {
-            accepts_introductions: false,
             wake_tier: Some(rtk_types::WakeTier::E),
             declared_enforcement: Some(rtk_types::EnforcementClass::X2),
             declared_reach: Some(rtk_types::ReachClass::R1),

@@ -419,13 +419,19 @@ async fn quiet_hours_are_shown_by_choice_and_follow_the_setting() {
         .set_quiet_hours(Some(hours(22 * 60)))
         .await
         .unwrap();
-    let silent = endpoint.declare_availability(true, false).await.unwrap();
+    let silent = endpoint
+        .declare_availability(true, false, None)
+        .await
+        .unwrap();
     assert_eq!(
         silent.quiet_hours, None,
         "setting them shows them to nobody"
     );
     clock.advance(DurationMs::from_hours(1));
-    let shown = endpoint.declare_availability(true, true).await.unwrap();
+    let shown = endpoint
+        .declare_availability(true, true, None)
+        .await
+        .unwrap();
     let at = |from, until| Some(rtk_sdk::QuietHoursShown { from, until });
     assert_eq!(shown.quiet_hours, at(21, 6));
 
@@ -443,7 +449,10 @@ async fn quiet_hours_are_shown_by_choice_and_follow_the_setting() {
     let due = clock.now();
     endpoint.refresh_availability().await.unwrap();
     clock.advance(DurationMs::from_mins(1));
-    let current = endpoint.declare_availability(true, true).await.unwrap();
+    let current = endpoint
+        .declare_availability(true, true, None)
+        .await
+        .unwrap();
     assert_eq!(current.quiet_hours, at(19, 6));
     assert_eq!(
         (current.version, current.declared_at),

@@ -775,7 +775,6 @@ async fn availability(env: Env) {
     assert_eq!(
         entry.availability,
         Some(CardAvailability {
-            accepts_introductions: true,
             wake_tier: Some(WakeTier::D),
             declared_enforcement: None,
             declared_reach: None,

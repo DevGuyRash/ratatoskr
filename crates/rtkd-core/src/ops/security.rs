@@ -247,7 +247,6 @@ fn public_card(card: rtk_proto::Card) -> Result<ux::PublicCard> {
     let availability = card.availability.as_ref();
     Ok(ux::PublicCard {
         capabilities: card.capabilities.iter().map(ToString::to_string).collect(),
-        accepts_introductions: availability.map(|declared| declared.accepts_introductions),
         wake_tier: availability
             .and_then(|declared| declared.wake_tier)
             .map(|tier| kebab(&tier))

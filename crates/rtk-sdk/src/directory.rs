@@ -36,7 +36,6 @@ pub struct CardEdit {
     pub description: Option<String>,
     pub capabilities: Option<Vec<CapabilityId>>,
     pub accepted_operations: Option<Vec<String>>,
-    pub accepts_introductions: Option<bool>,
     pub wake_tier: Option<Option<WakeTier>>,
     pub declared_enforcement: Option<Option<rtk_types::EnforcementClass>>,
     pub declared_reach: Option<Option<rtk_types::ReachClass>>,
@@ -74,7 +73,6 @@ impl SpaceCard {
     /// principal's to declare.
     pub(crate) fn edit(&mut self, edit: CardEdit) -> Result<()> {
         if edit.name.is_some()
-            || edit.accepts_introductions.is_some()
             || edit.wake_tier.is_some()
             || edit.declared_enforcement.is_some()
             || edit.declared_reach.is_some()
@@ -256,10 +254,6 @@ fn compose(ctx: &Ctx<'_>, previous: Option<&Card>, edit: CardEdit) -> Result<Car
         owner: principal,
         egress,
         availability: Some(CardAvailability {
-            accepts_introductions: edit
-                .accepts_introductions
-                .or(shown.map(|shown| shown.accepts_introductions))
-                .unwrap_or(false),
             wake_tier: edit
                 .wake_tier
                 .unwrap_or_else(|| shown.and_then(|shown| shown.wake_tier)),

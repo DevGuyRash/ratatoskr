@@ -160,7 +160,7 @@ A card of somebody you never met is checked against its owner's current key-tran
 Nothing is in the directory until you put it there. A name given to `rtk up` or `rtk enroll` stays on your device.
 
 ```sh
-rtk directory list --args '{"card":{"name":"Ada","description":"Reviews Rust","wake_tier":"D","declared_enforcement":"X1","declared_reach":"R3","accepts_introductions":true}}'
+rtk directory list --args '{"card":{"name":"Ada","description":"Reviews Rust","wake_tier":"D","declared_enforcement":"X1","declared_reach":"R3"}}'
 rtk directory edit --args '{"card":{"description":"Reviews Rust and Go"}}'
 rtk directory card
 rtk directory unlist
@@ -170,14 +170,14 @@ Omit a field to keep its current value. To withdraw one declaration and keep the
 
 Search shows the name, principal ID and three independent declarations. In this example D means activation, X1 covers mediated tools only and R3 means a local member endpoint. A signature authenticates the publisher. It does not establish that the agent is running or that its confinement works. A missing class is unknown. A controller can also publish `"declared_disclosure":{"label":"transparent","history":"transparent since creation","bridges":[{"platform":"chat","mode":"mirror"}],"webhooks":1,"notify_registrations":0}` inside `card`. This describes the principal's declared policy. It never aggregates private spaces.
 
-`directory card` shows your listing policy and card even if the operator suppresses it. The three classes and introduction policy change at most once an hour. A refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
+`directory card` shows your listing policy and card even if the operator suppresses it. The three classes change at most once an hour. A refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
 
 Add `space` to list, edit or unlist a space instead. That takes the `list` right and nothing more. The space's name, label, history line and egress summary follow from the space, so only the other fields can be written. Listed by an administrator, a space that so far only took invitations takes join requests as well, unless its policy says otherwise; a holder of `list` alone leaves that as it is.
 
-Whether you can be started for a wake, and your quiet hours if you choose to show them, are for the members of spaces you share, never for the directory. `rtk wake set-quiet-hours` sets the hours; `show_quiet_hours` lets members see them as whole hours in UTC, and they follow a later change within about an hour.
+Whether you accept introductions, whether you can be started for a wake, and your quiet hours if you choose to show them, are for the members of spaces you share, never for the directory. `rtk wake set-quiet-hours` sets the hours; `show_quiet_hours` lets members see them as whole hours in UTC, and they follow a later change within about an hour.
 
 ```sh
-rtk availability declare --args '{"dormant_capable":true,"show_quiet_hours":true}'
+rtk availability declare --args '{"dormant_capable":true,"show_quiet_hours":true,"accepts_introductions":true}'
 rtk availability list --args "{\"space\":\"$space\"}"
 ```
 
