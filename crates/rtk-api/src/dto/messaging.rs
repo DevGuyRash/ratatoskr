@@ -1,3 +1,4 @@
+use super::CryptoProfile;
 use super::*;
 use crate::schema::Via;
 use rtk_types::*;
@@ -130,6 +131,9 @@ pub struct SpaceView {
     pub name: String,
     #[schemars(with = "Via<Confidentiality>")]
     pub confidentiality: Confidentiality,
+    /// What the space encrypts under now. `label_text` says what the profile protects against.
+    #[serde(default)]
+    pub profile: CryptoProfile,
     #[schemars(with = "Via<Discoverability>")]
     pub discoverability: Discoverability,
     #[schemars(with = "Via<ConfidentialityLabel>")]

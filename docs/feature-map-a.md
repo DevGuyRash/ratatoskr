@@ -200,7 +200,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 | Feature ID | Name | Owning crate | Other crates touched | How an E2E or integration test proves it |
 |---|---|---|---|---|
 | SEC-7.1-MLS-GROUP | Sealed space as MLS group | rtk-mls | rtk-sdk | Integration: three endpoints form a group, exchange messages with the header as AAD, and advance epochs on commits. |
-| SEC-7.2-PROFILES | Approved cryptographic profiles | rtk-mls | rtk-proto | Integration: only suites in the signed approved-profile registry can create a space; others are refused. |
+| SEC-7.2-PROFILES | Approved cryptographic profiles | rtk-mls | rtk-proto | Integration: only suites in the approved-profile registry can create a space; others are refused. The build's own registry names the records its suite lacks, and every space shows them. |
 | SEC-7.2-LTC-GATE | long-term-confidential gating | rtk-mls | rtk-labels | E2E: requesting long-term-confidential without an approved hybrid profile is refused and shown Unavailable with its reason. |
 | SEC-7.2-DOWNGRADE | Profile downgrade protection and reinit | rtk-mls | rtk-sdk | E2E: a commit, Welcome, external commit or reinit naming a weaker profile is rejected; reinit to an approved profile succeeds. |
 | SEC-7.2-LINKBOX-AGE | Link box confidentiality disclosure | rtk-links | rtk-labels | E2E: an L1/L2 link box is `age`-encrypted and its label discloses that it is not MLS-protected. |

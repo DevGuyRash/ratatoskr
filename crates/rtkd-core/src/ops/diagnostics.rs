@@ -2416,6 +2416,7 @@ fn evaluated_preflight(
             .map(|range| rtk_api::dto::LabelHistoryEntry {
                 seq: range.from.seq,
                 label: range.decision.label,
+                profile: range.profile.into(),
                 reasons: range
                     .decision
                     .open_paths

@@ -5,6 +5,7 @@
 
 use crate::error::ParseError;
 use crate::macros::{serde_via_str, string_enum};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
@@ -302,5 +303,37 @@ string_enum! {
         Reviewed => "reviewed",
         /// Passes drills.
         OperationallyTested => "operationally-tested",
+    }
+}
+
+/// The cryptographic profile a space selects (PRD §7.2). It is named, never negotiated as the
+/// strongest suite available.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CryptoProfile {
+    #[default]
+    Standard,
+    LongTermConfidential,
+}
+
+impl CryptoProfile {
+    /// The name members and operations use.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::LongTermConfidential => "long-term-confidential",
+        }
+    }
+
+    /// Against whom the profile protects, for how long, and what it does not claim (§7.2).
+    pub const fn protection(self) -> &'static str {
+        match self {
+            Self::Standard => {
+                "It protects against the computers of today. It makes no claim against somebody who records the encrypted messages now and gets a large quantum computer later. Changing to another profile later does not protect what was recorded before."
+            }
+            Self::LongTermConfidential => {
+                "Its keys also resist somebody who records the encrypted messages now and gets a large quantum computer later. Its signatures do not: with such a computer somebody could pose as a member from then on. What was encrypted under another profile before keeps only that profile's protection."
+            }
+        }
     }
 }

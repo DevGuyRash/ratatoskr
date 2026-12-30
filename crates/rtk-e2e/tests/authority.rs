@@ -291,7 +291,7 @@ async fn enrollment_endpoint(
                 rtk_crypto::ComputePool::new(2.try_into().unwrap(), 32.try_into().unwrap())
                     .unwrap(),
             ),
-            profiles: rtkd_core::endpoint::approved_profiles(&release).unwrap(),
+            profiles: rtk_mls::ApprovedProfiles::of_this_build(),
             trust: rtk_sdk::TrustAnchors {
                 kt,
                 org_roots: vec![rtk_identity::OrgRoot::new(org.org, org.configuration.root)],

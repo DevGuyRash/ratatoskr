@@ -85,7 +85,7 @@ impl Trust {
                 clock,
                 rng: Box::new(crypto::OsRng),
                 pool,
-                profiles: approved_profiles(&release)?,
+                profiles: mls::ApprovedProfiles::of_this_build(),
                 trust: TrustAnchors {
                     kt: self.0.kt.clone(),
                     org_roots: vec![root],
@@ -108,26 +108,6 @@ pub(crate) fn signing_key(keys: &dyn KeyStore, name: &str, class: KeyClass) -> R
     let key = SigningKey::generate(&mut crypto::OsRng, class);
     keys.put_signing_key(name, &key).map_err(unavailable)?;
     Ok(key)
-}
-
-/// This installation's own approval of the one MLS suite it runs, as every daemon makes it.
-fn approved_profiles(release: &SigningKey) -> Result<mls::ApprovedProfiles> {
-    let refused = |outcome: Outcome| Error::new(outcome, "MLS profile approval");
-    let record = Signed::sign(
-        mls::ProfileRegistry {
-            generation: Generation(1),
-            suites: vec![mls::SuiteApproval {
-                suite: 1,
-                published_specification: "RFC 9420".into(),
-                independent_interop: "gateway bootstrap".into(),
-                review_record: "gateway bootstrap".into(),
-            }],
-        },
-        release,
-    )
-    .map_err(|_| refused(Outcome::Failed))?;
-    mls::ApprovedProfiles::verify(&[record], &[release.verifying_key()], 1, None)
-        .map_err(|e| refused(e.outcome()))
 }
 
 /// Connect, compare this device with what the broker last saw of it, and take up every

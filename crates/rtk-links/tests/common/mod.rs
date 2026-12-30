@@ -145,6 +145,7 @@ pub fn history() -> LabelHistory {
         member_embedded_sequencer: false,
         operator: OperatorStatementEffects::default(),
         violated_bounds: BTreeSet::new(),
+        profile: Default::default(),
     };
     let mut h = LabelHistory::new();
     h.advance(

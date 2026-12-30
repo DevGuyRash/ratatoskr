@@ -96,6 +96,25 @@ fn signed_approval_registry_is_required_and_never_promotes_experimental_suites()
     ));
 }
 
+/// PRD §7.2: nobody tested the suite of `standard` against an independent implementation or reviewed
+/// it. The build says so and invents no record.
+#[test]
+fn the_builds_own_registry_names_the_records_it_lacks() {
+    let own = ApprovedProfiles::of_this_build();
+    own.require(Profile::Standard).unwrap();
+    assert_eq!(
+        own.missing(Profile::Standard),
+        [
+            "test against an independent implementation",
+            "independent review"
+        ]
+    );
+    assert!(matches!(
+        own.require(Profile::LongTermConfidential),
+        Err(Error::UnsupportedProfile(_))
+    ));
+}
+
 #[test]
 fn history_none_excludes_pre_join_ciphertexts() {
     let w = World::new();

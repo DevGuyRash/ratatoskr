@@ -550,6 +550,7 @@ pub(crate) fn inputs(
             && crate::operator_labels::embedded(ctx.tx)?,
         operator,
         violated_bounds: BTreeSet::new(),
+        profile: group.profile,
     })
 }
 /// Append through the store's existing immutable tables, in the caller's transaction.

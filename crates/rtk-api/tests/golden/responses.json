@@ -1338,6 +1338,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -1456,6 +1457,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -9110,6 +9112,7 @@
         "label_history": [
           {
             "label": "sealed",
+            "profile": "standard",
             "reasons": [
               "created"
             ],
@@ -10074,6 +10077,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10113,6 +10117,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10152,6 +10157,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10261,6 +10267,7 @@
             "label": "sealed",
             "name": "team",
             "policy_generation": 3,
+            "profile": "standard",
             "required_capabilities": [
               "template.team"
             ],
@@ -10396,6 +10403,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10574,6 +10582,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10711,6 +10720,7 @@
           "label": "sealed",
           "name": "team",
           "policy_generation": 3,
+          "profile": "standard",
           "required_capabilities": [
             "template.team"
           ],

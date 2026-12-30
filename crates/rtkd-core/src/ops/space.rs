@@ -79,7 +79,7 @@ pub(super) async fn dispatch(
             }
             group.required_proven.extend(input.required_proven);
             if let Some(profile) = input.profile {
-                group.profile = profile_for(profile);
+                group.profile = profile.into();
             }
             if let Some(history) = input.history_policy {
                 group.history = history_for(
@@ -793,12 +793,6 @@ async fn reachable_keys(endpoint: &EndpointRuntime) -> String {
     reason
 }
 
-fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
-    match profile {
-        rtk_api::dto::CryptoProfile::Standard => rtk_mls::Profile::Standard,
-        rtk_api::dto::CryptoProfile::LongTermConfidential => rtk_mls::Profile::LongTermConfidential,
-    }
-}
 pub(super) fn history_choice(history: &rtk_mls::HistoryPolicy) -> rtk_api::dto::HistoryPolicy {
     match history {
         rtk_mls::HistoryPolicy::None => rtk_api::dto::HistoryPolicy::None,
@@ -1455,7 +1449,7 @@ async fn creation_options(
         (None, Vec::new())
     };
     let group = rtk_mls::GroupPolicy {
-        profile: profile_for(input.profile),
+        profile: input.profile.into(),
         history: history_for(
             input.history_policy,
             input.archive_custodians,

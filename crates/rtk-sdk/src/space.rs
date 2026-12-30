@@ -842,6 +842,9 @@ pub(crate) struct SpaceRecord {
     /// A message burned here was encrypted under epoch keys this device may still hold: the next
     /// prepare commits a self-update so the epoch advances and those keys are erased (§8.1).
     pub erasure_pending: bool,
+    /// When this device last gave its place in the group new keys (§7.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_renewed_at: Option<Timestamp>,
     /// The newest invitation used to admit this device, for its policy.
     pub invitation: Option<Signed<Invitation>>,
     /// Local start of the wait for newcomer state confirmation.
@@ -899,7 +902,30 @@ impl SpaceRecord {
     pub fn is_followed(&self) -> bool {
         matches!(self.state, SpaceState::Active | SpaceState::Closed)
     }
+
+    /// Whether `device` owes the space new keys of its own. §7.4 asks for scheduled updates and
+    /// names no interval. Each device has its own hour of the day after, so that the devices of a
+    /// space do not all commit at once.
+    pub fn leaf_renewal_due(&self, device: DeviceId, now: Timestamp) -> bool {
+        let spread = device
+            .as_bytes()
+            .iter()
+            .chain(self.space.as_bytes())
+            .fold(0u64, |sum, byte| {
+                sum.wrapping_mul(31).wrapping_add(u64::from(*byte))
+            })
+            % 24;
+        let since = self.leaf_renewed_at.unwrap_or(self.opened_at);
+        self.state == SpaceState::Active
+            && now
+                >= since
+                    .saturating_add(LEAF_RENEWAL)
+                    .saturating_add(DurationMs::from_hours(spread))
+    }
 }
+
+/// How long a device uses the same keys for its place in a group.
+const LEAF_RENEWAL: DurationMs = DurationMs::from_days(7);
 
 pub(crate) fn load(tx: &Tx<'_>, space: SpaceId) -> Result<SpaceRecord> {
     tx.get(kind::SPACE, space.as_bytes())?
@@ -1655,6 +1681,8 @@ pub struct SpaceInfo {
     pub discoverability: Discoverability,
     /// Confidentiality (Sealed by default).
     pub confidentiality: Confidentiality,
+    /// The profile it encrypts under now (§7.2).
+    pub profile: rtk_types::CryptoProfile,
     /// Its state here.
     pub state: SpaceState,
     /// The MLS epoch.
@@ -3038,6 +3066,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
         acknowledged_devices: BTreeSet::from([ctx.inner.device]),
         grown_at: None,
         erasure_pending: false,
+        leaf_renewed_at: None,
         invitation: None,
         opened_at: ctx.now,
         paired_at: None,
@@ -3173,6 +3202,20 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let mut label_text = format!("{label_text}\n{}", record.policy.reporting_label());
     label_text.push('\n');
     label_text.push_str(rtk_labels::catalog::SEQUENCER_ASSURANCE);
+    // The host reads a transparent space, whatever it is encrypted under.
+    if record.policy.policy.confidentiality != Confidentiality::Transparent {
+        label_text.push('\n');
+        label_text.push_str(&inventories.history.render_profiles());
+        label_text.push(' ');
+        label_text.push_str(rtk_labels::catalog::KEY_RENEWAL);
+        let missing = ctx.inner.profiles.missing(record.group.profile);
+        if !missing.is_empty() {
+            label_text.push_str(&format!(
+                " Unproven in this build: its suite has no recorded {}.",
+                missing.join(" and no recorded ")
+            ));
+        }
+    }
     if !record.policy.default_burn.triggers.is_none() {
         let policy = &record.policy;
         let ceiling = policy
@@ -3229,6 +3272,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label: shown_label,
         discoverability: record.policy.policy.discoverability,
         confidentiality: record.policy.policy.confidentiality,
+        profile: record.group.profile,
         state: record.state,
         epoch,
         members: roster.iter().map(|m| m.principal).collect(),
@@ -5743,6 +5787,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         acknowledged_devices,
         grown_at,
         erasure_pending: false,
+        leaf_renewed_at: None,
         policy_statement: invitation.statement.policy_statement.clone(),
         invitation: Some(invitation),
         opened_at: ctx.now,
@@ -5954,8 +5999,11 @@ pub(crate) fn commit_accepted(
                 crate::links::left(ctx, space)?;
             }
         }
-        CommitPurpose::Update => {}
-        CommitPurpose::Rotate(_) => crate::device_rotation::rotated(ctx.tx, space)?,
+        CommitPurpose::Update => record.leaf_renewed_at = Some(ctx.now),
+        CommitPurpose::Rotate(_) => {
+            record.leaf_renewed_at = Some(ctx.now);
+            crate::device_rotation::rotated(ctx.tx, space)?;
+        }
     }
     let actual_group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.policy))?;
     crate::space_management::commit_applied(ctx, &mut record, me.device, seq, &actual_group)?;

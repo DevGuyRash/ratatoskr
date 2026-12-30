@@ -12,7 +12,7 @@ use rtk_env::Clock;
 use rtk_identity::{
     EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
 };
-use rtk_mls::{ApprovedProfiles, ProfileRegistry, SuiteApproval};
+use rtk_mls::ApprovedProfiles;
 use rtk_policy::{OperationRegistry, SpaceTemplate, TemplateDocument};
 use rtk_proto::{PrincipalCredential, PrincipalKind, Signed};
 use rtk_sdk::{Endpoint, EndpointConfig, Identity, SpaceInfo, SpaceKind, TrustAnchors};
@@ -2813,7 +2813,7 @@ async fn open_endpoint(
             clock,
             rng: Box::new(OsRng),
             pool: Arc::new(pool),
-            profiles: approved_profiles(release)?,
+            profiles: ApprovedProfiles::of_this_build(),
             trust,
             operations,
             wake: rtk_sdk::WakeLimits::default(),
@@ -2862,22 +2862,4 @@ fn load_org(path: &Path) -> Result<OrgId> {
     file.write_all(org.as_bytes())?;
     file.sync_all()?;
     Ok(org)
-}
-
-/// Bootstrap profile approval under the deployment's pinned release key.
-pub fn approved_profiles(release: &SigningKey) -> Result<ApprovedProfiles> {
-    let record = Signed::sign(
-        ProfileRegistry {
-            generation: rtk_types::Generation(1),
-            suites: vec![SuiteApproval {
-                suite: 1,
-                published_specification: "RFC 9420".into(),
-                independent_interop: "daemon bootstrap".into(),
-                review_record: "daemon bootstrap".into(),
-            }],
-        },
-        release,
-    )
-    .map_err(domain)?;
-    ApprovedProfiles::verify(&[record], &[release.verifying_key()], 1, None).map_err(domain)
 }

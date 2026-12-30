@@ -6,8 +6,8 @@ use crate::{
 };
 use rtk_proto::{Admitter, DisclosedObject, LedgerId};
 use rtk_types::{
-    ClientClass, ConfidentialityLabel, DeviceId, DurationMs, Generation, OperatingParty, Outcome,
-    Param, Seq, Timestamp, defaults::Value,
+    ClientClass, ConfidentialityLabel, CryptoProfile, DeviceId, DurationMs, Generation,
+    OperatingParty, Outcome, Param, Seq, Timestamp, defaults::Value,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,6 +122,9 @@ pub struct LabelInputs {
     /// Results from other §3.9 bound evaluators. Only parameters that affect the selected
     /// host-confidentiality claim are consumed here.
     pub violated_bounds: BTreeSet<Param>,
+    /// What the group encrypts under (§7.2). It changes no label, and the history names it.
+    #[serde(default)]
+    pub profile: CryptoProfile,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPath {
@@ -452,6 +455,9 @@ pub struct HistoryRecord {
     pub host_exports_enabled: bool,
     /// Present roster devices whose provenance can open a host-readable path.
     pub weakening_devices: BTreeSet<DeviceId>,
+    /// The profile everything of this range was encrypted under. Old ciphertext keeps it (§7.2).
+    #[serde(default)]
+    pub profile: CryptoProfile,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExposureMark {
@@ -562,6 +568,7 @@ impl LabelHistory {
                     local.decision != peer.decision
                         || local.host_exports_enabled != peer.host_exports_enabled
                         || local.weakening_devices != peer.weakening_devices
+                        || local.profile != peer.profile
                 })
             {
                 let mut continuation = peer.clone();
@@ -664,6 +671,7 @@ impl LabelHistory {
             previous.decision == decision
                 && previous.host_exports_enabled == input.host_readable_exports_enabled
                 && previous.weakening_devices == weakening_devices
+                && previous.profile == input.profile
         });
         if should_coalesce {
             return self
@@ -677,6 +685,7 @@ impl LabelHistory {
             decision,
             host_exports_enabled: input.host_readable_exports_enabled,
             weakening_devices,
+            profile: input.profile,
         });
         self.current()
             .ok_or_else(|| Error::invalid("empty label history"))
@@ -775,6 +784,42 @@ impl LabelHistory {
     pub(crate) fn not_occurred(&mut self, ledger: LedgerId, at: Timestamp) {
         self.exposures
             .push(ExposureRecord::ConfirmedNotOccurred { ledger, at });
+    }
+    /// Which profile each range was encrypted under (§7.2).
+    pub fn render_profiles(&self) -> String {
+        let mut starts: Vec<&HistoryRecord> = Vec::new();
+        for range in &self.ranges {
+            if starts
+                .last()
+                .is_none_or(|last| last.profile != range.profile)
+            {
+                starts.push(range);
+            }
+        }
+        let mut out = String::new();
+        for (index, range) in starts.iter().enumerate() {
+            let until = starts.get(index + 1);
+            out.push_str(&match (index, until) {
+                (0, None) => format!("Encryption profile: `{}`.", range.profile.name()),
+                (_, None) => format!(
+                    " Encryption profile since epoch {}: `{}`.",
+                    range.from.epoch.0,
+                    range.profile.name()
+                ),
+                (index, Some(next)) => format!(
+                    "{}Encryption profile in epochs {} to {}: `{}`.",
+                    if index == 0 { "" } else { " " },
+                    range.from.epoch.0,
+                    next.from.epoch.0.saturating_sub(1),
+                    range.profile.name()
+                ),
+            });
+        }
+        if let Some(last) = starts.last() {
+            out.push(' ');
+            out.push_str(last.profile.protection());
+        }
+        out
     }
     pub fn render(&self) -> String {
         let Some(last) = self.current() else {

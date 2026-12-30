@@ -1686,6 +1686,36 @@ async fn a_recipient_burn_is_local_and_erasure_is_reported_once_the_epoch_advanc
     p.close().await;
 }
 
+/// PRD §7.4: without any burn or change, each device gives its place in the group new keys once a
+/// week, so that a copy of its old keys stops opening the space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_device_renews_its_group_keys_once_a_week() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let p = Pair::with_clock(clock.clone(), 198, None).await;
+    p.text(&p.alice, &p.bob, "hello").await;
+    let start = p.bob.endpoint.space_info(p.space).await.unwrap().epoch;
+    clock.advance(DurationMs::from_days(6));
+    p.text(&p.alice, &p.bob, "nothing is due yet").await;
+    assert_eq!(
+        p.bob.endpoint.space_info(p.space).await.unwrap().epoch,
+        start
+    );
+    clock.advance(DurationMs::from_days(2));
+    // One update of each of the two devices, and then none until the next week.
+    for member in [&p.alice, &p.bob] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(p.space).await.unwrap().epoch == start + 2
+        })
+        .await;
+    }
+    p.text(&p.bob, &p.alice, "still here").await;
+    assert_eq!(
+        p.alice.endpoint.space_info(p.space).await.unwrap().epoch,
+        start + 2
+    );
+    p.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_replies_stop_at_the_depth_cap() {
     let p = Pair::direct(199).await;

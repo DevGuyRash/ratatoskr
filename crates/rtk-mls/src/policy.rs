@@ -99,7 +99,7 @@ impl GroupPolicy {
         )?)
     }
     pub(crate) fn check(&self, supported: &BTreeSet<CapabilityId>) -> Result<(), Error> {
-        self.profile.ciphersuite()?;
+        crate::suite_of(self.profile)?;
         check_mandatory(supported)?;
         if self.required.len() > 256 || self.witness_keys.len() > 256 {
             return Err(Error::Malformed);

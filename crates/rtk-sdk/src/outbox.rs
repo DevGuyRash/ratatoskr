@@ -2773,11 +2773,13 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
     store(ctx.tx, entry)
 }
 
-/// After a burn, commit a self-update so the epoch whose keys sealed the burned message ends
-/// and those keys are erased (§8.1). Waits while another commit of this device is pending.
+/// Commit a self-update: after a burn, so the epoch whose keys sealed the burned message ends and
+/// those keys are erased (§8.1), and on schedule, so that a copy of this device's keys stops
+/// opening the space (§7.4). Waits while another commit of this device is pending.
 fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let record = space::load(ctx.tx, space)?;
-    if !record.erasure_pending || record.pending_commit.is_some() || !record.is_followed() {
+    let owed = record.erasure_pending || record.leaf_renewal_due(ctx.inner.device, ctx.now);
+    if !owed || record.pending_commit.is_some() || !record.is_followed() {
         return Ok(());
     }
     defer_held_prepared(ctx, space)?;
@@ -2955,6 +2957,7 @@ fn sendable<T>(
         // record again, so tell those apart first.
         if !rotating
             && !space.erasure_pending
+            && !space.leaf_renewal_due(ctx.inner.device, ctx.now)
             && !ctx
                 .tx
                 .any_with_prefix(kind::OUTBOX_OPEN, space.space.as_bytes())?

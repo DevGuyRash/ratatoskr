@@ -657,6 +657,7 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
                 member_embedded_sequencer: false,
                 operator: Default::default(),
                 violated_bounds: Default::default(),
+                profile: Default::default(),
             },
             clock.now(),
         )
