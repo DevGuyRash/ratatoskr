@@ -327,43 +327,29 @@ impl Endpoint {
                         if !crate::ledger_retention::access(ctx, &intent.statement)?.permits() {
                             continue;
                         }
-                        let outcome: Option<rtk_proto::Signed<rtk_proto::OutcomeRecord>> =
-                            ctx.tx.get(
-                                crate::evidence::OUTCOME,
-                                &crate::evidence::outcome_key(
-                                    intent.statement.space,
-                                    intent.statement.attempt_id,
-                                ),
-                            )?;
-                        if let Some(outcome) = &outcome {
-                            outcome
-                                .verify(
-                                    &crate::evidence::historical_signer(
-                                        ctx,
-                                        outcome.statement.executor,
-                                        outcome,
-                                    )
-                                    .map_err(|_| {
-                                        crate::store::corrupt("disclosure outcome signer")
-                                    })?,
-                                )
-                                .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
+                        let outcome = crate::effect::disclosure_outcome(ctx, &intent.statement)?;
+                        let (ledger, _) =
+                            crate::label_state::ledger(ctx.tx, intent.statement.space)?;
+                        if let Some(entry) = ledger.entry(id) {
+                            if entry.intent() != &intent.statement {
+                                return Err(crate::store::corrupt("disclosure intent binding"));
+                            }
+                            let detail =
+                                crate::ledger_retention::detail(ctx, intent.statement.space, id)?;
+                            found = Some(Item::Disclosure(DisclosureReport::from_entry(
+                                entry, detail,
+                            )));
+                        } else if found.is_none() {
+                            // A sealed intent can arrive before the journaled attempt.
+                            found = Some(Item::Disclosure(DisclosureReport {
+                                state: outcome
+                                    .and_then(|o| o.statement.disclosure_state)
+                                    .unwrap_or(rtk_proto::DisclosureState::Possible),
+                                intent: intent.statement,
+                                destination: rtk_labels::DetailView::Reduced,
+                                revoked_at: None,
+                            }));
                         }
-                        let state = match outcome.as_ref().map(|record| record.statement.status) {
-                            Some(rtk_proto::OutcomeStatus::Done) => {
-                                rtk_proto::DisclosureState::Acknowledged
-                            }
-                            Some(rtk_proto::OutcomeStatus::FailedDefinite) => {
-                                rtk_proto::DisclosureState::Rejected
-                            }
-                            _ => rtk_proto::DisclosureState::Possible,
-                        };
-                        found = Some(Item::Disclosure(DisclosureReport {
-                            intent: intent.statement,
-                            state,
-                            destination: rtk_labels::DetailView::Reduced,
-                            revoked_at: None,
-                        }));
                     }
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }

@@ -2701,6 +2701,7 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::egress::LINK_CREATED_CONTROL,
             crate::egress::REATTEST_CONTROL,
             crate::external::INGEST_DECLARED_CONTROL,
+            crate::registrations::NOTIFY_CONTROL,
             crate::gateway_inventory::CONTROL,
             crate::consent::BOUNDARY_CONTROL,
             crate::governance::LIFT_CONTROL,

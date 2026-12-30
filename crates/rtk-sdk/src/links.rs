@@ -32,6 +32,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
+mod observations;
+pub(crate) use observations::{observe, redemption_count};
 mod dropbox;
 mod open;
 mod shortener;
@@ -1203,6 +1205,12 @@ pub(crate) struct LedgerLinks {
 #[cfg(feature = "gateway")]
 pub(crate) fn bind_import(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
     remember_sources(tx, d)?;
+    bind_ledger(tx, d)
+}
+
+// A broker diagnostic can confirm the ledger binding. Only an authenticated
+// creator declaration supplies the message selection.
+fn bind_ledger(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
     if let Some(previous) = ledger_links(tx, d.space)?.bindings.get(&d.ledger) {
         return if *previous == d.link {
             Ok(())
@@ -1243,6 +1251,15 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
             .is_some_and(|old| old != link)
         {
             return Err(Outcome::Fenced.into());
+        }
+    }
+    for link in links.bindings.values() {
+        if let Some(row) = tx.get::<Declared>(DECLARED, link.as_bytes())?
+            && row.space == space
+            && let Some(at) = row.ended_at
+            && !links.ended.iter().any(|(id, _)| id == link)
+        {
+            links.ended.push((*link, at));
         }
     }
     Ok(links)
@@ -2209,7 +2226,11 @@ impl BrokerClient {
         link: LinkId,
         origin: String,
     ) -> Result<LinkSummary> {
-        summary(self.link_info(space, link).await?, &origin)
+        let info = self.link_info(space, link).await?;
+        if info.redemptions > 0 {
+            self.link_observations(space, link).await?;
+        }
+        summary(info, &origin)
     }
 
     async fn link_info(

@@ -383,6 +383,9 @@ async fn incremental_edits(export: bool) {
     })
     .await;
     let seen = bob.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(seen.exported.live.get("notify registration"), Some(&2));
+    assert_eq!(seen.exported.live.get("bridge registration"), Some(&1));
+    assert!(!seen.exported.live.contains_key("egress webhook"));
     let (at, signed) = seen
         .declarations
         .iter()

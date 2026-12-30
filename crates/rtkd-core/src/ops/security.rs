@@ -126,7 +126,16 @@ pub(super) async fn synchronize(
     let mut unread = Vec::new();
     for space in spaces {
         match tokio::time::timeout_at(deadline, client.synchronize_evidence(*space)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                match tokio::time::timeout_at(deadline, client.refresh_disclosure_links(*space))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    _ => unread.push(format!(
+                        "link observations for {space} could not be refreshed"
+                    )),
+                }
+            }
             Ok(Err(error)) => unread.push(missing(space, error.outcome())),
             Err(_) => unread.push(missing(space, Outcome::TimedOut)),
         }

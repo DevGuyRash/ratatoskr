@@ -1002,6 +1002,18 @@ async fn ping() {
         .verify(&r.base.world.pki.broker.verifying_key())
         .unwrap();
     assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::WebhookDelivered);
+    let inventory = completed(
+        r.bob
+            .call::<ops::SpaceInventory>(&rtk_api::dto::SpaceRequest {
+                space: r.base.space,
+            })
+            .await
+            .reply,
+    );
+    assert!(inventory.exported_objects.contains(&format!(
+        "broker saw a 2xx response for ping {}",
+        view.registration
+    )));
     let trace = r.explain(view.registration).await.registration.unwrap();
     assert_eq!(trace.notices.len(), 1);
     assert_eq!(trace.notices[0].at, receipt.observed_at());
@@ -2327,15 +2339,16 @@ async fn egress() {
     let view = r.prove(&view).await;
     assert_eq!(view.state, WebhookState::Verified);
     // Every member is told who receives their words, not only that a webhook does.
-    let declared = completed(
+    let inventory = completed(
         r.bob
             .call::<ops::SpaceInventory>(&rtk_api::dto::SpaceRequest {
                 space: r.base.space,
             })
             .await
             .reply,
-    )
-    .declared_destinations;
+    );
+    assert!(inventory.exported_objects.contains("1 live egress webhook"));
+    let declared = inventory.declared_destinations;
     assert!(
         declared.contains("Acme Operations") && declared.contains("Acme Cloud"),
         "{declared}"
@@ -2406,6 +2419,18 @@ async fn egress() {
     assert!(!body.contains("said before there was a webhook"));
     awaited("the confirmed egress delivery", || async {
         r.explain(id).await.registration.unwrap().deliveries.len() == 1
+    })
+    .await;
+    awaited("the author sees where the message went", || async {
+        let read = completed(
+            r.bob
+                .call::<ops::MessageRead>(&MessageRequest { message: sent })
+                .await
+                .reply,
+        );
+        let disclosures = &serde_json::to_value(read).unwrap()["disclosures"];
+        disclosures.to_string().contains(&id.to_string())
+            && disclosures.to_string().contains("acknowledged")
     })
     .await;
     assert!(
@@ -3705,6 +3730,20 @@ async fn host_ingest() {
             .reply,
     );
     let first = raw_secret(view.secret.as_ref().expect("shown when it is made"));
+    let host_marks = async || {
+        alice
+            .endpoint
+            .space_inventories(open)
+            .await
+            .unwrap()
+            .exported
+            .host_readable_disclosures
+    };
+    assert_eq!(
+        host_marks().await,
+        1,
+        "the host now receives inbound events"
+    );
     let url = view.callback_url.clone().unwrap();
     assert!(url.starts_with(&broker), "{url} is the broker's");
     let shown = r.view(view.registration).await;
@@ -3777,6 +3816,11 @@ async fn host_ingest() {
     awaited("the next event", || async { external().await.len() >= 2 }).await;
     let held = external().await;
     assert_eq!(held.len(), 2);
+    assert_eq!(
+        host_marks().await,
+        3,
+        "one enrollment and two distinct payloads"
+    );
     // Someone who joins now never saw the declaration, and is told of it again.
     let (late, _late_client) = r.base.late_member(open).await;
     let third_event = standard_event(&first, "evt-late", now(), "stopped once more");

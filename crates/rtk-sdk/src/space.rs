@@ -3300,6 +3300,7 @@ pub(crate) fn earned_label(
     );
     let facts = crate::runtime_facts::facts(
         ctx,
+        space,
         &declarations,
         policy,
         &group.history,

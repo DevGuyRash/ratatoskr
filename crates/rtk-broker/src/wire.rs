@@ -1698,11 +1698,14 @@ frame_body!(
 );
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkDiagnosticRead {
+    /// Receipt numbers start at one.
+    pub after: u32,
     pub space: SpaceId,
     pub link: rtk_types::LinkId,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkDiagnostic {
+    pub receipts: Vec<Signed<Receipt>>,
     pub declaration: Vec<u8>,
     pub revoked: bool,
     pub fetches: u64,

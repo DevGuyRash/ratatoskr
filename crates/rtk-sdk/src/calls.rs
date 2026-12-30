@@ -1132,8 +1132,8 @@ fn queue_control(
 pub(crate) fn label_facts(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    mut facts: rtk_labels::ConfigFacts,
-) -> Result<rtk_labels::ConfigFacts> {
+    facts: &mut rtk_labels::ConfigFacts,
+) -> Result<()> {
     let policy = speaking_policy(ctx.tx, space)?.mode;
     let state: Option<CallSession> = ctx.tx.get(STATE, space.as_bytes())?;
     facts.speaking_visible = state
@@ -1143,7 +1143,7 @@ pub(crate) fn label_facts(
         || (enabled(ctx, space).is_ok()
             && crate::newcomer::confirmation(ctx, space)?
                 != crate::newcomer::StateConfirmation::Confirmed);
-    Ok(facts)
+    Ok(())
 }
 
 const FORWARDING: &str = "call-forwarding-prepared";
@@ -1181,7 +1181,7 @@ impl Endpoint {
         id: CallId,
         operator: OperatingParty,
     ) -> Result<()> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             ready(ctx, space)?;
             space::require_sendable(&space::load(ctx.tx, space)?)?;
             require_released(ctx, space)?;
@@ -1237,7 +1237,7 @@ impl Endpoint {
         command: CallCommand,
         wake: Wake,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             ready(ctx, space)?;
             space::require_sendable(&space::load(ctx.tx, space)?)?;
             if !command.without_content() {

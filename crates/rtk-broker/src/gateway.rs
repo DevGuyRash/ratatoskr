@@ -371,6 +371,7 @@ pub(crate) async fn diagnostic<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     link: rtk_types::LinkId,
+    after: u32,
 ) -> BrokerResult<crate::wire::LinkDiagnostic>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -382,7 +383,12 @@ where
         .inspect(link)
         .await
         .map_err(|error| BrokerError::from_outcome(&error))?;
+    let receipts = store
+        .redemption_page(link, after, row.redemptions())
+        .await
+        .map_err(|error| BrokerError::from_outcome(&error))?;
     Ok(crate::wire::LinkDiagnostic {
+        receipts,
         declaration: rtk_codec::to_vec(row.declaration())?,
         revoked: row.state(shared.clock.now()) == rtk_links::machine::State::Revoked,
         fetches: row.fetches(),

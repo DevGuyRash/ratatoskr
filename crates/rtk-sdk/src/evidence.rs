@@ -436,6 +436,11 @@ impl Endpoint {
                             .map_err(|_| gap())?
                         {
                             apply_event(ctx, value.space, event, rtk_types::Seq(entry.position()))?;
+                        } else if let Some(response) =
+                            rtk_broker::endpoint_evidence::ping_response(&entry)
+                                .map_err(|_| gap())?
+                        {
+                            ctx.tx.put(PING, &key, &response)?;
                         }
                         last = Some(key);
                     }
@@ -504,6 +509,8 @@ impl DiagnosticReplay {
 }
 
 // No event leaves staging until its containing hash chain and signed head have verified.
+pub(crate) const PING: &str = "broker-observed-ping";
+
 fn apply_event(
     ctx: &Ctx<'_>,
     space: SpaceId,

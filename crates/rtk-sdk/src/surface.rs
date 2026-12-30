@@ -122,7 +122,7 @@ impl Endpoint {
                 Ok(view) => view,
                 Err(outcome) => return Ok(Err(outcome)),
             };
-            held_view(ctx, &held, view).map(Ok)
+            member_view(ctx, &held, view).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -154,6 +154,7 @@ impl Endpoint {
     pub fn archived_view(&self, held: HistoricalMessage) -> Result<MessageView> {
         let content = content(&self.inner.registry, None, held.body.payload)?;
         Ok(MessageView {
+            disclosures: None,
             message: held.message,
             author: held.author,
             on_behalf_of: held.on_behalf_of,
@@ -197,6 +198,7 @@ impl Endpoint {
         let kind = message.payload.kind();
         let content = content(&self.inner.registry, None, message.payload)?;
         Ok(MessageView {
+            disclosures: None,
             message: message.message,
             author: message.author,
             on_behalf_of: message.on_behalf_of,
@@ -298,7 +300,16 @@ pub(crate) fn local_view(
         return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
     }
     let view = sealed_view(ctx, message, &body)?;
-    held_view(ctx, &held, view).map(Ok)
+    member_view(ctx, &held, view).map(Ok)
+}
+
+/// The full view of a held message whose content the caller may show.
+fn member_view(ctx: &Ctx<'_>, held: &MessageRecord, view: SealedBodyView) -> Result<MessageView> {
+    let mut rendered = held_view(ctx, held, view)?;
+    if ctx.delegate.is_none() {
+        rendered.disclosures = Some(Box::new(crate::security_answers::disclosures(ctx, held)?));
+    }
+    Ok(rendered)
 }
 
 pub(crate) fn held_view(
@@ -422,6 +433,7 @@ fn withheld(
     let header = &held.header.statement;
     let space = crate::space::load(ctx.tx, header.space)?;
     Ok(MessageView {
+        disclosures: None,
         message: held.reference(),
         author: held.sender,
         on_behalf_of: crate::delegate::writer(ctx, header)?,

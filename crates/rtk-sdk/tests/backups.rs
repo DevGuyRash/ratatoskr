@@ -698,6 +698,9 @@ async fn a_restored_message_names_the_delegate_that_wrote_it() {
         expires: pki.now().saturating_add(DurationMs::from_days(20)),
     };
     let backup = alice.endpoint.create_backup(plan, None).await.unwrap();
+    assert!(broker.evidence_entries(space).await.iter().any(|entry| {
+        matches!(rtk_proto::EvidenceEvent::from_body(entry.body()), Ok(rtk_proto::EvidenceEvent::Attempt(event)) if event.disclosure().is_some_and(|d| d.statement.path == rtk_proto::DisclosurePath::Backup))
+    }));
     let second = alice.link_device(&pki, 6345).await;
     let opened = second
         .endpoint

@@ -455,6 +455,7 @@ pub struct HistoryRecord {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExposureMark {
+    pub path: rtk_proto::DisclosurePath,
     pub ledger: LedgerId,
     pub object: DisclosedObject,
     pub time: Timestamp,
@@ -464,6 +465,7 @@ pub struct ExposureMark {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExposureRecord {
     Mark(ExposureMark),
+    Refused { ledger: LedgerId, at: Timestamp },
     ConfirmedNotOccurred { ledger: LedgerId, at: Timestamp },
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -772,6 +774,12 @@ impl LabelHistory {
             self.exposures.push(ExposureRecord::Mark(mark));
         }
     }
+    pub(crate) fn refused(&mut self, ledger: LedgerId, at: Timestamp) {
+        let refusal = ExposureRecord::Refused { ledger, at };
+        if !self.exposures.contains(&refusal) {
+            self.exposures.push(refusal);
+        }
+    }
     pub(crate) fn not_occurred(&mut self, ledger: LedgerId, at: Timestamp) {
         self.exposures
             .push(ExposureRecord::ConfirmedNotOccurred { ledger, at });
@@ -839,7 +847,7 @@ impl LabelHistory {
             }
         }
         let mut latest_marks = BTreeMap::new();
-        let mut not_occurred = Vec::new();
+        let mut ended = BTreeMap::new();
         for exposure in &self.exposures {
             match exposure {
                 ExposureRecord::Mark(mark) => {
@@ -848,10 +856,35 @@ impl LabelHistory {
                         .and_modify(|(latest, _)| *latest = mark)
                         .or_insert((mark, mark.time));
                 }
-                ExposureRecord::ConfirmedNotOccurred { ledger, .. } => not_occurred.push(*ledger),
+                ExposureRecord::Refused { ledger, at } => {
+                    ended.insert(*ledger, ("was refused", *at));
+                }
+                ExposureRecord::ConfirmedNotOccurred { ledger, at } => {
+                    ended.insert(*ledger, ("did not occur according to the reconciler", *at));
+                }
             }
         }
         for (mark, first_at) in latest_marks.values() {
+            if ended.contains_key(&mark.ledger) {
+                continue;
+            }
+            match &mark.path {
+                rtk_proto::DisclosurePath::HostEnlistment(service) => {
+                    out.push_str(&format!(
+                        " Host service enrollment ({service:?}) recorded on {}.",
+                        date_text(*first_at)
+                    ));
+                    continue;
+                }
+                rtk_proto::DisclosurePath::HostIngest => {
+                    out.push_str(&format!(
+                        " Host-terminated inbound event recorded on {}.",
+                        date_text(*first_at)
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
             out.push_str(&format!(
                 " {} {}delivered to a host-operated sink on {}.",
                 object_text(&mark.object),
@@ -859,10 +892,15 @@ impl LabelHistory {
                 date_text(*first_at)
             ));
         }
-        for ledger in not_occurred {
+        for (ledger, (status, at)) in ended {
+            let object = latest_marks
+                .get(&ledger)
+                .map(|(mark, _)| object_text(&mark.object))
+                .unwrap_or_else(|| "Host disclosure attempt".into());
             out.push_str(&format!(
-                " Reconciler confirmed ledger {} did not occur; the original exposure record is retained.",
-                ledger_text(ledger)
+                " {object} (ledger {}) {status} on {}. The audit record is retained.",
+                ledger_text(ledger),
+                date_text(at)
             ));
         }
         out.trim().to_owned()

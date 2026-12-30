@@ -55,6 +55,14 @@ pub struct EvidencePage {
     pub head: Signed<EvidenceHead>,
 }
 
+/// §9.2. From the verified journal chain, a signed 2xx observation. A ping
+/// reports aggregate activity, so it is never evidence against one message.
+pub fn ping_response(
+    entry: &rtk_proto::JournalEntry,
+) -> BrokerResult<Option<(rtk_types::RegistrationId, rtk_types::Timestamp)>> {
+    Ok(crate::ping_hook::Evidence::from_entry(entry)?.and_then(|event| event.response()))
+}
+
 /// Decode the broker's recorded evidence domains without inventing a second effect evaluator.
 /// E1 ledger settlements contain no external attempt; their approvals remain broker-owned.
 pub fn evidence_event(

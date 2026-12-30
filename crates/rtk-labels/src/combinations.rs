@@ -406,7 +406,7 @@ pub const LABEL_REDUCING: &[Rule] = &[
     },
     Rule {
         id: "LR-13",
-        description: "contained secret uses",
+        description: "contained secret uses are reveal-equivalent to the agents that hold them",
     },
     Rule {
         id: "LR-14",
@@ -442,7 +442,7 @@ pub const LABEL_REDUCING: &[Rule] = &[
     },
     Rule {
         id: "LR-22",
-        description: "a PostgreSQL deployment with only asynchronous replication",
+        description: "the sequencer reports asynchronous replication only, so E1 is unavailable",
     },
     Rule {
         id: "LR-23",
@@ -635,7 +635,10 @@ pub struct ConfigFacts {
     pub notify_registration: bool,
     pub contained_secret_use: bool,
     pub host_terminated_ingest: bool,
-    pub shortener_or_broker_consent: bool,
+    pub shortener_attached: bool,
+    pub broker_consent: bool,
+    /// A space grants contained use. PC-45 checks each actual use separately.
+    pub contained_use_granted: bool,
     pub opaque_backup: bool,
     pub speaking_visible: bool,
     pub embedded_sequencer_without_witnesses: bool,
@@ -844,9 +847,9 @@ fn reduction_triggered(id: &str, f: &ConfigFacts) -> bool {
         "LR-10" => f.mirror_or_relay_bridge,
         "LR-11" => f.bridged_pair,
         "LR-12" => f.notify_registration,
-        "LR-13" => f.contained_secret_use,
+        "LR-13" => f.contained_secret_use || f.contained_use_granted,
         "LR-14" => f.host_terminated_ingest,
-        "LR-15" => f.shortener_or_broker_consent,
+        "LR-15" => f.shortener_attached || f.broker_consent,
         "LR-16" => f.opaque_backup,
         "LR-17" => f.speaking_visible,
         "LR-18" => f.embedded_sequencer_without_witnesses,
@@ -895,6 +898,14 @@ fn outcome_for(rule: &Rule, facts: &ConfigFacts) -> Outcome {
         _ => Outcome::ProhibitedCombination { rule: rid(rule.id) },
     }
 }
+fn reduction_description(rule: &Rule, facts: &ConfigFacts) -> &'static str {
+    match (rule.id, facts.shortener_attached, facts.broker_consent) {
+        ("LR-15", true, false) => "an attached shortener sees click metadata",
+        ("LR-15", false, true) => "broker-enforced consent rules disclosed to the host",
+        _ => rule.description,
+    }
+}
+
 pub fn validate(facts: &ConfigFacts) -> CombinationReport {
     let prohibited = PROHIBITED
         .iter()
@@ -910,7 +921,7 @@ pub fn validate(facts: &ConfigFacts) -> CombinationReport {
         .filter(|r| reduction_triggered(r.id, facts))
         .map(|r| LabelReduction {
             id: rid(r.id),
-            description: r.description.into(),
+            description: reduction_description(r, facts).into(),
         })
         .collect();
     CombinationReport {
@@ -951,7 +962,11 @@ pub fn apply_reductions(label: &mut LabelDecision, facts: &ConfigFacts) {
         }
         label.open_paths.push(crate::labels::OpenPath {
             path: None,
-            description: format!("{}: {}", reduction.id, reduction.description),
+            description: format!(
+                "{}: {}",
+                reduction.id,
+                reduction_description(reduction, facts)
+            ),
         });
     }
 }

@@ -135,6 +135,7 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    pub async_only: std::sync::atomic::AtomicBool,
     /// Last measured offset from the home broker in milliseconds, for diagnostics only.
     clock_ahead: std::sync::atomic::AtomicI64,
     /// Completed source reads belong to live sessions and one membership.
@@ -148,6 +149,8 @@ pub(crate) struct Inner {
     pub quote_sync: tokio::sync::Notify,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// Current broker session, without keeping its driver alive.
+    pub disclosure_session: Mutex<Option<crate::client::DisclosureSession>>,
     /// One speculative MLS application opening at a time per group.
     pub openings: SharedLocks<SpaceId>,
     #[cfg(feature = "test-support")]
@@ -267,6 +270,7 @@ pub(crate) struct Ctx<'a> {
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
     pub opening: Option<crate::opening::Opening>,
+    pub disclosures: crate::derivation::Disclosures,
 }
 
 impl Ctx<'_> {
@@ -801,6 +805,7 @@ impl Endpoint {
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
+                async_only: Default::default(),
                 clock_ahead: std::sync::atomic::AtomicI64::new(0),
                 read_to_end: Default::default(),
                 session_key: Default::default(),
@@ -816,6 +821,7 @@ impl Endpoint {
                 member_maintenance: Default::default(),
                 outbound_policy_locks: Default::default(),
                 admission_locks: Default::default(),
+                disclosure_session: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),
@@ -1326,6 +1332,7 @@ impl Inner {
                 repairing: std::cell::Cell::default(),
                 waiting: std::cell::Cell::default(),
                 opening: None,
+                disclosures: Default::default(),
             };
             if ctx.preview.is_some() {
                 return apply(&mut ctx);

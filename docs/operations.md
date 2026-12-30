@@ -962,6 +962,24 @@ For `rtk request submit --args`, set `"role":{"name":"reviewers"}`, `"targets":[
 
 A sender who sees `wake-denied: unreported` or `wake-downgraded: unreported` received a lower signed grant without a usable explanation from the broker. The message was accepted. Do not resend it to obtain a reason.
 
+## Check where a message went
+
+Read the `disclosures` field on a message for the endpoint's declarations, broker observations and limits. A link's revocation stops future use. It cannot undo an earlier redemption. For the retained details of a single entry use `rtk explain disclosure LEDGER_ID`. An archive, link snapshot or restricted view may lack current evidence.
+
+Run `rtk security disclosures "$MESSAGE"` with the JSON message reference. A possible exposure means the endpoint prepared to release the content. A crash or a lost acknowledgment can leave that record even if nobody received it.
+
+A broker observation of a link redemption gives the time and coarse IP class. It cannot tell you whether the reader decrypted the content. `rtk explain link LINK_ID` also shows fetch and redemption totals and the latest page of signed receipts. A ping reports activity that may span several messages. Look in the space inventory for 2xx responses the broker observed. Those responses say nothing about later use by the sink.
+
+Check the exported objects line in the space inventory for live egress webhooks, bridges and notify registrations. An idle registration counts once. Two schedules for one destination count twice. A delivery or digest adds evidence about what left without adding another registration. The count follows the declarations, withdrawals and expirations your device knows.
+
+The host-readable disclosure count includes enlisting a host-operated credential proxy, custodian, gateway or summarizer. An I-2 webhook records the host enrollment before the host starts serving it and a separate mark for each distinct inbound event the member accepts. A refresh or retry adds no second mark. These space-wide records do not imply that the host received all earlier messages.
+
+A definite refusal or a reconciler’s confirmation of non-delivery leaves an audit record. Neither counts as an exposure.
+
+The inventory and preflight also report conditions that weaken a guarantee. LR-13 identifies grants of contained secret use, which can reveal the secret to an agent. LR-15 distinguishes a shortener seeing clicks from a consent filter disclosed to the broker. LR-16 identifies OPAQUE backup retrieval and LR-17 visible speaking activity. LR-21 warns that an active external role lacks a recent status check. LR-22 follows the home broker’s signed storage offer at connection time. Reconnect after changing replication to refresh it.
+
+A gateway waits for the broker to journal each delegate or L3 read before returning content. The same rule applies to starting an archive, making a backup, copying into a weaker space, carrying a sealed gift across spaces and preparing a call forwarder. These disclosures need a broker connection even though the operation is repeatable (§7.10 and §19). If you see `journal-unavailable`, restore that connection and check the ledger before trying again.
+
 ## Cancel a paid generation
 
 Run `rtk request cancel --args '{"space":"SPACE","request":"REQUEST","reason":"REASON"}'` or cancel the budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.

@@ -189,8 +189,9 @@ pub use custodian::{
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptCommit, AttemptEvent, AttemptRecord,
     DisclosedObject, DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey,
-    GapResolution, OutcomeRecord, OutcomeStatus, RecipientClass, ReconciliationCeremony,
-    ReconciliationCommit, ReconciliationRecord, Resolution, WebhookEvidence,
+    GapResolution, HostService, OutcomeRecord, OutcomeStatus, RecipientClass,
+    ReconciliationCeremony, ReconciliationCommit, ReconciliationRecord, Resolution,
+    WebhookEvidence,
 };
 pub use error::ProtoError;
 pub use frame::{

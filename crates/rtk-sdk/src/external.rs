@@ -280,6 +280,7 @@ pub(crate) fn record_ingest(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     sender: PrincipalId,
+    device: rtk_types::DeviceId,
     body: &[u8],
 ) -> Result<()> {
     use rtk_webhooks::registration::Kind;
@@ -287,6 +288,13 @@ pub(crate) fn record_ingest(
         return Ok(());
     };
     let config = declared.registration;
+    if config.kind == Kind::Egress
+        && config.device == device
+        && config.registrant == sender
+        && config.space == record.space
+    {
+        return crate::registrations::webhook(ctx, &config);
+    }
     let key = ingest_key(record.space, config.id);
     if config.kind != Kind::Ingest
         || config.registrant != sender

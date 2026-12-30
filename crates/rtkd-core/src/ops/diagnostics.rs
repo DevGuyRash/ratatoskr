@@ -714,7 +714,7 @@ async fn explain(
             let (observed, declaration) = observed_link(&runtime, *id).await?;
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
-                serde_json::json!({"link": declaration, "fetches": observed.fetches, "redemptions": observed.redemptions, "ip_classes": observed.ip_classes, "revoked": observed.revoked}),
+                serde_json::json!({"link": declaration, "fetches": observed.fetches, "redemptions": observed.redemptions, "ip_classes": observed.ip_classes, "revoked": observed.revoked, "broker_receipts": observed.receipts}),
             );
             result.registration = Some(rtk_api::dto::RegistrationTrace {
                 level: Some(declaration.level),
@@ -1231,13 +1231,7 @@ pub(super) async fn observed_link(
 )> {
     let client = runtime.sequencer().await?;
     for space in runtime.endpoint().spaces().await.map_err(domain)? {
-        match client
-            .request::<_, rtk_broker::wire::LinkDiagnostic>(
-                &rtk_broker::wire::LinkDiagnosticRead { space, link },
-                std::time::Duration::from_secs(30),
-            )
-            .await
-        {
+        match client.link_observations(space, link).await {
             Ok(found) => {
                 let declaration: rtk_links::machine::Declaration =
                     rtk_codec::from_slice(&found.declaration)

@@ -14174,6 +14174,17 @@
             ],
             "description": "Evidence for delegate authorship in an archive, restored backup or link snapshot.\nAbsent on live messages and from older endpoints."
           },
+          "disclosures": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisclosureAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "§7.10. Evidence known to the reading member. A copy or a restricted\nview without this field makes no assertion about prior disclosures."
+          },
           "host_readable": {
             "description": "Whether the space's host can read this message, because it was sent in a transparent space\n(PRD §3.5). Absent where the endpoint cannot tell: a snapshot opened from a link, or a\nrestored message of a space it has not joined again.",
             "type": [

@@ -150,6 +150,8 @@ pub use directory::{CardEdit, Listing, PrincipalDisclosure, SpaceCard};
 mod dispatch;
 mod effect;
 mod egress;
+mod registrations;
+pub use registrations::{NOTIFY_CONTROL, Registration as ExportRegistration};
 mod endpoint;
 mod error;
 mod evidence;

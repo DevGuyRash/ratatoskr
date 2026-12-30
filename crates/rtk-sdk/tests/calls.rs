@@ -347,6 +347,26 @@ async fn moderation_and_explicit_speaking_policy_are_authorized_and_labelled() {
             .iter()
             .any(|r| r.id.to_string() == "LR-17")
     );
+    let preview =
+        t.b.endpoint
+            .evaluate_preflight(
+                t.space,
+                rtk_policy::OperationRequest::new("send", rtk_codec::to_vec(&"hello").unwrap()),
+                rtk_explain::preflight::ActionKind::Send(
+                    rtk_wake::WakeRequest::new(rtk_types::WakeLevel::None, []).unwrap(),
+                ),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+    assert!(
+        preview
+            .combinations
+            .reductions
+            .iter()
+            .any(|r| r.id.to_string() == "LR-17")
+    );
     t.raw(
         &t.a,
         &t.ac,
@@ -1994,6 +2014,9 @@ async fn external_forwarding_requires_a_durable_disclosure_before_connection() {
         .unwrap();
     let before = endpoint.disclosures(t.space, None, 10).await.unwrap();
     assert_eq!(before.len(), 1);
+    assert!(t._broker.evidence_entries(t.space).await.iter().any(|entry| {
+        matches!(rtk_proto::EvidenceEvent::from_body(entry.body()), Ok(rtk_proto::EvidenceEvent::Attempt(event)) if event.disclosure() == Some(&before[0].intent))
+    }));
     assert_eq!(
         before[0].intent.statement.path,
         rtk_proto::DisclosurePath::CallForwarding(nonce.0)

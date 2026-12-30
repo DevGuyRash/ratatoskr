@@ -57,6 +57,7 @@ use crate::store::kind;
 pub(crate) mod replay;
 mod settlement;
 pub(crate) use settlement::EXTENSION_TARGET_CONTROL;
+pub(crate) mod source;
 pub use settlement::Shown;
 
 /// What the deployment declares about an external system (§10.2): only a system that keeps
@@ -1108,6 +1109,9 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| {
                 persist_log(ctx, &mut saved)?;
+                if saved.outcome_acked {
+                    source::queue(ctx, &saved)?;
+                }
                 Ok(saved.revision)
             })
             .await?;
@@ -3721,6 +3725,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 crate::approval::consume(ctx.tx, &approvals, space, request)?;
                 if let Some(intent) = &saved.disclosure {
                     record_disclosure(ctx, intent)?;
+                    source::queue(ctx, &saved)?;
                 }
                 Ok(saved.revision)
             })
@@ -5012,21 +5017,7 @@ impl Endpoint {
                     {
                         continue;
                     }
-                    let key = crate::evidence::outcome_key(space, intent.statement.attempt_id);
-                    let outcome: Option<Signed<OutcomeRecord>> =
-                        ctx.tx.get(crate::evidence::OUTCOME, &key)?;
-                    if let Some(outcome) = &outcome {
-                        outcome
-                            .verify(
-                                &crate::receive::verdict(crate::evidence::historical_signer(
-                                    ctx,
-                                    outcome.statement.executor,
-                                    outcome,
-                                ))?
-                                .map_err(|_| crate::store::corrupt("disclosure outcome signer"))?,
-                            )
-                            .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
-                    }
+                    let outcome = disclosure_outcome(ctx, &intent.statement)?;
                     result.push(DisclosureEvidence { outcome, intent });
                 }
             }
@@ -5036,12 +5027,47 @@ impl Endpoint {
     }
 }
 
+pub(crate) fn disclosure_outcome(
+    ctx: &Ctx<'_>,
+    intent: &DisclosureIntent,
+) -> Result<Option<Signed<OutcomeRecord>>> {
+    let outcome = verified_outcome(ctx, intent.space, intent.attempt_id)?;
+    if outcome.as_ref().is_some_and(|o| {
+        o.statement.attempt_id != intent.attempt_id || o.statement.executor != intent.actor
+    }) {
+        return Err(crate::store::corrupt("disclosure outcome binding"));
+    }
+    Ok(outcome)
+}
+
 pub(crate) fn receive_disclosure(
     ctx: &Ctx<'_>,
     space: SpaceId,
     sender: rtk_types::PrincipalId,
     bytes: &[u8],
 ) -> Result<()> {
+    if let Ok(copy) = rtk_codec::from_slice::<source::Copy>(bytes) {
+        return source::receive(ctx, space, sender, copy);
+    }
+    // A standalone disclosure has no request whose claim can authenticate
+    // a separate attempt control. Verify the pair before recording either half.
+    if let Ok(event) = rtk_codec::from_slice::<rtk_proto::AttemptEvent>(bytes) {
+        let intent = event.disclosure().ok_or(Outcome::Malformed)?;
+        if !event.standalone_disclosure()
+            || intent.statement.space != space
+            || intent.statement.time > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        crate::facts::sent(ctx, sender, intent.statement.actor, intent)?;
+        crate::facts::sent(ctx, sender, intent.statement.actor, event.record())?;
+        record_disclosure(ctx, intent)?;
+        return crate::label_state::record_event(
+            ctx,
+            space,
+            &EvidenceEvent::Attempt(Box::new(event)),
+        );
+    }
     let intent: Signed<DisclosureIntent> = rtk_codec::from_slice(bytes)?;
     if intent.statement.space != space
         || intent.statement.time > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)

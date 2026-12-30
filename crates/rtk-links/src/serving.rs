@@ -311,6 +311,25 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .get_sequenced(StateTable::Registers, declaration_key(id))
             .await?)
     }
+    /// A bounded page under one store transaction, up to the inspected row's count.
+    pub async fn redemption_page(
+        &self,
+        id: LinkId,
+        after: u32,
+        count: u32,
+    ) -> Result<Vec<Signed<Receipt>>> {
+        let mut tx = self.current().await?;
+        let mut receipts = Vec::new();
+        for index in after..count.min(after.saturating_add(128)) {
+            let bytes = tx
+                .get_sequenced(StateTable::Receipts, receipt_key(id, index + 1)?)
+                .await?
+                .ok_or_else(Error::malformed)?;
+            receipts.push(decode(&bytes)?);
+        }
+        Ok(receipts)
+    }
+
     pub async fn redemption_receipt(
         &self,
         id: LinkId,

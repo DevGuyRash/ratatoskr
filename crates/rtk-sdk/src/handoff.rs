@@ -8,6 +8,8 @@ use rtk_types::{DeviceId, MessageRef, Outcome, RegistrationId, SpaceId, ThreadId
 use serde::{Deserialize, Serialize};
 
 const ROUTE: &str = "ingest-route";
+// Bridge adapters share ROUTE, but only I-2 has the host terminate the webhook.
+const HOST_WEBHOOK: &str = "host-ingest-webhook";
 const EVENT: &str = "ingest-event";
 const ACCEPTED: &str = "ingest-accepted";
 /// The operator-configured verifier for one ingest registration. The verifier signs only after
@@ -122,7 +124,8 @@ impl Endpoint {
         signed: Signed<IngestAttachments>,
         attachments: Vec<crate::PreparedAttachment>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        let attachments = std::sync::Arc::new(attachments);
+        self.change_disclosing(move |ctx| {
             let value = &signed.statement.event;
             let route: IngestRoute = ctx
                 .tx
@@ -146,7 +149,10 @@ impl Endpoint {
                 route,
                 value,
                 digest,
-                attachments,
+                attachments
+                    .iter()
+                    .map(crate::attachment::copy_prepared)
+                    .collect(),
                 signed.statement.mentions.clone(),
             )
         })
@@ -156,7 +162,7 @@ impl Endpoint {
     /// current authority and `webhook:register:ingest` (PRD §17.3) or space administration; a
     /// host-confidential space refuses a host-operated verifier.
     pub async fn register_ingest_route(&self, route: IngestRoute) -> Result<()> {
-        self.run(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, route.space)?;
             crate::recovery_evidence::require_ready(ctx)?;
             let record = crate::space::load(ctx.tx, route.space)?;
@@ -177,6 +183,16 @@ impl Endpoint {
             if ctx.tx.exists(ROUTE, route.registration.as_bytes())? {
                 return Err(Outcome::CasConflict.into());
             }
+            if route.host_operated {
+                disclose_ingest(
+                    ctx,
+                    &route,
+                    rtk_proto::DisclosurePath::HostEnlistment(rtk_proto::HostService::Ingest),
+                    &route.registration,
+                )?;
+                ctx.tx
+                    .put(HOST_WEBHOOK, route.registration.as_bytes(), &())?;
+            }
             ctx.tx.put(ROUTE, route.registration.as_bytes(), &route)
         })
         .await
@@ -184,7 +200,7 @@ impl Endpoint {
     /// Verify an event and commit its deduplication record and sealed-message draft together.
     /// Replays return the same outbox ID; conflicting bytes under an event ID are refused.
     pub async fn ingest_event(&self, event: Signed<IngestEvent>) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             let route: IngestRoute = ctx
                 .tx
                 .get(ROUTE, event.statement.registration.as_bytes())?
@@ -220,6 +236,28 @@ impl Endpoint {
         Ok(secret)
     }
 }
+fn disclose_ingest(
+    ctx: &mut Ctx<'_>,
+    route: &IngestRoute,
+    path: rtk_proto::DisclosurePath,
+    args: &impl Serialize,
+) -> Result<()> {
+    crate::derivation::disclose_locally(
+        ctx,
+        crate::derivation::LocalDisclosure {
+            space: route.space,
+            path,
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            host_operated: true,
+            expiry: None,
+            operation: "webhook.ingest",
+        },
+        args,
+        &route.registration,
+    )?;
+    Ok(())
+}
+
 fn queue_ingest(
     ctx: &mut Ctx<'_>,
     route: IngestRoute,
@@ -264,6 +302,10 @@ fn queue_ingest(
         {
             resolved.push(mention);
         }
+    }
+    if route.host_operated && ctx.tx.exists(HOST_WEBHOOK, route.registration.as_bytes())? {
+        crate::space::host_export_gate(ctx, &crate::space::load(ctx.tx, route.space)?)?;
+        disclose_ingest(ctx, &route, rtk_proto::DisclosurePath::HostIngest, &digest)?;
     }
     let mut compose = Compose::new(
         route.space,

@@ -307,6 +307,7 @@ pub(super) async fn dispatch(
             Ok(reply)
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
+            let missing = super::security::synchronize(&endpoint, &[input.message.space]).await;
             let mut view = read_for_view(&endpoint, input.message).await?;
             if view.kind == rtk_types::Kind::External
                 && let Ok(client) = endpoint.sequencer().await
@@ -344,6 +345,9 @@ pub(super) async fn dispatch(
                     return Err(unconfirmed_view());
                 }
                 _ => {}
+            }
+            if let Some(answer) = &mut view.disclosures {
+                answer.limits.extend(missing);
             }
             crate::api::completed(operation, view)
         }

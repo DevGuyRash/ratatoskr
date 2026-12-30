@@ -460,11 +460,13 @@ impl Endpoint {
         options: CreationOptions,
         pending_publication: bool,
     ) -> Result<SpaceId> {
-        self.run_changed(move |ctx| {
+        let planned = self
+            .run(move |ctx| plan_named(ctx, template, SpaceKind::Group, options))
+            .await?;
+        self.change_disclosing(move |ctx| {
             if sources.is_empty() || sources.len() > 64 {
                 return Err(Outcome::Malformed.into());
             }
-            let planned = plan_named(ctx, template, SpaceKind::Group, options)?;
             let certificate = ctx.identity()?.certificate.statement.clone();
             let destination_label = space::earned_label(
                 ctx,

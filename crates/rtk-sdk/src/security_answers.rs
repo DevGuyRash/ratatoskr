@@ -252,76 +252,7 @@ impl Endpoint {
         message: MessageRef,
     ) -> Result<DisclosureAnswer> {
         let held = crate::diagnostics::readable_message(ctx, message)?;
-        let thread = held.header.statement.thread;
-        let (ledger, _) = crate::label_state::ledger(ctx.tx, message.space)?;
-        let mut paths = Vec::new();
-        let mut entries = Vec::new();
-        let mut unknown_link_scope = false;
-        for entry in ledger.entries() {
-            let intent = entry.intent();
-            let applies = match &intent.object {
-                rtk_proto::DisclosedObject::Message(target) => *target == message,
-                rtk_proto::DisclosedObject::ThreadRange {
-                    thread: range,
-                    from,
-                    to,
-                } => *range == thread && (*from..=*to).contains(&message.seq),
-                rtk_proto::DisclosedObject::Space => match &intent.path {
-                    rtk_proto::DisclosurePath::Link(level) => {
-                        let included = crate::links::includes_message(
-                            ctx.tx,
-                            intent,
-                            *level,
-                            entry.exported_object(),
-                            message,
-                        )?;
-                        unknown_link_scope |= included.is_none() && entry.counts_as_exposure();
-                        included == Some(true)
-                    }
-                    _ => true,
-                },
-            };
-            if !applies {
-                continue;
-            }
-            let access = crate::ledger_retention::access(ctx, intent)?;
-            if !access.permits() {
-                continue;
-            }
-            let mut view = ledger
-                .visible_entry(intent.ledger_id, access)
-                .map_err(|error| SdkError::Outcome(error.outcome()))?;
-            // Narrow the display copy only. The signed intent stays unchanged.
-            if matches!(intent.path, rtk_proto::DisclosurePath::Link(_)) {
-                view.intent.object = rtk_proto::DisclosedObject::Message(message);
-            }
-            entries.push(view);
-            if entry.counts_as_exposure() {
-                paths.push(&intent.path);
-            }
-        }
-        let mut answer = DisclosureAnswer::new(&entries, ledger.broker_observation_views());
-        if crate::derivation::pending_deletion(ctx, message)? {
-            answer.limits.push("Projection deletion is pending. No destination burn has been verified here. After a change of source sequencer the projector can confirm the burn using its checked source history.".into());
-        } else if crate::derivation::check_failed(ctx, message)? {
-            answer.limits.push("The projection source could not be checked. The last verified answer expires on its original schedule.".into());
-        }
-        if unknown_link_scope {
-            answer.limits.push("It is unknown whether this message was included in a link whose source selection is unavailable here.".into());
-        }
-        answer
-            .limits
-            .extend(crate::operator_labels::storage_facts(ctx, message.space)?);
-        answer.limits.push(
-            "A burn cannot recall these copies if made. Other exposures may be unknown.".into(),
-        );
-        let limits = rtk_retention::limits::applicable(
-            &held.header.statement.kind,
-            crate::burn::quoted(ctx.tx, message)?,
-            paths,
-        );
-        answer.limits.extend(limits.into_iter().map(str::to_owned));
-        Ok(answer)
+        disclosures(ctx, &held)
     }
 
     /// Where this principal's controller keys are held, as its org attested; `None` for a key
@@ -597,4 +528,110 @@ pub(crate) fn observe(
         }
     }
     Ok(facts)
+}
+
+pub(crate) fn disclosures(
+    ctx: &Ctx<'_>,
+    held: &crate::receive::MessageRecord,
+) -> Result<DisclosureAnswer> {
+    let message = held.reference();
+    let thread = held.header.statement.thread;
+    let (mut ledger, _) = crate::label_state::ledger(ctx.tx, message.space)?;
+    crate::links::observe(ctx, message.space, &mut ledger)?;
+    let mut paths = Vec::new();
+    let mut entries = Vec::new();
+    let mut unknown_link_scope = false;
+    for entry in ledger.entries() {
+        let intent = entry.intent();
+        let applies = match &intent.object {
+            rtk_proto::DisclosedObject::Message(target) => *target == message,
+            rtk_proto::DisclosedObject::ThreadRange {
+                thread: range,
+                from,
+                to,
+            } => *range == thread && (*from..=*to).contains(&message.seq),
+            rtk_proto::DisclosedObject::Space => match &intent.path {
+                rtk_proto::DisclosurePath::HostEnlistment(_)
+                | rtk_proto::DisclosurePath::HostIngest => false,
+                rtk_proto::DisclosurePath::Link(level) => {
+                    let included = crate::links::includes_message(
+                        ctx.tx,
+                        intent,
+                        *level,
+                        entry.exported_object(),
+                        message,
+                    )?;
+                    unknown_link_scope |= included.is_none() && entry.counts_as_exposure();
+                    included == Some(true)
+                }
+                _ => true,
+            },
+        };
+        if !applies {
+            continue;
+        }
+        let access = crate::ledger_retention::access(ctx, intent)?;
+        if !access.permits() {
+            continue;
+        }
+        let mut view = ledger
+            .visible_entry(intent.ledger_id, access)
+            .map_err(|error| SdkError::Outcome(error.outcome()))?;
+        // Narrow the display copy only. The signed intent stays unchanged.
+        if matches!(intent.path, rtk_proto::DisclosurePath::Link(_)) {
+            view.intent.object = rtk_proto::DisclosedObject::Message(message);
+        }
+        entries.push(view);
+        if entry.counts_as_exposure() {
+            paths.push(&intent.path);
+        }
+    }
+    let retention_period = ctx.operational()?.ledger_detail_retention;
+    let mut answer = DisclosureAnswer::new(&entries, ledger.broker_observation_views());
+    for (line, view) in answer.declared.iter_mut().zip(&entries) {
+        use rtk_labels::ledger::ExportedObjectId;
+        let Some(entry) = ledger.entry(view.intent.ledger_id) else {
+            continue;
+        };
+        let retention = entry.retention(ctx.now, None);
+        if retention
+            .final_at
+            .zip(retention.exposure_end)
+            .is_some_and(|(a, b)| a.max(b).saturating_add(retention_period) <= ctx.now)
+        {
+            continue;
+        }
+        match view.exported_object {
+            Some(ExportedObjectId::Link(link)) => {
+                let count = crate::links::redemption_count(ctx, message.space, link)?;
+                line.recipient_class =
+                    format!("holders of link {link} ({count} recorded redemption requests)");
+            }
+            Some(ExportedObjectId::Registration(id)) => {
+                line.recipient_class = crate::registrations::recipient(ctx, message.space, id)?;
+            }
+            None => {}
+        }
+    }
+    if crate::derivation::pending_deletion(ctx, message)? {
+        answer.limits.push("Projection deletion is pending. No destination burn has been verified here. After a change of source sequencer the projector can confirm the burn using its checked source history.".into());
+    } else if crate::derivation::check_failed(ctx, message)? {
+        answer.limits.push("The projection source could not be checked. The last verified answer expires on its original schedule.".into());
+    }
+    if unknown_link_scope {
+        answer.limits.push("It is unknown whether this message was included in a link whose source selection is unavailable here.".into());
+    }
+    answer
+        .limits
+        .extend(crate::operator_labels::storage_facts(ctx, message.space)?);
+    answer
+        .limits
+        .push("A burn cannot recall these copies if made. Other exposures may be unknown.".into());
+    let limits = rtk_retention::limits::applicable(
+        &held.header.statement.kind,
+        crate::burn::quoted(ctx.tx, message)?,
+        paths,
+    );
+    answer.limits.extend(limits.into_iter().map(str::to_owned));
+    Ok(answer)
 }

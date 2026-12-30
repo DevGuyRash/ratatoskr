@@ -90,6 +90,31 @@ pub struct Config {
     pub infrastructure: Option<OperatingParty>,
 }
 impl Config {
+    /// Insert this destination into the member's signed `EgressDeclaration`. Who runs the sink, its
+    /// scope and the registration's identity are visible in the plaintext inventory; the full URL
+    /// stays in the sealed declaration/local registration, not a broker-visible effect record.
+    pub fn inventory_destination(&self) -> Result<rtk_labels::inventory::Destination> {
+        use rtk_labels::inventory::{Destination, DestinationId, DestinationKind};
+        if self.kind != Kind::Egress {
+            return Err(Error::policy("only egress is a plaintext recipient"));
+        }
+        let mut destination = Destination {
+            id: DestinationId([0; 16]),
+            name: format!(
+                "webhook {} ({}), effect scope {:?}",
+                self.id,
+                self.recipient(),
+                self.scope
+            ),
+            kind: DestinationKind::EgressWebhook,
+            placement: self.placement(),
+        };
+        destination.id = destination
+            .expected_id()
+            .map_err(|_| Error::malformed("inventory destination"))?;
+        Ok(destination)
+    }
+
     /// Where an egress sink stands to the host. It is outside the member's own trust domain
     /// whoever runs it.
     pub fn placement(&self) -> rtk_labels::inventory::Placement {
@@ -440,25 +465,7 @@ impl Registration {
     /// scope and the registration's identity are visible in the plaintext inventory; the full URL
     /// stays in the sealed declaration/local registration, not a broker-visible effect record.
     pub fn inventory_destination(&self) -> Result<rtk_labels::inventory::Destination> {
-        use rtk_labels::inventory::{Destination, DestinationId, DestinationKind};
-        if self.config.kind != Kind::Egress {
-            return Err(Error::policy("only egress is a plaintext recipient"));
-        }
-        let mut destination = Destination {
-            id: DestinationId([0; 16]),
-            name: format!(
-                "webhook {} ({}), effect scope {:?}",
-                self.config.id,
-                self.config.recipient(),
-                self.config.scope
-            ),
-            kind: DestinationKind::EgressWebhook,
-            placement: self.config.placement(),
-        };
-        destination.id = destination
-            .expected_id()
-            .map_err(|_| Error::malformed("inventory destination"))?;
-        Ok(destination)
+        self.config.inventory_destination()
     }
     pub fn approval_text(&self) -> Result<String> {
         self.config.approval_text()

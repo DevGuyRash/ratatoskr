@@ -33,6 +33,7 @@ pub struct StandingPath {
     pub join: Option<rtk_labels::labels::JoinPath>,
     pub expires: rtk_types::Timestamp,
     pub revoked: bool,
+    pub shortened: bool,
     pub description: String,
 }
 /// Local diagnostic recipients are visible before the member signs (§7.5).
@@ -568,7 +569,7 @@ impl Endpoint {
         declaration: EgressDeclaration,
         org: Option<Signed<OrgEgressAttestation>>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, declaration.space)?;
             if declaration.member != ctx.principal()? || declaration.device != ctx.inner.device {
                 return Err(Outcome::PolicyDenied.into());
@@ -587,7 +588,7 @@ impl Endpoint {
     }
     /// Repeat the current member declaration at a new issue time and policy generation.
     pub async fn refresh_egress_declaration(&self, space: SpaceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let mut draft =
                 crate::gateway_inventory::draft(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
@@ -980,6 +981,7 @@ pub(crate) fn record_link_declaration(
         join: None,
         expires: declaration.expiry,
         revoked: false,
+        shortened: declaration.shortener.is_some(),
         description: format!("link {} reaches a host-operated gateway", declaration.link),
     };
     let object = rtk_codec::to_vec(&path.id)?;

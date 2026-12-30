@@ -1220,6 +1220,16 @@ async fn widened_by_an_external_controller(
     };
 
     let external = external_controller(pki, &author, &a).await;
+    assert!(
+        endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .combinations
+            .reductions
+            .iter()
+            .any(|r| r.id.to_string() == "LR-21")
+    );
     if !direct {
         // The author tells the members of a group of such a change, but not who comes later.
         join(pki, &author, &a, &reader, space).await;

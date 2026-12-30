@@ -1095,9 +1095,9 @@ where
         .map_err(journal_error)
     }
 
-    /// Record a reconciler's admitted device key in the space's evidence state, so its signed
-    /// resolutions verify (§10.2). The caller checked the `reconcile` right.
-    pub(crate) async fn admit_reconciler(
+    /// Record an admitted device key for standalone disclosures or authorized
+    /// resolutions (§7.10, §10.2). The caller checks the corresponding authority.
+    pub(crate) async fn admit_evidence_signer(
         &self,
         space: SpaceId,
         lease: SequencerLease,

@@ -32,6 +32,7 @@ pub struct LabelStateSnapshot {
     pub host_parties: BTreeMap<DeviceId, BTreeSet<rtk_types::OperatingParty>>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
     pub paths: Vec<crate::StandingPath>,
+    pub registrations: Vec<crate::ExportRegistration>,
     /// Independently authenticated broker statements, separate from member assertions.
     pub operator_statements: Vec<rtk_kt::SignedOperatorStatement>,
 }
@@ -45,6 +46,7 @@ pub struct SpaceInventories {
     pub plaintext: PlaintextInventory,
     pub history: LabelHistory,
     pub exported: rtk_labels::ledger::ExportedObjects,
+    pub ping_responses: Vec<(rtk_types::RegistrationId, rtk_types::Timestamp)>,
     pub combinations: rtk_labels::CombinationReport,
 }
 
@@ -66,7 +68,7 @@ fn cached_inputs(
     members: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<CachedInputs> {
-    if let Some(cached) = ctx
+    if let Some(mut cached) = ctx
         .tx
         .get::<CachedInputs>(crate::store::LABEL_INPUT_CACHE, record.space.as_bytes())?
         && cached.generation == record.policy.generation
@@ -74,6 +76,7 @@ fn cached_inputs(
         && cached.from <= ctx.now
         && cached.until.is_none_or(|until| ctx.now < until)
     {
+        crate::runtime_facts::refresh(ctx, record.space, &mut cached.facts)?;
         return Ok(cached);
     }
     tracing::trace!(target: "rtk_sdk::label_inputs", "recompute label inputs");
@@ -106,14 +109,13 @@ fn cached_inputs(
     );
     let facts = crate::runtime_facts::facts(
         ctx,
+        record.space,
         &declarations,
         &record.policy,
         &record.group.history,
         &input,
         &inventory,
     )?;
-    #[cfg(feature = "calls")]
-    let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
     let mut until = None;
     let mut boundary = |at: rtk_types::Timestamp| {
@@ -615,6 +617,7 @@ pub(crate) fn snapshot(
         .collect::<Result<_>>()?;
     Ok(LabelStateSnapshot {
         history: ledger(ctx.tx, space)?.1,
+        registrations: crate::registrations::rows(ctx, space)?,
         admissions,
         host_parties: member_host_parties(ctx, space)?,
         operator_statements: crate::operator_labels::observations(ctx, space)?,
@@ -623,9 +626,9 @@ pub(crate) fn snapshot(
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
             .into_iter()
             .map(|(_, path)| path)
-            // Only gateway destinations feed the plaintext label. Thousands of inert
+            // Gateways and shorteners feed the label. Thousands of inert
             // link placeholders must not crowd the actual label inputs out of a Welcome.
-            .filter(|path| path.destination.is_some())
+            .filter(|path| path.destination.is_some() || path.shortened)
             .collect(),
         declarations: ctx
             .tx
@@ -649,6 +652,7 @@ pub(crate) fn check_snapshot(
         || snapshot.host_parties.len() > 4096
         || snapshot.history.ranges().len() > 100_000
         || snapshot.declarations.len() > 4096
+        || snapshot.registrations.len() > 4096
         || snapshot.paths.len() > 4096
         || snapshot.operator_statements.len() > 4096
         || snapshot
@@ -737,6 +741,9 @@ pub(crate) fn accept_snapshot(
         }
         ctx.tx
             .put(MEMBER_HOST_PARTIES, &admission_key(space, *device), known)?;
+    }
+    for row in &snapshot.registrations {
+        row.save(ctx, space)?;
     }
     for path in &snapshot.paths {
         let object = rtk_codec::to_vec(&path.id)?;
@@ -908,22 +915,23 @@ pub(crate) fn ledger(
     };
     for (index, event) in events.into_iter().enumerate() {
         let position = Seq(index as u64 + 1);
-        let link = match &event {
-            EvidenceEvent::Attempt(attempt) => attempt
-                .disclosure()
-                .filter(|intent| {
-                    matches!(intent.statement.path, rtk_proto::DisclosurePath::Link(_))
-                })
-                .and_then(|intent| links.bindings.get(&intent.statement.ledger_id)),
+        use rtk_labels::ledger::ExportedObjectId;
+        let object = match &event {
+            EvidenceEvent::Attempt(attempt) => match attempt.disclosure().map(|d| &d.statement) {
+                Some(d) if matches!(d.path, rtk_proto::DisclosurePath::Link(_)) => links
+                    .bindings
+                    .get(&d.ledger_id)
+                    .copied()
+                    .map(ExportedObjectId::Link),
+                Some(d) => crate::effect::source::binding(tx, d)?,
+                None => None,
+            },
             _ => None,
         };
-        match (event, link) {
-            (EvidenceEvent::Attempt(attempt), Some(link)) => ledger.replay_for_exported_object(
-                *attempt,
-                rtk_labels::ledger::ExportedObjectId::Link(*link),
-                position,
-                &mut history,
-            ),
+        match (event, object) {
+            (EvidenceEvent::Attempt(attempt), Some(object)) => {
+                ledger.replay_for_exported_object(*attempt, object, position, &mut history)
+            }
             (event, _) => ledger.replay(event, position, &mut history),
         }
         .map_err(refused)?;
@@ -1074,14 +1082,13 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     );
     let facts = crate::runtime_facts::facts(
         ctx,
+        space,
         &declarations,
         &record.policy,
         &record.group.history,
         &input,
         &plaintext,
     )?;
-    #[cfg(feature = "calls")]
-    let facts = crate::calls::label_facts(ctx, space, facts)?;
     let mut combinations = rtk_labels::combinations::validate(&facts);
     crate::runtime_facts::scope_to_space(&mut combinations);
     let (ledger, history) = ledger(ctx.tx, space)?;
@@ -1097,7 +1104,7 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         observe(ctx, space, record.policy.generation, &input, &current)?;
     }
     let present: BTreeSet<_> = input.roster.iter().map(|m| m.certificate.device).collect();
-    let signed_declarations = declarations
+    let signed_declarations: Vec<_> = declarations
         .iter()
         .filter(|d| present.contains(&d.declaration().device))
         .map(|d| (d.sequence(), d.signed_declaration().clone()))
@@ -1115,6 +1122,8 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         input.roster.iter().map(|member| &member.certificate),
     ));
     operator_statements.extend(crate::transparency::operator_history(ctx)?);
+    let mut exported = ledger.exports_without_registrations(ctx.now);
+    crate::registrations::count(ctx, space, &signed_declarations, &mut exported)?;
     Ok(SpaceInventories {
         current,
         operator_statements,
@@ -1123,7 +1132,13 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         roster: CryptographicMembershipInventory::new(rtk_labels::Epoch(epoch), input.roster),
         plaintext,
         history,
-        exported: ledger.exported_objects(ctx.now),
+        exported,
+        ping_responses: ctx
+            .tx
+            .scan(crate::evidence::PING, space.as_bytes())?
+            .into_iter()
+            .map(|(_, response)| response)
+            .collect(),
         combinations,
     })
 }

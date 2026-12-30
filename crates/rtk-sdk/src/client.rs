@@ -388,6 +388,31 @@ const PARTNER_LIMIT: Duration = Duration::from_secs(20);
 /// How long one space of a partner's may take in a round. What was read of its burns stays read.
 const PARTNER_SPACE_LIMIT: Duration = Duration::from_secs(60);
 
+pub(crate) struct DisclosureSession(mpsc::WeakSender<Command>);
+
+impl Endpoint {
+    pub(crate) async fn journal_disclosure(&self, event: rtk_proto::AttemptEvent) -> Result<()> {
+        let commands = self
+            .inner
+            .disclosure_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|session| session.0.upgrade())
+            .ok_or(Outcome::JournalUnavailable)?;
+        let intent = event.disclosure().ok_or(Outcome::Malformed)?;
+        let space = intent.statement.space;
+        let attempt = intent.statement.attempt_id;
+        let ack =
+            BrokerClient::append_on(&commands, space, EvidenceEvent::Attempt(Box::new(event)))
+                .await?;
+        if ack.attempt_id != attempt || ack.position == 0 {
+            return Err(Outcome::JournalUnavailable.into());
+        }
+        Ok(())
+    }
+}
+
 impl BrokerClient {
     /// Fetch a nonce-bound authority snapshot from the live native broker, then apply its
     /// signature and monotonic-head checks through the SDK's existing feed evaluator.
@@ -478,6 +503,12 @@ impl BrokerClient {
         native: bool,
     ) -> BrokerClient {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
+        *endpoint
+            .inner
+            .disclosure_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(DisclosureSession(commands.downgrade()));
         let stop = Arc::new(tokio::sync::Notify::new());
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
@@ -858,8 +889,16 @@ impl BrokerClient {
         space: SpaceId,
         event: EvidenceEvent,
     ) -> Result<AttemptAck> {
+        Self::append_on(&self.commands, space, event).await
+    }
+
+    async fn append_on(
+        commands: &mpsc::Sender<Command>,
+        space: SpaceId,
+        event: EvidenceEvent,
+    ) -> Result<AttemptAck> {
         let (reply, response) = oneshot::channel();
-        self.commands
+        commands
             .send(Command::Evidence {
                 space,
                 event: Box::new(event),
@@ -1629,6 +1668,16 @@ async fn handshake<T: FrameTransport>(
         })?
         .await??;
     hello_at.finish(None);
+    // The broker builds its signed store.e1 offer from primary durability.
+    // Selection alone could reflect a client-side withdrawal.
+    endpoint.inner.async_only.store(
+        !statement
+            .offer
+            .ids
+            .iter()
+            .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // Check the authenticated selection before signing it or sending credentials.
     if !proof.required.is_empty()
         && let Err(error) = endpoint.require_mechanisms(proof.required.to_vec()).await

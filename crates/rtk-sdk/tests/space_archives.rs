@@ -320,6 +320,9 @@ async fn a_custodians_second_device_fetches_what_the_first_archived() {
     world.join((&alice, &a), (&bob, &b), space).await;
     say((&alice, &a), space, "first", |_| {}).await;
     archived(&bob, space, 1).await;
+    a.synchronize_evidence(space).await.unwrap();
+    let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(inventory.exported.live.get("archive"), Some(&1));
 
     let pki = &world.deployment.pki;
     let second = bob.link_device(pki, 7329).await;

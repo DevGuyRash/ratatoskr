@@ -1223,7 +1223,7 @@ impl Endpoint {
         for space in archived {
             for step in [Step::Archive, Step::Sweep, Step::Answer, Step::Fetch] {
                 let result = self
-                    .run(move |ctx| {
+                    .run_disclosing(move |ctx| {
                         let record = space::load(ctx.tx, space)?;
                         let held = policy(&record);
                         if matches!(step, Step::Sweep) {

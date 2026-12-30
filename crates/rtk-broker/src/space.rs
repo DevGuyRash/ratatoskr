@@ -7543,7 +7543,14 @@ where
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 self.require_open()?;
-                live_claim = Some((record.request_id, record.claim_generation));
+                if attempt.standalone_disclosure() {
+                    shared
+                        .journals
+                        .admit_evidence_signer(self.space, lease, caller.device, caller.key)
+                        .await?;
+                } else {
+                    live_claim = Some((record.request_id, record.claim_generation));
+                }
                 record.attempt_id
             }
             EvidenceEvent::Outcome(outcome) => {
@@ -7581,7 +7588,7 @@ where
                 reconciliation = Some(resolution.statement.clone());
                 shared
                     .journals
-                    .admit_reconciler(self.space, lease, caller.device, caller.key)
+                    .admit_evidence_signer(self.space, lease, caller.device, caller.key)
                     .await?;
                 resolution.statement.attempt_id
             }

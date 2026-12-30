@@ -993,7 +993,22 @@ pub(crate) fn apply_sequenced(
                 )?;
             }
             crate::external::INGEST_DECLARED_CONTROL => {
-                crate::external::record_ingest(ctx, record, sender, bytes)?;
+                crate::external::record_ingest(
+                    ctx,
+                    record,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::registrations::NOTIFY_CONTROL => {
+                crate::registrations::notify(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
             }
             crate::links::REVOKED_CONTROL => {
                 if let Err(error) =
@@ -2881,7 +2896,7 @@ impl Endpoint {
         proposal: rtk_types::ProposalId,
         confirmation: Signed<rtk_proto::CeremonyConfirmation>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             #[cfg(feature = "calls")]

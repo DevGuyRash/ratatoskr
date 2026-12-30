@@ -415,7 +415,9 @@ impl Endpoint {
         prf: Option<AeadKey>,
         at_authority: bool,
     ) -> Result<CreatedBackup> {
-        self.run_changed(move |ctx| {
+        let wrapping = std::sync::Arc::new((passphrase, prf));
+        self.change_disclosing(move |ctx| {
+            let (passphrase, prf) = wrapping.as_ref();
             check(&plan, ctx.now)?;
             if (at_authority || (plan.recovery.is_none() && prf.is_none())) && passphrase.is_none()
             {

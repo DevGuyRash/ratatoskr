@@ -585,7 +585,6 @@ fn evaluate_in(
     let grants =
         crate::authority::grants_for(ctx, &record, me, &operation, boundary, member.as_ref())?;
     let restrictions = crate::authority::restrictions_on(ctx, &record, me, boundary)?;
-    let (ledger, history) = crate::label_state::ledger(ctx.tx, space)?;
     let actual_inventory = crate::label_state::inventories(ctx, space)?;
     let thread = operation.thread.unwrap_or(record.main_thread);
     let mut recipients = std::collections::BTreeMap::new();
@@ -647,6 +646,7 @@ fn evaluate_in(
         .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
     let combinations = crate::runtime_facts::facts(
         ctx,
+        space,
         &declarations,
         &record.policy,
         &record.group.history,
@@ -741,8 +741,8 @@ fn evaluate_in(
         labels: LabelSnapshot {
             inventory: actual_inventory.plaintext.clone(),
             inputs: labels,
-            history,
-            exported_objects: ledger.exported_objects(ctx.now),
+            history: actual_inventory.history,
+            exported_objects: actual_inventory.exported,
         },
         combinations,
         bounds: observations.bounds(),

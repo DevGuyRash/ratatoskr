@@ -1878,6 +1878,120 @@ pub(crate) fn requires_declassification(
     Ok(weaker)
 }
 
+/// §7.10. The first pass rolls back any transaction that would expose something.
+/// Only the exact disclosures acknowledged between passes can commit on recheck.
+#[derive(Default)]
+pub(crate) struct Disclosures {
+    prepared: Vec<(rtk_proto::AttemptEvent, rtk_crypto::EffectKey)>,
+    acknowledged:
+        Option<std::collections::VecDeque<(rtk_proto::AttemptEvent, rtk_crypto::EffectKey)>>,
+}
+
+pub(crate) struct DisclosureStep {
+    pub ledger_id: rtk_proto::LedgerId,
+    pub time: Timestamp,
+    pub key: rtk_crypto::EffectKey,
+    expected: Option<rtk_proto::AttemptEvent>,
+}
+
+impl DisclosureStep {
+    pub fn begin(ctx: &mut Ctx<'_>) -> Result<Self> {
+        let prior = ctx
+            .disclosures
+            .acknowledged
+            .as_mut()
+            .map(|events| events.pop_front().ok_or(Outcome::PolicyInputStale))
+            .transpose()?;
+        let (ledger_id, time, key, expected) = match prior {
+            Some((event, key)) => {
+                let d = &event.disclosure().ok_or(Outcome::Malformed)?.statement;
+                (d.ledger_id, d.time, key, Some(event))
+            }
+            None => (
+                rtk_proto::LedgerId::from_bytes(ctx.random()),
+                ctx.now,
+                rtk_crypto::EffectKey::generate(ctx.rng),
+                None,
+            ),
+        };
+        Ok(Self {
+            ledger_id,
+            time,
+            key,
+            expected,
+        })
+    }
+
+    pub fn finish(self, ctx: &mut Ctx<'_>, event: &rtk_proto::AttemptEvent) -> Result<()> {
+        if let Some(expected) = self.expected {
+            if event != &expected {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+        } else {
+            ctx.disclosures.prepared.push((event.clone(), self.key));
+        }
+        Ok(())
+    }
+}
+
+impl Endpoint {
+    pub(crate) async fn run_disclosing<T, F>(&self, apply: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Ctx<'_>) -> Result<T> + Clone + Send + 'static,
+    {
+        let check = apply.clone();
+        let prepared = self
+            .run(move |ctx| {
+                if ctx.preview.is_some() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                ctx.tx.raw().execute_batch("SAVEPOINT disclosure_check")?;
+                let value = check(ctx)?;
+                if ctx.disclosures.prepared.is_empty() {
+                    ctx.tx.raw().execute_batch("RELEASE disclosure_check")?;
+                    return Ok(Ok(value));
+                }
+                ctx.tx
+                    .raw()
+                    .execute_batch("ROLLBACK TO disclosure_check; RELEASE disclosure_check")?;
+                Ok(Err(std::mem::take(&mut ctx.disclosures.prepared)))
+            })
+            .await?;
+        let events = match prepared {
+            Ok(value) => return Ok(value),
+            Err(events) => events,
+        };
+        for (event, _) in &events {
+            self.journal_disclosure(event.clone()).await?;
+        }
+        self.run(move |ctx| {
+            ctx.disclosures.acknowledged = Some(events.into());
+            let value = apply(ctx)?;
+            if ctx
+                .disclosures
+                .acknowledged
+                .as_ref()
+                .is_some_and(|events| !events.is_empty())
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            Ok(value)
+        })
+        .await
+    }
+
+    pub(crate) async fn change_disclosing<T, F>(&self, apply: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Ctx<'_>) -> Result<T> + Clone + Send + 'static,
+    {
+        let result = self.run_disclosing(apply).await;
+        self.notify();
+        result
+    }
+}
+
 /// What an endpoint discloses by an E1 step of its own, with no request behind it.
 pub(crate) struct LocalDisclosure {
     pub space: SpaceId,
@@ -1908,26 +2022,28 @@ pub(crate) fn disclose_object_locally<A: serde::Serialize, T: serde::Serialize>(
     target: &T,
 ) -> Result<OutboxId> {
     let space = disclosure.space;
+    let step = DisclosureStep::begin(ctx)?;
+    let ledger_id = step.ledger_id;
+    let time = step.time;
+    let (request, attempt_id) =
+        rtk_proto::AttemptEvent::disclosure_ids(space, ctx.inner.device, ledger_id)?;
     let intent = Signed::sign(
         rtk_proto::DisclosureIntent {
             webhook: None,
-            ledger_id: rtk_proto::LedgerId::from_bytes(ctx.random()),
-            attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
+            ledger_id,
+            attempt_id,
             space,
             object,
             path: disclosure.path,
             recipient_class: disclosure.recipient_class,
             host_operated: disclosure.host_operated,
             actor: ctx.inner.device,
-            time: ctx.now,
+            time,
             expiry: disclosure.expiry,
         },
         ctx.inner.keys().signing(),
     )?;
-    crate::effect::record_disclosure(ctx, &intent)?;
-    let request = rtk_types::RequestId::from_bytes(ctx.random());
     let effect = rtk_crypto::effect_id(&space, &request, &rtk_codec::to_vec(target)?);
-    let key = rtk_crypto::EffectKey::generate(ctx.rng);
     let attempt = Signed::sign(
         rtk_proto::AttemptRecord {
             attempt_id: intent.statement.attempt_id,
@@ -1936,10 +2052,10 @@ pub(crate) fn disclose_object_locally<A: serde::Serialize, T: serde::Serialize>(
             claim_generation: rtk_types::Generation(0),
             effect_class: rtk_types::EffectClass::E1,
             executor: ctx.inner.device,
-            time: ctx.now,
+            time,
             disclosure_ref: Some(intent.statement.ledger_id),
             args_commitment: rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
-                &key,
+                &step.key,
                 disclosure.operation,
                 args,
                 target,
@@ -1948,15 +2064,14 @@ pub(crate) fn disclose_object_locally<A: serde::Serialize, T: serde::Serialize>(
         },
         ctx.inner.keys().signing(),
     )?;
+    let event = rtk_proto::AttemptEvent::new(attempt, Some(intent), Default::default())?;
+    crate::effect::record_disclosure(ctx, event.disclosure().ok_or(Outcome::Malformed)?)?;
     crate::label_state::record_event(
         ctx,
         space,
-        &rtk_proto::EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
-            attempt,
-            Some(intent.clone()),
-            Default::default(),
-        )?)),
+        &rtk_proto::EvidenceEvent::Attempt(Box::new(event.clone())),
     )?;
+    step.finish(ctx, &event)?;
     let thread = crate::space::load(ctx.tx, space)?.main_thread;
     crate::outbox::queue(
         ctx,
@@ -1965,7 +2080,7 @@ pub(crate) fn disclose_object_locally<A: serde::Serialize, T: serde::Serialize>(
             thread,
             Payload::Control(ControlPayload::Domain {
                 name: crate::effect::DISCLOSURE_CONTROL.into(),
-                body: rtk_codec::to_vec(&intent)?,
+                body: rtk_codec::to_vec(&event)?,
             }),
         ),
     )
@@ -1999,10 +2114,17 @@ pub(crate) fn seed_fork(
             let expiry = if manifest.host_operated {
                 None
             } else {
+                // Recheck the same retention interval against the journaled start time.
+                let start = ctx
+                    .disclosures
+                    .acknowledged
+                    .as_ref()
+                    .and_then(|events| events.front())
+                    .map_or(ctx.now, |(event, _)| event.record().statement.time);
                 manifest
                     .retention
                     .ceiling()
-                    .map(|ceiling| ctx.now.saturating_add(ceiling))
+                    .map(|ceiling| start.saturating_add(ceiling))
             };
             Some(disclose_locally(
                 ctx,

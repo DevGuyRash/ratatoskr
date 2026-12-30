@@ -114,6 +114,10 @@ impl rtk_proto::Statement for Evidence {
 }
 
 impl Evidence {
+    pub(crate) fn response(&self) -> Option<(RegistrationId, Timestamp)> {
+        (self.status == Status::Delivered).then_some((self.registration, self.at))
+    }
+
     pub(crate) fn dedup(&self) -> BrokerResult<DedupKey> {
         Ok(wire::state_key(
             "ping-evidence",

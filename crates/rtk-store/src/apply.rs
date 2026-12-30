@@ -512,7 +512,7 @@ async fn verify_evidence<T: ApplyTxn>(
         EvidenceEvent::Attempt(a) => (
             a.record().statement.request_id,
             a.record().statement.executor,
-            Some(a.record().statement.claim_generation),
+            (!a.standalone_disclosure()).then_some(a.record().statement.claim_generation),
         ),
         EvidenceEvent::Outcome(o) => (
             o.statement.request_id,
@@ -549,6 +549,7 @@ async fn verify_evidence<T: ApplyTxn>(
         }
         claim.executor_key
     } else {
+        // Standalone disclosures use the admitted device key too.
         // A reconciler holds no claim, and decides about a request nobody claimed too, or whose
         // claim a restore lost (§10.2, §19).
         let bytes = tx
