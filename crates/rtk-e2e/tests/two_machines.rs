@@ -10,6 +10,8 @@ mod journal_witness;
 #[cfg(target_os = "linux")]
 #[path = "support/lost_server.rs"]
 mod lost_server;
+#[path = "support/oidc.rs"]
+mod oidc;
 #[path = "support/second_device.rs"]
 mod second_device;
 #[cfg(target_os = "linux")]

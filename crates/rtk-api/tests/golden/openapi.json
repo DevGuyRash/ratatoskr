@@ -6840,6 +6840,20 @@
         "oneOf": [
           {
             "additionalProperties": false,
+            "description": "Start organization sign-in for a human. Carry the signed handover to their native client.",
+            "properties": {
+              "step": {
+                "const": "org-sign-in",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Prove a fresh device key and show a short code for a human approver.",
             "properties": {
               "step": {

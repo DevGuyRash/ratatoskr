@@ -204,6 +204,42 @@ If `rtk consent review` reports a change this device cannot read, bring another 
 
 If no copy survives, run `rtk consent reset` to preview a new list. It keeps known denials, asks about first contact and admission, and denies the other actions. A block known only to a lost device cannot be reconstructed. Review the proposed rules and the devices that will miss them. Repeat with `--code CODE` to sign on this machine or follow the instructions for signing on a separate device. A single controller signature starts the objection window. Check the resulting rules with `rtk consent ls`.
 
+#### With organization sign-in (OIDC)
+
+After checking the connection file and running `rtk connect`, use the same fresh state directory on your own computer.
+
+```sh
+rtkd device enroll --state-dir ~/.local/state/ratatoskr --oidc
+```
+
+Open the printed address in a browser on that computer. Check that you recognize your organization's sign-in page before entering anything. Never forward this URL. Return to the terminal, read which keys you are about to make, confirm, then use the local passkey page as described above. Write down the recovery code. Sign-in creates a new identity each time you enroll a first device. For a second device or a lost one, use linking or recovery.
+
+An agent on another computer connected to the same organization can start this for you through the daemon's `enroll` operation. This requires a connection file on that computer and is unavailable on the operator’s own installation. The agent receives a signed `handover`, instructions and the same privacy notice you see before the address. Save just the handover in a file named `start` on your own connected computer and add `--handover start` to the command above. You still sign in and confirm there. The agent never needs the URL, a code or your passkey.
+
+```sh
+rtk --start-daemon enroll --args '{"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}'
+```
+
+Each start lasts ten minutes and works once. Restarting the operator daemon invalidates outstanding starts. A decline returned by the provider ends the command. If the page does not load or return you to the client, stop with Ctrl-C. For `target-unavailable` check connectivity. For `not-admitted` check the clock and provider settings. Repeat the command without a handover on the same computer. A sealed ticket allows ten minutes for a new admission. If the organization already admitted this device and the reply was lost, retry even after that deadline. The same device can retrieve the original identity and recovery code until you confirm writing it down. If the ticket expired unused, sign in again. For `capability-absent` ask the operator to configure sign-in or issue a human invitation.
+
+**Operator setup.** Register a dedicated public native client for authorization code flow with S256 PKCE, an IPv4 loopback redirect `http://127.0.0.1:PORT/oidc` with a dynamically assigned port, and RS256 ID tokens. The provider must honor `prompt=login` and `max_age=0` and include `auth_time` in the token. The authority checks that both authentication and token issuance occurred since this enrollment started, allowing 60 seconds of clock skew. The same tolerance applies to a future `nbf`. Expiration is strict. Restrict access to eligible members at the provider. Everyone who can sign in for this client can enroll, including someone expelled from Ratatoskr if you leave them eligible. Remove access there before expelling them here. Changing provider access alone leaves existing devices enrolled.
+
+Put the following public settings in `operator/oidc.json` inside the server directory, readable by the operator daemon. Use the exact issuer and HTTPS endpoints from the provider, without queries or fragments. Replace the example key with the provider's signing public key in base64 PKCS#1 DER form. Update it on rotation. Removing the file disables new sign-ins. The daemon reads it on each request.
+
+```json
+{
+  "issuer": "https://login.example.org",
+  "authorization_endpoint": "https://login.example.org/authorize",
+  "token_endpoint": "https://login.example.org/token",
+  "client_id": "members",
+  "rs256": "REPLACE_WITH_PUBLIC_KEY"
+}
+```
+
+Request only a pairwise subject and the required protocol claims for this client. The device asks for `openid` alone and sends only the ID token encrypted to the organization's identity authority. That authority can read every claim the provider puts in it, then discards it. The provider learns when you enroll. The broker sees the enrollment exchange and its timing. The provider receives a nonce calculated from two public keys visible to the broker. Together they can match your provider account to the new principal. Neither the access token nor the browser code goes to the broker or authority.
+
+The token endpoint must support TLS 1.3. For a private provider, install `oidc-route.json` locally in the enrolling state directory with `origin` set to the exact HTTPS token origin, `addresses` an array of approved IP strings and `ca` the base64 DER CA certificate. An empty array uses public DNS and an empty string uses public roots. The browser must also trust the sign-in site.
+
 ### By a link instead
 
 With a link nothing is carried back and forth: you compare a short code with whoever used it, and say yes. It needs a second device of yours that your agents cannot reach, and a team space in which you may invite.

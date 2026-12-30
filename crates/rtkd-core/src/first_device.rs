@@ -1,7 +1,7 @@
 //! A person's first device (PRD §4.2, §4.6, §20.1): the native client that enrolls it, on a computer
 //! of theirs that hosts no agent.
 //!
-//! The invitation comes from the organization, by hand or behind a link (§13.5), and the device
+//! The invitation comes from the organization, after sign-in, by hand or behind a link (§13.5), and the device
 //! makes every key itself: its own, two controller keys and the recovery signer. The person reads
 //! in the terminal what that creates and confirms it, then authenticates with a passkey or a
 //! security key. A browser is the only program that reaches those on every platform, so this
@@ -46,6 +46,31 @@ const RECIPIENT: &str = "first-device-recovery";
 /// Enroll this computer as a person's first device. Read the invitation file only
 /// if enrollment still needs it. An installed device can finish transcription offline.
 pub async fn enroll_from_file(state: &Path, invitation: &Path) -> Result<()> {
+    first(state, Some(invitation), None).await
+}
+
+/// Enroll through the organization's own sign-in, optionally started by a daemon.
+pub async fn org_sign_in(state: &Path, handover: Option<&Path>) -> Result<()> {
+    first(state, None, handover).await
+}
+
+async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>) -> Result<()> {
+    #[cfg(feature = "test-support")]
+    let runtime = if std::env::var_os("RTK_E2E_LATE_ENROLLMENT").is_some() {
+        use rtk_env::{Clock, ManualClock, SystemClock};
+        let now = SystemClock
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_hours(1));
+        EndpointRuntime::open_at(
+            state,
+            &crate::endpoint::EnrollAs::Person,
+            Arc::new(ManualClock::new(now)),
+        )
+        .await?
+    } else {
+        EndpointRuntime::open(state).await?
+    };
+    #[cfg(not(feature = "test-support"))]
     let runtime = EndpointRuntime::open(state).await?;
     let endpoint = runtime.endpoint();
     let keys = runtime.identity_keys()?;
@@ -64,42 +89,67 @@ pub async fn enroll_from_file(state: &Path, invitation: &Path) -> Result<()> {
         Err(error) => return Err(domain(error)),
     }
     runtime.enrollment()?;
-    let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
-    let invitation = invitation.as_str();
-    let (invited, ticket) = Invited::read(&runtime, invitation).await?;
-    if ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "this invitation is for an agent: ask for one made with `--human`, or for a link made with `--enroll person`",
-        ));
-    }
-    let controllers = crate::identity::controller_set(&keys)?;
     let recipient = match held {
         Some(recipient) => recipient,
         None => CodeRecipient::create(&runtime, RECIPIENT)?,
     };
-    if invited.resumed(&runtime).await? {
-        return show_code(&runtime, &recipient, state, &mut input).await;
-    }
-    let present = async |confirmation, authentication| {
+    let controllers = crate::identity::controller_set(&keys)?;
+    let present = async |ticket, confirmation, authentication| {
         endpoint
             .present_enrollment_ticket(
-                Invited::read(&runtime, invitation).await?.1,
+                ticket,
                 controllers.clone(),
                 Some(recipient.public_key()),
                 confirmation,
                 authentication,
             )
             .await
-            .map_err(domain)
     };
-    let proposal = match present(None, None).await? {
-        TicketPresented::Ceremony(proposal) => proposal,
-        // Everything was confirmed before, and the organization's answer got lost.
-        TicketPresented::Presentation(presentation) => {
-            println!("Going on with what you confirmed earlier.");
-            invited.admit(&runtime, *presentation).await?;
+    let mut saved = match invitation {
+        None => crate::oidc::saved(&runtime, &recipient)?,
+        Some(_) => None,
+    };
+    let (proposal, invited, invitation) = loop {
+        let resuming = saved.is_some();
+        let text = match (invitation, saved.take()) {
+            (Some(path), _) => zeroize::Zeroizing::new(std::fs::read_to_string(path)?),
+            (_, Some(text)) => {
+                println!("Resuming the enrollment you signed in for earlier.");
+                text
+            }
+            _ => crate::oidc::sign_in(&runtime, handover, &recipient).await?,
+        };
+        let (invited, ticket) = Invited::read(&runtime, &text).await?;
+        if ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "this invitation is for an agent: ask for one made with `--human`, or for a link made with `--enroll person`",
+            ));
+        }
+        if invited.resumed(&runtime).await? {
             return show_code(&runtime, &recipient, state, &mut input).await;
+        }
+        // The SDK returns an earlier presentation even after expiry. Only
+        // the issuer can tell whether that presentation reached it in time.
+        match present(ticket, None, None).await {
+            Ok(TicketPresented::Ceremony(proposal)) => break (proposal, invited, text),
+            Ok(TicketPresented::Presentation(presentation)) => {
+                println!("Going on with what you confirmed earlier.");
+                match invited.admit(&runtime, *presentation).await {
+                    Err(Error::Refused {
+                        context: crate::identity::TICKET_REFUSED,
+                        ..
+                    }) if resuming => continue,
+                    result => result?,
+                }
+                return show_code(&runtime, &recipient, state, &mut input).await;
+            }
+            Err(rtk_sdk::SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable))
+                if resuming =>
+            {
+                continue;
+            }
+            Err(error) => return Err(domain(error)),
         }
     };
     let shown = endpoint.proposal(proposal).await.map_err(domain)?;
@@ -150,8 +200,13 @@ pub async fn enroll_from_file(state: &Path, invitation: &Path) -> Result<()> {
     .challenge()
     .map_err(domain)?;
     let authentication = authenticate(shown.proposal.principal, challenge, &code, deadline).await?;
-    let TicketPresented::Presentation(presentation) =
-        present(Some(confirmation), Some(authentication)).await?
+    let TicketPresented::Presentation(presentation) = present(
+        Invited::read(&runtime, &invitation).await?.1,
+        Some(confirmation),
+        Some(authentication),
+    )
+    .await
+    .map_err(domain)?
     else {
         return Err(Error::denied("first-device presentation"));
     };
@@ -208,7 +263,9 @@ async fn show_code(
             println!("Once you have written it down, type: CONFIRM {confirm}");
             Ok(())
         })
-        .await
+        .await?;
+    crate::oidc::forget(state);
+    Ok(())
 }
 
 /// How the person was invited, beside the ticket itself.
@@ -278,6 +335,7 @@ impl Invited {
                 answered(endpoint, redeemed.map_err(domain)?, network).await?
             }
         };
+        rtk_env::failpoint!("first-device.before-install").map_err(domain)?;
         take_on(runtime, approval).await
     }
 

@@ -560,6 +560,8 @@ pub struct EnrollRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum EnrollLink {
+    /// Start organization sign-in for a human. Carry the signed handover to their native client.
+    OrgSignIn,
     /// Prove a fresh device key and show a short code for a human approver.
     DeviceCode,
     /// Retrieve a separate device's approval with the original device signing key.

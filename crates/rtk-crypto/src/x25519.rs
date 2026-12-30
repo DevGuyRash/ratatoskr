@@ -18,6 +18,14 @@ impl X25519Secret {
         X25519Secret(bytes)
     }
 
+    /// Derive a recipient key from a high-entropy process secret and a
+    /// domain-separated context unique to one enrollment offer (§4.2).
+    pub fn for_oidc_offer(seed: &[u8; 32], context: &[u8]) -> Result<Self, CryptoError> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        crate::hkdf_sha256(b"ratatoskr.oidc.offer-key", seed, context, bytes.as_mut())?;
+        Ok(Self(bytes))
+    }
+
     pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Self {
         X25519Secret(Zeroizing::new(*bytes))
     }

@@ -1298,7 +1298,7 @@ async fn admit_elsewhere(
     }
 }
 
-const TICKET_REFUSED: &str = "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.";
+pub(crate) const TICKET_REFUSED: &str = "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.";
 
 /// What the org's identity authority approves of `step`, asked through the broker.
 async fn approved_remotely(
@@ -1626,7 +1626,10 @@ pub const ENROLL_TLS: &str = "The secure connection to the enrollment server fai
 
 /// Ask this device's org authority, before it has an identity to open a session with (§4.2, §4.6):
 /// the broker relays the request and its answer, which prove themselves.
-pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) -> Result<Value> {
+pub(crate) async fn ask_authority(
+    runtime: &EndpointRuntime,
+    step: &impl serde::Serialize,
+) -> Result<Value> {
     let unavailable = || {
         Error::refused(
             Outcome::TargetUnavailable,
@@ -1680,14 +1683,14 @@ pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) 
 const ENROLLMENT_POLL: Duration = Duration::from_secs(2);
 
 /// As the identity authority of an org on a standalone broker, answer what devices without an
-/// identity ask through it, until the daemon stops. Only the two requests that prove themselves
-/// are answered: a ticket's claim and a recovery's admission.
+/// identity ask through it, until the daemon stops. It handles sign-in, ticket claims and recovery admissions.
 pub async fn serve_enrollment(
     runtime: Arc<EndpointRuntime>,
     context: Arc<crate::ops::DispatchContext>,
 ) {
     let stop = context.lifecycle.shutdown.clone();
     let mut answers = Vec::new();
+    let mut sign_ins = crate::oidc::Pending::default();
     loop {
         if answers.is_empty() {
             tokio::select! {
@@ -1701,7 +1704,10 @@ pub async fn serve_enrollment(
             Err(_) => continue,
         };
         for request in requests {
-            let answer = answer_enrollment(&runtime, &context, &request.body).await;
+            let answer = match serde_json::from_slice::<crate::oidc::Request>(&request.body) {
+                Ok(step) => sign_ins.answer(&runtime, step).await,
+                Err(_) => answer_enrollment(&runtime, &context, &request.body).await,
+            };
             if let Ok(body) = serde_json::to_vec(&answer) {
                 answers.push(rtk_broker::wire::EnrollmentAnswer {
                     broker: request.broker,
@@ -2043,6 +2049,17 @@ pub(crate) async fn enroll_link(
     let endpoint = runtime.endpoint();
     let operation = OperationId::Enroll;
     match link {
+        EnrollLink::OrgSignIn => completed(
+            operation,
+            EnrollmentResult {
+                handover: Some(crate::oidc::begin(runtime).await?),
+                note: Some(format!(
+                    "Tell the person before they sign in. {} Give the handover to the person. On their own connected computer where no agent runs, save it as start and run rtkd device enroll --state-dir DIR --oidc --handover start within ten minutes. They need a passkey or security key. Nobody is enrolled yet.",
+                    crate::oidc::NOTICE
+                )),
+                ..result(runtime)
+            },
+        ),
         EnrollLink::DeviceCode | EnrollLink::PollDeviceCode { .. } => {
             let ticket = match link {
                 EnrollLink::PollDeviceCode { ticket } => Some(ticket),

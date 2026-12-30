@@ -505,7 +505,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 ### `rustls-webpki`
 
 - **Version · license:** 0.103.16 · `ISC` (existing lockfile version, beneath `rustls`).
-- **Why:** verifies an S/MIME signature under its certificate's key (`rtk-crypto` feature `smime`) with the same implementation TLS uses, instead of a second set of RSA and ECDSA verifiers.
+- **Why:** verifies an OIDC ID token with the pinned RS256 public key (`rtk-crypto` feature `oidc`) or an S/MIME signature under its certificate's key (`rtk-crypto` feature `smime`) with the same implementation TLS uses, instead of a second set of RSA and ECDSA verifiers.
 - **Alternatives considered:** the `rsa`, `p256`, `p384` and `p521` crates directly (four verifiers and their encodings to select between); `ring` (a second native library).
 - **Attack surface:** privileged position — signature verification over untrusted keys and signatures; unsafe/native — no `unsafe` of its own, aws-lc beneath, which every TLS connection already runs; reachable code — one certificate's key and one signature, no path building; maintenance — maintained; ownership — the rustls organization.
 - **Features:** `default-features = false`; `aws-lc-rs` (the provider `rustls` uses) and `std`.

@@ -174,7 +174,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **What a standalone server cannot tell about itself** (PRD §19; `rtk-broker/src/place.rs`). A snapshot of the whole machine that was put back or cloned, an image or snapshot of the disk put back into the same machine, files written back over the existing ones, and a copy of an unused final backup look like the original. Only a server whose journals are in an object store notices the first three, once the journals went on since. *By hand:* after putting back a snapshot, start the broker once with `rtkd broker --config DIR/broker/broker.toml --restored`. Never run a clone. Delete a final backup once the new server runs.
 - **A space made after the backup that was restored** comes back without its members and its messages, because rosters are not journaled.
 - **A passkey for `localhost` belongs to the computer and to no website** (PRD §4.11; `rtkd-core/src/first_device.rs`). Another program of the same account can ask the browser to use it. What it signs names one enrollment, so whoever confirms only steps they started is safe, and the page says so. A name of the organization's own needs a website that the organization serves.
-- **Enrollment through the organization's own sign-in (OIDC)** is not built (PRD §4.2). An invitation or a device code takes its place.
 
 ## Broker and storage
 
@@ -202,6 +201,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 ## Organization, authority and root keys
 
 - **A founder with an offline root** (§4.1) needs that machine and its [removable key directory](operations.md#keep-a-founders-root-offline) for the annual online key change. Commands for replacing the root itself or signing partner lists still require a locally held root. Earlier backups can still contain the original private key. A server keeps the last 32 authority certificates, including the current one, to recognize returning devices.
+
+- **Organization sign-in** (PRD §4.2). An agent on the operator's own installation cannot start a handover. A malformed `oidc.json` looks like an absent file and gives the operator no diagnostic. Only one provider signing key is accepted, so rotation can interrupt sign-ins until the operator updates the file.
 
 - **A founded broker cannot replace its own signing and log keys.** Giving the organization another root does not replace the broker keys kept on the same machine.
 - **A device code approved before a root rotation** is refused for good if the agent asks for it only afterwards (PRD §4.2; `rtk-broker/src/kt.rs`), because the record holds the old certificate. *By hand:* begin a new code.

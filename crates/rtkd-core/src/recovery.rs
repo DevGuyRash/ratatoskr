@@ -303,6 +303,13 @@ impl CodeRecipient {
             .map_err(domain)
     }
 
+    pub(crate) fn invitation(&self, grant: rtk_identity::TicketGrant) -> Result<Zeroizing<String>> {
+        rtk_sdk::TicketHandoff::open(grant, &self.key)
+            .map_err(domain)?
+            .to_text()
+            .map_err(domain)
+    }
+
     pub(crate) fn public_key(&self) -> X25519Public {
         self.key.public_key()
     }
