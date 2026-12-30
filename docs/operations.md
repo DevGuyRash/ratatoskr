@@ -150,7 +150,7 @@ When an organization-managed agent answers an E3 or high-authority question with
 
 After a one-key controller change, reconnect each device to read the identity journal through the deadline. A device that has received only a broadcast cannot conclude that nobody objected. An objection sequenced before the deadline counts even if the notice reaches that device later. The `H-RACE-9` rehearsal checks the deadline and both sides of it.
 
-To see your own stored secret again, run `rtkd device reveal` on a separate deciding device. Give the key it prints to `rtk secret reveal`, and paste back what that prints. With two controller keys on that device, confirm once and hand in the confirmation with `rtk confirm`. The value then appears on that device alone.
+To see your own stored secret again, run `rtkd device reveal` on a separate deciding device. Give the key it prints to `rtk secret reveal`, and paste back what that prints. With two controller keys on that device, confirm once and hand in the confirmation with `rtk confirm`. Run `rtk secret reveal` again with the same key and paste its answer. The value appears on that device alone.
 
 With one controller key, all your devices first have 72 hours to object:
 
