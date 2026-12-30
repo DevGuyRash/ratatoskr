@@ -110,8 +110,19 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                     continue;
                 }
             };
-            // A detached or lapsed attachment is not served; its removal is already recorded.
+            // A burn still withdraws an old post after detachment or expiry.
             if !registration.is_live(self.bridge.clock.now()).await {
+                let mirror = self.bridge.withdraw_ended(&registration).await;
+                if !matches!(&mirror, Ok(report) if report.deletions.is_empty() && report.deferred.is_none())
+                {
+                    round.attachments.push(AttachmentRound {
+                        registration: id,
+                        mirror,
+                        inbound: Ok(InboundReport::default()),
+                        dialogue: Ok(DialogueReport::default()),
+                        starts: Ok(StartReport::default()),
+                    });
+                }
                 continue;
             }
             // Listen before speaking: a platform read from a position tells of nothing said before the

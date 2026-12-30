@@ -1236,8 +1236,22 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         let _admitted = if kind == OutboundKind::PhoneEnd {
             None
         } else {
-            let Ok(admitted) = self.registration.admit(self.clock.now()).await else {
-                return failed(Outcome::PolicyDenied);
+            let admitted = if let Body::Delete { post } = &self.delivery.body {
+                // Only the exact platform object recorded for this registration.
+                let stored = self
+                    .registration
+                    .store
+                    .post_for(self.registration.config.id, self.delivery.message)
+                    .await;
+                if !matches!(stored, Ok(Some((ref id, _))) if id == post) {
+                    return failed(Outcome::PolicyDenied);
+                }
+                None
+            } else {
+                let Ok(admitted) = self.registration.admit(self.clock.now()).await else {
+                    return failed(Outcome::PolicyDenied);
+                };
+                Some(admitted)
             };
             if let Err(e) = self
                 .checks
@@ -1246,7 +1260,7 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
             {
                 return failed(e.0);
             }
-            Some(admitted)
+            admitted
         };
         let Ok(worker) = self.workers.acquire(
             self.registration.config.id,

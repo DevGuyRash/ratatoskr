@@ -11,6 +11,36 @@ use rtk_proto::{DerivativePolicy, Payload, SealedBody};
 use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp};
 use std::collections::BTreeSet;
 
+impl crate::BrokerClient {
+    /// Check one retained post after leaving its space (§17.6). Possession of
+    /// the exact reference permits the same one-bit query as for projections.
+    pub async fn mirrored_source_burned(&self, message: MessageRef) -> Result<bool> {
+        let (salt, key) = self
+            .endpoint
+            .run(move |ctx| {
+                Ok((
+                    ctx.random::<16>(),
+                    crate::sequencer::key(ctx, message.space)?,
+                ))
+            })
+            .await?;
+        let query = rtk_broker::wire::CheckProjection {
+            sources: vec![message],
+            salt,
+        };
+        let answer: rtk_broker::wire::ProjectionStatus = self
+            .request(&query, std::time::Duration::from_secs(5))
+            .await?;
+        let end = answer.end.verify(&key)?;
+        if end.sequencer != key
+            || end.selection != rtk_proto::ProjectionEnd::selection(salt, &query.sources)?
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        Ok(end.burned)
+    }
+}
+
 /// Non-content facts of one held message. Available for view-limited messages without
 /// consuming their view.
 #[derive(Clone, Debug, PartialEq, Eq)]
