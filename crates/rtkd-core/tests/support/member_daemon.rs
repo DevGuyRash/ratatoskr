@@ -185,6 +185,7 @@ impl Daemon {
                 basis: ClassBasis::Declared,
                 unavailable: vec![],
                 s2_guidance: None,
+                x2_unavailable: None,
             },
             running,
             peers: vec![],

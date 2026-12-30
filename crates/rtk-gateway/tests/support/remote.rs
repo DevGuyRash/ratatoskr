@@ -2,7 +2,6 @@
 use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
 use rtk_sdk::services::{custodian, custody::Conformance, identity::HostMark};
 use rtk_types::CustodianClass;
-use std::sync::Arc;
 
 pub struct Remote {
     _files: tempfile::TempDir,
@@ -10,25 +9,43 @@ pub struct Remote {
     pub creator: custodian::Custodian,
     pub config: custodian::RemoteConfig,
     pub entry: rtk_kt::KtEntry,
+    pub unmarked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hold: std::sync::Arc<std::sync::Mutex<Option<Hold>>>,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<custodian::Result<()>>,
 }
 
+/// Says that a call arrived, and waits before it is answered.
+type Hold = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 impl Remote {
+    /// The next call waits at the custodian until the sender is used or dropped.
+    pub fn hold_next(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, arrived) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.hold.lock().unwrap() = Some((entered, released));
+        (arrived, release)
+    }
+
     pub async fn start(
         pki: &super::sdk::Pki,
         endpoint: &rtk_sdk::Endpoint,
         network: custodian::NetworkConfig,
     ) -> Self {
         let files = rtk_testkit::private_tempdir().unwrap();
-        let config = |file: &str| custodian::CustodianConfig {
-            deployment_keys: None,
-            verifier: None,
-            store: custodian::StoreConfig::Sqlite(files.path().join(file)),
-            key_store: Arc::new(rtk_crypto::MemoryKeyStore::new()),
-            clock: pki.clock.clone(),
-            compute: pki.pool.clone(),
-            network: Some(network.clone()),
+        let sender = super::group::creator(pki, files.path());
+        let creator = custodian::Custodian::open(sender).await.unwrap();
+        let peer = custodian::Custodian::open(custodian::CustodianConfig {
+            store: custodian::StoreConfig::Sqlite(files.path().join("custody.db")),
+            network: Some(network),
             conformance: custodian::ConformanceInput {
                 issued_at: pki.now(),
                 build_digest: [7; 32],
@@ -44,19 +61,11 @@ impl Remote {
                     attested_until: None,
                 },
             },
-            cells: custodian::CellBackend::Unavailable,
-            rng: Box::new(rtk_crypto::OsRng),
-            gate_minted_lifetime: custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
             reviewed_adapters: [custodian::adapter::review_identity("github-actions")].into(),
-        };
-        // The sender uses a local creator. Only the recipient is the remote SC-1 service.
-        let mut local = config("creator.db");
-        local.conformance.facts.claimed = CustodianClass::Sc3;
-        local.conformance.constructions = vec!["local".into()];
-        let creator = custodian::Custodian::open(local).await.unwrap();
-        let peer = custodian::Custodian::open(config("custody.db"))
-            .await
-            .unwrap();
+            ..super::group::creator(pki, files.path())
+        })
+        .await
+        .unwrap();
         peer.pin_feed(pki.broker.verifying_key()).unwrap();
         let identity = peer.identity();
         let digest = peer.statement().unwrap().statement.digest().unwrap();
@@ -110,6 +119,10 @@ impl Remote {
         super::private(&config.client_certificate, client.chain()[0].as_ref());
         super::private(&config.client_key, client.key_der().secret_der());
         let (stop, stopped) = tokio::sync::oneshot::channel();
+        let unmarked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let missing = unmarked.clone();
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(None::<Hold>));
+        let held = hold.clone();
         let task = tokio::spawn(custodian::remote::serve_remote(
             peer.clone(),
             listener,
@@ -121,12 +134,26 @@ impl Remote {
             TrustRoots::Private(vec![ca.cert_der()]),
             vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
             // The other machine is represented by independent marks, never by a class switch.
-            |name| HostMark::new(name, Some(b"second machine"), Some(b"second boot")),
+            move |name| {
+                let unmarked = missing.load(std::sync::atomic::Ordering::Acquire);
+                let next = held.lock().unwrap().take();
+                if let Some((entered, released)) = next {
+                    let _ = entered.send(());
+                    let _ = tokio::task::block_in_place(|| released.recv_timeout(super::WAIT));
+                }
+                if unmarked {
+                    HostMark::new(name, None, None)
+                } else {
+                    HostMark::new(name, Some(b"second machine"), Some(b"second boot"))
+                }
+            },
             async {
                 let _ = stopped.await;
             },
         ));
         Self {
+            unmarked,
+            hold,
             _files: files,
             peer,
             creator,

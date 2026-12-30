@@ -292,76 +292,114 @@ impl Network {
         connect_deadline: Instant,
         progress: SendProgress,
     ) -> Result<Connection> {
-        let validated = self.resolve(destination, connect_deadline).await?;
-        let name = rustls::pki_types::ServerName::try_from(validated.destination.host().to_owned())
-            .map_err(|_| Error::new(ErrorKind::InvalidDestination))?;
-        let connector = TlsConnector::from(self.tls.config.clone());
-        let (stream, peer, read_prefix) = timeout_at(connect_deadline, async {
-            let address_count = validated.addresses.len();
-            for (index, address) in validated.addresses.iter().enumerate() {
-                let now = Instant::now();
-                let remaining = connect_deadline.saturating_duration_since(now);
-                let addresses_left = (address_count - index) as u32;
-                let attempt_deadline = now
-                    .checked_add(remaining.checked_div(addresses_left).unwrap_or_default())
-                    .unwrap_or(connect_deadline)
-                    .min(connect_deadline);
-                let attempt = async {
-                    let mut tcp = self.connect_tcp(*address).await?;
-                    tcp.set_nodelay(true).map_err(|_| ErrorKind::Connect)?;
-                    if validated.destination.protocol() == Protocol::Ssh {
-                        return Ok((Transport::Ssh(tcp), None));
+        use rtk_env::log::{self, Span, Step};
+        let span = Span::begin(
+            Step::Network,
+            Some(connect_deadline.saturating_duration_since(Instant::now())),
+        );
+        let result: Result<Connection> = async {
+            let validated = self.resolve(destination, connect_deadline).await?;
+            let name =
+                rustls::pki_types::ServerName::try_from(validated.destination.host().to_owned())
+                    .map_err(|_| Error::new(ErrorKind::InvalidDestination))?;
+            let connector = TlsConnector::from(self.tls.config.clone());
+            let (stream, peer, read_prefix) = timeout_at(connect_deadline, async {
+                let address_count = validated.addresses.len();
+                for (index, address) in validated.addresses.iter().enumerate() {
+                    if index > 0 {
+                        log::retry(
+                            Step::Connect,
+                            index as u64,
+                            &rtk_types::Outcome::TargetUnavailable,
+                        );
                     }
-                    if validated.destination.protocol() == Protocol::Postgres {
-                        // SSLRequest is transport negotiation, never an authentication value.
-                        // Refusing TLS never permits a cleartext startup or password fallback.
-                        tcp.write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
-                            .await
-                            .map_err(|_| ErrorKind::Tls)?;
-                        let mut answer = [0u8];
-                        tcp.read_exact(&mut answer)
-                            .await
-                            .map_err(|_| ErrorKind::Tls)?;
-                        if answer != *b"S" {
-                            return Err(ErrorKind::Tls);
+                    let now = Instant::now();
+                    let remaining = connect_deadline.saturating_duration_since(now);
+                    let addresses_left = (address_count - index) as u32;
+                    let attempt_deadline = now
+                        .checked_add(remaining.checked_div(addresses_left).unwrap_or_default())
+                        .unwrap_or(connect_deadline)
+                        .min(connect_deadline);
+                    let attempt = async {
+                        let mut tcp = self.connect_tcp(*address).await?;
+                        tcp.set_nodelay(true).map_err(|_| ErrorKind::Connect)?;
+                        if validated.destination.protocol() == Protocol::Ssh {
+                            return Ok((Transport::Ssh(tcp), None));
                         }
+                        if validated.destination.protocol() == Protocol::Postgres {
+                            // SSLRequest is transport negotiation, never an authentication value.
+                            // Refusing TLS never permits a cleartext startup or password fallback.
+                            tcp.write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+                                .await
+                                .map_err(|_| ErrorKind::Tls)?;
+                            let mut answer = [0u8];
+                            tcp.read_exact(&mut answer)
+                                .await
+                                .map_err(|_| ErrorKind::Tls)?;
+                            if answer != *b"S" {
+                                return Err(ErrorKind::Tls);
+                            }
+                        }
+                        let read_prefix =
+                            crate::starttls::negotiate(&mut tcp, validated.destination.protocol())
+                                .await?;
+                        let stream = connector
+                            .connect(name.clone(), tcp)
+                            .await
+                            .map_err(|_| ErrorKind::Tls)?;
+                        Ok((Transport::Tls(Box::new(stream)), read_prefix))
+                    };
+                    match timeout_at(attempt_deadline, attempt).await {
+                        Ok(Ok((stream, read_prefix))) => {
+                            return Ok((stream, *address, read_prefix));
+                        }
+                        Ok(Err(ErrorKind::Tls)) => return Err(Error::new(ErrorKind::Tls)),
+                        Ok(Err(_)) => continue,
+                        Err(_) if index + 1 == address_count => {
+                            return Err(Error::new(ErrorKind::Deadline));
+                        }
+                        Err(_) => {}
                     }
-                    let read_prefix =
-                        crate::starttls::negotiate(&mut tcp, validated.destination.protocol())
-                            .await?;
-                    let stream = connector
-                        .connect(name.clone(), tcp)
-                        .await
-                        .map_err(|_| ErrorKind::Tls)?;
-                    Ok((Transport::Tls(Box::new(stream)), read_prefix))
-                };
-                match timeout_at(attempt_deadline, attempt).await {
-                    Ok(Ok((stream, read_prefix))) => return Ok((stream, *address, read_prefix)),
-                    Ok(Err(ErrorKind::Tls)) => return Err(Error::new(ErrorKind::Tls)),
-                    Ok(Err(_)) => continue,
-                    Err(_) if index + 1 == address_count => {
-                        return Err(Error::new(ErrorKind::Deadline));
-                    }
-                    Err(_) => {}
                 }
-            }
-            Err(Error::new(ErrorKind::Connect))
-        })
-        .await
-        .map_err(|_| Error::new(ErrorKind::Deadline))??;
-        Ok(Connection {
-            stream,
-            origin: validated.destination.origin().clone(),
-            progress,
-            deadline: Box::pin(tokio::time::sleep_until(deadline)),
-            peer,
-            internal_exception: validated.internal_exception,
-            read_remaining: None,
-            write_remaining: None,
-            read_prefix: read_prefix.unwrap_or_default(),
-            request_parameter: Param::EgressEventMaxSize,
-            failed: None,
-        })
+                Err(Error::new(ErrorKind::Connect))
+            })
+            .await
+            .map_err(|_| Error::new(ErrorKind::Deadline))??;
+            Ok(Connection {
+                stream,
+                origin: validated.destination.origin().clone(),
+                progress,
+                deadline: Box::pin(tokio::time::sleep_until(deadline)),
+                peer,
+                internal_exception: validated.internal_exception,
+                read_remaining: None,
+                write_remaining: None,
+                read_prefix: read_prefix.unwrap_or_default(),
+                request_parameter: Param::EgressEventMaxSize,
+                failed: None,
+            })
+        }
+        .await;
+        if let Err(error) = &result {
+            let rule = match error.kind {
+                ErrorKind::PortDenied => Step::Port,
+                ErrorKind::OriginDenied => Step::Origin,
+                ErrorKind::AddressDenied => Step::Address,
+                ErrorKind::Dns => Step::Dns,
+                ErrorKind::Tls => Step::Tls,
+                ErrorKind::Deadline => Step::Deadline,
+                ErrorKind::Connect => Step::Connect,
+                _ => Step::Network,
+            };
+            log::note!(
+                Refused,
+                rule,
+                "outbound connection did not pass the network checks",
+                outcome = rtk_types::HasOutcome::outcome(error),
+                first_byte_written = error.first_byte_written
+            );
+        }
+        span.result(result)
     }
 
     /// Connect native SSH through the same fresh DNS validation and IP/port allowlist.
@@ -535,6 +573,20 @@ impl Connection {
             Transport::Tls(stream) => stream.get_ref().1.alpn_protocol(),
             Transport::Ssh(_) => None,
         }
+    }
+
+    /// Expiry of the authenticated leaf on this connection, including resumed TLS sessions.
+    pub fn peer_certificate_expiry(&self) -> Result<rtk_types::Timestamp> {
+        let Transport::Tls(stream) = &self.stream else {
+            return Err(Error::new(ErrorKind::CapabilityAbsent));
+        };
+        let leaf = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .ok_or_else(|| Error::new(ErrorKind::Tls))?;
+        crate::tls::certificate_expiry(leaf.as_ref())
     }
 
     pub fn peer_addr(&self) -> SocketAddr {

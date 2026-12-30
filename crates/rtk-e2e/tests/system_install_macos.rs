@@ -14,12 +14,24 @@
 //! build's conformance record. Without that record an installation reports SC-3 and says that the
 //! keys do not count as separated.
 #[cfg(target_os = "macos")]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[cfg(target_os = "macos")]
+#[path = "../../rtk-gateway/tests/support/group.rs"]
+mod group;
+#[cfg(target_os = "macos")]
+#[path = "support/installed_gateway.rs"]
+mod installed_gateway;
+#[cfg(target_os = "macos")]
 #[path = "support/system_install_macos.rs"]
 mod proof;
 #[cfg(target_os = "macos")]
 #[path = "../examples/release-records.rs"]
 #[allow(dead_code)]
 mod release_records;
+#[cfg(target_os = "macos")]
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
 
 #[cfg(target_os = "macos")]
 fn main() {

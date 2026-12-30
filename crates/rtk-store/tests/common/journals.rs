@@ -85,6 +85,54 @@ pub async fn effect_class_floor<P: JournalApplier, J: JournalStore>(primary: &P,
     );
 }
 
+async fn recovery(journal: &impl JournalStore) {
+    let original = journal.scopes().await.unwrap();
+    let mut record = Recovery {
+        id: RecoveryId([1; 16]),
+        target: RecoveryTarget {
+            log: [2; 32],
+            authority: vec![JournalHead::genesis(Scope::Deployment)],
+            evidence: Vec::new(),
+        },
+        whole: false,
+    };
+    let mut other = record.clone();
+    other.id = RecoveryId([3; 16]);
+    assert_eq!(journal.recovery().await.unwrap(), None);
+    let (first, second) = tokio::join!(
+        journal.save_recovery(&record),
+        journal.save_recovery(&other)
+    );
+    if first.is_err() {
+        std::mem::swap(&mut record, &mut other);
+        second.unwrap();
+        assert!(matches!(first, Err(StoreError::Fenced)));
+    } else {
+        assert!(matches!(second, Err(StoreError::Fenced)));
+    }
+    assert_eq!(journal.recovery().await.unwrap().as_ref(), Some(&record));
+    other.whole = true;
+    assert!(matches!(
+        journal.save_recovery(&other).await,
+        Err(StoreError::Fenced)
+    ));
+    other.id = record.id;
+    other.target.authority.clear();
+    assert!(matches!(
+        journal.save_recovery(&other).await,
+        Err(StoreError::Fenced)
+    ));
+    let copying = record.clone();
+    record.whole = true;
+    journal.save_recovery(&record).await.unwrap();
+    assert!(matches!(
+        journal.save_recovery(&copying).await,
+        Err(StoreError::Fenced)
+    ));
+    assert_eq!(journal.recovery().await.unwrap(), Some(record));
+    assert_eq!(journal.scopes().await.unwrap(), original);
+}
+
 pub async fn protocol<P: JournalApplier, J: JournalStore>(
     primary: &P,
     restored: &P,
@@ -92,6 +140,7 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
     evidence: &J,
 ) {
     let keys = fixtures::keys();
+    recovery(evidence).await;
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([77; 32]));
     let events = fixtures::authority_events(&keys);
     assert_eq!(
@@ -405,6 +454,29 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
         .await,
         Ok(AppendOutcome::Deduplicated(_))
     ));
+    let completion = DedupKey([187; 32]);
+    let (marking, observed) = primary.begin_gap_mark(space, completion).await.unwrap();
+    assert_eq!(observed, None);
+    let complete = async {
+        let mut tx = primary
+            .begin_apply(JournalKind::Evidence, Scope::Deployment, None)
+            .await
+            .unwrap();
+        tx.put(completion, vec![9]).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    tokio::pin!(complete);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut complete)
+            .await
+            .is_err()
+    );
+    marking.commit().await.unwrap();
+    complete.await;
+    let (marking, observed) = primary.begin_gap_mark(space, completion).await.unwrap();
+    assert_eq!(observed, Some(vec![9]));
+    marking.commit().await.unwrap();
+
     // AT-RST-2/6: losing the entire journal marks a real primary claim and blocks another E3 call.
     let gaps = mark_evidence_gaps(primary, space, Timestamp::from_millis(0))
         .await
@@ -430,4 +502,51 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
         }
     );
     assert_ne!(claim.effect_class, EffectClass::E1);
+    assert!(matches!(
+        evidence_marks(primary, space)
+            .await
+            .unwrap()
+            .get(&claim.request),
+        Some(GapSource::Primary)
+    ));
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await
+        .unwrap();
+    apply_evidence_gaps(&mut tx, &[claim.request])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // Neither a second inspection nor an interrupted settlement forgets
+    // that this request is already recorded in the journal.
+    mark_evidence_gaps(primary, space, Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await
+        .unwrap();
+    clear_evidence_gap(&mut tx, claim.request).await.unwrap();
+    drop(tx);
+    assert!(matches!(
+        evidence_marks(primary, space)
+            .await
+            .unwrap()
+            .get(&claim.request),
+        Some(GapSource::Journal)
+    ));
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await
+        .unwrap();
+    clear_evidence_gap(&mut tx, claim.request).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(evidence_marks(primary, space).await.unwrap().is_empty());
+    assert!(
+        primary
+            .state(JournalKind::Evidence, scope, evidence_gap_id(claim.request))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

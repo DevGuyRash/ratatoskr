@@ -1,3 +1,4 @@
+pub use crate::computer::Computer;
 use crate::{
     DaemonLease, DriverTask, Invocation, NativeOpen, SurfaceClient, SurfaceError,
     daemon_state_for_socket, expected_uid_from_environment, json_arguments,
@@ -468,6 +469,11 @@ pub enum Command {
     Checkpoint(JsonArgs),
     /// Join an organization, invite somebody, and keep or use a recovery code.
     Enroll(EnrollArgs),
+    /// Link another computer to your identity with a comparison on a separate device.
+    Computer {
+        #[command(subcommand)]
+        command: Computer,
+    },
     /// Devices of a principal. Without a subcommand: what is gone if every device and the
     /// recovery code are lost.
     Device {
@@ -787,6 +793,7 @@ pub struct InstallArgs {
     /// Make the Linux system install, as root; `/opt/ratatoskr/rtkd install --system` upgrades and
     /// removes it. The options after it are those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
+    /// `--gateway-executable`, `--gateway-release`, `--gateway-release-trust`,
     /// `--kt-trust`, `--partner-orgs`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
@@ -923,6 +930,11 @@ pub struct SpaceCreateArgs {
     /// Require proof of a capability from every member (repeatable). Unavailable without build evidence.
     #[arg(long, requires = "name", conflicts_with = "args")]
     pub require_proven: Vec<rtk_types::CapabilityId>,
+    #[arg(long, requires = "name", conflicts_with = "args", help = format!("Delete team messages on the last acknowledgment or after a day. No history or archive. {}", rtk_api::dto::KEEP_LITTLE_WARNING))]
+    pub keep_little: bool,
+    /// Show the full editable policy and expected label without creating the space.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub preview: bool,
     /// A private template: `team`, `swarm` or `announce`.
     #[arg(long, default_value = "team", conflicts_with = "args")]
     pub template: String,
@@ -1248,7 +1260,7 @@ simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List =
 simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });
 simple_group!(QuorumCommand { Arrange => QuorumArrange, List => QuorumList });
 simple_group!(LocatorCommand { Rotate => LocatorRotate });
-simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
+simple_group!(WakeCommand { RespondOnlyWhenAddressed => AddressedOnly, QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 #[derive(Subcommand, Debug)]
 pub enum DeviceCommand {
@@ -1934,6 +1946,11 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
             Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
             None => text.clone(),
         };
+        let artifact = if field == "approval" {
+            crate::computer::unwrap_approval(&artifact)
+        } else {
+            artifact
+        };
         let request = serde_json::json!({
             "new_device": false,
             "display_name": "",
@@ -2230,6 +2247,8 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         discoverability,
         required_capabilities: Vec::new(),
         required_proven: args.require_proven.clone(),
+        keep_little: args.keep_little,
+        default_burn: None,
         retention: None,
         policy,
         profile: Default::default(),
@@ -2239,6 +2258,16 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         kt_max_staleness: None,
         verified_within: None,
     };
+    if args.preview {
+        let preview = PreflightRequest {
+            action: PreflightAction::Space(request),
+            cached_only: true,
+        };
+        return Ok(Invocation::new(
+            OperationId::Preflight,
+            serde_json::to_vec(&preview).map_err(|_| SurfaceError::Malformed)?,
+        ));
+    }
     Ok(Invocation::new(
         operation,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
@@ -2975,6 +3004,7 @@ async fn install_system(options: &[std::ffi::OsString]) -> Value {
         return reported(OperationId::Install, Outcome::PolicyDenied, Some(&reason));
     }
     let run = tokio::process::Command::new(crate::daemon_binary())
+        .envs(rtk_env::log::child_env())
         .args(["install", "--system"])
         .args(options)
         .stdin(std::process::Stdio::null())
@@ -3324,14 +3354,15 @@ fn emit_native_open(
         emit_line(render(&value, true));
     } else {
         let mut stdout = io::stdout().lock();
-        let rendered = rtk_links::snapshot::Snapshot::is_snapshot(&opened.content)
-            .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
-            .flatten()
-            .map(|snapshot| render_snapshot(&snapshot));
+        let rendered = (opened.provenance.statement.view_kind
+            == Some(rtk_links::linkbox::ViewKind::Snapshot))
+        .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
+        .flatten()
+        .map(|snapshot| render_snapshot(&snapshot));
         let content = rendered.as_deref().unwrap_or(&opened.content);
-        let _ = stdout.write_all(content);
-        if !content.ends_with(b"\n") {
-            let _ = stdout.write_all(b"\n");
+        if let Err(error) = stdout.write_all(content).and_then(|()| stdout.flush()) {
+            eprintln!("Cannot write opened content: {error}");
+            return rtk_api::outcomes::exit_code(&Outcome::Failed) as i32;
         }
     }
     0
@@ -3766,6 +3797,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
         Command::BurnOwnCopy(args) => generic(OperationId::BurnOwnCopy, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
+        Command::Computer { command } => crate::computer::begin(command).map(Some),
         Command::Enroll(args) => enroll_invocation(&args).map(Some),
         Command::Device { command: None } => {
             security_question(&SecurityQuestion::RecoveryLoss {}).map(Some)
@@ -3880,6 +3912,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Availability { command } => command.request().0,
         Command::Directory { command } => command.request().0,
         Command::Space { command } => match command {
+            SpaceCommand::Create(args) if args.preview => OperationId::Preflight,
             SpaceCommand::Create(_) => OperationId::SpaceCreate,
             SpaceCommand::Remove(_) => OperationId::SpaceRemove,
             SpaceCommand::Get(_) => OperationId::SpaceGet,
@@ -3956,7 +3989,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Burn(_) => OperationId::Burn,
         Command::BurnOwnCopy(_) => OperationId::BurnOwnCopy,
         Command::Checkpoint(_) => OperationId::Checkpoint,
-        Command::Enroll(_) => OperationId::Enroll,
+        Command::Enroll(_) | Command::Computer { .. } => OperationId::Enroll,
         Command::Device { command } => command
             .as_ref()
             .map_or(OperationId::SecurityAnswer, DeviceCommand::operation),
@@ -4695,60 +4728,77 @@ fn workspace_refusal(
     (daemon != Some(device)).then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
 }
 
-/// The client of the agent this session is. The hook sits in the user's settings and runs in
-/// every session; one that names no agent, by a credential, a name, an installation or an
-/// installed service, is nobody's here.
-async fn hook_client(cli: &Cli) -> Option<Result<SurfaceClient, (Outcome, String)>> {
-    if let Some(service) = cli.service.as_deref() {
-        return Some(
-            installed_service(service)
-                .map(|access| {
-                    SurfaceClient::new(
-                        &access.socket,
-                        access.server_uid,
-                        access.authorization.as_str().to_owned(),
-                    )
-                })
-                .map_err(|error| (error.outcome(), error.to_string())),
-        );
+async fn run_hook(cli: &Cli) -> Result<(), (Outcome, String)> {
+    let device = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::workspace::find(&cwd))
+        .map(|path| crate::workspace::load(&path))
+        .transpose()
+        .map_err(|outcome| (outcome, crate::workspace::NEW_DEVICE_HINT.to_owned()))?;
+    let Some(client) = hook_client(cli, device).await? else {
+        return Ok(());
+    };
+    crate::adapter::hook(&client, device)
+        .await
+        .map_err(|(outcome, reason)| (outcome, reason.to_owned()))
+}
+
+/// The same installed hook runs in every session. An installation locates a daemon,
+/// but only a name, a token or a workspace binding selects an agent.
+async fn hook_client(
+    cli: &Cli,
+    device: Option<rtk_types::DeviceId>,
+) -> Result<Option<SurfaceClient>, (Outcome, String)> {
+    let token = std::env::var_os("RTK_API_TOKEN").is_some();
+    if cli.agent.is_none() && !token && device.is_none() {
+        return Ok(None);
+    }
+    if let Some(service) = cli.service.as_deref()
+        && !token
+    {
+        let access =
+            installed_service(service).map_err(|error| (error.outcome(), error.to_string()))?;
+        return Ok(Some(SurfaceClient::new(
+            &access.socket,
+            access.server_uid,
+            access.authorization.as_str().to_owned(),
+        )));
     }
     let socket = cli
         .socket
         .clone()
         .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
-    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-    let client = match (
-        SurfaceClient::from_environment(&socket),
-        cli.agent.as_deref(),
-    ) {
-        (Err(error), _) => Err(error),
-        (Ok(Some(_)), Some(_)) => Err(SurfaceError::TwoAgents),
-        (Ok(Some(client)), None) => Ok(client),
-        (Ok(None), None) if cli.state_dir.is_none() => return None,
-        (Ok(None), agent) => {
-            let agent = agent.map(|name| crate::session::Agent {
-                name,
-                create: false,
-                ticket: None,
-            });
-            match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => crate::session::connect(&state, agent, None)
-                    .await
-                    .map(|(client, _)| client),
-                Err(error) => Err(error),
-            }
+    let refused = |error: SurfaceError| (error.outcome(), error.to_string());
+    if let Some(client) = SurfaceClient::from_environment(&socket).map_err(refused)? {
+        if cli.agent.is_some() {
+            return Err(refused(SurfaceError::TwoAgents));
         }
+        return Ok(Some(client));
+    }
+    let state = daemon_state_for_socket(&socket, cli.state_dir.as_deref(), cli.socket.is_some())
+        .map_err(refused)?;
+    let name = match (&cli.agent, device) {
+        (Some(name), _) => Some(name.clone()),
+        (None, Some(device)) if crate::workspace::daemon_device(&state) == Some(device) => None,
+        (None, Some(device)) => Some(
+            rtkd_core::api::agent_name_for_device(&state, device).ok_or_else(|| {
+                (
+                    Outcome::PolicyDenied,
+                    crate::workspace::OTHER_DEVICE_HINT.to_owned(),
+                )
+            })?,
+        ),
+        (None, None) => return Ok(None),
     };
-    let refused = workspace_refusal(
-        &socket,
-        cli.state_dir.as_deref(),
-        cli.agent.as_deref(),
-        explicit_socket,
-    );
-    Some(match refused {
-        Some((outcome, reason)) => Err((outcome, reason.to_owned())),
-        None => client.map_err(|error| (error.outcome(), error.to_string())),
-    })
+    let agent = name.as_deref().map(|name| crate::session::Agent {
+        name,
+        create: false,
+        ticket: None,
+    });
+    crate::session::connect(&state, agent, None)
+        .await
+        .map(|(client, _)| Some(client))
+        .map_err(refused)
 }
 
 /// Execute one `rtk` process invocation and return the documented exit code.
@@ -4853,9 +4903,13 @@ where
         ..
     } = &cli.command
     {
-        return match hook_client(&cli).await {
-            Some(client) => crate::adapter::hook(client).await,
-            None => 0,
+        // Status 2 would tell the harness to block the user's prompt.
+        return match run_hook(&cli).await {
+            Ok(()) => 0,
+            Err((outcome, reason)) => {
+                eprintln!("rtk inbox hook: {outcome}: {reason}");
+                1
+            }
         };
     }
     if let Command::Adapter {
@@ -5002,6 +5056,52 @@ where
             return response_exit_code(&value);
         }
         registers_service = own && !args.no_service;
+    }
+    let computer = match &cli.command {
+        Command::Computer { command } => Some(*command),
+        _ => None,
+    };
+    if computer.is_some() && (cli.json || cli.api_token_stdin || cli.agent.is_some()) {
+        let value = reported(
+            OperationId::Enroll,
+            Outcome::Malformed,
+            Some(
+                "This guided command uses the installation and reads handoffs from stdin. For automation use the invite, offer, approve and install steps of enroll.",
+            ),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
+    let joining = matches!(computer, Some(Computer::Join));
+    if joining {
+        let state = cli
+            .state_dir
+            .clone()
+            .unwrap_or_else(crate::default_state_dir);
+        if crate::workspace::daemon_device(&state).is_some() {
+            let value = reported(
+                OperationId::Enroll,
+                Outcome::PolicyDenied,
+                Some("This computer already has an identity. Run `rtk up` here to continue."),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        let connected = std::fs::read_to_string(state.join("daemon.toml"))
+            .ok()
+            .and_then(|text| rtkd_core::config::DaemonConfig::from_toml(&text).ok())
+            .is_some_and(|config| config.broker_endpoint().is_some());
+        if !connected || cli.socket.is_some() || cli.service.is_some() {
+            let value = reported(
+                OperationId::Enroll,
+                Outcome::NotAdmitted,
+                Some(
+                    "Use a fresh state directory on the new computer and run `rtk connect` for the same server first. Run this command there without a service or socket.",
+                ),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
     }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
@@ -5221,11 +5321,12 @@ where
         if let Some(crate::session::Decision::Consent(request)) = &mut invocation.decision {
             request.agent = agent.take().map(|agent| agent.name.to_owned());
         }
-        let start =
-            (cli.start_daemon || operation == OperationId::Up).then_some(crate::session::Start {
+        let start = (cli.start_daemon || joining || operation == OperationId::Up).then_some(
+            crate::session::Start {
                 share: false,
                 person,
-            });
+            },
+        );
         // Startup installs process-wide handlers even when we end up joining another
         // daemon. Listen across the handover so a signal there also ends the watch.
         if start.is_some() {
@@ -5276,6 +5377,17 @@ where
             }
         }
     };
+    if joining && lease.is_none() {
+        let value = reported(
+            operation,
+            Outcome::PolicyDenied,
+            Some(
+                "The new computer needs a fresh installation. Stop its daemon first so this command can restart it after linking.",
+            ),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     if operation != OperationId::DaemonStatus {
         warn_expiring(&client).await;
     }
@@ -5348,7 +5460,10 @@ where
         OperationId::Up => rtkd_core::supervisor::START_PATIENCE.as_secs(),
         _ => 1,
     };
-    let call_timeout = Duration::from_secs(cli.timeout_seconds.max(least));
+    let call_timeout = crate::call_deadline(
+        operation,
+        Duration::from_secs(cli.timeout_seconds.max(least)),
+    );
     if let Some(warning) = invocation
         .invited
         .as_ref()
@@ -5549,6 +5664,15 @@ where
                 return response_exit_code(&value);
             }
         };
+        if let Some(side) = computer
+            && value["reply"]["status"] == "completed"
+        {
+            let link = crate::computer::link(side, &client, call_timeout, &value);
+            value = match await_with_daemon_shutdown(&mut stop, &mut lease, link).await {
+                Ok(reply) => reply,
+                Err(()) => return 130,
+            };
+        }
         if matches!(
             operation,
             OperationId::SecretPut | OperationId::SecretRestore
@@ -5680,10 +5804,12 @@ where
             submit_claim(&client, &mut value).await;
         }
         // An installed service is nobody's workspace: its identity lives in its own state.
-        if operation == OperationId::Enroll
+        let enrollment =
+            operation == OperationId::Enroll && value["reply"]["result"]["credential"].is_string();
+        let named_agent = operation == OperationId::Up && cli.agent.is_some();
+        if (enrollment || named_agent)
             && cli.service.is_none()
             && value["reply"]["status"] == "completed"
-            && value["reply"]["result"]["credential"].is_string()
             && let Ok(cwd) = std::env::current_dir()
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
                 value["reply"]["result"]["device"].clone(),
@@ -5696,10 +5822,54 @@ where
                 .as_str()
                 .unwrap_or_default();
             value["reply"]["result"]["note"] = format!(
-                "{told}{}The device is enrolled. This directory could not be bound to it, so name its state directory or socket when you work here.",
+                "{told}{}The device is enrolled. This directory could not be bound to it, so specify the agent and its installation when you work here.",
                 if told.is_empty() { "" } else { " " },
             )
             .into();
+        }
+        if let Some(side) = computer
+            && value["reply"]["status"] == "completed"
+        {
+            match side {
+                Computer::Add => {
+                    if let Some(note) = value["reply"]["result"]["note"].as_str() {
+                        eprintln!("{note}");
+                    }
+                    eprintln!("Copy the whole approval block, including the backslashes.");
+                    if let Some(approval) = value["reply"]["result"]["approval"].as_str() {
+                        emit_line(crate::computer::wrap_approval(approval));
+                        shown = true;
+                    }
+                }
+                Computer::Join => {
+                    shown = true;
+                    if let Some(initial) = lease.take() {
+                        eprintln!(
+                            "Linked. If interrupted, run `rtk daemon run` and `rtk up` here to continue."
+                        );
+                        initial.shutdown().await;
+                        let state = cli
+                            .state_dir
+                            .clone()
+                            .unwrap_or_else(crate::default_state_dir);
+                        let mut restarted = None;
+                        let notes =
+                            crate::computer::open_notes(&state, &mut restarted, call_timeout);
+                        let reply = await_with_daemon_shutdown(&mut stop, &mut lease, notes).await;
+                        lease = restarted;
+                        match reply {
+                            Ok(reply) => value = reply,
+                            Err(()) => {
+                                if let Some(lease) = lease {
+                                    lease.shutdown().await;
+                                }
+                                return 130;
+                            }
+                        }
+                        shown = value["reply"]["status"] == "completed";
+                    }
+                }
+            }
         }
         if registers_service && value["reply"]["status"] == "completed" {
             // The service takes the state over from the daemon this command started.

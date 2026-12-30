@@ -220,6 +220,7 @@ fn revocation() -> RevocationReport {
 fn all_items() -> Vec<Item> {
     vec![
         Item::Request(RequestReport {
+            reconciliations: Vec::new(),
             possible_duplicates: 0,
             id: attempt().record.request_id,
             state: rtk_delivery::RequestState::Submitted,
@@ -237,6 +238,8 @@ fn all_items() -> Vec<Item> {
         Item::Wake(WakeReport { message: message() }),
         Item::Revocation(revocation()),
         Item::Device(DeviceReport {
+            declared: None,
+            enforcement_scope: None,
             id: DeviceId::from_bytes([1; 16]),
             principal: principal(1),
             revoked_at: None,
@@ -442,6 +445,7 @@ fn all_seventeen_kinds_have_typed_traces() {
 #[test]
 fn request_reports_effect_stance_journal_gap_wake_and_burn_authorization() {
     let item = Item::Request(RequestReport {
+        reconciliations: Vec::new(),
         possible_duplicates: 0,
         id: attempt().record.request_id,
         state: rtk_delivery::RequestState::Submitted,
@@ -533,6 +537,7 @@ fn requests_show_budget_settlement_and_authority_for_each_delegation() {
         now(),
         Visibility::Object,
         &Item::Request(RequestReport {
+            reconciliations: Vec::new(),
             possible_duplicates: 0,
             id: attempt.request_id,
             state: RequestState::Submitted,
@@ -694,6 +699,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
     let owner = rtk_identity::Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                enrollment_passkey: None,
                 home_nonce: None,
                 principal_id: principal(1),
                 org,

@@ -82,6 +82,9 @@ pub struct CreationOptions {
     pub confidentiality: rtk_types::Confidentiality,
     pub discoverability: rtk_types::Discoverability,
     pub retention: Option<RetentionClass>,
+    /// The triggers for content from generation one (§8.2–§8.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_burn: Option<HeaderBurnClass>,
     pub group: GroupPolicy,
     pub witness_k: Option<u64>,
     pub kt_max_staleness: Option<DurationMs>,
@@ -302,6 +305,13 @@ fn plan_named(
         planned.policy.retention_floor = retention.floor();
         planned.policy.retention_ceiling = retention.ceiling();
     }
+    if let Some(default) = options.default_burn {
+        planned.policy.default_burn = default;
+        planned
+            .policy
+            .envelope()?
+            .validate_default(&planned.policy.default_burn, ctx.now)?;
+    }
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
     planned.group.required.extend(options.group.required);
@@ -366,8 +376,15 @@ impl Endpoint {
                 Group::check_creation(&creator, &planned.group, validation)?;
                 Ok(())
             })?;
-            let earned_label =
-                space::earned_label(ctx, planned.space, &planned.policy, &[creator], 0)?.label;
+            let earned_label = space::earned_label(
+                ctx,
+                planned.space,
+                &planned.policy,
+                &planned.group.history,
+                &[creator],
+                0,
+            )?
+            .label;
             let policy = planned.policy;
             let retention = RetentionClass::new(policy.retention_floor, policy.retention_ceiling)
                 .ok_or(Outcome::PolicyDenied)?;
@@ -377,6 +394,8 @@ impl Endpoint {
                     confidentiality: policy.policy.confidentiality,
                     discoverability: policy.policy.discoverability,
                     policy: Some(policy.policy),
+                    default_burn: (!policy.default_burn.triggers.is_none())
+                        .then_some(policy.default_burn),
                     retention: Some(retention),
                     group: planned.group,
                     witness_k: Some(policy.witness_k),
@@ -433,8 +452,15 @@ impl Endpoint {
             }
             let planned = plan_named(ctx, template, SpaceKind::Group, options)?;
             let certificate = ctx.identity()?.certificate.statement.clone();
-            let destination_label =
-                space::earned_label(ctx, planned.space, &planned.policy, &[certificate], 0)?.label;
+            let destination_label = space::earned_label(
+                ctx,
+                planned.space,
+                &planned.policy,
+                &planned.group.history,
+                &[certificate],
+                0,
+            )?
+            .label;
             let audience = BTreeSet::from([ctx.principal()?]);
             let mut weaker = crate::derivation::requires_declassification(
                 ctx,
@@ -1312,6 +1338,7 @@ pub(crate) fn apply(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     author: &Author,
+    seq: rtk_types::Seq,
     body: &[u8],
     claim: Option<rtk_proto::StateChange>,
 ) -> Result<()> {
@@ -1330,6 +1357,7 @@ pub(crate) fn apply(
     let next = keep_governance(&record.policy, change.policy.clone());
     require_author(&record, &next, &change.group, sender, ctx.now)?;
     if change.group == record.group {
+        crate::space_archive::changed(&record, ctx.tx, seq, &next, &change.group.history)?;
         crate::transparent::policy_changed(ctx, space, (&record.policy, &next), device)?;
         record.policy = next;
         record.policy_statement = change.statement;
@@ -1484,6 +1512,7 @@ pub(crate) fn commit_applied(
     ctx: &Ctx<'_>,
     record: &mut SpaceRecord,
     device: DeviceId,
+    seq: rtk_types::Seq,
     group: &GroupPolicy,
 ) -> Result<()> {
     let key = pending_key(record.space, device);
@@ -1494,6 +1523,7 @@ pub(crate) fn commit_applied(
             return Err(Outcome::PolicyInputStale.into());
         }
         let next = keep_governance(&record.policy, change.policy);
+        crate::space_archive::changed(record, ctx.tx, seq, &next, &change.group.history)?;
         crate::transparent::policy_changed(ctx, record.space, (&record.policy, &next), device)?;
         record.policy = next;
         record.group = change.group;

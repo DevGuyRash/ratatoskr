@@ -48,9 +48,13 @@ where
     client.wait_accepted(inventory, WAIT).await.unwrap();
     let inventories = member.endpoint.gateway_inventories(space).await.unwrap();
     assert_eq!(inventories.len(), 1);
+    let destinations = &inventories[0].declaration.statement.destinations;
+    assert_eq!(destinations.len(), 2);
+    assert_eq!(destinations[0], destination);
+    assert_eq!(destinations[1].name, rtk_env::log::NOTICE);
     assert_eq!(
-        inventories[0].declaration.statement.destinations,
-        vec![destination]
+        destinations[1].kind,
+        rtk_labels::inventory::DestinationKind::Telemetry
     );
     inventories[0]
         .declaration

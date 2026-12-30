@@ -32,6 +32,13 @@ use zeroize::Zeroizing;
 const MAX_SECRET_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STDIN_TOKEN_BYTES: usize = 4096;
 
+/// Both CLI and MCP must allow the daemon to finish a secret use and send its reply.
+pub fn call_deadline(operation: OperationId, requested: Duration) -> Duration {
+    rtkd_core::api::secret_deadline(operation).map_or(requested, |limit| {
+        requested.max(limit + Duration::from_secs(5))
+    })
+}
+
 #[cfg(unix)]
 struct TerminalEchoGuard {
     stdin: io::Stdin,
@@ -90,6 +97,7 @@ pub(crate) struct Deposit {
 
 mod adapter;
 pub mod command;
+mod computer;
 mod connect;
 mod delegate;
 mod invite_link;
@@ -403,6 +411,7 @@ impl SurfaceClient {
             .header(header::AUTHORIZATION, authorization)
             .body(Full::new(Bytes::copy_from_slice(arguments)))
             .map_err(|_| SurfaceError::Malformed)?;
+        rtk_api::local_header(request.headers_mut());
         if let Some(signer) = &self.signer {
             signer
                 .sign(&spec.path(), request.headers_mut(), arguments)
@@ -418,74 +427,81 @@ impl SurfaceClient {
         arguments: &[u8],
         deadline: Duration,
     ) -> Result<Vec<u8>, SurfaceError> {
-        match spec.decode_request(arguments) {
-            Ok(_) => {}
-            Err(error) => {
-                return match error.outcome() {
-                    Outcome::BoundViolated { parameter } => {
-                        Err(SurfaceError::BoundViolated(parameter))
+        use rtk_env::log::{Context, Step, observe};
+        rtk_api::operation_context(spec.id, Context::client())
+            .scope(observe(Step::Client, Some(deadline), async {
+                match spec.decode_request(arguments) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        return match error.outcome() {
+                            Outcome::BoundViolated { parameter } => {
+                                Err(SurfaceError::BoundViolated(parameter))
+                            }
+                            _ => Err(SurfaceError::Malformed),
+                        };
                     }
-                    _ => Err(SurfaceError::Malformed),
+                }
+                if let Some(outcome) = spec.build_refusal() {
+                    let value = serde_json::json!({
+                        "operation": spec.id,
+                        "schema": spec.schema_id(),
+                        "reply": {
+                            "status": "reported",
+                            "outcome": outcome,
+                            "result": null,
+                            "proposal_id": null,
+                            "retry_after": null,
+                            "reason": spec.build_refusal_reason(),
+                        }
+                    });
+                    let bytes =
+                        serde_json::to_vec(&value).map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    spec.validate_response(&bytes)
+                        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    return Ok(bytes);
+                }
+
+                let exchange = async {
+                    let (mut sender, driver_task, request) = self
+                        .request_sender(spec, arguments, "application/json")
+                        .await?;
+
+                    let response = sender
+                        .send_request(request)
+                        .await
+                        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    let status = response.status();
+                    if status != http::StatusCode::OK {
+                        return Err(match status.as_u16() {
+                            400 | 413 => SurfaceError::Malformed,
+                            401 | 403 => SurfaceError::Authentication,
+                            _ => SurfaceError::OutcomeUnknown,
+                        });
+                    }
+                    let mut body = Vec::new();
+                    let mut incoming = response.into_body();
+                    while let Some(frame) = incoming.frame().await {
+                        let frame = frame.map_err(|_| SurfaceError::OutcomeUnknown)?;
+                        if let Ok(data) = frame.into_data() {
+                            if data.len() > rtk_api::dto::MAX_JSON_BYTES.saturating_sub(body.len())
+                            {
+                                return Err(SurfaceError::OutcomeUnknown);
+                            }
+                            body.extend_from_slice(&data);
+                        }
+                    }
+                    spec.validate_response(&body)
+                        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    // The response body is complete while HTTP keep-alive may remain open. Dropping the
+                    // owned driver task aborts the connection cleanly; it must not wait for peer close.
+                    drop(driver_task);
+                    Ok(body)
                 };
-            }
-        }
-        if let Some(outcome) = spec.build_refusal() {
-            let value = serde_json::json!({
-                "operation": spec.id,
-                "schema": spec.schema_id(),
-                "reply": {
-                    "status": "reported",
-                    "outcome": outcome,
-                    "result": null,
-                    "proposal_id": null,
-                    "retry_after": null,
-                    "reason": spec.build_refusal_reason(),
-                }
-            });
-            let bytes = serde_json::to_vec(&value).map_err(|_| SurfaceError::OutcomeUnknown)?;
-            spec.validate_response(&bytes)
-                .map_err(|_| SurfaceError::OutcomeUnknown)?;
-            return Ok(bytes);
-        }
-
-        let exchange = async {
-            let (mut sender, driver_task, request) = self
-                .request_sender(spec, arguments, "application/json")
-                .await?;
-
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|_| SurfaceError::OutcomeUnknown)?;
-            let status = response.status();
-            if status != http::StatusCode::OK {
-                return Err(match status.as_u16() {
-                    400 | 413 => SurfaceError::Malformed,
-                    401 | 403 => SurfaceError::Authentication,
-                    _ => SurfaceError::OutcomeUnknown,
-                });
-            }
-            let mut body = Vec::new();
-            let mut incoming = response.into_body();
-            while let Some(frame) = incoming.frame().await {
-                let frame = frame.map_err(|_| SurfaceError::OutcomeUnknown)?;
-                if let Ok(data) = frame.into_data() {
-                    if data.len() > rtk_api::dto::MAX_JSON_BYTES.saturating_sub(body.len()) {
-                        return Err(SurfaceError::OutcomeUnknown);
-                    }
-                    body.extend_from_slice(&data);
-                }
-            }
-            spec.validate_response(&body)
-                .map_err(|_| SurfaceError::OutcomeUnknown)?;
-            // The response body is complete while HTTP keep-alive may remain open. Dropping the
-            // owned driver task aborts the connection cleanly; it must not wait for peer close.
-            drop(driver_task);
-            Ok(body)
-        };
-        tokio::time::timeout(deadline, exchange)
+                tokio::time::timeout(deadline, exchange)
+                    .await
+                    .map_err(|_| SurfaceError::TimedOut)?
+            }))
             .await
-            .map_err(|_| SurfaceError::TimedOut)?
     }
 
     /// Execute a streaming operation and deliver each validated response before waiting for the
@@ -519,50 +535,57 @@ impl SurfaceClient {
         arguments: &[u8],
         deadline: Duration,
     ) -> Result<SurfaceStream, SurfaceError> {
-        if !spec.streaming || spec.build_refusal().is_some() {
-            return Err(SurfaceError::Malformed);
-        }
-        spec.decode_request(arguments)
-            .map_err(|error| match error.outcome() {
-                Outcome::BoundViolated { parameter } => SurfaceError::BoundViolated(parameter),
-                _ => SurfaceError::Malformed,
-            })?;
-        let (response, driver_task) = tokio::time::timeout(deadline, async {
-            let (mut sender, driver_task, request) = self
-                .request_sender(spec, arguments, "text/event-stream")
-                .await?;
-            let response = sender
-                .send_request(request)
+        use rtk_env::log::{Context, Step, observe};
+        rtk_api::operation_context(spec.id, Context::client())
+            .scope(observe(Step::Stream, Some(deadline), async {
+                if !spec.streaming || spec.build_refusal().is_some() {
+                    return Err(SurfaceError::Malformed);
+                }
+                spec.decode_request(arguments)
+                    .map_err(|error| match error.outcome() {
+                        Outcome::BoundViolated { parameter } => {
+                            SurfaceError::BoundViolated(parameter)
+                        }
+                        _ => SurfaceError::Malformed,
+                    })?;
+                let (response, driver_task) = tokio::time::timeout(deadline, async {
+                    let (mut sender, driver_task, request) = self
+                        .request_sender(spec, arguments, "text/event-stream")
+                        .await?;
+                    let response = sender
+                        .send_request(request)
+                        .await
+                        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    if response.status() != http::StatusCode::OK {
+                        return Err(match response.status().as_u16() {
+                            400 | 413 => SurfaceError::Malformed,
+                            401 | 403 => SurfaceError::Authentication,
+                            _ => SurfaceError::OutcomeUnknown,
+                        });
+                    }
+                    let content_type = response
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default();
+                    if !content_type.starts_with("text/event-stream") {
+                        return Err(SurfaceError::OutcomeUnknown);
+                    }
+                    Ok::<_, SurfaceError>((response, driver_task))
+                })
                 .await
-                .map_err(|_| SurfaceError::OutcomeUnknown)?;
-            if response.status() != http::StatusCode::OK {
-                return Err(match response.status().as_u16() {
-                    400 | 413 => SurfaceError::Malformed,
-                    401 | 403 => SurfaceError::Authentication,
-                    _ => SurfaceError::OutcomeUnknown,
-                });
-            }
-            let content_type = response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default();
-            if !content_type.starts_with("text/event-stream") {
-                return Err(SurfaceError::OutcomeUnknown);
-            }
-            Ok::<_, SurfaceError>((response, driver_task))
-        })
-        .await
-        .map_err(|_| SurfaceError::TimedOut)??;
-        Ok(SurfaceStream {
-            _driver: driver_task,
-            body: response.into_body(),
-            decoder: SseDecoder::new(),
-            pending: Vec::new().into_iter(),
-            spec,
-            deadline,
-            done: false,
-        })
+                .map_err(|_| SurfaceError::TimedOut)??;
+                Ok(SurfaceStream {
+                    _driver: driver_task,
+                    body: response.into_body(),
+                    decoder: SseDecoder::new(),
+                    pending: Vec::new().into_iter(),
+                    spec,
+                    deadline,
+                    done: false,
+                })
+            }))
+            .await
     }
 }
 
@@ -773,6 +796,7 @@ impl DaemonLease {
             rtkd_core::api::bootstrap_token(seed.clone()).map_err(|_| SurfaceError::Startup)?;
         let authorization = token.authorization_header().as_str().to_owned();
         let mut child = Command::new(binary)
+            .envs(rtk_env::log::child_env())
             .env_remove("RTK_MCP_OAUTH_TOKEN")
             .env_remove("RTK_MCP_INTROSPECTION_AUTHORIZATION")
             .args(["run", "--state-dir"])

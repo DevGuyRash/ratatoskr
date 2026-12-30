@@ -551,7 +551,11 @@ impl<T: PlatformTransport> Sender<T> {
         report: &mut Pass,
     ) -> Result<()> {
         match outcome {
-            Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }) => {
+            Ok(
+                EffectOutcome::Done { .. }
+                | EffectOutcome::DoneWithoutAnswer { .. }
+                | EffectOutcome::Recovered { .. },
+            ) => {
                 self.delivered(registration, now, report).await?;
             }
             Ok(EffectOutcome::FailedDefinite { response, .. }) => {

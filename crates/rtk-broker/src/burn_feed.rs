@@ -30,10 +30,84 @@ impl Statement for Page {
     }
 }
 
+/// Asks for the deletions of a space whose length the broker does not sign, because it lost a part
+/// of its messages: it refused [`Query`] as `broker-record-regressed`.
+pub const CLOSED: &str = "burn.sync.closed";
+
+/// What a deletion follows from and members otherwise read in the log, from the journal (§8.6). The
+/// state changes of a request are not in it: whoever lacks them can only hide the message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Evidence {
+    /// The receipts of an `after-ack` message.
+    Acknowledged {
+        target: rtk_types::MessageRef,
+        acknowledgments: Vec<Signed<rtk_proto::Receipt>>,
+    },
+    /// The statement that closed the space.
+    SpaceClosed {
+        header: Box<rtk_proto::SignedHeader>,
+        annotation: Box<rtk_proto::SignedAnnotation>,
+    },
+}
+
+/// How many receipts one page carries, unless a single deletion needs more.
+const RECEIPTS_PER_PAGE: usize = 4096;
+
+/// The answer to [`CLOSED`]: every deletion the journal holds, with its proof and what the journal
+/// has of its evidence, and no word on how many messages there were.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClosedPage {
+    pub query: Query,
+    pub evidence: Vec<Evidence>,
+    pub entries: Vec<Signed<rtk_retention::feed::BurnFeedRecord>>,
+    pub head: Signed<rtk_retention::feed::ClosedFeedHead>,
+}
+impl Statement for ClosedPage {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.burn-feed-closed-page", KeyClass::Broker)
+    }
+}
+
+fn evidence_of(
+    keys: &crate::BrokerKeys,
+    event: &rtk_proto::AuthorityEvent,
+    acknowledgments: Option<Vec<Signed<rtk_proto::Receipt>>>,
+) -> BrokerResult<Option<Evidence>> {
+    use crate::wire::LogRecord;
+    Ok(match (event, acknowledgments) {
+        (rtk_proto::AuthorityEvent::Burn(notice), Some(acknowledgments)) => {
+            Some(Evidence::Acknowledged {
+                target: rtk_types::MessageRef {
+                    space: notice.space,
+                    seq: notice.seq,
+                    header_digest: notice.header_digest,
+                },
+                acknowledgments,
+            })
+        }
+        (rtk_proto::AuthorityEvent::SpaceClosed { record, .. }, _) => {
+            let (item, said) = crate::closure::statement(record)?;
+            let wake = rtk_types::WakeLevel::None;
+            let annotation =
+                keys.signer()
+                    .annotation(item.space, item.seq, item.generation, &said, wake)?;
+            match said {
+                LogRecord::Message(message) => Some(Evidence::SpaceClosed {
+                    header: Box::new(message.header),
+                    annotation: Box::new(annotation),
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
 pub(crate) async fn handle<P, J>(
     shared: &Arc<crate::context::Shared<P, J>>,
     caller: &crate::Caller,
     frame: &Frame,
+    visibility: &crate::session::Visibility,
 ) -> BrokerResult<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -48,7 +122,18 @@ where
     let scope = Scope::Space(query.space);
     shared.journals.settle(scope).await?;
     let journal = crate::endpoint_feeds::member_head(shared, query.space, caller).await?;
-    let (through, at) = crate::space::observe(shared, query.space, shared.now()).await?;
+    visibility.established().await;
+    let crate::space::Observed { through, at } =
+        crate::space::observe(shared, query.space, shared.now()).await?;
+    // No length is signed that some member knows to be too short (§19). Whoever is refused asks for
+    // the deletions alone, and an answer without a length is given only where there is none.
+    let closed = frame.op == CLOSED;
+    if closed == through.is_some() {
+        return Err(BrokerError::refused(match closed {
+            true => Outcome::PolicyInputStale,
+            false => Outcome::BrokerRecordRegressed,
+        }));
+    }
     if query.after > journal.position {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
@@ -60,50 +145,67 @@ where
         .into_iter()
         .take_while(|e| e.position() <= journal.position)
         .collect::<Vec<_>>();
-    let entries = journal_entries
-        .into_iter()
-        .map(|entry| {
-            let (event, data) = crate::journal::authority_record(entry.body())?;
-            // This projection also redacts entries written before it existed. The independent
-            // journal stays byte-for-byte intact so restore and witnessed hashes remain valid.
-            let mut head = entry.head();
-            head.hash = shared.keys.member_journal_hash(scope, head.hash)?;
-            Ok(Signed::sign(
-                rtk_retention::feed::BurnFeedRecord {
-                    head,
-                    prev_hash: shared.keys.member_journal_hash(scope, entry.prev_hash())?,
-                    notice: match event {
-                        rtk_proto::AuthorityEvent::Burn(notice) => Some(notice),
-                        _ => None,
-                    },
-                    proof: data.burn_proof.map(|proof| *proof),
+    let mut evidence = Vec::new();
+    let mut receipts = 0;
+    let mut entries = Vec::new();
+    for entry in journal_entries {
+        let (event, data) = crate::journal::authority_record(entry.body())?;
+        if closed {
+            let held = data.acknowledgments.as_ref().map_or(0, Vec::len);
+            if receipts != 0 && receipts + held > RECEIPTS_PER_PAGE {
+                break;
+            }
+            receipts += held;
+            evidence.extend(evidence_of(&shared.keys, &event, data.acknowledgments)?);
+        }
+        // This projection also redacts entries written before it existed. The independent
+        // journal stays byte-for-byte intact so restore and witnessed hashes remain valid.
+        let mut head = entry.head();
+        head.hash = shared.keys.member_journal_hash(scope, head.hash)?;
+        entries.push(Signed::sign(
+            rtk_retention::feed::BurnFeedRecord {
+                head,
+                prev_hash: shared.keys.member_journal_hash(scope, entry.prev_hash())?,
+                notice: match event {
+                    rtk_proto::AuthorityEvent::Burn(notice) => Some(notice),
+                    _ => None,
                 },
-                shared.keys.signing(),
-            )?)
-        })
-        .collect::<BrokerResult<Vec<_>>>()?;
-    let head = Signed::sign(
-        rtk_retention::feed::BurnFeedHead {
-            space: query.space,
-            journal: rtk_proto::FeedHead {
-                position: journal.position,
-                hash: shared.keys.member_journal_hash(scope, journal.hash)?.0,
+                proof: data.burn_proof.map(|proof| *proof),
             },
+            shared.keys.signing(),
+        )?);
+    }
+    let space = query.space;
+    let key = shared.keys.signing();
+    let journal = rtk_proto::FeedHead {
+        position: journal.position,
+        hash: shared.keys.member_journal_hash(scope, journal.hash)?.0,
+    };
+    let body = if let Some(through) = through {
+        let head = rtk_retention::feed::BurnFeedHead {
+            space,
+            journal,
             through,
             at,
-        },
-        shared.keys.signing(),
-    )?;
-    let page = Signed::sign(
-        Page {
+        };
+        let page = Page {
             query,
             entries,
-            head,
-        },
-        shared.keys.signing(),
-    )?;
+            head: Signed::sign(head, key)?,
+        };
+        rtk_codec::to_vec(&Signed::sign(page, key)?)?
+    } else {
+        let head = rtk_retention::feed::ClosedFeedHead { space, journal, at };
+        let page = ClosedPage {
+            query,
+            evidence,
+            entries,
+            head: Signed::sign(head, key)?,
+        };
+        rtk_codec::to_vec(&Signed::sign(page, key)?)?
+    };
     Ok(Frame {
-        body: rtk_codec::to_vec(&page)?,
+        body,
         ..frame.clone()
     })
 }

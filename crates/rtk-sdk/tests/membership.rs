@@ -161,7 +161,7 @@ async fn what_a_removed_device_said_still_counts() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 8311, PrincipalKind::Human).await;
-    let mut bob = Member::enroll(&pki, 8312, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 8312, PrincipalKind::Agent).await;
     let phone = bob.link_device(&pki, 8313).await;
     introduce(&alice, &bob).await;
     introduce(&alice, &phone).await;
@@ -177,28 +177,44 @@ async fn what_a_removed_device_said_still_counts() {
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
-    join(&pki, &alice, &a, &phone, space).await;
-    let heard = async || {
-        let heard = alice.endpoint.heard_from(space, bob.principal).await;
-        heard.unwrap()
-    };
-    for (device, client) in [(&bob, &b), (&phone, &c)] {
-        let before = heard().await;
-        common::confirm_growth(device, space).await;
-        let thread = device.endpoint.space_info(space).await.unwrap().main_thread;
-        let said = device.endpoint.send_text(space, thread, "here".into());
-        client
-            .wait_accepted(said.await.unwrap(), WAIT)
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let said = bob.endpoint.send_text(space, thread, "here".into());
+    b.wait_accepted(said.await.unwrap(), WAIT).await.unwrap();
+    let heard = || async {
+        alice
+            .endpoint
+            .heard_bridge_this_stay(space, bob.principal)
             .await
-            .unwrap();
-        eventually(&alice.endpoint, || async { heard().await > before }).await;
-    }
-    let before = heard().await;
-    let removed = alice.endpoint.remove_device(space, phone.device).await;
+            .unwrap()
+    };
+    eventually(&alice.endpoint, heard).await;
+    join(&pki, &alice, &a, &phone, space).await;
+    let removed = alice.endpoint.remove_device(space, bob.device).await;
     a.wait_accepted(removed.unwrap(), WAIT).await.unwrap();
     let info = alice.endpoint.space_info(space).await.unwrap();
-    assert!(!info.devices.contains(&phone.device));
-    assert!(heard().await >= before, "{} of {before}", heard().await);
+    assert!(!info.devices.contains(&bob.device));
+    assert!(info.devices.contains(&phone.device));
+    let checkpoint = alice.endpoint.chain_checkpoint(space).await.unwrap();
+    assert!(
+        !checkpoint
+            .statement
+            .chain_heads
+            .iter()
+            .any(|head| head.sender == phone.device)
+    );
+    assert!(heard().await);
+    eventually(&phone.endpoint, || async {
+        let info = phone.endpoint.space_info(space).await.unwrap();
+        !info.devices.contains(&bob.device)
+    })
+    .await;
+    assert!(
+        phone
+            .endpoint
+            .heard_bridge_this_stay(space, bob.principal)
+            .await
+            .unwrap()
+    );
     for client in [a, b, c] {
         client.close().await;
     }

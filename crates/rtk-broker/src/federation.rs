@@ -416,7 +416,9 @@ pub enum PeerMessage {
     /// A heartbeat.
     Ping,
     /// The hosting log cannot answer an exact lookup (§13.9, §18.1).
-    LookupUnavailable { id: u64 },
+    LookupUnavailable {
+        id: u64,
+    },
     /// The retained checkpoint is durable. This does not acknowledge any entries.
     JournalStored([u8; 32]),
     /// Passive feedback from the holder. Never used as recovery evidence.
@@ -427,12 +429,16 @@ pub enum PeerMessage {
     },
     /// Authenticated owner fetching its own sealed journal on a recovery-only connection.
     FetchJournals(Signed<PeerHello>),
+    JournalCoverage(crate::mirror::Coverage),
+    FetchEntries,
     /// Ask for one committed successor, never beyond the advertised head.
     JournalNext {
+        request_id: u64,
         evidence: bool,
         after: rtk_proto::JournalHead,
     },
-    /// Part of a checkpoint bundle or sealed entry. A new first part replaces a partial retry.
+    /// Part of a checkpoint bundle or sealed page. A page with just the request ID
+    /// means the requested successor is unavailable. A first part replaces a partial retry.
     JournalPart {
         checkpoint: bool,
         first: bool,
@@ -1475,7 +1481,9 @@ impl Federation {
 /// answers nothing. Further questions wait for room, so a silent peer holds up only its own.
 struct Room {
     fetch: Semaphore,
-    bundle: Arc<Semaphore>,
+    page: Arc<Semaphore>,
+    checkpoint: Arc<Semaphore>,
+    reply: Arc<Semaphore>,
     /// Only one link may use the peer's session tables, through the end of cleanup.
     serving: tokio::sync::Mutex<()>,
     latest: Mutex<CancellationToken>,
@@ -1492,7 +1500,9 @@ impl Room {
             serving: tokio::sync::Mutex::new(()),
             latest: Mutex::new(CancellationToken::new()),
             fetch: Semaphore::new(1),
-            bundle: Arc::new(Semaphore::new(1)),
+            page: Arc::new(Semaphore::new(1)),
+            checkpoint: Arc::new(Semaphore::new(1)),
+            reply: Arc::new(Semaphore::new(1)),
             all: Semaphore::new(IN_FLIGHT),
             others: Semaphore::new(OTHERS),
             additions: Semaphore::new(ADDITIONS),
@@ -2265,7 +2275,10 @@ where
             }
         }
     });
-    let (mirror_tx, mirror_rx) = mpsc::channel(2);
+    // Two control messages, plus one slot each for the permit-limited page
+    // request, checkpoint and reply. The wire reader is the only producer.
+    const RESERVED: usize = 3;
+    let (mirror_tx, mirror_rx) = mpsc::channel(2 + RESERVED);
     let mut parts = crate::mirror::Parts::default();
     let mut assembling = None;
     let (out, mut mirrored) = mpsc::channel(1);
@@ -2332,7 +2345,8 @@ where
                     if first {
                         parts = crate::mirror::Parts::default();
                         drop(assembling.take());
-                        assembling = room.bundle.clone().try_acquire_owned().ok().map(|slot|(checkpoint,slot));
+                        let limit = if checkpoint { &room.checkpoint } else { &room.reply };
+                        assembling = limit.clone().try_acquire_owned().ok().map(|slot| (checkpoint, slot));
                     }
                     if let Some((kind,slot)) = assembling.take() {
                         if kind!=checkpoint {continue;}
@@ -2351,8 +2365,15 @@ where
                     continue;
                 }
                 if matches!(message, PeerMessage::MirrorStatus {..} | PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
-                    // Saturation loses only an offer or a pull. Both are retried until durable.
-                    let _ = mirror_tx.try_send((message,None));
+                    // Feedback and offers can be repeated. Leave room for the
+                    // JournalNext that follows MirrorStatus and JournalStored.
+                    let permit=if matches!(message,PeerMessage::JournalNext{..}) {
+                        let Ok(slot)=room.page.clone().try_acquire_owned() else {continue;};
+                        Some(slot)
+                    } else if mirror_tx.capacity()>RESERVED {
+                        None
+                    } else {continue;};
+                    let _ = mirror_tx.try_send((message,permit));
                     continue;
                 }
                 let handled = tokio::select! {
@@ -2471,7 +2492,10 @@ where
         return false;
     }
     match message {
-        PeerMessage::FetchJournals(_) | PeerMessage::AuthorityResume { .. } => return false,
+        PeerMessage::FetchJournals(_)
+        | PeerMessage::JournalCoverage(_)
+        | PeerMessage::FetchEntries
+        | PeerMessage::AuthorityResume { .. } => return false,
         PeerMessage::AuthorityPosition { positions } => {
             return authority
                 .enqueue(ForeignEvent::Position(positions), size)
@@ -2867,9 +2891,10 @@ where
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 tracing::debug!(?peer, %principal, %space, %reader, "a peer reads a homed principal's journal for a member");
-                let (page, refused) = match crate::identity::homed_page(&shared, principal, after, space, peer, admissions).await {
-                    Ok(page) => (page.map(Box::new), None),
-                    Err(error) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
+                let (page, refused) = match tokio::time::timeout(ANSWER_WAIT, crate::identity::homed_page(&shared, principal, after, space, peer, admissions)).await {
+                    Ok(Ok(page)) => (page.map(Box::new), None),
+                    Ok(Err(error)) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
+                    Err(_) => (None, Some(Outcome::TargetUnavailable)),
                 };
                 federation.notify(peer, PeerMessage::Journal { id, page, refused });
                 drop(permit);
@@ -3408,8 +3433,8 @@ struct MirrorDelay {
     seconds: u64,
 }
 impl MirrorDelay {
-    fn arm(&mut self) -> Duration {
-        self.seconds = (2 * self.seconds).clamp(5, 300);
+    fn arm(&mut self, minimum: u64) -> Duration {
+        self.seconds = (2 * self.seconds).clamp(minimum, 300);
         let wait = Duration::from_secs(self.seconds);
         self.until = Some(tokio::time::Instant::now() + wait);
         wait
@@ -3478,10 +3503,12 @@ where
     let mut retry = tokio::time::interval(Duration::from_secs(1));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut request = None;
+    let mut serial = 0u64;
     let mut offer_delay = MirrorDelay::default();
     let mut pull_delay = MirrorDelay::default();
+    let mut missing = 0;
     loop {
-        let (message, _budget) = tokio::select! {
+        let (message, budget) = tokio::select! {
             () = gate.offer.notified(), if waiting.is_none() || offer_delay.ready() => (None,None),
             _ = retry.tick() => {
                 if waiting.is_some() && offer_delay.ready() {
@@ -3509,8 +3536,15 @@ where
             ..
         }) = message
         {
-            let (heads, steps): (crate::WitnessedHeads, Vec<Signed<mirror::Succession>>) =
-                crate::wire::decode(&bytes)?;
+            let Ok((heads, steps)) = crate::wire::decode::<(
+                crate::WitnessedHeads,
+                Vec<Signed<mirror::Succession>>,
+            )>(&bytes) else {
+                let _ = out
+                    .send(replica.progress(Some(mirror::Problem::Checkpoint)))
+                    .await;
+                continue;
+            };
             history = steps;
             Some(PeerMessage::JournalHeads(Box::new(heads)))
         } else {
@@ -3518,7 +3552,7 @@ where
         };
         match message {
             None => {
-                offer_delay.arm();
+                offer_delay.arm(5);
                 let Some(source) = shared.publisher.clone() else {
                     continue;
                 };
@@ -3602,7 +3636,10 @@ where
                         .values()
                         .any(|p| p.log_key == heads.log_key && p.witnesses == heads.policy)
                 {
-                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                    let _ = out
+                        .send(replica.progress(Some(mirror::Problem::Checkpoint)))
+                        .await;
+                    continue;
                 }
                 let now = shared.now();
                 let digest = rtk_crypto::sha256(&crate::wire::encode(&heads)?);
@@ -3621,12 +3658,20 @@ where
                     let _ = out.send(replica.progress(Some(reason))).await;
                     continue;
                 }
+                if request.is_some_and(|(_, cursor)| replica.want() != Some(cursor)) {
+                    request = None;
+                    pull_delay.reset();
+                }
                 let _ = out.send(replica.progress(None)).await;
                 if out.send(PeerMessage::JournalStored(digest)).await.is_err() {
                     return Ok(());
                 }
             }
-            Some(PeerMessage::JournalNext { evidence, after }) => {
+            Some(PeerMessage::JournalNext {
+                request_id,
+                evidence,
+                after,
+            }) => {
                 if offered
                     .get(&(evidence, after.scope))
                     .is_none_or(|n| *n <= after.position)
@@ -3641,19 +3686,22 @@ where
                 };
                 let end = offered[&(evidence, after.scope)];
                 let mut head = after;
-                let mut sealed = Vec::new();
+                let mut sealed = request_id.to_be_bytes().to_vec();
                 // Bound both entries and bytes, even for a large single record.
-                for _ in 0..mirror::BATCH {
+                let entries = journal
+                    .read_page(
+                        head.scope,
+                        head.position + 1,
+                        mirror::BATCH as usize,
+                        mirror::PART,
+                    )
+                    .await
+                    .unwrap_or_default();
+                for entry in entries {
                     if head.position == end || sealed.len() >= mirror::PART {
                         break;
                     }
                     let next = head.position + 1;
-                    let Ok(mut entries) = journal.read_from(head.scope, next, 1).await else {
-                        break;
-                    };
-                    let Some(entry) = entries.pop() else {
-                        break;
-                    };
                     if entry.prev_hash() != head.hash || entry.position() != next {
                         break;
                     }
@@ -3666,13 +3714,12 @@ where
                     }
                     rtk_codec::write_bytes(&mut sealed, &bytes);
                 }
-                if sealed.is_empty() {
+                if sealed.len() == 8 {
                     tracing::warn!(
                         ?peer,
                         ?after,
                         "journal entry unavailable or exceeds mirror allocation"
                     );
-                    continue;
                 }
                 for part in mirror::fragments(&sealed, false) {
                     if out.send(part).await.is_err() {
@@ -3681,11 +3728,33 @@ where
                 }
             }
             Some(PeerMessage::JournalPart { bytes: entry, .. }) => {
-                if request.is_none() {
+                let Some((id, cursor)) = request else {
+                    continue;
+                };
+                let Some(tag) = entry.first_chunk::<8>() else {
+                    continue;
+                };
+                if u64::from_be_bytes(*tag) != id || replica.want() != Some(cursor) {
+                    continue;
+                }
+
+                if entry.len() == 8 {
+                    request = None;
+                    replica.rotate();
+                    pull_delay.reset();
+                    // Give every other scope a turn before waiting on a failed round.
+                    missing += 1;
+                    if missing >= replica.pending_count() {
+                        missing = 0;
+                        pull_delay.arm(5);
+                    }
+                    let _ = out
+                        .send(replica.progress(Some(mirror::Problem::MissingEntry)))
+                        .await;
                     continue;
                 }
                 let (state, result) = mirror_work(&shared, move || {
-                    let result = replica.keep(&entry);
+                    let result = replica.keep(&entry[8..]);
                     Ok((replica, result))
                 })
                 .await?;
@@ -3694,28 +3763,37 @@ where
                     tracing::warn!(?peer,%error,"mirror entry not retained; retrying");
                     request = None;
                     replica.rotate();
-                    let _ = out
-                        .send(replica.progress(Some(mirror::Problem::Storage)))
-                        .await;
+                    let problem = match error {
+                        BrokerError::Config(_) | BrokerError::Failed(_) => mirror::Problem::Storage,
+                        _ => mirror::Problem::Entry,
+                    };
+                    let _ = out.send(replica.progress(Some(problem))).await;
                     continue;
                 }
+                missing = 0;
                 pull_delay.reset();
-                if replica.reporting() {
-                    let _ = out.send(replica.progress(None)).await;
-                }
+                let _ = out.send(replica.progress(None)).await;
                 request = None;
             }
             _ => {}
         }
+        // Release the prior bundle before a fast peer can answer our next pull.
+        drop(budget);
         if gate.outgoing.load(Ordering::Acquire)
             && let Some((evidence, after)) = replica.want()
             && pull_delay.ready()
-            && request != Some((evidence, after))
+            && request.is_none()
         {
-            pull_delay.arm();
-            request = Some((evidence, after));
+            // Allow a cold object-store walk before expiring the request.
+            pull_delay.arm(60);
+            serial = serial.wrapping_add(1);
+            request = Some((serial, (evidence, after)));
             if out
-                .send(PeerMessage::JournalNext { evidence, after })
+                .send(PeerMessage::JournalNext {
+                    request_id: serial,
+                    evidence,
+                    after,
+                })
                 .await
                 .is_err()
             {
@@ -3733,7 +3811,7 @@ impl Fetch {
         config: &crate::BrokerConfig,
         name: &str,
         keys: &crate::BrokerKeys,
-    ) -> BrokerResult<(Self, crate::WitnessedHeads)> {
+    ) -> BrokerResult<(Self, crate::WitnessedHeads, crate::mirror::Coverage)> {
         use rtk_env::Clock;
         let mut settings = crate::launch::federation(config)?.ok_or_else(BrokerError::not_found)?;
         settings.peers.retain(|peer| peer.name == name);
@@ -3797,7 +3875,16 @@ impl Fetch {
         )?;
         let mut reader = Self(wire);
         let bytes = reader.parts(true).await?;
-        Ok((reader, crate::wire::decode(&bytes)?))
+        let Some((PeerMessage::JournalCoverage(coverage), _)) = reader.0.recv().await else {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        };
+        Ok((reader, crate::wire::decode(&bytes)?, coverage))
+    }
+
+    pub(crate) async fn ready(&mut self) -> BrokerResult<()> {
+        tokio::time::timeout(HEARTBEAT, self.0.send(&PeerMessage::FetchEntries))
+            .await
+            .map_err(|_| BrokerError::Failed("partner request deadline"))?
     }
 
     pub(crate) async fn parts(&mut self, heads: bool) -> BrokerResult<Vec<u8>> {
@@ -3823,6 +3910,14 @@ impl Fetch {
     }
 }
 
+fn preparation_timeout(streams: usize) -> Duration {
+    // Allow for verification of current, independent and interrupted heads,
+    // but bound the time a disconnected owner can occupy its recovery slot.
+    HEARTBEAT
+        .saturating_add(Duration::from_secs(streams as u64))
+        .min(Duration::from_secs(120))
+}
+
 async fn serve_copy<P, J>(
     shared: &Shared<P, J>,
     federation: &Federation,
@@ -3831,7 +3926,11 @@ async fn serve_copy<P, J>(
     mut wire: Wire,
 ) -> BrokerResult<()> {
     use crate::mirror;
-    let (heads, mut reader) = mirror_work(shared, move || mirror::reader(&file)).await?;
+    let (heads, coverage) = mirror_work(shared, {
+        let file = file.clone();
+        move || mirror::offer(&file)
+    })
+    .await?;
     let heads = Box::new(heads);
     let streams: Vec<_> = mirror::streams(&heads).collect();
 
@@ -3840,6 +3939,24 @@ async fn serve_copy<P, J>(
             .await
             .map_err(|_| BrokerError::Failed("partner copy progress deadline"))??;
     }
+    let available = coverage.caught_up;
+    tokio::time::timeout(
+        HEARTBEAT,
+        wire.send(&PeerMessage::JournalCoverage(coverage)),
+    )
+    .await
+    .map_err(|_| BrokerError::Failed("partner offer deadline"))??;
+    // Do not start an entry write while the owner verifies the signed checkpoints.
+    let preparation = preparation_timeout(streams.len());
+    if !available
+        || !matches!(
+            tokio::time::timeout(preparation, wire.recv()).await,
+            Ok(Some((PeerMessage::FetchEntries, _)))
+        )
+    {
+        return Ok(());
+    }
+    let mut reader = mirror_work(shared, move || mirror::Reader::open(&file)).await?;
     for (kind, end) in streams {
         for position in 1..=end.position {
             federation.require_trust(peer)?;
@@ -3864,15 +3981,25 @@ mod mirror_tests {
     use super::*;
 
     #[test]
+    fn mirror_preparation_has_a_deadline_even_for_many_spaces() {
+        assert_eq!(preparation_timeout(1).as_secs(), 11);
+        assert_eq!(preparation_timeout(2_000).as_secs(), 120);
+    }
+
+    #[test]
     fn mirror_budget_and_delays_are_bounded() {
         let room = Room::new();
-        let _first = room.bundle.try_acquire().unwrap();
-        assert!(room.bundle.try_acquire().is_err());
+        let _page = room.page.try_acquire().unwrap();
+        let _checkpoint = room.checkpoint.try_acquire().unwrap();
+        let _reply = room.reply.try_acquire().unwrap();
+        for limit in [&room.page, &room.checkpoint, &room.reply] {
+            assert!(limit.try_acquire().is_err());
+        }
         let mut pause = MirrorDelay::default();
-        let delays: Vec<_> = (0..9).map(|_| pause.arm().as_secs()).collect();
+        let delays: Vec<_> = (0..9).map(|_| pause.arm(5).as_secs()).collect();
         assert_eq!(delays, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
         pause.reset();
-        assert_eq!(pause.arm().as_secs(), 5);
+        assert_eq!(pause.arm(5).as_secs(), 5);
     }
 
     #[test]
@@ -3885,5 +4012,14 @@ mod mirror_tests {
         assert_eq!(a.all.available_permits(), IN_FLIGHT);
         drop(held);
         assert!(a.fetch.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn mirror_retry_delays_are_bounded() {
+        let mut pause = MirrorDelay::default();
+        let delays: Vec<_> = (0..5).map(|_| pause.arm(60).as_secs()).collect();
+        assert_eq!(delays, [60, 120, 240, 300, 300]);
+        pause.reset();
+        assert_eq!(pause.arm(60).as_secs(), 60);
     }
 }

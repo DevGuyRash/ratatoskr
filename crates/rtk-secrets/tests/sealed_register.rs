@@ -76,6 +76,7 @@ fn item(p: &Signed<SpendProposal>, broker: &SigningKey, seq: u64) -> Item {
     let annotation = Signed::sign(
         DeliveryAnnotation {
             readmitted: None,
+            claim_exhausted: false,
             space,
             seq: Seq(seq),
             generation: Generation(1),
@@ -254,6 +255,7 @@ fn a_broker_notice_holds_its_position_and_cannot_hide_a_state_write() {
     let notice = Signed::sign(
         rtk_proto::DeliveryAnnotation {
             readmitted: None,
+            claim_exhausted: false,
             space,
             seq: Seq(1),
             generation: rtk_types::Generation(1),

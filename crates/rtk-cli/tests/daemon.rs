@@ -37,6 +37,12 @@ async fn owned_daemon_lease_bootstraps_and_calls_up() {
         panic!("local up failed")
     };
     assert!(result.embedded_broker);
+    let classes = serde_json::to_value(&result.classes).unwrap();
+    assert!(
+        classes["x2_unavailable"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
     #[cfg(windows)]
     {
         assert_eq!(result.classes.custodian, rtk_types::CustodianClass::Sc3);
@@ -257,7 +263,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(output.status.code(), Some(0), "{value}");
             assert_eq!(value["operation"], "locator.resolve");
-            assert_eq!(value["schema"], "cli.json.locator.resolve/9");
+            assert_eq!(value["schema"], "cli.json.locator.resolve/10");
             let result = &value["reply"]["result"];
             match kind {
                 LocatorKind::Message => {

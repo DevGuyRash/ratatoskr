@@ -93,6 +93,7 @@ where
             confidentiality: rtk_types::Confidentiality::Sealed,
             discoverability: rtk_types::Discoverability::Private,
             verified_within: None,
+            default_burn: None,
             retention: None,
             group: GroupPolicy {
                 history,
@@ -370,6 +371,16 @@ async fn a_custodians_second_device_fetches_what_the_first_archived() {
     let archive = world.answered(&second, &bob, &seats, space).await;
     assert!(archive.complete);
     assert_eq!(texts(&second, space).await, ["first"]);
+    // Only the imported entry should be readable. A retained receiving key
+    // would also open the entire page in history after that entry burns.
+    let discarded: bool = entries(&second)
+        .query_row(
+            "SELECT secret IS NULL FROM sdk_records WHERE kind = 'space-archive-fetch' AND key = ?1",
+            [space.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(discarded, "the answered request still opens its page");
     for client in [a, b, s] {
         close_broker_client(client).await;
     }

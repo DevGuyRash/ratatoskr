@@ -500,28 +500,40 @@ impl Delegates {
             .as_ref()
             .map_or(rtk_types::DelegateClass::D2, |cell| cell.class());
         let door = cell.as_ref().map(|cell| cell.address()).transpose()?;
-        // Members learn that this one uses such delegates before one of them reads anything.
-        if let Some(outbox) = endpoint
+        let (delegate, publication) = endpoint
             .endpoint()
-            .publish_delegate_class(plan.scope.space, class)
-            .await
-            .map_err(crate::ops::domain)?
-        {
-            client
-                .wait_accepted(outbox, std::time::Duration::from_secs(30))
-                .await
-                .map_err(crate::ops::domain)?;
-        }
-        let delegate = endpoint
-            .endpoint()
-            .create_local_delegate(holder, class, plan.scope)
+            .create_declared_delegate(holder, class, plan.scope)
             .await
             .map_err(crate::ops::domain)?;
-        let token = self
-            .0
-            .tokens
-            .mint(&mut rand_core::OsRng)
-            .map_err(Error::from)?;
+        let admission = async {
+            if let Some(outbox) = publication {
+                client
+                    .wait_accepted(outbox, std::time::Duration::from_secs(30))
+                    .await
+                    .map_err(crate::ops::domain)?;
+            }
+            endpoint
+                .endpoint()
+                .check_local_delegate(delegate.principal)
+                .await
+                .map_err(crate::ops::domain)?;
+            self.0
+                .tokens
+                .mint(&mut rand_core::OsRng)
+                .map_err(Error::from)
+        }
+        .await;
+        let token = match admission {
+            Ok(token) => token,
+            Err(error) => {
+                endpoint
+                    .endpoint()
+                    .end_local_delegate(delegate.principal, DelegateEnd::Stopped)
+                    .await
+                    .map_err(crate::ops::domain)?;
+                return Err(error);
+            }
+        };
         let live = Arc::new(Live {
             credential_file: cell.is_none().then(|| {
                 credential_directory(&endpoint)

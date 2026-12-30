@@ -1,6 +1,6 @@
 //! Periodic journal-head witnessing, independent retention and peer mirrors (PRD §19).
 use crate::{BrokerError, BrokerResult};
-use rtk_kt::{CheckpointNote, LogHead, RecordLog, SqliteStore, WitnessedJournalHead};
+use rtk_kt::{CheckpointNote, JournalKind, LogHead, RecordLog, SqliteStore, WitnessedJournalHead};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,7 @@ fn audit_anchors(
                 let retained: Vec<WitnessedJournalHead> = crate::wire::decode(&bytes)?;
                 for witnessed in retained {
                     rtk_kt::check_journal_mirror(
+                        JournalKind::Audit,
                         &witnessed,
                         &witnessed.journal_head,
                         &configuration.policy,
@@ -337,18 +338,23 @@ impl Publisher {
                 &std::fs::read(&config.retained_heads)
                     .map_err(|e| BrokerError::Config(e.to_string()))?,
             )?;
-            anchors.extend(old.authority);
-            anchors.extend(old.evidence);
+            anchors.extend(
+                old.authority
+                    .into_iter()
+                    .map(|h| (JournalKind::Authority, h)),
+            );
+            anchors.extend(old.evidence.into_iter().map(|h| (JournalKind::Evidence, h)));
         }
         let audit_path = config.retained_heads.with_extension("audit.rce");
         if audit_path.exists() {
             let old: Vec<WitnessedJournalHead> = crate::wire::decode(
                 &std::fs::read(audit_path).map_err(|e| BrokerError::Config(e.to_string()))?,
             )?;
-            anchors.extend(old);
+            anchors.extend(old.into_iter().map(|h| (JournalKind::Audit, h)));
         }
-        for anchor in anchors {
+        for (kind, anchor) in anchors {
             rtk_kt::check_journal_mirror(
+                kind,
                 &anchor,
                 &anchor.journal_head,
                 &config.policy,
@@ -437,11 +443,8 @@ impl Publisher {
         shared.check_running()?;
         let mut inputs = Vec::new();
         for (kind, journal) in [
-            (
-                rtk_store::JournalKind::Authority,
-                &shared.journals.authority,
-            ),
-            (rtk_store::JournalKind::Evidence, &shared.journals.evidence),
+            (JournalKind::Authority, &shared.journals.authority),
+            (JournalKind::Evidence, &shared.journals.evidence),
         ] {
             for scope in journal.scopes().await? {
                 shared.check_running()?;
@@ -461,12 +464,13 @@ impl Publisher {
                 .map_err(|_| BrokerError::refused(Outcome::Failed))?;
             let mut indexed = Vec::new();
             for (kind, head) in inputs.iter().copied() {
-                let index = log.append_once(rtk_kt::encode_journal_head(&head)?)?;
+                let index = log.append_once(rtk_kt::encode_journal_head(kind, &head)?)?;
                 indexed.push((kind, head, index));
             }
             let mut audit_proofs = Vec::new();
             for head in audit.heads()? {
-                let index = log.append_once(rtk_kt::encode_journal_head(&head)?)?;
+                let index =
+                    log.append_once(rtk_kt::encode_journal_head(JournalKind::Audit, &head)?)?;
                 audit_proofs.push((head, index));
             }
             let note = log.checkpoint(keys.kt_log())?;
@@ -491,12 +495,14 @@ impl Publisher {
         };
         for (kind, head, index, inclusion) in indexed {
             let witnessed = WitnessedJournalHead {
+                kind,
                 journal_head: head,
                 checkpoint: checkpoint.clone(),
                 kt_index: index,
                 inclusion_proof: inclusion,
             };
             rtk_kt::check_journal_mirror(
+                kind,
                 &witnessed,
                 &head,
                 &retained.policy,
@@ -504,9 +510,10 @@ impl Publisher {
                 &retained.log_key,
                 shared.now(),
             )?;
-            match kind {
-                rtk_store::JournalKind::Authority => retained.authority.push(witnessed),
-                rtk_store::JournalKind::Evidence => retained.evidence.push(witnessed),
+            if kind == JournalKind::Authority {
+                retained.authority.push(witnessed);
+            } else {
+                retained.evidence.push(witnessed);
             }
         }
         let path = self.config.retained_heads.clone();
@@ -514,6 +521,7 @@ impl Publisher {
         let audit_proofs: Vec<_> = audit_proofs
             .into_iter()
             .map(|(head, index, inclusion)| WitnessedJournalHead {
+                kind: JournalKind::Audit,
                 journal_head: head,
                 checkpoint: checkpoint.clone(),
                 kt_index: index,
@@ -648,6 +656,20 @@ where
             }
             if owner.kt.incomplete() {
                 crate::kt::recover(&owner).await;
+            }
+            if let Some(publisher) = &publisher && let Some(local) = &owner.operator.local {
+                let result = cosign(
+                    &publisher.network,
+                    &publisher.config.policy,
+                    &owner.keys.transparency_key(),
+                    local.inclusion.checkpoint.clone(),
+                    || owner.now(),
+                    || owner.check_running(),
+                    |old| std::future::ready(local.consistency(&old)),
+                ).await.and_then(|note| owner.operator.publish(note));
+                if let Err(error) = result {
+                    tracing::warn!(outcome = %error.outcome(), "operator statement witnessing unavailable");
+                }
             }
             // The collector checks shutdown between pages. Never detach an in-flight write.
             let result = match &publisher {

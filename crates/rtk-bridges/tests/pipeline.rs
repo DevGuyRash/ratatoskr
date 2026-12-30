@@ -1148,7 +1148,9 @@ where
         .unwrap();
     assert!(matches!(
         replay,
-        EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }
+        EffectOutcome::Done { .. }
+            | EffectOutcome::DoneWithoutAnswer { .. }
+            | EffectOutcome::Recovered { .. }
     ));
     assert_eq!(seen.lock().await.len(), 1);
     let group = alice

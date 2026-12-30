@@ -53,6 +53,7 @@ impl RawDevice {
             .unwrap();
         let credential = Signed::sign(
             PrincipalCredential {
+                enrollment_passkey: None,
                 home_nonce: None,
                 principal_id: principal,
                 kind: PrincipalKind::Agent,
@@ -239,6 +240,7 @@ impl RawDevice {
         });
         SendMessage {
             file_instruction: None,
+            audit: None,
             header: signed,
             mls,
             device_generation: 1,
@@ -286,6 +288,7 @@ impl RawDevice {
         });
         SendMessage {
             file_instruction: None,
+            audit: None,
             header: signed,
             mls,
             device_generation: 1,
@@ -308,6 +311,7 @@ impl RawDevice {
         });
         SendMessage {
             file_instruction: None,
+            audit: None,
             header: signed,
             mls,
             device_generation: 1,

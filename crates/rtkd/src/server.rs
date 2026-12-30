@@ -193,7 +193,10 @@ pub struct InitArgs {
     /// credential. This can't be changed later.
     #[arg(long, value_name = "FILE")]
     journals: Option<PathBuf>,
-    /// What encrypts stored metadata? Name the volume or storage encryption, or say "none".
+    /// Which layer encrypts stored metadata? Choose volume, storage-layer or none.
+    #[arg(long)]
+    encryption_layer: Option<rtk_kt::EncryptionLayer>,
+    /// Actual encryption method used by that layer.
     /// Leave out if unknown.
     #[arg(long, value_name = "METHOD")]
     at_rest_encryption: Option<String>,
@@ -273,6 +276,7 @@ impl InitArgs {
             addresses: self.member_addresses,
             certificate,
             journals: self.journals,
+            encryption_layer: self.encryption_layer,
             at_rest_encryption: self.at_rest_encryption,
             backup_retention_days: self.backup_retention_days,
             operator: self.operator,
@@ -383,7 +387,7 @@ async fn init(setup: Setup) -> Result<()> {
     println!(
         "The server for {domain} is set up in {dir}.\n\
          \n  Organization  {org}\n  Broker        {address}\n  Certificate   {certificate}\n  Journals      {journals}\n  Connection    {connection}\n  Fingerprint   {fingerprint}\n\
-         \nNot done: nothing runs yet, nobody is invited, and no independent witness watches the transparency log, so spaces here are sealed and never host-confidential. Check [operator] in {config}. What encrypts stored metadata (at_rest_encryption)? How many days can deleted messages stay in backups (backup_retention_days)? Members see unknown for anything you leave undeclared.\n\
+         \nNot done: nothing runs yet, nobody is invited, and no independent witness watches the transparency log, so spaces here are sealed and never host-confidential. Check [operator] in {config}. What encrypts stored metadata (at_rest_encryption)? How many days can deleted messages stay in backups (backup_retention_days)? Set encryption_layer (volume, storage-layer or none), the actual method and a day limit (0 to 36525), or members see §19 storage as unqualified.\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}\n\
          2. Give people {connection}. It is public. Tell them the fingerprint over another channel, such as a call: whoever replaces the file decides whom they trust.\n\
@@ -592,7 +596,12 @@ async fn resume(
     }
     let gaps = layout.broker().join(rtk_broker::mirror::GAP_REPORT);
     if gaps.try_exists()? {
-        print!("{}", std::fs::read_to_string(&gaps)?);
+        let list = std::fs::read_to_string(&gaps)?;
+        println!(
+            "Evidence gaps recorded during this return: {}",
+            list.lines().count()
+        );
+        print!("{list}");
     }
     if let Some([authority, evidence]) = resumed.recovered {
         println!(
@@ -601,15 +610,16 @@ async fn resume(
     }
     println!(
         "This is the server now. It applied the journals through the verified heads.\n{files}\n\
-         \nNot brought back: messages, attachments and new spaces from after the backup.{unwitnessed}{unknown}\n\
+         \nNot brought back: messages, attachments and new spaces from after the backup.{closed}{unwitnessed}{unknown}\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
          2. Compare the members and devices you removed, and what you revoked or deleted, burns included, in the last minutes before the loss with your own list, and repeat what is missing.\n\
          3. Every open invitation has ended. Replace ordinary invitations. For an unfinished re-issue, repeat the re-issue request for the original principal. Keep the original objection deadline. If the replacement already enrolled, use its principal for any further re-issue.\n\
-         4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. A space in which somebody wrote after the backup stops, and its members start a new one.\n\
+         4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. If a space has a gap that the journals cannot fill, its members start a new one.\n\
          5. Make a new backup now, and copy the heads again: rtkd server heads --dir {dir} --to PLACE",
         dir = dir.display(),
         files = file_report(&resumed.files),
+        closed = closed(&resumed.closed_spaces),
         unwitnessed = match resumed.unwitnessed {
             0 => String::new(),
             count => format!(
@@ -624,6 +634,24 @@ async fn resume(
         },
     );
     Ok(())
+}
+
+/// The spaces that the backup is too old for, and what is possible with them.
+fn closed(spaces: &[(rtk_types::SpaceId, rtk_types::Seq)]) -> String {
+    if spaces.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        "\n\nThese spaces can be read and take nothing new, because their histories are incomplete or conflict with the journals:",
+    );
+    for (space, missing) in spaces {
+        text.push_str(&format!(
+            "\n  {space}: first missing or conflicting message at {}",
+            missing.0
+        ));
+    }
+    text.push_str("\nCheck for a newer backup before accepting writes in any space. Restore it into another directory. Switching backups after the server has accepted writes may lose those messages or give one number to different messages. Members of spaces that stay closed can continue in a new space. Other spaces can go on.");
+    text
 }
 
 fn local_connection(state: &Path, out: &Path) -> Result<()> {

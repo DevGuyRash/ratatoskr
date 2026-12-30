@@ -36,7 +36,16 @@ pub fn key(directory: &Path) -> Result<VerifyingKey> {
 /// The key transparency this broker hosts, for its own members to pin (§5.1, §7.6). Nobody else
 /// observes the log, so it counts no witness: spaces on it are at most `sealed`.
 pub fn kt_trust(directory: &Path) -> Result<crate::KtTrust> {
-    let keys = keys(directory)?;
+    trust_from_keys(&keys(directory)?)
+}
+
+/// Read the public identity of an existing installation without creating any files.
+pub fn existing_identity(directory: &Path) -> Result<(VerifyingKey, crate::KtTrust)> {
+    let keys = rtk_broker::BrokerKeys::load(directory, rtk_broker::KT_KEY_NAME).map_err(domain)?;
+    Ok((keys.verifying_key(), trust_from_keys(&keys)?))
+}
+
+fn trust_from_keys(keys: &rtk_broker::BrokerKeys) -> Result<crate::KtTrust> {
     Ok(crate::KtTrust {
         origin: rtk_broker::KT_ORIGIN.into(),
         log_key: keys.transparency_key(),
@@ -106,18 +115,26 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     #[derive(Default, serde::Deserialize, serde::Serialize)]
     #[serde(deny_unknown_fields)]
     struct Storage {
+        progress_dir: Option<String>,
+        encryption_layer: Option<rtk_kt::EncryptionLayer>,
         at_rest_encryption: Option<String>,
         backup_retention_days: Option<u64>,
     }
-    let storage: Storage = match std::fs::read_to_string(directory.join("storage.toml")) {
+    let mut storage: Storage = match std::fs::read_to_string(directory.join("storage.toml")) {
         Ok(text) => toml::from_str(&text).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Storage::default(),
         Err(error) => return Err(io(error)),
     };
+    let progress = storage
+        .progress_dir
+        .take()
+        .map_or_else(String::new, |root| {
+            format!("progress_dir = {}\n", toml::Value::String(root))
+        });
     let storage = toml::to_string(&storage).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
-         [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n\
+         [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n{progress}\
          [store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
          {journal}\n\
          [trust]\nanchors = [\"trust.rce\"]\n\

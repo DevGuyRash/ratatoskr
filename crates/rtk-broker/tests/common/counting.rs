@@ -81,8 +81,8 @@ pub struct StandingReads {
 
 #[derive(Clone)]
 pub struct Counting<S> {
-    retained: bool,
     inner: S,
+    independent: bool,
     fence: Option<(SpaceId, Arc<tokio::sync::Barrier>)>,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
     lookups: Arc<Mutex<Vec<Scope>>>,
@@ -97,10 +97,11 @@ pub struct Counting<S> {
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
     appended_stall: Arc<Mutex<Option<ScopeStall>>>,
+    read_stall: Arc<Mutex<Option<ScopeStall>>>,
     generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
     generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
-    register_stall: Arc<Mutex<Option<RegisterStall>>>,
+    register_stall: Arc<Mutex<Vec<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     begin_stall: Arc<Mutex<Option<ScopeStall>>>,
     state_stall: Arc<Mutex<Option<(DedupKey, ScopeStall)>>>,
@@ -114,7 +115,7 @@ impl<S> Counting<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
-            retained: false,
+            independent: false,
             fence: None,
             reads: Arc::default(),
             lookups: Arc::default(),
@@ -129,6 +130,7 @@ impl<S> Counting<S> {
             standing_stall: Arc::default(),
             head_stall: Arc::default(),
             appended_stall: Arc::default(),
+            read_stall: Arc::default(),
             generation_task: Arc::default(),
             generation_stall: Arc::default(),
             page_stall: Arc::default(),
@@ -140,6 +142,14 @@ impl<S> Counting<S> {
             begin_waiters: Arc::default(),
             refused_fences: Arc::default(),
             begun_stall: Arc::default(),
+        }
+    }
+
+    /// Model independent placement over the test's local SQL databases.
+    pub fn independent(inner: S) -> Self {
+        Self {
+            independent: true,
+            ..Self::new(inner)
         }
     }
 
@@ -229,6 +239,16 @@ impl<S> Counting<S> {
         std::mem::take(&mut *self.lookups.lock().unwrap())
     }
 
+    pub fn hold_journal_read(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.read_stall, scope)
+    }
+
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
         std::mem::take(&mut *self.reads.lock().unwrap())
     }
@@ -299,7 +319,7 @@ impl<S> Counting<S> {
     ) {
         let (observed, seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
-        *self.register_stall.lock().unwrap() = Some(RegisterStall {
+        self.register_stall.lock().unwrap().push(RegisterStall {
             space,
             observed,
             released,
@@ -572,6 +592,10 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.ensure_space(space)
     }
 
+    fn generation(&self, space: SpaceId) -> impl Future<Output = StoreResult<Generation>> + Send {
+        self.inner.generation(space)
+    }
+
     async fn advance_generation(
         &self,
         space: SpaceId,
@@ -645,12 +669,11 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             }
         }
         let stall = {
-            let mut stall = self.register_stall.lock().unwrap();
-            if stall.as_ref().is_some_and(|stall| stall.space == space) {
-                stall.take()
-            } else {
-                None
-            }
+            let mut stalls = self.register_stall.lock().unwrap();
+            stalls
+                .iter()
+                .position(|s| s.space == space)
+                .map(|i| stalls.remove(i))
         };
         let value = self.inner.read_register(space, key).await;
         if let Some(stall) = stall {
@@ -674,6 +697,13 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
 }
 
 impl<S: JournalApplier> JournalApplier for Counting<S> {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        self.inner.begin_gap_mark(space, key).await
+    }
     type ApplyTxn = S::ApplyTxn;
 
     async fn begin_apply(
@@ -807,6 +837,10 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
 }
 
 impl<S: JournalStore> JournalStore for Counting<S> {
+    async fn recovery(&self) -> StoreResult<Option<rtk_store::Recovery>> {
+        self.inner.recovery().await
+    }
+
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         {
             let mut remaining = self.scopes_before_failure.lock().unwrap();
@@ -854,14 +888,24 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.head(scope).await
     }
 
-    fn read_from(
+    async fn read_from(
         &self,
         scope: Scope,
         position: u64,
         max: usize,
-    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send {
+    ) -> StoreResult<Vec<JournalEntry>> {
         self.reads.lock().unwrap().push((scope, position));
-        self.inner.read_from(scope, position, max)
+        let entries = self.inner.read_from(scope, position, max).await?;
+        let stall = self
+            .read_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(entries)
     }
 
     fn find_dedup(
@@ -922,9 +966,9 @@ impl<S: JournalStore> JournalStore for Counting<S> {
     }
 
     fn qualification(&self) -> Qualification {
-        if self.retained {
+        if self.independent {
             Qualification::Independent {
-                kind: IndependentKind::ObjectStore,
+                kind: IndependentKind::PostgresSynchronous,
             }
         } else {
             self.inner.qualification()
@@ -941,11 +985,6 @@ pub async fn restore_files(
     space: SpaceId,
     mut options: Start,
 ) -> rtk_broker::BrokerResult<TestBroker> {
-    fn retained<J>(store: J) -> Counting<J> {
-        let mut journal = Counting::new(store);
-        journal.retained = true;
-        journal
-    }
     options.restored = true;
     let head = env
         .journal_head(super::Db::Authority, Scope::Space(space))
@@ -964,8 +1003,8 @@ pub async fn restore_files(
             .unwrap();
         env.run(
             Counting::new(primary),
-            retained(authority),
-            retained(evidence),
+            Counting::independent(authority),
+            Counting::independent(evidence),
             options,
             true,
             env.seed,
@@ -979,8 +1018,8 @@ pub async fn restore_files(
         let evidence = SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
         env.run(
             Counting::new(primary),
-            retained(authority),
-            retained(evidence),
+            Counting::independent(authority),
+            Counting::independent(evidence),
             options,
             false,
             env.seed,

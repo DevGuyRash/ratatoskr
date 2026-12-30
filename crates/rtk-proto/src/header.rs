@@ -208,10 +208,22 @@ pub enum StateChange {
     Decline,
     /// Operationally close: completed.
     Complete,
-    /// Operationally close: cancelled.
+    /// Requester saw a holder when queuing cancellation. The sequenced lease decides (§14.4).
+    CancelDescendants,
+    /// Holder stopped, or requester saw no holder when queuing cancellation (§14.4).
     Cancel,
     /// Operationally close: dead-lettered.
     DeadLetter,
+    /// Conditional burn of this copy only (§8.8). A fresh salt keeps two
+    /// public headers from linking copies of the same source selection.
+    FollowBurn {
+        grant: [u8; 32],
+    },
+    /// Requester's salted commitment to its sealed acceptance appointment (§6.5).
+    Appoint([u8; 32]),
+    /// Appointment opening by the sequenced signer for an acceptance or resolution.
+    AppointedAccept([u8; 16]),
+    AppointedResolve([u8; 16]),
     /// Accept a closed request with evidence.
     Accept,
     /// Dispute a closed, accepted, or lapsed request.

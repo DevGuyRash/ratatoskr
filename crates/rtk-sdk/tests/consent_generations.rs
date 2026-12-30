@@ -947,7 +947,22 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
         },
     );
     common::consent::submits(&bob, &b, exception).await;
+    // An unreadable decision sorts before the valid exception. Keep it for repair.
+    let db = rusqlite::Connection::open(&bob.db).unwrap();
+    db.execute(
+        "INSERT INTO sdk_records(kind,key,value) VALUES ('derivative-decisions',zeroblob(32),x'ff')",
+        [],
+    )
+    .unwrap();
     assert!(bob.endpoint.publish_derivative_decisions().await.unwrap());
+    let kept: bool = db
+        .query_row(
+            "SELECT value=x'ff' FROM sdk_records WHERE kind='derivative-decisions' AND key=zeroblob(32)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(kept);
     says("after the exception").await;
     assert_eq!(quotes(closed[0], excerpt).await, Ok(()));
     assert_eq!(
@@ -1189,6 +1204,7 @@ async fn widened_by_an_external_controller(
         let mut policy = template.policy.clone();
         policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
         let options = rtk_sdk::space_management::CreationOptions {
+            default_burn: None,
             name: "widened".into(),
             policy: Some(policy),
             confidentiality: rtk_types::Confidentiality::Sealed,
@@ -1792,15 +1808,24 @@ impl Unconfirmed {
         bridged: bool,
         decision: impl Into<Option<rtk_proto::SignedControllerStatement>>,
     ) -> rtk_types::Outcome {
-        let endpoint = &self.bob.endpoint;
         let projection = rtk_policy::ConsentProjection {
             principal: self.bob.principal,
             space: self.space,
             cg,
             value,
             bridge_attachments: bridged.then_some(BRIDGE).into_iter().collect(),
-            published_at: endpoint.now(),
+            published_at: self.bob.endpoint.now(),
         };
+        self.is_refused_as(says, projection, decision).await
+    }
+
+    async fn is_refused_as(
+        &self,
+        says: bool,
+        projection: rtk_policy::ConsentProjection,
+        decision: impl Into<Option<rtk_proto::SignedControllerStatement>>,
+    ) -> rtk_types::Outcome {
+        let endpoint = &self.bob.endpoint;
         let (name, body) = match decision.into() {
             Some(decision) => (
                 "rtk-sdk.derivative-widening",
@@ -2468,5 +2493,194 @@ async fn an_offline_bridge_withdrawal_survives_a_general_refusal() {
         .await;
     }
     p.close().await;
+    t.close().await;
+}
+
+/// Bob allowed everything, which his phone cannot check: there it is still refused. While the phone is
+/// away, Bob's controllers sign there that his messages may stay in the space, which takes back a part of
+/// what he allowed. The laptop renews the same decision meanwhile and gets the generation. What the phone's
+/// signed decision takes back ends in force all the same, and what it grants does not, whether the phone
+/// reads of the renewal before it sends or the decision was `underway` to the broker by then.
+async fn a_signed_decision_loses_its_generation(seed: u64, underway: bool) {
+    let clock = common::OffClock::default();
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let mut t = Unconfirmed::undecided_by(pki, seed).await;
+    t.publishes(DerivativeValue::Deny).await;
+    let (phone, p) = t.links(seed + 3).await;
+    t.widens(DerivativeValue::Allow).await;
+    t.phone_read(&phone).await;
+    p.close().await;
+    let narrower = DerivativeValue::WithinSpace;
+    let body = phone.endpoint.derivative_widening(t.space, narrower).await;
+    let signed = common::consent::as_it_reads(&phone, body.unwrap());
+    let lost = phone.endpoint.widen_derivative_consent(signed).await;
+    let lost = lost.unwrap();
+    let sealed = if underway {
+        phone.endpoint.outbox_batch(1).await.unwrap()
+    } else {
+        Vec::new()
+    };
+    clock.advance(rtk_types::DurationMs::from_mins(31));
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.renew_derivative_consent(&t.b).await.unwrap()
+    })
+    .await;
+    eventually(&t.alice.endpoint, || async {
+        t.holds(&t.alice).await == (3, DerivativeValue::Allow, false)
+    })
+    .await;
+    for (_, message) in sealed {
+        let taken = t.broker.sequence_raw(phone.device, message).await;
+        assert!(taken.is::<rtk_proto::SendAccepted>());
+    }
+    let p = common::consent::online(&t.broker, &phone).await;
+    let refused = p.wait_accepted(lost, WAIT).await.unwrap_err();
+    let expected = if underway {
+        rtk_types::Outcome::CasConflict
+    } else {
+        rtk_types::Outcome::PolicyDenied
+    };
+    assert_eq!(rtk_types::HasOutcome::outcome(&refused), expected);
+    for member in [&t.alice, &t.bob] {
+        eventually(&member.endpoint, || async {
+            t.holds(member).await.1 == DerivativeValue::WithinSpace
+        })
+        .await;
+    }
+    assert_eq!(t.holds(&phone).await.1, DerivativeValue::Deny);
+    p.close().await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_decision_that_read_of_another_takes_back_what_it_would_have() {
+    a_signed_decision_loses_its_generation(5311, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_decision_sequenced_after_another_takes_back_what_it_would_have() {
+    a_signed_decision_loses_its_generation(5321, true).await;
+}
+
+/// Bob's controllers sign on two devices at once that his decision is widened, on the laptop to
+/// everything and on the phone to the space. The phone's comes later. It took nothing back from what Bob
+/// had published then, so it takes nothing from what he opened since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_widening_that_took_nothing_back_narrows_nothing() {
+    use rtk_types::{HasOutcome, Outcome};
+    let mut t = Unconfirmed::undecided(5331).await;
+    t.publishes(DerivativeValue::Deny).await;
+    let (phone, p) = t.links(5334).await;
+    p.close().await;
+    let narrower = DerivativeValue::WithinSpace;
+    let body = phone.endpoint.derivative_widening(t.space, narrower).await;
+    let signed = common::consent::as_it_reads(&phone, body.unwrap());
+    let lost = phone.endpoint.widen_derivative_consent(signed).await;
+    let lost = lost.unwrap();
+    t.widens(DerivativeValue::Allow).await;
+    let p = common::consent::online(&t.broker, &phone).await;
+    let refused = p.wait_accepted(lost, WAIT).await.unwrap_err().outcome();
+    assert!(matches!(
+        refused,
+        Outcome::PolicyDenied | Outcome::CasConflict
+    ));
+    let thread = phone.endpoint.space_info(t.space).await.unwrap();
+    let after = (phone.endpoint).send_text(t.space, thread.main_thread, "after it".into());
+    t.phone_sent(&phone, &p, after.await.unwrap()).await;
+    for member in [&t.alice, &t.bob] {
+        assert_eq!(t.holds(member).await, (2, DerivativeValue::Allow, false));
+    }
+    p.close().await;
+    t.close().await;
+}
+
+/// The first that Bob says about derivatives carries a time that has not come, so it is refused, and it
+/// still takes its generation. What he had said before that and arrives later opens nothing, for whoever
+/// joined in between as for the others. What he says next has a generation above both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_first_publication_leaves_its_generation_behind() {
+    use rtk_types::Outcome;
+    let t = Unconfirmed::undecided(5341).await;
+    let later = t.bob.endpoint.now();
+    let early = rtk_policy::ConsentProjection {
+        principal: t.bob.principal,
+        space: t.space,
+        cg: 4,
+        value: DerivativeValue::Allow,
+        bridge_attachments: [BRIDGE].into(),
+        published_at: later.saturating_add(rtk_types::DurationMs::from_days(1)),
+    };
+    let refused = t.is_refused_as(true, early, None).await;
+    assert_eq!(refused, Outcome::PolicyDenied);
+    let (newcomer, n) = t.admits(5344).await;
+    let all = [&t.bob, &t.alice, &t.reader, &newcomer];
+    let decided = async |member: &Member| {
+        let held = (member.endpoint).consent_projections(t.space, [t.bob.principal].into());
+        let day = rtk_types::DurationMs::from_days(1);
+        let held = held.await.unwrap();
+        held.fresh(t.bob.principal, t.space, member.endpoint.now(), day)
+            .map(|held| (held.cg, held.value))
+    };
+
+    let delayed = t.is_refused(3, DerivativeValue::Allow, true, None).await;
+    assert_eq!(delayed, Outcome::CasConflict);
+    let seq = t.bob.endpoint.space_info(t.space).await.unwrap().cursor;
+    t.read_through(seq).await;
+    t.phone_read(&newcomer).await;
+    for member in all {
+        assert_eq!(decided(member).await, None);
+    }
+
+    let opens = t.bob.endpoint.sync_bridge_consent(t.space, vec![]).await;
+    assert_eq!(opens.unwrap(), None);
+    t.publishes(DerivativeValue::Deny).await;
+    t.phone_read(&newcomer).await;
+    for member in all {
+        assert_eq!(decided(member).await, Some((5, DerivativeValue::Deny)));
+    }
+    n.close().await;
+    t.close().await;
+}
+
+/// A refusal is not lost because a generation that counts for nothing was above it: Bob's device publishes
+/// it again above that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_refusal_below_a_refused_publication_ends_in_force() {
+    let t = Unconfirmed::undecided(5351).await;
+    let time = t.bob.endpoint.now();
+    let mut said = rtk_policy::ConsentProjection {
+        principal: t.bob.principal,
+        space: t.space,
+        cg: 4,
+        value: DerivativeValue::Allow,
+        bridge_attachments: Default::default(),
+        published_at: time.saturating_add(rtk_types::DurationMs::from_days(1)),
+    };
+    let refused = t.is_refused_as(true, said.clone(), None).await;
+    assert_eq!(refused, rtk_types::Outcome::PolicyDenied);
+    said.cg = 2;
+    said.value = DerivativeValue::Deny;
+    said.published_at = time;
+    let endpoint = &t.bob.endpoint;
+    let thread = endpoint.space_info(t.space).await.unwrap().main_thread;
+    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-consent".into(),
+        body: rtk_codec::to_vec(&said).unwrap(),
+    });
+    let sent = endpoint.send(rtk_sdk::Compose::new(t.space, thread, control));
+    t.arrives(sent.await.unwrap()).await;
+    for member in [&t.bob, &t.alice, &t.reader] {
+        eventually(&member.endpoint, || async {
+            let held = member
+                .endpoint
+                .consent_projections(t.space, [t.bob.principal].into());
+            let day = rtk_types::DurationMs::from_days(1);
+            let now = member.endpoint.now();
+            let held = held.await.unwrap();
+            held.fresh(t.bob.principal, t.space, now, day)
+                .is_some_and(|held| (held.cg, held.value) == (5, DerivativeValue::Deny))
+        })
+        .await;
+    }
     t.close().await;
 }

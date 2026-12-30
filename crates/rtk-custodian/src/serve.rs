@@ -148,13 +148,22 @@ async fn serve_ingest(
     let Ok(mut stream) = connection.authenticate().await else {
         return;
     };
-    while let Ok(Ok(frame)) = timeout(IO_DEADLINE, stream.recv()).await {
+    while let Ok(Ok((diagnostics, frame))) = timeout(IO_DEADLINE, stream.recv_call()).await {
         if !tokens.is_active(stream.token_id()) {
             break;
         }
-        let frame = Zeroizing::new(frame);
         let (answer, keep) = match decode::<IngestCall>(&frame) {
-            Ok(call) => ingest_call(&custodian, &mut stream, &creators, &tokens, call).await,
+            Ok(call) => {
+                diagnostics
+                    .scope(ingest_call(
+                        &custodian,
+                        &mut stream,
+                        &creators,
+                        &tokens,
+                        call,
+                    ))
+                    .await
+            }
             Err(e) => (IngestAnswer::Refused(e.outcome), false),
         };
         let Ok(bytes) = rtk_codec::to_vec(&answer) else {
@@ -247,12 +256,17 @@ async fn serve_gate(
     let Ok(mut stream) = connection.authenticate().await else {
         return;
     };
-    while let Ok(Ok(frame)) = timeout(IO_DEADLINE, stream.recv()).await {
+    while let Ok(Ok((diagnostics, frame))) = timeout(IO_DEADLINE, stream.recv_call()).await {
         if !tokens.is_active(stream.token_id()) {
             break;
         }
         let answer = match decode::<GateCall>(&frame) {
-            Ok(call) => answer_gate(&custodian, call).await,
+            Ok(call) => {
+                diagnostics
+                    .sealed()
+                    .scope(answer_gate(&custodian, call))
+                    .await
+            }
             Err(e) => GateAnswer::Refused(e.outcome),
         };
         let Ok(bytes) = rtk_codec::to_vec(&answer) else {
@@ -287,6 +301,7 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .feed_query(handle, true)
             .await
             .unwrap_or_else(refused),
+        GateCall::Standing(proof) => custodian.standing(&proof).await.unwrap_or_else(refused),
         GateCall::ApplyFeed {
             handle,
             snapshot,
@@ -532,7 +547,7 @@ async fn call<T: serde::de::DeserializeOwned + serde::Serialize>(
     stream: &mut AuthenticatedStream,
     frame: &[u8],
 ) -> Result<T> {
-    stream.send(frame).await?;
+    stream.send_call(frame).await?;
     let answer = stream.recv().await?;
     decode(&answer)
 }

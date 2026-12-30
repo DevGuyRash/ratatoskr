@@ -65,7 +65,7 @@ pub struct BrokerBuilder<P, J> {
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     links: Option<Arc<dyn crate::router::LinkService>>,
     witnessed: Option<crate::journal::WitnessedHeads>,
-    inclusion: Option<OperatorInclusion>,
+    inclusion: Option<crate::OperatorRelease>,
     witnessing: Option<crate::witnessing::JournalWitnessing>,
     secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
@@ -75,8 +75,8 @@ pub struct BrokerBuilder<P, J> {
 
 /// The operator statement's inclusion in the release transparency log (§3.8), as that log's
 /// operator returned it for this broker's statement: endpoints check it against a fresh,
-/// witnessed head of the log ([`rtk_kt::verify_operator_statement`]). A broker without one
-/// serves its statement unlogged, and endpoints flag it.
+/// witnessed head of the log ([`rtk_kt::verify_operator_statement`]). A private deployment
+/// without a supplied proof publishes through its own release log.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OperatorInclusion {
     /// The release log's origin.
@@ -200,7 +200,14 @@ where
     /// Serve the operator statement's inclusion in the release transparency log (§3.8). It must
     /// include this broker's statement, or the broker does not start.
     pub fn operator_inclusion(mut self, inclusion: OperatorInclusion) -> Self {
-        self.inclusion = Some(inclusion);
+        self.inclusion = Some(crate::OperatorRelease {
+            inclusion,
+            consistency: Default::default(),
+        });
+        self
+    }
+    pub(crate) fn operator_release(mut self, release: crate::OperatorRelease) -> Self {
+        self.inclusion = Some(release);
         self
     }
     pub fn journal_witnessing(
@@ -397,27 +404,41 @@ where
             compute,
             tracker.clone(),
         );
+        let mut recovery =
+            crate::partner_return::Start::read(&journals.primary, &journals.evidence).await?;
         let pending = self.state_dir.join(crate::mirror::PENDING);
-        let partner_return = pending
+        let noted = pending
             .try_exists()
             .map_err(|e| BrokerError::Config(e.to_string()))?;
-        if partner_return {
-            let recovered = crate::mirror::read_heads(&pending)?;
-            let old = self
-                .witnessed
-                .as_ref()
-                .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
-            recovered.check_extension(Some(old), self.clock.now())?;
-            self.witnessed = Some(recovered);
+        if noted {
+            let recovered = crate::mirror::read_heads(&pending).map_err(|_| {
+                BrokerError::Config("cannot read partner-recovery.rce. Restore the intact recovery note or repeat the return on a fresh backup copy".into())
+            })?;
+            let old = self.witnessed.as_ref().ok_or_else(|| {
+                BrokerError::Config(
+                    "restore the independent witnessed heads before continuing the partner return"
+                        .into(),
+                )
+            })?;
+            if recovered.origin != old.origin
+                || recovered.log_key != old.log_key
+                || recovered.policy != old.policy
+            {
+                return Err(BrokerError::Config("partner-recovery.rce has a different journal identity. Preserve both checkpoints and recover from verified copies".into()));
+            }
+            recovered.check_extension(None, self.clock.now())?;
+            recovery.note = Some(recovered);
         }
         let start = self.clock.now();
         // A replay can commit both sides of a raised then lowered floor.
         // Keep the original cut through interrupted replay and retries.
-        let recovery = crate::wire::state_key("file-restore-cut", b"");
+        let cut = crate::wire::state_key("file-restore-cut", b"");
+        // Journals returned from a partner are ahead of this primary, as after a restore.
+        let files_restored = self.restored || recovery.pending().is_some();
         let authority = rtk_store::JournalKind::Authority;
         let mut backups = std::collections::BTreeMap::new();
         let mut file_start = self.file_fence.unwrap_or(start);
-        if self.restored {
+        if files_restored {
             for (_, scope) in journals.registry().await? {
                 if let rtk_proto::Scope::Space(space) = scope {
                     let changes: rtk_retention::policy::AttachmentFloors = journals
@@ -435,17 +456,17 @@ where
                 .primary
                 .begin_apply(authority, Scope::Deployment, None)
                 .await?;
-            if let Some(bytes) = tx.get(recovery).await? {
+            if let Some(bytes) = tx.get(cut).await? {
                 (file_start, backups) = decode(&bytes)?;
             } else {
-                tx.put(recovery, crate::wire::encode(&(file_start, &backups))?)
+                tx.put(cut, crate::wire::encode(&(file_start, &backups))?)
                     .await?;
             }
             tx.commit().await?;
         } else if !self.postgres
             && journals
                 .primary
-                .state(authority, Scope::Deployment, recovery)
+                .state(authority, Scope::Deployment, cut)
                 .await?
                 .is_some()
         {
@@ -456,19 +477,27 @@ where
                 .primary
                 .begin_apply(authority, Scope::Deployment, None)
                 .await?;
-            tx.delete(recovery).await?;
+            tx.delete(cut).await?;
             tx.commit().await?;
         }
-        let mut report = journals
+        let (mut report, pending_gaps) = journals
             .restore(
                 self.restored,
                 self.embedded,
-                partner_return,
+                &recovery,
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
             .await?;
-        if partner_return {
+        let gap_report = self.state_dir.join(crate::mirror::GAP_REPORT);
+        let listed = gap_report
+            .try_exists()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        // Only journals that are whole can show that a list has become empty.
+        if pending_gaps.is_some()
+            || listed && report.mode == ServingMode::Serving
+            || !report.evidence_gaps.is_empty() && (self.restored || listed)
+        {
             let mut list = String::new();
             for (space, gap) in &report.evidence_gaps {
                 list.push_str(&format!(
@@ -476,16 +505,16 @@ where
                     gap.request_id, gap.outcome
                 ));
             }
-            crate::witnessing::persist(
-                &self.state_dir.join(crate::mirror::GAP_REPORT),
-                list.as_bytes(),
-            )?;
+            crate::witnessing::persist(&gap_report, list.as_bytes())?;
         }
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
         for (space, gap) in &report.evidence_gaps {
             tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
+        }
+        for (space, missing) in &report.closed_spaces {
+            tracing::warn!(%space, missing = missing.0, "{}", crate::journal::SPACE_CLOSED);
         }
         for (kind, scope) in &report.unwitnessed {
             tracing::warn!(
@@ -505,7 +534,7 @@ where
             self.restored,
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"), &self.keys);
-        if self.restored && report.mode == ServingMode::Serving {
+        if files_restored && report.mode == ServingMode::Serving {
             report.files = blobs
                 .reconcile(&journals.primary, backups, file_start, self.clock.now())
                 .await?;
@@ -513,7 +542,7 @@ where
                 .primary
                 .begin_apply(authority, Scope::Deployment, None)
                 .await?;
-            tx.delete(recovery).await?;
+            tx.delete(cut).await?;
             tx.commit().await?;
             tracing::warn!(withheld=report.files.withheld, missing=report.files.missing, deferred_until=?report.files.deferred_until,"restore gap in file uses");
         }
@@ -552,27 +581,14 @@ where
             .transpose()?;
         let statement: SignedOperatorStatement =
             rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
-        let inclusion = match &self.inclusion {
-            Some(inclusion) => {
-                let head = inclusion.checkpoint.head();
-                if head.origin != inclusion.origin
-                    || rtk_kt::verify_inclusion(
-                        head,
-                        inclusion.log_index,
-                        &statement.statement.digest()?,
-                        &inclusion.inclusion_proof,
-                    )
-                    .is_err()
-                {
-                    return Err(BrokerError::Config(
-                        "the operator statement's log inclusion does not include this statement"
-                            .into(),
-                    ));
-                }
-                Some(Bytes::from(rtk_codec::to_vec(inclusion)?))
-            }
-            None => None,
-        };
+        let operator = crate::operator::Publication::open(
+            &self.state_dir,
+            &self.keys,
+            statement.statement.digest()?,
+            self.inclusion,
+            publisher.is_some(),
+            self.clock.now(),
+        )?;
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
         // Before any session can start its admission check, establish the
@@ -620,6 +636,7 @@ where
             None => None,
         };
         let shared = Arc::new(Shared {
+            operator,
             trace: Default::default(),
             enrollment: self.enrollment,
             enrollment_relay: Default::default(),
@@ -695,7 +712,58 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
-        let begun = match crate::tenure::begin(&shared, self.restored).await {
+        let begin = async {
+            let returned = pending_gaps.filter(|_| report.mode == ServingMode::Serving);
+            // A delayed starter should discover another member's completion
+            // before taking its generation. Check again after journaling marks.
+            recovery
+                .check_start(&shared.journals.primary, &shared.journals.evidence, false)
+                .await?;
+            let begun = crate::tenure::begin(&shared, self.restored).await?;
+            if let Some(pending_gaps) = returned {
+                if !begun && !pending_gaps.is_empty() {
+                    let requests = pending_gaps
+                        .values()
+                        .map(|(_, requests)| requests.len())
+                        .sum();
+                    return Err(crate::partner_return::needs_majority(requests));
+                }
+                crate::mirror::boundary("reported")?;
+                for (space, (position, requests)) in pending_gaps {
+                    let owned = crate::space::acquire_space_lease(&shared, space).await?;
+                    shared
+                        .journals
+                        .journal_gaps(space, owned.lease, position, &requests)
+                        .await?;
+                }
+                // No publisher or client runs until every mark is replayable.
+                crate::mirror::boundary("marked")?;
+            }
+            recovery
+                .check_start(
+                    &shared.journals.primary,
+                    &shared.journals.evidence,
+                    report.mode == ServingMode::Serving,
+                )
+                .await?;
+            if recovery.pending().is_some() && report.mode == ServingMode::Serving {
+                crate::mirror::boundary("completed")?;
+            }
+            if noted && report.mode == ServingMode::Serving {
+                std::fs::remove_file(&pending)
+                    .or_else(|error| match error.kind() {
+                        // Another directory began this return.
+                        std::io::ErrorKind::NotFound => Ok(()),
+                        _ => Err(error),
+                    })
+                    .and_then(|()| rtk_crypto::private_fs::sync_directory(&shared.state_directory))
+                    .map_err(|e| BrokerError::Config(format!(
+                        "cannot retire partner-recovery.rce: {e}. Repair the state directory and retry ordinary startup"
+                    )))?;
+            }
+            Ok(begun)
+        };
+        let begun = match begin.await {
             Ok(begun) => begun,
             Err(error) => {
                 shared.cancel.cancel();
@@ -705,7 +773,8 @@ where
             }
         };
         crate::tenure::watch(&shared, &sessions, self.restored, begun);
-        report.kt_complete = crate::kt::recover(&shared).await;
+        report.kt_complete = rtk_env::failpoint!("broker.initial_kt_recovery").is_ok()
+            && crate::kt::recover(&shared).await;
         crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         shared.tracker.spawn(crate::device_sessions::run(
@@ -777,7 +846,6 @@ where
             #[cfg(not(feature = "gateway-links"))]
             links: self.links,
             statement,
-            inclusion,
         });
         for kind in [
             rtk_store::JournalKind::Authority,

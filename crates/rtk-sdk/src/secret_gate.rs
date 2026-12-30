@@ -451,10 +451,11 @@ pub(crate) async fn take_feeds(
             let round = apply_feed_snapshot(ctx, at.as_ref(), &query, &snapshot)?;
             let mut waiting = false;
             for space in &query.spaces {
-                waiting |= ctx.tx.exists("burn-sync-error", space.as_bytes())?
+                waiting |= crate::burn_sync::unread(ctx.tx, *space)?
                     || ctx
                         .tx
-                        .any_with_prefix("native-burn-pending", space.as_bytes())?;
+                        .any_with_prefix("native-burn-pending", space.as_bytes())?
+                        && !crate::burn_sync::closed(ctx.tx, *space)?;
             }
             Ok((round, waiting))
         })

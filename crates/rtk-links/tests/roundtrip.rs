@@ -89,6 +89,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
                 created_at: NOW,
                 source_label: ConfidentialityLabel::Sealed,
                 level,
+                view_kind: None,
                 content_digest: [0; 32],
             };
             Some(

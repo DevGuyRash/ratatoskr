@@ -30,6 +30,8 @@ pub struct Held {
     pub spaces: Vec<rtk_types::SpaceId>,
     /// Only from the client's own next change of the space's group on.
     pub from_commit: bool,
+    /// Only what follows the next control of this device that the client gets.
+    pub after_control: Option<rtk_types::DeviceId>,
 }
 /// A client's connection that hears everything but what the broker has sequenced in a held space.
 /// That waits, in order, until the space is let go, so a test decides when a member learns what
@@ -46,6 +48,7 @@ impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Holding<C> {
             inner,
             held: self.held.subscribe(),
             committed: Default::default(),
+            controlled: false,
             waiting: Default::default(),
         };
         Ok((transport, exporter))
@@ -56,6 +59,8 @@ pub struct HoldingTransport<T> {
     held: tokio::sync::watch::Receiver<Held>,
     /// The spaces whose group the client changed since anything was held.
     committed: std::collections::BTreeSet<rtk_types::SpaceId>,
+    /// Whether the control that is waited for has come since anything was held.
+    controlled: bool,
     waiting: std::collections::VecDeque<rtk_proto::Frame>,
 }
 /// The space `frame` tells of something sequenced in.
@@ -91,6 +96,7 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for HoldingTranspor
             let held = self.held.borrow_and_update().clone();
             if held.spaces.is_empty() {
                 self.committed.clear();
+                self.controlled = false;
             }
             if held.spaces.is_empty()
                 && let Some(frame) = self.waiting.pop_front()
@@ -103,6 +109,12 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for HoldingTranspor
                     let waits = sequenced_in(&frame).is_some_and(|space| {
                         held.spaces.contains(&space)
                             && (!held.from_commit || self.committed.contains(&space))
+                            && (held.after_control.is_none() || self.controlled)
+                    });
+                    self.controlled |= frame.open::<rtk_proto::Deliver>().is_ok_and(|sent| {
+                        let header = &sent.header.statement;
+                        header.kind == rtk_types::Kind::Control
+                            && held.after_control == Some(header.sender_device)
                     });
                     if !waits {
                         return Ok(frame);
@@ -187,6 +199,7 @@ where
                 link_webhook_log_retention: "test lifetime".into(),
                 join_request_retention: "test lifetime".into(),
                 call_metadata_retention: "test lifetime".into(),
+                encryption_layer: None,
                 at_rest_encryption: "test fixture only".into(),
                 backup_retention_days: None,
                 legal_demand_policy: "test fixture only".into(),

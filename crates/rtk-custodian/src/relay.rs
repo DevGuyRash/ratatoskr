@@ -121,6 +121,9 @@ impl Custodian {
         child_leak: SliceId,
         now: Timestamp,
     ) -> Result<Decided> {
+        if record.carried.is_some() {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         self.check_feed(record, self.now())?;
         // What the policy, and so every reader of the relay certificate, calls this custodian.
         let me = self.inner.keys.named_in(&record.bundle.policy);
@@ -442,6 +445,7 @@ impl Custodian {
                 let entry = txn.record(
                     keys,
                     UseLedgerEntry {
+                        receipt: None,
                         readers: {
                             let mut readers = crate::state::ledger_readers(&record.bundle.policy);
                             readers.insert(call.request.recipient.principal);

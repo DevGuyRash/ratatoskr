@@ -136,6 +136,7 @@ async fn open(state: &Path, gateway: bool, pins: &Installation) -> Result<Custod
                 &dir.join("custody"),
                 rtk_crypto::MachineKey::load_or_create,
                 "keys",
+                None,
             )?,
             None,
         )

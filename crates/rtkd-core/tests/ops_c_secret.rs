@@ -414,6 +414,7 @@ async fn seed(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(
@@ -474,10 +475,11 @@ async fn seed(
         .accept(
             payload,
             AcceptFacts {
+                repair: None,
+                standing: None,
                 creator_root: creator.root,
                 space,
                 sequencer: None,
-                twin_of: None,
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,
@@ -1452,6 +1454,85 @@ async fn up(daemon: &Daemon) -> UpResult {
 /// Prepare an import through the daemon and stream its value straight to the custodian's
 /// ingest socket; the import is then pending its activation ceremony.
 async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleId {
+    uploaded_policy(daemon, metadata).await.handle
+}
+
+#[tokio::test]
+async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let mut metadata = import_metadata(&up(&daemon).await);
+    metadata.policy.contained_uses.clear();
+    metadata.policy.bound_uses = ["health", "create", "lookup", "delete"]
+        .into_iter()
+        .map(|operation| {
+            serde_json::from_value(serde_json::json!({
+                "adapter":"shlink","operation":operation,"charged":false,
+                "parameters":{
+                    "hosting":{"kind":"enumeration","values":["shared-operator"]},
+                    "identity_pin":{"kind":"enumeration","values":["ab".repeat(32)]}
+                },
+                "destination":{"kind":"origin","origin":"https://short.example"},
+                "rate":{"uses":10,"per":60000}
+            }))
+            .unwrap()
+        })
+        .collect();
+    let policy = uploaded_policy(&daemon, metadata.clone()).await;
+    for operation in ["health", "create", "lookup", "delete"] {
+        let clause = policy.clause(&format!("bound:shlink:{operation}")).unwrap();
+        assert_eq!(
+            clause.destination,
+            Destination::Origin {
+                origin: "https://short.example".into(),
+                identity_pin: [0xab; 32]
+            }
+        );
+        assert!(!clause.parameters.contains_key("identity_pin"));
+
+        assert!(
+            matches!(clause.parameters.get("hosting"), Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) if modes.len()==1 && modes.contains("shared-operator"))
+        );
+    }
+
+    // A different operator pin cannot silently replace the creator's.
+    let provision = rtkd_core::custody::NetworkProvision {
+        ca: rtk_testkit::TestCa::new().cert_der().as_ref().to_vec(),
+        destinations: vec![rtkd_core::custody::PinnedDestination {
+            origin: "https://short.example".into(),
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            spki: [0xcd; 32],
+        }],
+        postgres: None,
+    };
+    std::fs::write(
+        state.path().join("custodian-network.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+    metadata.display_name = "conflicting server".into();
+    assert_eq!(
+        reported(
+            daemon
+                .client
+                .call::<ops::SecretPut>(
+                    &SecretPutRequest {
+                        source: Default::default(),
+                        metadata,
+                        generate: None,
+                        exchange: None,
+                        rotates: None,
+                    },
+                    DEADLINE
+                )
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    daemon.stop().await;
+}
+
+async fn uploaded_policy(daemon: &Daemon, metadata: SecretMetadataInput) -> UsePolicy {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
     let Reply::Completed {
@@ -1528,9 +1609,7 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
         rtk_proto::CeremonyClass::SecretActivation,
         "an import is activated by its own ceremony class (§7.11)"
     );
-    rtk_codec::from_slice::<UsePolicy>(&proposal.decision)
-        .unwrap()
-        .handle
+    rtk_codec::from_slice::<UsePolicy>(&proposal.decision).unwrap()
 }
 
 /// The deterministic, single-line 32-byte fixture preserves the declared length and avoids
@@ -2236,6 +2315,7 @@ async fn remote_secret(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(
@@ -2292,10 +2372,11 @@ async fn remote_secret(
         .accept(
             payload,
             AcceptFacts {
+                repair: None,
+                standing: None,
                 creator_root: creator.root,
                 space,
                 sequencer: None,
-                twin_of: None,
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,

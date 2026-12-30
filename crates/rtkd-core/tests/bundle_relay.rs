@@ -223,6 +223,7 @@ async fn a_courier_can_change_nothing_in_a_relayed_send() {
     let spliced = Signed::sign(
         SendMessage {
             file_instruction: None,
+            audit: None,
             header: first.statement.header.clone(),
             mls: second.statement.mls.clone(),
             device_generation: first.statement.device_generation,

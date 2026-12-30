@@ -814,10 +814,10 @@ pub async fn journey(report: &mut Report, across: bool) {
         .slack_says("U0ANN", "hello from the channel", false);
     // The bridge tells its operator what it lacks for that, and takes it up while it runs.
     eventually("the service's log names the missing credential", || {
-        let log = must(Command::new("/usr/bin/journalctl").args(["-u", &slack.unit()]));
+        let log = must(Command::new(program("rtk")).args(["logs", "--system", "--level", "warn"]));
         (log.contains("`[credentials]` has no `slack-socket`"))
             .then_some(())
-            .ok_or(log)
+            .ok_or_else(|| "missing bridge warning".to_owned())
     });
     assert_eq!(platform.fake.sessions().0, 0);
     let socket = platform.app_token();

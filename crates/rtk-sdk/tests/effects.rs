@@ -282,6 +282,7 @@ where
     head.hash = rtk_proto::EntryHash([7; 32]);
     let incomplete = rtk_proto::Signed::sign(
         rtk_sdk::EvidenceHead {
+            gaps: Default::default(),
             space,
             nonce,
             head,
@@ -546,6 +547,7 @@ where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
+    broker.serve_evidence();
     let ca = TestCa::new();
     let fake = ExternalFake::start(
         &ca,
@@ -854,6 +856,8 @@ async fn an_agent_executes_its_own_request_and_not_its_delegates_unlisted_one() 
 #[derive(Clone, Copy, PartialEq)]
 enum Between {
     Nothing,
+    /// The first executor recorded the outcome before it stopped.
+    Recorded,
     /// The answer to the first lookup is lost.
     LostLookup,
     /// Before anybody takes the request, the replacement misses a limit on another one for good, is let
@@ -898,6 +902,9 @@ async fn takeover_at<P, J>(
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
     let transient_lookup = between == Between::LostLookup;
+    if op == CHARGE_E2 {
+        broker.serve_evidence();
+    }
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, mode).await;
     let port = broker.listen_wss(&ca).await;
@@ -997,6 +1004,7 @@ async fn takeover_at<P, J>(
     } else {
         let end = match between {
             Between::ReturnUncalled => "executor.pb2",
+            Between::Recorded => "executor.pb4",
             _ => "executor.pb3",
         };
         failpoints::set(end, Action::Error);
@@ -1089,13 +1097,27 @@ async fn takeover_at<P, J>(
         broker.replay_evidence(&carol.endpoint, space).await;
     }
     let outcome = replacement.run(&c, space, request, &system).await.unwrap();
-    assert_eq!(
-        fake.counts().performed,
-        performed,
-        "the effect is not duplicated"
-    );
+    if between == Between::Recorded {
+        // The sealed details may not have come here. The key finds the answer then.
+        let EffectOutcome::Done { response, result } = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(response.body, br#"{"outcome":1}"#);
+        assert_eq!(fake.counts().requests, 1);
+        let told = delivered(&alice, space, request, result).await;
+        assert_eq!(told.status, ResultStatus::Completed);
+        assert!(!told.output_unavailable);
+        assert_eq!(told.output, br#"{"outcome":1}"#);
+        a.close().await;
+        c.close().await;
+        return;
+    }
+    let repeated = op == CHARGE_E2 && mode == ExternalMode::NonConforming;
+    assert_eq!(fake.counts().performed, performed + u64::from(repeated));
+    assert_eq!(fake.counts().duplicates, u64::from(repeated));
     if between.returns() {
-        assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+        let given = carol.endpoint.next_dispatch().await.unwrap();
+        assert!(given.is_none(), "{given:?}");
         assert_ne!(answer(&alice, space, request).await, STALE);
     }
     match op {
@@ -1137,12 +1159,55 @@ async fn takeover_at<P, J>(
                     == Some(ResultStatus::Completed)
             })
             .await;
+            // Neither claimant asked for an explanation before running.
+            // The result delivered to the sender carries the same count as
+            // the replacement's durable log, including after a negative GET.
+            assert_eq!(
+                replacement.duplicates(space, request).await.unwrap(),
+                u64::from(repeated)
+            );
+            let message = alice.endpoint.request_trace_message(request).await.unwrap();
+            let report = alice
+                .endpoint
+                .explain_message(message, false, Some(request))
+                .await
+                .unwrap();
+            let Some(rtk_explain::explain::Item::Request(detail)) = report.detail() else {
+                panic!("request detail missing")
+            };
+            assert_eq!(detail.possible_duplicates, u64::from(repeated));
+            if repeated {
+                use rtk_testkit::ExternalRequest::{Lookup, Send};
+                assert!(
+                    matches!(fake.requests().as_slice(), [Send(Some(a)), Lookup(b), Send(Some(c))] if a == b && b == c)
+                );
+                a.close().await;
+                c.close().await;
+                return;
+            }
+            broker.replay_evidence(&carol.endpoint, space).await;
+            let attempts = replacement.attempt_records(space, request).await.unwrap();
+            let outcomes = replacement.outcome_records(space, request).await.unwrap();
+            assert_eq!((attempts.len(), outcomes.len()), (1, 1));
+            let attempt = &attempts[0].statement;
+            let outcome = outcomes[0].verify(&carol.endpoint.device_key()).unwrap();
+            assert_eq!(
+                (attempt.executor, attempt.claim_generation),
+                (bob.device, Generation(1))
+            );
+            assert_eq!(
+                (outcome.executor, outcome.claim_generation),
+                (carol.device, Generation(2))
+            );
+            assert_eq!(outcome.attempt_id, attempt.attempt_id);
+            assert_eq!(outcome.status, rtk_proto::OutcomeStatus::Done);
         }
         _ => {
-            // E3 `at-most-once`: Bob's journaled attempt has no outcome, and his sealed copy is
-            // not the journal, so the step is `outcome-unknown: evidence-gap` for the
-            // reconciler; Carol never calls again.
-            let reason = Some(UnknownReason::EvidenceGap);
+            // E3 `at-most-once`: Bob's journaled attempt has no outcome, so the step is
+            // `outcome-unknown` for the reconciler; Carol never calls again. Where the server
+            // shows no journal, his sealed copy does not replace it: `evidence-gap`.
+            let shown = between.returns() || between == Between::RefusedFirst;
+            let reason = (!shown).then_some(UnknownReason::EvidenceGap);
             assert_eq!(outcome, EffectOutcome::OutcomeUnknown { reason });
             assert_eq!(fake.counts().requests, 1);
         }
@@ -1291,6 +1356,229 @@ async fn a_replacement_executor_finds_an_e2_outcome_by_lookup_without_duplicatin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_reports_the_duplicate_when_the_provider_forgot_its_key() {
+    let _serial = FAILPOINTS.lock().await;
+    let forgets = ExternalMode::NonConforming;
+    takeover(CHARGE_E2, e2_target, forgets, Between::Nothing).await;
+}
+
+/// §19 step 4. Restoring a missing journal reopens lookup, never a POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marked_e2_recovers_by_key_only_on_positive_evidence() {
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    let _serial = FAILPOINTS.lock().await;
+    for found in [true, false] {
+        let t = team(3180, PrincipalKind::Agent).await;
+        t.broker.serve_evidence();
+        let ca = TestCa::new();
+        let mode = if found {
+            ExternalMode::Conforming {
+                retention: Duration::from_secs(30 * 86400),
+            }
+        } else {
+            ExternalMode::NonConforming
+        };
+        let fake = ExternalFake::start(&ca, mode).await;
+        let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+        let space = t.space;
+        let request =
+            effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, CHARGE_E2, 7).await;
+        let first = EffectRunner::new(t.bob.endpoint.clone());
+        first
+            .claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+        failpoints::set("executor.pb3", Action::Error);
+        let interrupted = first.run(&t.b, space, request, &system).await;
+        failpoints::remove("executor.pb3");
+        assert!(interrupted.is_err());
+        t.b.close().await;
+        t.broker.mark_evidence_gap(request);
+        t.clock.advance(DurationMs::from_mins(11));
+        let endpoint = &t.carol.endpoint;
+        endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        let next = EffectRunner::new(endpoint.clone());
+        next.claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+        let result = next.run(&t.c, space, request, &system).await.unwrap();
+        assert!(matches!(fake.requests().as_slice(), [Send(Some(a)), Lookup(b)] if a == b));
+        if found {
+            assert!(matches!(result, EffectOutcome::Done { .. }));
+        } else {
+            assert_eq!(
+                result,
+                EffectOutcome::OutcomeUnknown {
+                    reason: Some(rtk_types::UnknownReason::EvidenceGap)
+                }
+            );
+        }
+        t.c.synchronize_evidence(space).await.unwrap();
+        let inbox = endpoint.unknown_effects(Some(space)).await.unwrap();
+        assert_eq!(
+            inbox
+                .effects
+                .iter()
+                .any(|e| e.request == request && e.evidence_gap),
+            !found
+        );
+        t.a.close().await;
+        t.c.close().await;
+    }
+}
+
+/// §21.3. Two executors stop after their POSTs and the provider
+/// retains neither key. The third has no local log of either call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_third_executor_reports_both_possible_e2_duplicates() {
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3181, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, CHARGE_E2, 7).await;
+    for (member, client, generation) in [(&t.bob, &t.b, 1), (&t.carol, &t.c, 2)] {
+        if generation == 2 {
+            member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        }
+        let runner = EffectRunner::new(member.endpoint.clone());
+        runner
+            .claim(client, space, request, Generation(generation))
+            .await
+            .unwrap();
+        failpoints::set("executor.pb3", Action::Error);
+        let result = runner.run(client, space, request, &system).await;
+        failpoints::remove("executor.pb3");
+        assert!(result.is_err());
+        assert_eq!(fake.counts().performed, generation);
+        t.clock.advance(DurationMs::from_mins(11));
+    }
+    let endpoint = &t.alice.endpoint;
+    endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    let runner = EffectRunner::new(endpoint.clone());
+    runner
+        .claim(&t.a, space, request, Generation(3))
+        .await
+        .unwrap();
+    let EffectOutcome::Done { result, .. } =
+        runner.run(&t.a, space, request, &system).await.unwrap()
+    else {
+        panic!("the third executor completes the charge")
+    };
+    assert!(
+        matches!(fake.requests().as_slice(), [Send(Some(a)), Lookup(b), Send(Some(c)), Lookup(d), Send(Some(e))] if a == b && b == c && c == d && d == e)
+    );
+    assert_eq!(fake.counts().duplicates, 2);
+    let rtk_proto::Payload::Result(payload) =
+        endpoint.visible_message(result).await.unwrap().payload
+    else {
+        panic!("result missing")
+    };
+    assert_eq!(payload.possible_duplicates, 2);
+    let message = endpoint.request_trace_message(request).await.unwrap();
+    let report = endpoint
+        .explain_message(message, false, Some(request))
+        .await
+        .unwrap();
+    let Some(rtk_explain::explain::Item::Request(detail)) = report.detail() else {
+        panic!("request detail missing")
+    };
+    assert_eq!(detail.possible_duplicates, 2);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// §19, §21.3. A complete replay does not retire a restore mark.
+/// Without that mark the successor can deliver the recorded result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_reports_tolerated_e3_duplicates_unless_restore_requires_confirmation() {
+    let _serial = FAILPOINTS.lock().await;
+    for marked in [true, false] {
+        let t = team(3191, PrincipalKind::Agent).await;
+        t.broker.serve_evidence();
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+        let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e3_tolerant_target(&fake));
+        let space = t.space;
+        let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, PING_E3, 7).await;
+        let first = EffectRunner::new(t.bob.endpoint.clone());
+        first
+            .claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+        fake.queue(Disposition::FailAfter(503));
+        // Stop at each outcome append. The first is ambiguous, the
+        // second definite, neither one has a queued result.
+        for count in 1..=2 {
+            failpoints::set("executor.pb4", Action::Error);
+            let interrupted = first.run(&t.b, space, request, &system).await;
+            failpoints::remove("executor.pb4");
+            assert!(interrupted.is_err());
+            assert_eq!(fake.counts().performed, count);
+        }
+        assert_eq!(fake.counts().performed, 2);
+        t.b.close().await;
+        if marked {
+            t.broker.mark_evidence_gap(request);
+        }
+        t.clock.advance(DurationMs::from_mins(11));
+        t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        let endpoint = &t.carol.endpoint;
+        let next = EffectRunner::new(endpoint.clone());
+        next.claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+        t.c.synchronize_evidence(space).await.unwrap();
+        let inbox = endpoint.unknown_effects(Some(space)).await.unwrap();
+        assert_eq!(
+            inbox
+                .effects
+                .iter()
+                .any(|e| e.request == request && e.evidence_gap),
+            marked
+        );
+        let ended = next.run(&t.c, space, request, &system).await.unwrap();
+        assert_eq!(fake.counts().performed, 2);
+        if marked {
+            assert_eq!(
+                ended,
+                EffectOutcome::OutcomeUnknown {
+                    reason: Some(UnknownReason::EvidenceGap)
+                }
+            );
+        } else {
+            let EffectOutcome::Done { result, .. } = ended else {
+                panic!("missing delivery")
+            };
+            let rtk_proto::Payload::Result(payload) =
+                endpoint.visible_message(result).await.unwrap().payload
+            else {
+                panic!("missing result")
+            };
+            assert_eq!(payload.possible_duplicates, 1);
+            let message = endpoint.request_trace_message(request).await.unwrap();
+            let report = endpoint
+                .explain_message(message, false, Some(request))
+                .await
+                .unwrap();
+            let Some(rtk_explain::explain::Item::Request(detail)) = report.detail() else {
+                panic!("missing explanation")
+            };
+            assert_eq!(detail.possible_duplicates, 1);
+        }
+        t.a.close().await;
+        t.c.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_executor_hands_an_unknown_e3_outcome_to_the_reconciler() {
     let _serial = FAILPOINTS.lock().await;
     let (mode, between) = (ExternalMode::NonConforming, Between::Nothing);
@@ -1318,6 +1606,28 @@ impl rtk_sdk::ExternalSystem for LoseLookup<'_> {
         let _lost = self.0.lookup(permit).await;
         rtk_sdk::LookupAnswer::Unknown
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_delivers_the_answer_of_an_effect_the_journal_shows_as_done() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = ManualClock::new(Timestamp::from_millis(
+        SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis(),
+    ));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    Box::pin(takeover_at(
+        &pki,
+        &clock,
+        &broker,
+        CHARGE_E2,
+        e2_target,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+        Between::Recorded,
+    ))
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1699,6 +2009,144 @@ async fn an_ambiguous_at_least_once_e3_effect_is_retried_and_the_duplicate_count
     p.b.close().await;
 }
 
+/// The gateway uses at-most-once adapters. Exercise its shared status reader
+/// with an operation that permits a second attempt after an ambiguous answer.
+#[cfg(feature = "secret-driver")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_refusal_cannot_settle_an_earlier_attempt() {
+    let _serial = FAILPOINTS.lock().await;
+    let p = pair(PING_E3, 321).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let limits = Limits {
+        absolute: DurationMs::from_secs(2),
+        ..Limits::default()
+    };
+    let system = HttpSystem::new(network, limits, e3_tolerant_target(&fake));
+    fake.queue(Disposition::DelayAfter(Duration::from_secs(3)));
+    fake.queue(Disposition::FailBefore(422));
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    runner.run(&p.b, p.space, p.request, &system).await.unwrap();
+    assert_eq!(fake.counts().requests, 2);
+    assert_eq!(fake.counts().performed, 1);
+    assert_eq!(runner.attempts(p.space, p.request).await.unwrap().len(), 2);
+    assert_eq!(
+        rtk_sdk::secret_driver::bound::recorded(&runner, p.space, p.request)
+            .await
+            .0,
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    p.a.close().await;
+    p.b.close().await;
+}
+
+/// §10.2, §10.4. How the first attempt ended says nothing about the second, which a person allowed
+/// and which stopped right behind its call. Nobody makes a third, whenever the first one's outcome
+/// came into the journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_outcome_does_not_repeat_or_settle_the_latest_attempt() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::OutcomeStatus;
+    let _serial = FAILPOINTS.lock().await;
+    let late = [OutcomeStatus::FailedDefinite, OutcomeStatus::Done];
+    for (seed, late) in (3361..)
+        .step_by(10)
+        .zip([None].into_iter().chain(late.map(Some)))
+    {
+        let t = team(seed, PrincipalKind::Agent).await;
+        t.broker.serve_evidence();
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+        let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+        let space = t.space;
+        let request =
+            effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, NOTIFY_E3, 7).await;
+        let bob = EffectRunner::new(t.bob.endpoint.clone());
+        bob.claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+        fake.queue(Disposition::FailBefore(422));
+        let boundary = if late.is_none() {
+            "executor.pb4"
+        } else {
+            "executor.pb3"
+        };
+        failpoints::set(boundary, Action::Error);
+        let first = bob.run(&t.b, space, request, &system).await;
+        failpoints::remove(boundary);
+        assert!(first.is_err(), "{first:?}");
+        let attempt = bob
+            .journaled_attempt(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .statement;
+        t.a.synchronize_evidence(space).await.unwrap();
+        reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedNotDone)
+            .await
+            .unwrap();
+        t.b.synchronize_evidence(space).await.unwrap();
+        failpoints::set("executor.pb3", Action::Error);
+        let second = bob.run(&t.b, space, request, &system).await;
+        failpoints::remove("executor.pb3");
+        assert!(second.is_err(), "{second:?}");
+        assert_eq!((fake.counts().requests, fake.counts().performed), (2, 1));
+        if let Some(status) = late {
+            let key = t
+                .bob
+                .keystore
+                .signing_key(rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap();
+            let outcome = rtk_proto::OutcomeRecord {
+                attempt_id: attempt.attempt_id,
+                effect_id: attempt.effect_id,
+                request_id: request,
+                claim_generation: attempt.claim_generation,
+                executor: attempt.executor,
+                time: t.clock.now(),
+                status,
+                // Its sealed details have not come here.
+                details_seq: Some(rtk_types::Seq(999)),
+                disclosure_state: None,
+            };
+            let outcome = rtk_proto::Signed::sign(outcome, &key).unwrap();
+            t.broker
+                .journal_evidence(space, rtk_proto::EvidenceEvent::Outcome(outcome))
+                .await;
+        }
+        t.b.synchronize_evidence(space).await.unwrap();
+        let again = bob.run(&t.b, space, request, &system).await.unwrap();
+        assert_eq!(
+            fake.counts().requests,
+            2,
+            "{late:?}: its own device {again:?}"
+        );
+        assert!(
+            matches!(again, EffectOutcome::OutcomeUnknown { .. }),
+            "{late:?}: {again:?}"
+        );
+        t.clock.advance(DurationMs::from_mins(11));
+        t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        let carol = EffectRunner::new(t.carol.endpoint.clone());
+        carol
+            .claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+        let taken_over = carol.run(&t.c, space, request, &system).await.unwrap();
+        assert_eq!(fake.counts().requests, 2, "{late:?}: {taken_over:?}");
+        assert!(
+            matches!(taken_over, EffectOutcome::OutcomeUnknown { .. }),
+            "{late:?}: {taken_over:?}"
+        );
+        t.a.close().await;
+        t.b.close().await;
+        t.c.close().await;
+    }
+}
+
 struct CrashBeforeRetry(HttpSystem, bool);
 impl rtk_sdk::ExternalSystem for CrashBeforeRetry {
     fn declaration(&self) -> ExternalDeclaration {
@@ -1778,6 +2226,7 @@ async fn effect_attempt_process_child() {
         .finish_evidence_replay(
             rtk_proto::Signed::sign(
                 rtk_sdk::EvidenceHead {
+                    gaps: Default::default(),
                     space,
                     nonce,
                     head,
@@ -1826,6 +2275,7 @@ where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
+    broker.serve_evidence();
     let ca = TestCa::new();
     let port = broker.listen_wss(&ca).await;
     for (kind, op) in [CHARGE_E2, NOTIFY_E3, PING_E3].into_iter().enumerate() {
@@ -2116,6 +2566,50 @@ async fn repeated_e3_duplicates_survive_a_retry_process_crash_on_postgresql() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovered_refusal_follows_the_live_refusal_path() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut p = pair(NOTIFY_E3, 335).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let snapshot = p.bob.snapshot();
+    fake.queue(Disposition::FailBefore(422));
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    let live = runner.run(&p.b, p.space, p.request, &system).await.unwrap();
+    assert!(matches!(
+        live,
+        EffectOutcome::FailedDefinite {
+            result: Some(_),
+            earlier_open: false,
+            ..
+        }
+    ));
+    drop(runner);
+    p.b.close().await;
+    p.bob.restore(&p.pki, &snapshot).await;
+    p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
+    p.broker.replay_evidence(&p.bob.endpoint, p.space).await;
+    let b = BrokerClient::start(p.bob.endpoint.clone(), p.broker.connector());
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    let recovered = runner.run(&b, p.space, p.request, &system).await.unwrap();
+    assert_eq!(fake.counts().requests, 1);
+    assert!(
+        matches!(
+            recovered,
+            EffectOutcome::FailedDefinite {
+                result: None,
+                earlier_open: false,
+                ..
+            }
+        ),
+        "{recovered:?}"
+    );
+    p.a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_executor_never_re_executes_an_effect_it_touched_before_the_restore() {
     let _serial = FAILPOINTS.lock().await;
     let mut p = pair(NOTIFY_E3, 331).await;
@@ -2309,6 +2803,12 @@ async fn team(seed: u64, carol_kind: PrincipalKind) -> Team {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_without_evidence_of_earlier_attempts_never_executes_until_reconciled() {
     let _serial = FAILPOINTS.lock().await;
+    for ambiguous in [false, true] {
+        after_unrecorded_attempt(ambiguous).await;
+    }
+}
+
+async fn after_unrecorded_attempt(ambiguous: bool) {
     let t = team(341, PrincipalKind::Agent).await;
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
@@ -2408,15 +2908,41 @@ async fn a_replacement_without_evidence_of_earlier_attempts_never_executes_until
     )
     .await
     .unwrap();
-    // Confirmed not done: one deliberate re-run under the next attempt epoch.
+    // Confirmed not done: one deliberate re-run under the next attempt epoch, once the journal
+    // shows that nothing else was decided meanwhile.
+    t.broker.serve_evidence();
+    if ambiguous {
+        fake.queue(Disposition::FailAfter(503));
+    }
     eventually(&t.carol.endpoint, || async {
-        matches!(
-            replacement.run(&t.c, t.space, request, &system).await,
-            Ok(EffectOutcome::Done { .. })
-        )
+        let result = replacement.run(&t.c, t.space, request, &system).await;
+        if ambiguous {
+            matches!(result, Ok(EffectOutcome::OutcomeUnknown { reason: None }))
+        } else {
+            matches!(result, Ok(EffectOutcome::Done { .. }))
+        }
     })
     .await;
     assert_eq!(fake.counts().performed, 1);
+    let endpoint = &t.carol.endpoint;
+    let message = endpoint.request_trace_message(request).await.unwrap();
+    let explanation = endpoint
+        .explain_message(message, false, Some(request))
+        .await
+        .unwrap();
+    let Some(rtk_explain::explain::Item::Request(report)) = explanation.detail() else {
+        panic!("missing request report")
+    };
+    assert_eq!(report.reconciliations.len(), 1);
+    assert_eq!(report.reconciliations[0].attempt, None);
+    assert_eq!(
+        report.reconciliations[0].resolution,
+        Resolution::ConfirmedNotDone
+    );
+    assert_eq!(
+        report.final_outcome,
+        ambiguous.then_some(Outcome::OutcomeUnknown { reason: None })
+    );
     t.a.close().await;
     t.c.close().await;
 }
@@ -3234,10 +3760,243 @@ async fn effect_retention_classification_consumes_the_configured_retry_and_redri
     p.b.close().await;
 }
 
+/// §10.2. Two interrupted calls, then a fresh runner with the second
+/// in its local log. Use a signed history with the first attempt dated
+/// across the retention boundary so the live request's grant stays valid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_interrupted_e2_call_cannot_renew_the_providers_window() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{AttemptEvent, EvidenceEvent, JournalEntry, JournalHead, Scope, Signed};
+    let _serial = FAILPOINTS.lock().await;
+    // Signed age (seconds) and the time spent taking the durable permit.
+    let window = 30 * 24 * 3600;
+    for (age, wait) in [(window + 1, 0), (window - 5, 4), (window - 5, 6)] {
+        let clock = ManualClock::new(SystemClock.now());
+        let pki = Pki::new(Arc::new(clock.clone()));
+        let broker = pki.sqlite_broker();
+        let p = pair_at(pki, broker, CHARGE_E2, 3270 + wait).await;
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+        let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+        let (space, request) = (p.space, p.request);
+        let endpoint = &p.bob.endpoint;
+        let runner = EffectRunner::new(endpoint.clone());
+        p.broker.serve_evidence();
+        let mut dated = None;
+        for count in 1..=2 {
+            failpoints::set("executor.pb3", Action::Error);
+            let interrupted = runner.run(&p.b, space, request, &system).await;
+            failpoints::remove("executor.pb3");
+            assert!(interrupted.is_err());
+            assert_eq!(fake.counts().performed, count);
+            // The second call reads the journal, so that shows the earlier date from here on.
+            let mut entries = p.broker.evidence_entries(space).await;
+            assert_eq!(entries.len() as u64, count);
+            if count == 1 {
+                let EvidenceEvent::Attempt(first) =
+                    EvidenceEvent::from_body(entries[0].body()).unwrap()
+                else {
+                    panic!("missing first attempt")
+                };
+                let key = p.bob.keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap();
+                let mut first = first.record().statement.clone();
+                first.time = p.pki.now().checked_sub(DurationMs::from_secs(age)).unwrap();
+                let first = Signed::sign(first, &key.unwrap()).unwrap();
+                let earlier = EvidenceEvent::Attempt(Box::new(
+                    AttemptEvent::new(first, None, BTreeSet::new()).unwrap(),
+                ));
+                dated = Some(
+                    JournalEntry::after(
+                        &JournalHead::genesis(Scope::Space(space)),
+                        entries[0].generation(),
+                        earlier.dedup_key().unwrap(),
+                        earlier.to_body().unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            entries[0] = dated.clone().unwrap();
+            if let [first, second] = entries.as_mut_slice() {
+                *second = JournalEntry::after(
+                    &first.head(),
+                    second.generation(),
+                    second.dedup_key(),
+                    second.body().to_vec(),
+                )
+                .unwrap();
+            }
+            p.broker.show_journal(entries);
+        }
+        p.b.synchronize_evidence(space).await.unwrap();
+        let fresh = EffectRunner::new(endpoint.clone());
+        if wait > 0 {
+            let elapsed = clock.clone();
+            failpoints::pause_once("executor.before_external_call", async move {
+                elapsed.advance(DurationMs::from_secs(wait));
+            });
+        }
+        let before = clock.now();
+        let outcome = fresh.run(&p.b, space, request, &system).await.unwrap();
+        assert_eq!(
+            clock.now(),
+            before.saturating_add(DurationMs::from_secs(wait))
+        );
+        if age + wait < window {
+            assert!(matches!(outcome, EffectOutcome::Done { .. }));
+            assert_eq!(fake.counts().requests, 3);
+        } else {
+            assert!(matches!(outcome, EffectOutcome::OutcomeUnknown { .. }));
+            assert_eq!(fake.counts().requests, 2);
+        }
+        p.a.close().await;
+        p.b.close().await;
+    }
+}
+
+async fn retire_reconciler(alice: &Member, carol: &Member) {
+    use rtk_crypto::KeyStore;
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let removal = rtk_proto::Signed::sign(
+        rtk_identity::DeviceSetRemoval {
+            principal: alice.principal,
+            device: alice.device,
+            removed_at: alice.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    carol
+        .endpoint
+        .record_device_removal(removal, key.verifying_key())
+        .await
+        .unwrap();
+}
+
+// A decision can reach the journal without the sealed copy ever being sent.
+async fn journal_absence(
+    alice: &Member,
+    broker: &common::SqliteBroker,
+    space: SpaceId,
+    attempt: &rtk_proto::AttemptRecord,
+    epoch: u64,
+    time: rtk_types::Timestamp,
+) {
+    use rtk_crypto::KeyStore;
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let decision = rtk_proto::ReconciliationRecord {
+        attempt_id: attempt.attempt_id,
+        effect_id: attempt.effect_id,
+        request_id: attempt.request_id,
+        resolution: Resolution::ConfirmedNotDone,
+        reconciler: alice.device,
+        time,
+        next_attempt_epoch: Some(epoch),
+        ceremony: None,
+    };
+    broker
+        .journal_evidence(
+            space,
+            rtk_proto::EvidenceEvent::Reconciliation(
+                rtk_proto::Signed::sign(decision, &key).unwrap(),
+            ),
+        )
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_uses_the_round_of_a_former_reconciler() {
+    exercise_extension(End::Resume, false, Some(Retirement::Former)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_rounds_with_reversed_attempt_ids_and_decision_clocks() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{AttemptEvent, EvidenceEvent, Signed};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4119, PrincipalKind::Human).await;
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob], &t.a, space, NOTIFY_E3, 7).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    stopped_at("executor.pb2", &bob, &t.b, (space, request), &system).await;
+    let first = bob
+        .journaled_attempt(space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    journal_absence(
+        &t.alice,
+        &t.broker,
+        space,
+        &first,
+        1,
+        t.pki.now().saturating_add(DurationMs::from_secs(5)),
+    )
+    .await;
+    // A second signed attempt also stops before calling out. Both ID and clock order
+    // put the second decision first.
+    let mut second = first.clone();
+    second.attempt_id = rtk_types::AttemptId::from_bytes(1u128.to_be_bytes());
+    assert!(second.attempt_id < first.attempt_id);
+    second.time = t.pki.now();
+    let key = t
+        .bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let record = Signed::sign(second.clone(), &key).unwrap();
+    t.broker
+        .journal_evidence(
+            space,
+            EvidenceEvent::Attempt(Box::new(
+                AttemptEvent::new(record, None, BTreeSet::new()).unwrap(),
+            )),
+        )
+        .await;
+    journal_absence(&t.alice, &t.broker, space, &second, 2, second.time).await;
+    t.broker.serve_evidence();
+    t.b.synchronize_evidence(space).await.unwrap();
+    fake.queue(Disposition::FailAfter(503));
+    let third = bob.run(&t.b, space, request, &system).await.unwrap();
+    assert!(
+        matches!(third, EffectOutcome::OutcomeUnknown { .. }),
+        "{third:?}"
+    );
+    t.a.synchronize_evidence(space).await.unwrap();
+    reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedDone)
+        .await
+        .unwrap();
+    t.b.synchronize_evidence(space).await.unwrap();
+    assert_eq!(
+        bob.standing(space, request).await.unwrap(),
+        rtk_sdk::EffectStanding::Done
+    );
+    assert_eq!(fake.counts().performed, 1);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
 // A retired reconciler's authentic records must not block replay, but forged ones must.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn evidence_replay_authenticates_reconciliations_after_authority_loss() {
-    use rtk_crypto::KeyStore;
     let _serial = FAILPOINTS.lock().await;
     for removed_device in [false, true] {
         let t = team(4101 + u64::from(removed_device) * 10, PrincipalKind::Human).await;
@@ -3258,26 +4017,7 @@ async fn evidence_replay_authenticates_reconciliations_after_authority_loss() {
         .unwrap();
         t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
         if removed_device {
-            let key = t
-                .alice
-                .keystore
-                .signing_key(rtk_sdk::DEVICE_KEY)
-                .unwrap()
-                .unwrap();
-            let removal = rtk_proto::Signed::sign(
-                rtk_identity::DeviceSetRemoval {
-                    principal: t.alice.principal,
-                    device: t.alice.device,
-                    removed_at: t.pki.now(),
-                },
-                &key,
-            )
-            .unwrap();
-            t.carol
-                .endpoint
-                .record_device_removal(removal, key.verifying_key())
-                .await
-                .unwrap();
+            retire_reconciler(&t.alice, &t.carol).await;
         } else {
             let id = t
                 .alice
@@ -3350,6 +4090,7 @@ async fn evidence_replay_authenticates_reconciliations_after_authority_loss() {
             .unwrap();
         let proof = rtk_proto::Signed::sign(
             rtk_sdk::EvidenceHead {
+                gaps: Default::default(),
                 space: t.space,
                 nonce,
                 head,
@@ -3858,7 +4599,29 @@ async fn an_effect_is_unreconciled_until_its_outcome_is_known_or_a_reconciler_se
             .is_none()
     })
     .await;
+    let report = async || {
+        let message = t.bob.endpoint.request_trace_message(rerun).await.unwrap();
+        let report = t
+            .bob
+            .endpoint
+            .explain_message(message, false, Some(rerun))
+            .await
+            .unwrap();
+        let Some(rtk_explain::explain::Item::Request(detail)) = report.detail() else {
+            panic!("missing resolution")
+        };
+        detail.clone()
+    };
+    let settled = report().await;
+    assert_eq!(settled.final_outcome, None);
+    assert_eq!(settled.reconciliations.len(), 1);
+    assert_eq!(settled.reconciliations[0].attempt, Some(first));
+    assert_eq!(
+        settled.reconciliations[0].resolution,
+        Resolution::ConfirmedNotDone
+    );
     fake.queue(Disposition::FailAfter(503));
+    t.broker.serve_evidence();
     assert_eq!(
         runner.run(&t.b, space, rerun, &system).await.unwrap(),
         EffectOutcome::OutcomeUnknown { reason: None }
@@ -3870,6 +4633,10 @@ async fn an_effect_is_unreconciled_until_its_outcome_is_known_or_a_reconciler_se
         .expect("the deliberate second attempt is unknown and unreconciled")
         .statement
         .attempt_id;
+    assert_eq!(
+        report().await.final_outcome,
+        Some(Outcome::OutcomeUnknown { reason: None })
+    );
     assert_ne!(first, second);
     assert_eq!(fake.counts().requests - before, 2);
     // Resolving the second attempt settles it, once the reconciler has learned of it.
@@ -4058,6 +4825,7 @@ async fn reconciliation_adoption_and_log_reads_check_the_stored_signatures() {
 async fn an_inbox_names_the_unknown_effect_of_whoever_took_a_request_over() {
     let _serial = FAILPOINTS.lock().await;
     let t = team(4171, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
     let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
@@ -4087,8 +4855,9 @@ async fn an_inbox_names_the_unknown_effect_of_whoever_took_a_request_over() {
         .unwrap();
     t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
     failpoints::set("executor.pb3", Action::Error);
-    assert!(carol.run(&t.c, t.space, request, &system).await.is_err());
+    let interrupted = carol.run(&t.c, t.space, request, &system).await;
     failpoints::remove("executor.pb3");
+    assert!(interrupted.is_err(), "{interrupted:?}");
     assert_eq!(fake.counts().performed, 1);
     let attempt = carol
         .journaled_attempt(t.space, request)
@@ -4230,7 +4999,7 @@ async fn whoever_may_have_acted_outside_does_not_give_the_request_back() {
     settled.unwrap();
     eventually(&t.bob.endpoint, || async {
         let run = bob.run(&t.b, t.space, lost, &system).await;
-        matches!(run, Ok(EffectOutcome::Done { .. }))
+        matches!(run, Ok(EffectOutcome::DoneWithoutAnswer { .. }))
     })
     .await;
     assert_eq!(fake.counts().performed, 2);
@@ -4445,6 +5214,41 @@ async fn unknown_effect(t: &Team, tag: u32) -> (RequestId, rtk_types::AttemptId)
     })
     .await;
     (request, attempt)
+}
+
+/// §10.2, §20.1. Replaying the same complete journal for a second delivery
+/// does not turn the first delivery into an evidence gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_reconciliations_in_one_space_see_the_complete_journal() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4185, PrincipalKind::Agent).await;
+    let (first, _) = unknown_effect(&t, 11).await;
+    let (second, _) = unknown_effect(&t, 12).await;
+    t.broker.serve_evidence();
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    let settle = |request| {
+        alice.reconcile(
+            &t.a,
+            t.space,
+            request,
+            Resolution::ConfirmedDone,
+            String::new(),
+        )
+    };
+    let (one, two) = tokio::join!(settle(first), settle(second));
+    one.unwrap();
+    two.unwrap();
+    t.b.synchronize_evidence(t.space).await.unwrap();
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    for request in [first, second] {
+        assert_eq!(
+            bob.standing(t.space, request).await.unwrap(),
+            rtk_sdk::EffectStanding::Done
+        );
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
 }
 
 /// §20.1, §19 step 4. A device that made no attempt itself holds a copy of one and has no log to
@@ -5213,7 +6017,7 @@ async fn a_request_taken_back_is_not_called_again_once_it_was_confirmed_done() {
     t.broker.replay_evidence(&t.bob.endpoint, t.space).await;
     assert!(matches!(
         bob.run(&t.b, t.space, request, &system).await.unwrap(),
-        EffectOutcome::Done { .. }
+        EffectOutcome::DoneWithoutAnswer { .. }
     ));
     assert_eq!(fake.counts().requests, 1, "the call is not made again");
     t.a.close().await;
@@ -5376,6 +6180,18 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marked_extension_confirms_an_attempt_outcome_or_reconciliation_without_a_second_send() {
+    for end in [End::Interrupted, End::Completed, End::Settled] {
+        extension_case(end, true).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_continues_the_interrupted_extension_with_its_remaining_send() {
+    extension_handover(End::Resume).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_different_device_delivers_after_the_settler_is_lost_and_returns() {
     extension_handover(End::Settled).await;
 }
@@ -5427,6 +6243,12 @@ async fn second_holder_with_the_answer_finishes_after_the_third_disappears() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
+    BeforeCopy,
+    WrongCopy,
+    LocalOnly,
+    RetryRefused,
+    ReservedLast,
+    Resume,
     Interrupted,
     Settled,
     Outage,
@@ -5441,6 +6263,92 @@ enum End {
 }
 
 async fn extension_handover(end: End) {
+    extension_case(end, false).await;
+}
+
+async fn extension_case(end: End, marked: bool) {
+    exercise_extension(end, marked, None).await;
+}
+
+#[derive(Clone, Copy)]
+enum Retirement {
+    Former,
+    Settlement,
+    Expiry,
+    Erasure,
+    Late,
+    Exhausted,
+    /// Not at the age of an earlier round, closed as not done, which had another key.
+    NextRound,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_settlement() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Settlement)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_expiry() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Expiry)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_erasure() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Erasure)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_late_copy() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Late)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_exhausted() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Exhausted)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_age_of_a_closed_round_does_not_end_the_saved_call_of_the_next() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::NextRound)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_ends_when_a_replacement_reserves_the_last_send() {
+    extension_handover(End::ReservedLast).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_before_copy_allows_third_holder_lookup() {
+    extension_handover(End::BeforeCopy).await;
+}
+/// The device that stopped last had named another destination. The first one's is still the right
+/// one, as the attempt's own commitment shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_destination_does_not_hide_the_right_one_of_another_attempt() {
+    extension_handover(End::WrongCopy).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_after_local_reservation_reopens_on_restart() {
+    extension_handover(End::LocalOnly).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_fresh_invocation_after_pb1_keeps_prior_send_open() {
+    extension_handover(End::RetryRefused).await;
+}
+
+fn replay_rows(member: &Member) -> i64 {
+    rusqlite::Connection::open(&member.db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sdk_records WHERE kind='extension-replay'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) {
     let original_returns = matches!(end, End::Returning | End::ReturningAfterThird);
     let returning = original_returns || end == End::SecondReturns;
     let third_claims = matches!(end, End::ReturningAfterThird | End::SecondReturns);
@@ -5449,7 +6357,13 @@ async fn extension_handover(end: End) {
     let expected = match end {
         End::Refused | End::NotSent | End::NotDone => ResultStatus::Failed(Outcome::Failed),
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
-        End::Interrupted
+        End::ReservedLast
+        | End::BeforeCopy
+        | End::WrongCopy
+        | End::LocalOnly
+        | End::RetryRefused
+        | End::Resume
+        | End::Interrupted
         | End::Settled
         | End::Outage
         | End::Returning
@@ -5468,7 +6382,7 @@ async fn extension_handover(end: End) {
             | End::Completed
     ));
     use rtk_sdk::{ExternalSystem, RoleMutation, RoleWrite};
-    struct Extension(HttpSystem, String, End);
+    struct Extension(HttpSystem, String, End, Option<rtk_types::MessageRef>);
     impl ExternalSystem for Extension {
         fn declaration(&self) -> ExternalDeclaration {
             self.0.declaration()
@@ -5476,8 +6390,24 @@ async fn extension_handover(end: End) {
         fn target(&self) -> &str {
             self.0.target()
         }
+        fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
+            Some(rtk_sdk::Disclosure {
+                object: rtk_proto::DisclosedObject::Message(self.3?),
+                path: rtk_proto::DisclosurePath::Projection,
+                recipient_class: rtk_proto::RecipientClass::NamedSink,
+                host_operated: false,
+                expiry: None,
+            })
+        }
         fn extension_lookup(&self) -> Option<&str> {
             Some(&self.1)
+        }
+        fn extension_replay(&self) -> Option<(&[u8], RequestId, u32)> {
+            Some((
+                b"one authorized call",
+                RequestId::from_bytes([7; 16]),
+                if self.2 == End::Resume { 1 } else { 2 },
+            ))
         }
         async fn call(
             &self,
@@ -5539,10 +6469,29 @@ async fn extension_handover(end: End) {
     .await;
     let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
     let prefix = fake.outcome_url("");
-    let system = Extension(
+    let mut system = Extension(
         HttpSystem::new(network, Limits::default(), e2_target(&fake)),
         prefix.clone(),
-        end,
+        if matches!(retire, Some(Retirement::Exhausted)) {
+            End::Resume
+        } else if matches!(
+            end,
+            End::Resume
+                | End::ReservedLast
+                | End::BeforeCopy
+                | End::WrongCopy
+                | End::LocalOnly
+                | End::RetryRefused
+        ) {
+            End::Interrupted
+        } else {
+            end
+        },
+        if marked {
+            Some(t.bob.endpoint.request_trace_message(request).await.unwrap())
+        } else {
+            None
+        },
     );
     let bob = EffectRunner::new(t.bob.endpoint.clone());
     bob.claim(&t.b, space, request, Generation(1))
@@ -5550,7 +6499,17 @@ async fn extension_handover(end: End) {
         .unwrap();
     if end == End::Refused {
         fake.queue(Disposition::FailBefore(422));
-    } else if matches!(end, End::NotDone | End::Abandoned) {
+    } else if matches!(
+        end,
+        End::Resume
+            | End::ReservedLast
+            | End::BeforeCopy
+            | End::WrongCopy
+            | End::LocalOnly
+            | End::RetryRefused
+            | End::NotDone
+            | End::Abandoned
+    ) {
         fake.queue(Disposition::FailBefore(503));
     }
     let boundary = if pb4 { "executor.pb4" } else { "executor.pb3" };
@@ -5560,6 +6519,178 @@ async fn extension_handover(end: End) {
     assert!(interrupted.is_err());
     assert_eq!(fake.counts().performed, performed);
     t.broker.serve_evidence();
+    if let Some(reason) = retire {
+        let mut saved = None;
+        for entry in t.bob.endpoint.history(space).await.unwrap() {
+            if let Ok(m) = t.bob.endpoint.visible_message(entry.message).await
+                && matches!(&m.payload, rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == "rtk-sdk.extension-target")
+            {
+                saved = Some(m);
+            }
+        }
+        let copy = saved.unwrap();
+        eventually(&t.carol.endpoint, || async {
+            t.carol.endpoint.space_info(space).await.unwrap().cursor >= copy.message.seq
+        })
+        .await;
+        if matches!(reason, Retirement::Exhausted) {
+            assert_eq!((replay_rows(&t.bob), replay_rows(&t.carol)), (0, 0));
+            return;
+        }
+        assert_eq!((replay_rows(&t.bob), replay_rows(&t.carol)), (1, 1));
+        let epoch = t.bob.endpoint.space_info(space).await.unwrap().epoch;
+        match reason {
+            Retirement::Former => {
+                use rtk_testkit::ExternalRequest::{Lookup, Send};
+                let first = bob
+                    .journaled_attempt(space, request)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                journal_absence(&t.alice, &t.broker, space, &first.statement, 1, t.pki.now()).await;
+                t.b.synchronize_evidence(space).await.unwrap();
+                stopped_at("executor.pb3", &bob, &t.b, (space, request), &system).await;
+                assert_eq!(fake.counts().performed, 1);
+                retire_reconciler(&t.alice, &t.carol).await;
+                t.clock.advance(DurationMs::from_mins(11));
+                t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+                let carol = EffectRunner::new(t.carol.endpoint.clone());
+                let permit = carol
+                    .open_extension_question(
+                        &t.c,
+                        space,
+                        request,
+                        &prefix,
+                        DurationMs::from_days(30),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let answer = system.lookup(&permit).await;
+                let calls = fake.requests();
+                assert_eq!(fake.counts().performed, 1, "{calls:?}");
+                assert!(
+                    matches!(calls.as_slice(), [Send(Some(first)), Send(Some(second)), Lookup(asked)]
+                    if first != second && second == asked),
+                    "{calls:?}"
+                );
+                assert!(matches!(answer, rtk_sdk::LookupAnswer::Found(_)));
+                return;
+            }
+            Retirement::NextRound => {
+                bob.reconcile(
+                    &t.b,
+                    space,
+                    request,
+                    Resolution::ConfirmedNotDone,
+                    String::new(),
+                )
+                .await
+                .unwrap();
+                t.c.synchronize_evidence(space).await.unwrap();
+                assert_eq!((replay_rows(&t.bob), replay_rows(&t.carol)), (0, 0));
+                t.clock.advance(DurationMs::from_mins(11));
+                for member in [&t.bob, &t.carol] {
+                    member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+                }
+                bob.claim(&t.b, space, request, Generation(2))
+                    .await
+                    .unwrap();
+                stopped_at("executor.pb3", &bob, &t.b, (space, request), &system).await;
+                assert_eq!(fake.counts().performed, 2, "the new round has its own key");
+                eventually(&t.carol.endpoint, || async { replay_rows(&t.carol) == 1 }).await;
+                let rows = async || {
+                    for member in [&t.bob, &t.carol] {
+                        member.endpoint.space_info(space).await.unwrap();
+                    }
+                    (replay_rows(&t.bob), replay_rows(&t.carol))
+                };
+                // Thirty days and five minutes after the first round began. The second is eleven
+                // minutes younger.
+                t.clock.advance(DurationMs::from_mins(30 * 24 * 60 - 6));
+                assert_eq!(rows().await, (1, 1));
+                t.clock.advance(DurationMs::from_mins(11));
+                assert_eq!(rows().await, (0, 0));
+                return;
+            }
+            Retirement::Settlement => {
+                bob.reconcile(
+                    &t.b,
+                    space,
+                    request,
+                    Resolution::ConfirmedDone,
+                    String::new(),
+                )
+                .await
+                .unwrap();
+                t.c.synchronize_evidence(space).await.unwrap();
+            }
+            Retirement::Late | Retirement::Erasure | Retirement::Exhausted => {
+                let message = t.bob.endpoint.request_trace_message(request).await.unwrap();
+                t.carol.endpoint.burn_local(message).await.unwrap();
+                if matches!(reason, Retirement::Late) {
+                    // Bob still holds the request. Carol has already erased it.
+                    let id = t
+                        .bob
+                        .endpoint
+                        .send(rtk_sdk::Compose::new(space, copy.thread, copy.payload))
+                        .await
+                        .unwrap();
+                    let seq = t.b.wait_accepted(id, WAIT).await.unwrap();
+                    eventually(&t.carol.endpoint, || async {
+                        t.carol.endpoint.space_info(space).await.unwrap().cursor >= seq
+                    })
+                    .await;
+                    let late = t
+                        .carol
+                        .endpoint
+                        .history(space)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|entry| entry.message.seq == seq)
+                        .unwrap();
+                    assert!(
+                        t.carol
+                            .endpoint
+                            .visible_message(late.message)
+                            .await
+                            .is_err()
+                    );
+                }
+                t.bob.endpoint.burn_local(message).await.unwrap();
+            }
+            Retirement::Expiry => t.clock.advance(DurationMs::from_days(30)),
+        }
+        for member in [&t.bob, &t.carol] {
+            member.endpoint.space_info(space).await.unwrap();
+            assert_eq!(replay_rows(member), 0);
+            assert!(member.endpoint.visible_message(copy.message).await.is_err());
+            if matches!(reason, Retirement::Settlement) {
+                let claims = member.endpoint.receipts(copy.message).await.unwrap();
+                assert_eq!(
+                    claims
+                        .iter()
+                        .filter(|r| r.kind() == rtk_proto::ReceiptKind::Burned)
+                        .count(),
+                    0
+                );
+                assert_eq!(
+                    member.endpoint.space_info(space).await.unwrap().epoch,
+                    epoch
+                );
+            }
+            assert_eq!(
+                EffectRunner::new(member.endpoint.clone())
+                    .known_attempts(space, request)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        return;
+    }
     if lost_after_settlement {
         let permit = bob
             .open_extension_question(&t.b, space, request, &prefix, DurationMs::from_days(30))
@@ -5643,7 +6774,21 @@ async fn extension_handover(end: End) {
     );
     t.clock.advance(DurationMs::from_mins(11));
     t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
-    if end != End::Interrupted {
+    if marked {
+        t.broker.mark_evidence_gap(request);
+    }
+    if !marked
+        && !matches!(
+            end,
+            End::Interrupted
+                | End::Resume
+                | End::ReservedLast
+                | End::BeforeCopy
+                | End::WrongCopy
+                | End::LocalOnly
+                | End::RetryRefused
+        )
+    {
         t.c.synchronize_evidence(space).await.unwrap();
         assert!(
             t.carol
@@ -5677,21 +6822,252 @@ async fn extension_handover(end: End) {
         .open_extension_question(&t.c, space, request, &prefix, retention)
         .await
         .unwrap();
+    if matches!(
+        end,
+        End::Resume
+            | End::ReservedLast
+            | End::BeforeCopy
+            | End::WrongCopy
+            | End::LocalOnly
+            | End::RetryRefused
+    ) {
+        let permit = question.unwrap();
+        let saved = replacement
+            .extension_replay(&t.c, &permit)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.2, 1);
+        system.2 = End::Resume;
+        if end != End::Resume {
+            assert_eq!(replay_rows(&t.carol), 1);
+            let boundary = match end {
+                End::LocalOnly | End::RetryRefused => "executor.pb1",
+                End::BeforeCopy | End::WrongCopy => "executor.before_attempt_copy",
+                _ => "executor.pb2",
+            };
+            failpoints::set(boundary, Action::Error);
+            let stopped = replacement.resume_extension(&t.c, &permit, &system).await;
+            failpoints::remove(boundary);
+            assert!(stopped.is_err());
+            assert_eq!(fake.counts().requests, 1);
+            if matches!(end, End::BeforeCopy | End::WrongCopy) {
+                let latest = replacement
+                    .journaled_attempt(space, request)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .statement
+                    .attempt_id;
+                let mut told = rtk_types::Seq(0);
+                if end == End::WrongCopy {
+                    let thread = t
+                        .carol
+                        .endpoint
+                        .space_info(space)
+                        .await
+                        .unwrap()
+                        .main_thread;
+                    let wrong = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: "rtk-sdk.extension-target".into(),
+                        body: rtk_codec::to_vec(&(latest, [9_u8; 32])).unwrap(),
+                    });
+                    let id = t
+                        .carol
+                        .endpoint
+                        .send(rtk_sdk::Compose::new(space, thread, wrong))
+                        .await
+                        .unwrap();
+                    told = t.c.wait_accepted(id, WAIT).await.unwrap();
+                }
+                t.c.close().await;
+                t.clock.advance(DurationMs::from_mins(11));
+                t.alice.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+                let a = BrokerClient::start(t.alice.endpoint.clone(), t.broker.connector());
+                a.connected(WAIT).await.unwrap();
+                eventually(&t.alice.endpoint, || async {
+                    t.alice
+                        .endpoint
+                        .request_snapshot(space, request)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .claim
+                        .is_some_and(|(d, g, _)| d == t.carol.device && g == Generation(2))
+                })
+                .await;
+                eventually(&t.alice.endpoint, || async {
+                    t.alice.endpoint.space_info(space).await.unwrap().cursor >= told
+                })
+                .await;
+                let third = EffectRunner::new(t.alice.endpoint.clone());
+                let permit = third
+                    .open_extension_question(&a, space, request, &prefix, retention)
+                    .await
+                    .unwrap()
+                    .expect("the first holder's destination serves for the second's attempt");
+                assert_eq!((permit.executor, permit.attempt), (t.carol.device, latest));
+                // Carol reserved the last send, so this device asks and never sends.
+                assert!(third.extension_replay(&a, &permit).await.unwrap().is_none());
+                assert_eq!(
+                    system.lookup(&permit).await,
+                    rtk_sdk::LookupAnswer::NotFound
+                );
+                use rtk_testkit::ExternalRequest::{Lookup, Send};
+                // Carol asked before she reserved it.
+                let requests = fake.requests();
+                assert!(
+                    matches!(requests.as_slice(), [Send(Some(first)), Lookup(a), Lookup(b)] if first == a && a == b),
+                    "{requests:?}"
+                );
+                assert!(
+                    third
+                        .settle_shown(
+                            &a,
+                            &permit,
+                            rtk_sdk::Shown {
+                                resolution: Resolution::ConfirmedNotDone,
+                                response: None,
+                                note: String::new(),
+                            }
+                        )
+                        .await
+                        .unwrap()
+                );
+                third
+                    .finish_extension_result(&a, space, request)
+                    .await
+                    .unwrap();
+                eventually(&t.alice.endpoint, || async {
+                    t.alice
+                        .endpoint
+                        .request_result(space, request)
+                        .await
+                        .unwrap()
+                        == Some(ResultStatus::Failed(Outcome::Failed))
+                })
+                .await;
+                a.close().await;
+                return;
+            }
+            if matches!(end, End::LocalOnly | End::RetryRefused) {
+                drop(replacement);
+                t.c.close().await;
+                t.carol.reopen(&t.pki).await;
+                let c = BrokerClient::start(t.carol.endpoint.clone(), t.broker.connector());
+                c.connected(WAIT).await.unwrap();
+                c.synchronize_evidence(space).await.unwrap();
+                t.carol.endpoint.complete_resync().await.unwrap();
+                let runner = EffectRunner::new(t.carol.endpoint.clone());
+                if end == End::RetryRefused {
+                    fake.queue(Disposition::FailBefore(422));
+                    fake.set_lookup_outage(true);
+                    let result = runner.run(&c, space, request, &system).await.unwrap();
+                    assert_eq!(fake.counts().requests, 2);
+                    assert!(
+                        matches!(result, EffectOutcome::OutcomeUnknown { .. }),
+                        "{result:?}"
+                    );
+                    c.close().await;
+                    return;
+                }
+                let permit = runner
+                    .open_extension_question(&c, space, request, &prefix, retention)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    runner.resume_extension(&c, &permit, &system).await.unwrap(),
+                    EffectOutcome::Done { .. }
+                ));
+                assert_eq!((fake.counts().requests, fake.counts().performed), (2, 1));
+                c.close().await;
+                return;
+            }
+            assert_eq!(replay_rows(&t.carol), 0);
+            assert_eq!(
+                replacement
+                    .known_attempts(space, request)
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+            return;
+        }
+        let result = replacement
+            .resume_extension(&t.c, &permit, &system)
+            .await
+            .unwrap();
+        assert!(matches!(result, EffectOutcome::Done { .. }));
+        assert_eq!((fake.counts().requests, fake.counts().performed), (2, 1));
+        assert_eq!(replay_rows(&t.carol), 0);
+        use rtk_testkit::ExternalRequest::{Lookup, Send};
+        assert!(
+            matches!(fake.requests().as_slice(), [Send(Some(first)), Lookup(key), Send(Some(next))] if first == key && key == next)
+        );
+        t.c.close().await;
+        return;
+    }
     if original_returns {
         // Carol disappears after acquiring generation two, before the GET.
         assert!(question.is_some());
     } else {
-        if matches!(
-            end,
-            End::Interrupted | End::Settled | End::Outage | End::SecondReturns
-        ) {
+        if marked
+            || matches!(
+                end,
+                End::Interrupted | End::Settled | End::Outage | End::SecondReturns
+            )
+        {
             let permit = question.unwrap();
+            if marked {
+                assert!(
+                    !replacement
+                        .settle_shown(
+                            &t.c,
+                            &permit,
+                            rtk_sdk::Shown {
+                                resolution: Resolution::ConfirmedNotDone,
+                                response: None,
+                                note: String::new(),
+                            }
+                        )
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    t.carol
+                        .endpoint
+                        .unknown_effects(Some(space))
+                        .await
+                        .unwrap()
+                        .effects
+                        .iter()
+                        .any(|item| item.request == request && item.evidence_gap)
+                );
+                assert!(
+                    replacement
+                        .extension_replay(&t.c, &permit)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            if !marked && end == End::Interrupted {
+                let saved = replacement
+                    .extension_replay(&t.c, &permit)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.0.as_slice(), b"one authorized call");
+                assert_eq!(saved.2, 1);
+            }
             assert_eq!(permit.executor, t.bob.device);
             let rtk_sdk::LookupAnswer::Found(response) = system.lookup(&permit).await else {
                 panic!("the original key finds the charge")
             };
             assert_eq!(response.body, br#"{"outcome":1}"#);
-            if lost_after_settlement {
+            if lost_after_settlement && !marked {
                 assert!(
                     !replacement
                         .settle_shown(
@@ -5967,6 +7343,24 @@ async fn extension_handover(end: End) {
             .unwrap()
             .result
     );
+    if marked {
+        for (reader, client) in [(&finisher.endpoint, &c), (&t.alice.endpoint, &a)] {
+            client.synchronize_evidence(space).await.unwrap();
+            assert!(
+                reader
+                    .unknown_effects(Some(space))
+                    .await
+                    .unwrap()
+                    .effects
+                    .is_empty()
+            );
+            let ledger = reader.disclosures(space, None, 10).await.unwrap();
+            assert_eq!(ledger.len(), 1);
+            let done = ledger[0].outcome.as_ref().unwrap();
+            assert_eq!(done.statement.executor, finisher.device);
+            assert_eq!(done.statement.status, rtk_proto::OutcomeStatus::Done);
+        }
+    }
     let winner = finisher.device;
     if end == End::Settled {
         t.bob.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
@@ -6022,10 +7416,11 @@ async fn extension_handover(end: End) {
                 Some(rtk_proto::EvidenceEvent::Reconciliation(_))
             ))
             .count(),
-        usize::from(!pb4),
+        usize::from(!pb4 && (!marked || lost_after_settlement)),
         "the replacement must not settle the same attempt again"
     );
     let lookups = match end {
+        End::Completed if marked => 1,
         End::Interrupted | End::Returning | End::ReturningAfterThird => 1,
         End::Settled | End::Outage | End::SecondReturns => 2,
         _ => 0,
@@ -6296,6 +7691,7 @@ async fn replay_refuses_a_reconciliation_with_another_devices_posture() {
     let nonce = endpoint.begin_evidence_replay(t.space).await.unwrap();
     let head = endpoint.replay_evidence(t.space, entries).await.unwrap();
     let proof = t.broker.signs(rtk_sdk::EvidenceHead {
+        gaps: Default::default(),
         space: t.space,
         nonce,
         head,
@@ -6311,6 +7707,666 @@ async fn replay_refuses_a_reconciliation_with_another_devices_posture() {
             .is_some()
     );
     t.a.close().await;
+    t.c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closed_round_does_not_charge_duplicates_to_the_next() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3181, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, CHARGE_E2, 7).await;
+
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    runner
+        .claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        fake.queue(Disposition::FailBefore(503));
+        failpoints::set("executor.pb3", Action::Error);
+        let stop = runner.run(&t.b, space, request, &system).await;
+        failpoints::remove("executor.pb3");
+        assert!(stop.is_err());
+    }
+    assert_eq!(runner.duplicates(space, request).await.unwrap(), 1);
+    t.a.synchronize_evidence(space).await.unwrap();
+    reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap();
+    t.b.synchronize_evidence(space).await.unwrap();
+    assert!(matches!(
+        runner.run(&t.b, space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(runner.duplicates(space, request).await.unwrap(), 0);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// What the requester was given as the result of `request`, once it has it.
+async fn delivered(
+    requester: &Member,
+    space: SpaceId,
+    request: RequestId,
+    result: rtk_types::MessageRef,
+) -> rtk_proto::ResultPayload {
+    let endpoint = &requester.endpoint;
+    eventually(endpoint, || async {
+        endpoint
+            .request_result(space, request)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let rtk_proto::Payload::Result(payload) =
+        endpoint.visible_message(result).await.unwrap().payload
+    else {
+        panic!("result missing")
+    };
+    payload
+}
+
+/// Eleven minutes: every claim runs out.
+async fn claims_expire(t: &Team, sequence: u64) {
+    t.clock.advance(DurationMs::from_mins(11));
+    for member in [&t.alice, &t.bob, &t.carol] {
+        member
+            .endpoint
+            .apply_feeds(t.pki.feeds(sequence))
+            .await
+            .unwrap();
+    }
+}
+
+/// Run `runner` against `system` and stop it at `boundary`.
+async fn stopped_at<S: rtk_sdk::ExternalSystem>(
+    boundary: &str,
+    runner: &EffectRunner,
+    client: &BrokerClient,
+    effect: (SpaceId, RequestId),
+    system: &S,
+) {
+    failpoints::set(boundary, Action::Error);
+    let stopped = runner.run(client, effect.0, effect.1, system).await;
+    failpoints::remove(boundary);
+    assert!(stopped.is_err(), "{stopped:?}");
+}
+
+/// §10.2, §10.4. Bob only reserved. Carol then sent twice, and Bob sends the third time: two of
+/// the three may be duplicates. Where the third is refused, the first two may still have acted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_holder_counts_what_others_sent_after_its_reservation() {
+    let _serial = FAILPOINTS.lock().await;
+    for refused in [false, true] {
+        let t = team(3301, PrincipalKind::Agent).await;
+        t.broker.serve_evidence();
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(
+            &ca,
+            ExternalMode::Conforming {
+                retention: Duration::from_secs(30 * 24 * 3600),
+            },
+        )
+        .await;
+        let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+        let space = t.space;
+        let request =
+            effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, CHARGE_E2, 7).await;
+        let bob = EffectRunner::new(t.bob.endpoint.clone());
+        bob.claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+        stopped_at("executor.pb1", &bob, &t.b, (space, request), &system).await;
+        assert_eq!(fake.counts().requests, 0);
+
+        claims_expire(&t, 2).await;
+        let carol = EffectRunner::new(t.carol.endpoint.clone());
+        carol
+            .claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            fake.queue(Disposition::FailBefore(503));
+            stopped_at("executor.pb3", &carol, &t.c, (space, request), &system).await;
+        }
+        assert_eq!(fake.counts().requests, 2);
+        assert_eq!(carol.duplicates(space, request).await.unwrap(), 1);
+
+        claims_expire(&t, 3).await;
+        eventually(&t.bob.endpoint, || async {
+            t.bob
+                .endpoint
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .claim
+                .is_some_and(|(d, g, _)| d == t.carol.device && g == Generation(2))
+        })
+        .await;
+        bob.claim(&t.b, space, request, Generation(3))
+            .await
+            .unwrap();
+        if refused {
+            fake.queue(Disposition::FailBefore(422));
+        }
+        let outcome = bob.run(&t.b, space, request, &system).await.unwrap();
+        assert_eq!(fake.counts().requests, 3);
+        assert_eq!(
+            bob.duplicates(space, request).await.unwrap(),
+            2,
+            "three sends under one key"
+        );
+        let (result, status) = match outcome {
+            EffectOutcome::Done { result, .. } if !refused => (result, ResultStatus::Completed),
+            EffectOutcome::FailedDefinite {
+                result: Some(result),
+                earlier_open: true,
+                ..
+            } if refused => (
+                result,
+                ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
+            ),
+            other => panic!("{other:?}"),
+        };
+        let told = delivered(&t.alice, space, request, result).await;
+        assert_eq!((told.status, told.possible_duplicates), (status, 2));
+        t.a.close().await;
+        t.b.close().await;
+        t.c.close().await;
+    }
+}
+
+/// What it returns stays on the device that called it.
+struct PrivateAnswer(HttpSystem);
+impl rtk_sdk::ExternalSystem for PrivateAnswer {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.0.declaration()
+    }
+    fn target(&self) -> &str {
+        self.0.target()
+    }
+    fn private(&self) -> bool {
+        true
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        self.0.call(permit, op, args).await
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        self.0.lookup(permit).await
+    }
+}
+
+/// §10.2. The journal says that it was done, and the replacement cannot know what it returned. The
+/// requester is told both, and neither an empty answer nor a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_requester_learns_of_a_done_effect_whose_answer_is_not_available() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3311, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = PrivateAnswer(HttpSystem::new(
+        network,
+        Limits::default(),
+        e3_target(&fake),
+    ));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, NOTIFY_E3, 7).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    stopped_at("executor.pb4", &bob, &t.b, (space, request), &system).await;
+    claims_expire(&t, 2).await;
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    carol
+        .claim(&t.c, space, request, Generation(2))
+        .await
+        .unwrap();
+    let outcome = carol.run(&t.c, space, request, &system).await.unwrap();
+    let EffectOutcome::DoneWithoutAnswer { result } = outcome else {
+        panic!("{outcome:?}")
+    };
+    let told = delivered(&t.alice, space, request, result).await;
+    assert_eq!(told.status, ResultStatus::Completed);
+    assert!(told.output_unavailable && told.output.is_empty());
+    assert_eq!(fake.counts().requests, 1);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// The call returns, and the journal cannot take the outcome.
+struct LosesTheJournal(HttpSystem);
+impl rtk_sdk::ExternalSystem for LosesTheJournal {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.0.declaration()
+    }
+    fn target(&self) -> &str {
+        self.0.target()
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        let result = self.0.call(permit, op, args).await;
+        failpoints::set("journal.before_append", Action::Error);
+        result
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        self.0.lookup(permit).await
+    }
+}
+
+/// §10.2, §20.1. Bob's device was answered, Carol holds the claim, and Alice decides. Bob's
+/// device shows what it knows, and Alice's names Bob's device, so that it is asked first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_shows_the_answer_the_journal_did_not_take() {
+    use rtk_labels::ux::HeldAnswer;
+    let _serial = FAILPOINTS.lock().await;
+    for (seed, answer, marked) in [
+        (3321, HeldAnswer::Done, false),
+        (3331, HeldAnswer::Refused, false),
+        (3391, HeldAnswer::Done, true),
+    ] {
+        let t = team(seed, PrincipalKind::Agent).await;
+        t.broker.serve_evidence();
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+        let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let http = || HttpSystem::new(network.clone(), Limits::default(), e3_target(&fake));
+        let space = t.space;
+        let request =
+            effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, NOTIFY_E3, 7).await;
+        let bob = EffectRunner::new(t.bob.endpoint.clone());
+        bob.claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+        if answer == HeldAnswer::Refused {
+            fake.queue(Disposition::FailBefore(422));
+        }
+        let stopped = bob
+            .run(&t.b, space, request, &LosesTheJournal(http()))
+            .await;
+        failpoints::remove("journal.before_append");
+        assert!(stopped.is_err(), "{stopped:?}");
+        assert_eq!(fake.counts().requests, 1);
+        claims_expire(&t, 2).await;
+        let carol = EffectRunner::new(t.carol.endpoint.clone());
+        carol
+            .claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+        assert!(matches!(
+            carol.run(&t.c, space, request, &http()).await.unwrap(),
+            EffectOutcome::OutcomeUnknown { .. }
+        ));
+        if marked {
+            t.broker.mark_evidence_gap(request);
+        }
+        t.a.synchronize_evidence(space).await.unwrap();
+        t.b.synchronize_evidence(space).await.unwrap();
+        let held = async |member: &Member| {
+            let inbox = member.endpoint.unknown_effects(None).await.unwrap();
+            let shown: Vec<_> = inbox
+                .effects
+                .iter()
+                .map(|e| (e.request, e.executor, e.held_answer, e.evidence_gap))
+                .collect();
+            shown
+        };
+        let device = Some(t.bob.device);
+        assert_eq!(
+            held(&t.bob).await,
+            [(request, device, Some(answer), marked)]
+        );
+        assert_eq!(held(&t.alice).await, [(request, device, None, marked)]);
+        if answer == HeldAnswer::Done && !marked {
+            reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedDone)
+                .await
+                .unwrap();
+            t.b.synchronize_evidence(space).await.unwrap();
+            t.c.synchronize_evidence(space).await.unwrap();
+            assert_eq!(held(&t.bob).await, []);
+            // Carol has only the decision, and says so.
+            let outcome = carol.run(&t.c, space, request, &http()).await.unwrap();
+            let EffectOutcome::DoneWithoutAnswer { result } = outcome else {
+                panic!("{outcome:?}")
+            };
+            let told = delivered(&t.alice, space, request, result).await;
+            assert!(told.output_unavailable);
+        }
+        assert_eq!(fake.counts().requests, 1);
+        t.a.close().await;
+        t.b.close().await;
+        t.c.close().await;
+    }
+}
+
+/// While it is asked, Alice decides that the attempt it is asked about was not done.
+struct DecidedMeanwhile<'a> {
+    system: &'a HttpSystem,
+    team: &'a Team,
+    request: RequestId,
+}
+impl rtk_sdk::ExternalSystem for DecidedMeanwhile<'_> {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.system.declaration()
+    }
+    fn target(&self) -> &str {
+        self.system.target()
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        self.system.call(permit, op, args).await
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        let answer = self.system.lookup(permit).await;
+        let t = self.team;
+        t.a.synchronize_evidence(t.space).await.unwrap();
+        reconcile(
+            &t.alice,
+            &t.a,
+            t.space,
+            self.request,
+            Resolution::ConfirmedNotDone,
+        )
+        .await
+        .unwrap();
+        answer
+    }
+}
+
+/// §10.2. The decision changes the outside key. A second attempt that was being prepared under the
+/// old one is not sent: whoever came next would look under the new key, find nothing and send again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_about_the_first_attempt_stops_a_second_under_the_old_key() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3341, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+    )
+    .await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, CHARGE_E2, 7).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    fake.queue(Disposition::FailBefore(503));
+    stopped_at("executor.pb3", &bob, &t.b, (space, request), &system).await;
+    claims_expire(&t, 2).await;
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    carol
+        .claim(&t.c, space, request, Generation(2))
+        .await
+        .unwrap();
+    let crossed = carol
+        .run(
+            &t.c,
+            space,
+            request,
+            &DecidedMeanwhile {
+                system: &system,
+                team: &t,
+                request,
+            },
+        )
+        .await;
+    assert_eq!(
+        fake.counts().requests,
+        1,
+        "nothing leaves under the old key: {crossed:?}"
+    );
+    assert_eq!(crossed.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    let outcome = carol.run(&t.c, space, request, &system).await.unwrap();
+    assert!(matches!(outcome, EffectOutcome::Done { .. }), "{outcome:?}");
+    let sent: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter_map(|r| match r {
+            rtk_testkit::ExternalRequest::Send(key) => key,
+            rtk_testkit::ExternalRequest::Lookup(_) => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert_ne!(sent[0], sent[1], "the decision opened a new round");
+    assert_eq!(fake.counts().performed, 1);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// It answers every call with a status its operation does not declare as completion, and later
+/// cannot say what became of it.
+struct Undeclared {
+    status: u16,
+    lookup: Option<String>,
+}
+impl rtk_sdk::ExternalSystem for Undeclared {
+    fn declaration(&self) -> ExternalDeclaration {
+        let keyed = self.lookup.is_some();
+        ExternalDeclaration {
+            durable_external_keys: keyed,
+            external_lookup: keyed,
+            external_retention: if keyed {
+                DurationMs::from_days(30)
+            } else {
+                DurationMs::ZERO
+            },
+            duplicate_tolerant: false,
+        }
+    }
+    fn target(&self) -> &str {
+        "https://sink.invalid/"
+    }
+    fn extension_lookup(&self) -> Option<&str> {
+        self.lookup.as_deref()
+    }
+    async fn call(&self, _: &rtk_sdk::EffectPermit, _: &str, _: &[u8]) -> rtk_sdk::CallResult {
+        rtk_sdk::CallResult::Ambiguous(rtk_sdk::ExternalResponse {
+            status: Some(self.status),
+            body: b"come back later".to_vec(),
+        })
+    }
+    async fn lookup(&self, _: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        rtk_sdk::LookupAnswer::Unknown
+    }
+}
+
+/// §10.2, §17.3. A person confirms that it was done. What the uncertain call was answered is still
+/// not what the effect returned, whether the runner closes the request or the pass that closes the
+/// open calls of extensions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncertain_answer_does_not_become_the_result() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3401, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let space = t.space;
+    let prefix = "https://outcomes.invalid/";
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    for (tag, status, op) in [
+        (1, 503, NOTIFY_E3),
+        (2, 202, NOTIFY_E3),
+        (3, 503, CHARGE_E2),
+        (4, 202, CHARGE_E2),
+    ] {
+        let extension = op == CHARGE_E2;
+        let system = Undeclared {
+            status,
+            lookup: extension.then(|| prefix.to_owned()),
+        };
+        let request = effect_request(&t.alice, &[&t.bob], &t.a, space, op, tag).await;
+        alice
+            .claim(&t.a, space, request, Generation(1))
+            .await
+            .unwrap();
+        let uncertain = alice.run(&t.a, space, request, &system).await.unwrap();
+        assert!(
+            matches!(uncertain, EffectOutcome::OutcomeUnknown { .. }),
+            "{uncertain:?}"
+        );
+        reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedDone)
+            .await
+            .unwrap();
+        assert_eq!(alice.done_response(space, request).await.unwrap(), None);
+        t.a.synchronize_evidence(space).await.unwrap();
+        if extension {
+            let permit = alice
+                .open_question(&t.a, space, request)
+                .await
+                .unwrap()
+                .expect("what it returned is still open");
+            assert!(alice.close_without_answer(&t.a, &permit).await.unwrap());
+            alice
+                .finish_extension_result(&t.a, space, request)
+                .await
+                .unwrap();
+        } else {
+            let outcome = alice.run(&t.a, space, request, &system).await.unwrap();
+            assert!(
+                matches!(outcome, EffectOutcome::DoneWithoutAnswer { .. }),
+                "{status}: {outcome:?}"
+            );
+        }
+        eventually(&t.alice.endpoint, || async {
+            t.alice
+                .endpoint
+                .request_result(space, request)
+                .await
+                .unwrap()
+                == Some(ResultStatus::Completed)
+        })
+        .await;
+        assert!(
+            t.alice
+                .endpoint
+                .result_without_answer(space, request)
+                .await
+                .unwrap()
+                .is_some(),
+            "{status} {op}: the uncertain answer was given out as the result"
+        );
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// §10.2. A person closed the first attempt as not done, and its executor's success came into the
+/// journal later. The refusal of the second is no failure of the effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_success_of_an_earlier_attempt_is_not_reported_as_a_failure() {
+    use rtk_crypto::KeyStore;
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3411, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, NOTIFY_E3, 7).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    stopped_at("executor.pb3", &bob, &t.b, (space, request), &system).await;
+    let first = bob
+        .journaled_attempt(space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    t.a.synchronize_evidence(space).await.unwrap();
+    reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap();
+    t.b.synchronize_evidence(space).await.unwrap();
+    fake.queue(Disposition::FailBefore(422));
+    stopped_at("executor.pb4", &bob, &t.b, (space, request), &system).await;
+    assert_eq!((fake.counts().requests, fake.counts().performed), (2, 1));
+    let key = t
+        .bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let outcome = rtk_proto::OutcomeRecord {
+        attempt_id: first.attempt_id,
+        effect_id: first.effect_id,
+        request_id: request,
+        claim_generation: first.claim_generation,
+        executor: first.executor,
+        time: t.clock.now(),
+        status: rtk_proto::OutcomeStatus::Done,
+        // Its sealed details have not come here.
+        details_seq: Some(rtk_types::Seq(999)),
+        disclosure_state: None,
+    };
+    let outcome = rtk_proto::Signed::sign(outcome, &key).unwrap();
+    t.broker
+        .journal_evidence(space, rtk_proto::EvidenceEvent::Outcome(outcome))
+        .await;
+    claims_expire(&t, 2).await;
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    carol
+        .claim(&t.c, space, request, Generation(2))
+        .await
+        .unwrap();
+    let outcome = carol.run(&t.c, space, request, &system).await.unwrap();
+    let EffectOutcome::FailedDefinite {
+        result: Some(result),
+        earlier_open: true,
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    #[cfg(feature = "secret-driver")]
+    assert_eq!(
+        rtk_sdk::secret_driver::bound::recorded(&carol, space, request)
+            .await
+            .0,
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    let told = delivered(&t.alice, space, request, result).await;
+    assert_eq!(
+        told.status,
+        ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None })
+    );
+    assert_eq!(fake.counts().requests, 2);
+    t.a.close().await;
+    t.b.close().await;
     t.c.close().await;
 }
 
@@ -6455,6 +8511,10 @@ where
             .is_none()
     );
     assert_eq!(fake.counts().requests, 1);
+    assert_eq!(
+        bound::recorded(&runner, space, request).await.1,
+        "the use was performed, and its output can no longer be released"
+    );
     let recovered = runner.run(&a, space, request, &system).await.unwrap();
     assert!(matches!(
         bound::projection(recovered),
@@ -6483,4 +8543,140 @@ async fn secret_effect_approval_and_settlement_postgres() {
         return;
     };
     Box::pin(secret_effect(pki, broker)).await;
+}
+
+#[derive(Clone, Copy)]
+enum OriginalCharge {
+    Found,
+    Missing,
+    Unknown,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_decision_about_the_open_attempt_cannot_duplicate_a_charge() {
+    recover_charge(OriginalCharge::Found).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_decision_about_the_open_attempt_changes_only_the_next_send() {
+    recover_charge(OriginalCharge::Missing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_decision_about_the_open_attempt_leaves_an_unanswered_lookup_open() {
+    recover_charge(OriginalCharge::Unknown).await;
+}
+
+/// §10.2. The executor stopped before recording the outcome. The signer of a journaled
+/// "not done" has no authority now, so the service must be asked about the original key.
+async fn recover_charge(original: OriginalCharge) {
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3191, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, KEEPS_KEYS).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob], &t.a, space, CHARGE_E2, 7).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    if matches!(original, OriginalCharge::Missing) {
+        fake.queue(Disposition::FailBefore(503));
+    }
+    stopped_at("executor.pb3", &bob, &t.b, (space, request), &system).await;
+    fake.set_lookup_outage(matches!(original, OriginalCharge::Unknown));
+    let first = bob
+        .journaled_attempt(space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    journal_absence(&t.carol, &t.broker, space, &first, 1, t.pki.now()).await;
+    t.b.synchronize_evidence(space).await.unwrap();
+    let outcome = bob.run(&t.b, space, request, &system).await;
+    let calls = fake.requests();
+    assert_eq!(fake.counts().performed, 1, "{outcome:?} {calls:?}");
+    let [Send(Some(sent)), Lookup(asked), rest @ ..] = calls.as_slice() else {
+        panic!("{outcome:?} {calls:?}");
+    };
+    assert_eq!(sent, asked, "{calls:?}");
+    match original {
+        OriginalCharge::Found => assert!(rest.is_empty()),
+        OriginalCharge::Missing => {
+            assert!(
+                matches!(rest, [Send(Some(next))] if next != sent),
+                "{calls:?}"
+            );
+        }
+        OriginalCharge::Unknown => {
+            assert!(rest.is_empty());
+            assert!(
+                matches!(outcome, Ok(EffectOutcome::OutcomeUnknown { .. })),
+                "{outcome:?}"
+            );
+            let inbox = t.bob.endpoint.unknown_effects(Some(space)).await.unwrap();
+            assert!(
+                inbox.effects.iter().any(|e| e.request == request),
+                "{inbox:?}"
+            );
+        }
+    }
+    if !matches!(original, OriginalCharge::Unknown) {
+        assert!(
+            matches!(outcome, Ok(EffectOutcome::Done { .. })),
+            "{outcome:?}"
+        );
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// §10.4. Neither first holder attempted its request. Replaying the space for another
+/// takeover must not turn that complete evidence into a gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_takeovers_in_one_space_see_the_complete_journal() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4186, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    let space = t.space;
+    let holders = [&t.bob, &t.carol];
+    let first = effect_request(&t.alice, &holders, &t.a, space, NOTIFY_E3, 11).await;
+    let second = effect_request(&t.alice, &holders, &t.a, space, NOTIFY_E3, 12).await;
+    for request in [first, second] {
+        bob.claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+    }
+    claims_expire(&t, 2).await;
+    for request in [first, second] {
+        carol
+            .claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+    }
+    let (one, two) = tokio::join!(
+        carol.run(&t.c, space, first, &system),
+        carol.run(&t.c, space, second, &system)
+    );
+    for outcome in [one, two] {
+        assert!(
+            matches!(outcome, Ok(EffectOutcome::Done { .. })),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(fake.counts().performed, 2);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
 }

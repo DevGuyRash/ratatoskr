@@ -30,6 +30,7 @@ async fn a_retention_floor_still_allows_work_to_be_claimed() {
                 policy: None,
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: Some(rtk_types::RetentionClass::new(floor, None).unwrap()),
                 group: Default::default(),
                 witness_k: None,
@@ -1072,9 +1073,8 @@ async fn a_file_end_attests_loss_without_revoking_acceptance() {
     team.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
-    let mut team = Team::new(7930).await;
+async fn completed_with_contract(seed: u64) -> (Team, RequestId) {
+    let team = Team::new(seed).await;
     let thread = team
         .alice
         .endpoint
@@ -1119,6 +1119,61 @@ async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
     team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
         .await;
     team.complete(request).await;
+    (team, request)
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_acceptance_still_counts_at_its_sender() {
+    let (mut team, request) = completed_with_contract(7934).await;
+    let space = team.space;
+    let alice = &team.alice.endpoint;
+    let mut evidence = rtk_sdk::Compose::new(
+        space,
+        team.main_thread().await,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "available for exactly one dispute window".into(),
+            supersedes: None,
+        }),
+    );
+    evidence.retention =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(rtk_types::defaults::DISPUTE_WINDOW));
+    let id = alice.send(evidence).await.unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let citation = AcceptanceEvidence::Message(alice.sent_ref(id).await.unwrap());
+    team.a.close().await;
+    let id = alice
+        .accept_request(space, request, vec![citation])
+        .await
+        .unwrap();
+    // Legal at composition, too short at sequencing.
+    team.clock.advance(DurationMs::from_secs(1));
+    team.a = BrokerClient::start(alice.clone(), team.broker.connector());
+    team.a.connected(WAIT).await.unwrap();
+    let refused = team.a.wait_accepted(id, WAIT).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::BurnConflictsAcceptanceContract);
+    let at = alice.space_info(space).await.unwrap().cursor;
+    team.through(at).await;
+    let expected = team.bob.endpoint.false_anchor(space).await.unwrap();
+    for member in [&team.alice, &team.bob, &team.carol] {
+        assert!(
+            member
+                .endpoint
+                .acceptance_evidence(space, request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(member.endpoint.false_anchor(space).await.unwrap(), expected);
+    }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
+    let (mut team, request) = completed_with_contract(7930).await;
+    let thread = team.main_thread().await;
     let mut short = rtk_sdk::Compose::new(
         team.space,
         thread,
@@ -2702,13 +2757,7 @@ async fn a_bad_stored_copy_is_quarantined_without_blocking_a_later_message() {
     team.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
-    let team = Team::new(7750).await;
-    retry::set_retry_policy(
-        &team.alice,
-        rtk_delivery::RetryPolicy::webhook(4, 2).unwrap(),
-    );
+async fn fork_input(team: &Team) -> rtk_sdk::Compose {
     let source = team
         .alice
         .endpoint
@@ -2756,7 +2805,6 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
         .await
         .unwrap()
         .main_thread;
-    let blobs = common::blobs::Blobs::start(&team.pki).await;
     let id = team
         .alice
         .endpoint
@@ -2764,6 +2812,59 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
         .await
         .unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        source,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "fork source".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
+    compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+    compose
+}
+
+async fn fork_copy(team: &Team, reference: rtk_types::MessageRef, floor: u64) -> SpaceId {
+    team.alice
+        .endpoint
+        .fork_space(
+            vec![reference],
+            team.pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::space_management::CreationOptions {
+                name: "bounded fork".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
+                retention: (floor > 0).then(|| {
+                    rtk_types::RetentionClass::new(
+                        DurationMs::from_secs(floor),
+                        Some(DurationMs::from_days(30)),
+                    )
+                    .unwrap()
+                }),
+                group: rtk_mls::GroupPolicy::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+            false,
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
+    let team = Team::new(7750).await;
+    retry::set_retry_policy(
+        &team.alice,
+        rtk_delivery::RetryPolicy::webhook(4, 2).unwrap(),
+    );
+    let mut compose = fork_input(&team).await;
+    let source = compose.space;
+    let blobs = common::blobs::Blobs::start(&team.pki).await;
     let attachment = team
         .alice
         .endpoint
@@ -2777,41 +2878,11 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
         )
         .await
         .unwrap();
-    let mut compose = rtk_sdk::Compose::new(
-        source,
-        thread,
-        rtk_proto::Payload::Text(rtk_proto::TextPayload {
-            text: "fork source".into(),
-            supersedes: None,
-        }),
-    );
-    compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
-    compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
     compose.attachments.push(attachment);
     let id = team.alice.endpoint.send(compose).await.unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
     let reference = team.alice.endpoint.sent_ref(id).await.unwrap();
-    let destination = team
-        .alice
-        .endpoint
-        .fork_space(
-            vec![reference],
-            team.pki.template(rtk_policy::SpaceTemplate::Team),
-            rtk_sdk::space_management::CreationOptions {
-                name: "bounded fork".into(),
-                policy: None,
-                confidentiality: rtk_types::Confidentiality::Sealed,
-                discoverability: rtk_types::Discoverability::Private,
-                retention: None,
-                group: rtk_mls::GroupPolicy::default(),
-                witness_k: None,
-                kt_max_staleness: None,
-                verified_within: None,
-            },
-            false,
-        )
-        .await
-        .unwrap();
+    let destination = fork_copy(&team, reference, 0).await;
     let thread = team
         .alice
         .endpoint
@@ -4376,4 +4447,268 @@ async fn withdrawn_locator_stays_signed_but_cannot_be_opened_or_cited_again() {
         )]
     );
     team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bystander_dispute_cannot_veto_acceptance() {
+    let team = Team::new(7850).await;
+    let request = team.submit().await;
+    let space = team.space;
+    let thread = team.main_thread().await;
+    let mut input = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "evidence".into(),
+            supersedes: None,
+        }),
+    );
+    input.request = Some(rtk_sdk::RequestHeader {
+        request_id: request,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    input.retention =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(90)));
+    input.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::OnDisputeClose]),
+        hide_until_floor: false,
+    });
+    let id = team.alice.endpoint.send(input).await.unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let evidence = team.alice.endpoint.sent_ref(id).await.unwrap();
+    team.complete(request).await;
+    let mut control = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "rtk-sdk.request-lifecycle".into(),
+            body: rtk_codec::to_vec(&ForgedLifecycle::DisputeEvidence {
+                request,
+                reason: "objection".into(),
+                evidence: vec![],
+                resolve: false,
+            })
+            .unwrap(),
+        }),
+    );
+    control.request = Some(rtk_sdk::RequestHeader {
+        request_id: request,
+        parent: None,
+        op_class: rtk_types::OpClass::Control,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    control.state_change = Some((rtk_proto::StateChange::Dispute, Generation(0)));
+    let id = team.carol.endpoint.send(control).await.unwrap();
+    // The control is sequenced, but its sealed statement is refused even
+    // by the sender. Wait for both readers to see the signed objection.
+    assert_eq!(
+        team.c.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let log = team.broker.log(space).await;
+    let dispute = log
+        .iter()
+        .find(|row| {
+            row.header.statement.claimed_state_change == Some(rtk_proto::StateChange::Dispute)
+        })
+        .unwrap();
+    team.through(dispute.annotation.statement.seq).await;
+    let id = team
+        .alice
+        .endpoint
+        .accept_request(
+            space,
+            request,
+            vec![AcceptanceEvidence::ArtifactHash([83; 32])],
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    for member in [&team.alice, &team.bob] {
+        assert!(
+            member
+                .endpoint
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .accepted
+        );
+    }
+    team.clock.advance(rtk_delivery::DISPUTE_WINDOW);
+    for member in [&team.alice, &team.bob] {
+        member.endpoint.settle_due_burns().await.unwrap();
+        assert_eq!(
+            member.endpoint.erasure(evidence).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+    }
+    let id = team
+        .alice
+        .endpoint
+        .dispute_request(space, request, "settled".into(), true)
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    for member in [&team.alice, &team.bob] {
+        assert_ne!(
+            member.endpoint.erasure(evidence).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+    }
+    team.close().await;
+}
+
+#[derive(Clone, Copy)]
+enum ForkCase {
+    Ceiling,
+    Compacted,
+    Waiting,
+}
+
+async fn delete_forks(case: ForkCase) {
+    use rtk_sdk::space_management::{PolicyChange, RetentionOptions};
+    let team = Team::new(7860).await;
+    let endpoint = &team.alice.endpoint;
+    let input = fork_input(&team).await;
+    let id = endpoint.send(input).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let original = endpoint.sent_ref(id).await.unwrap();
+    let count = match case {
+        ForkCase::Waiting => 9,
+        ForkCase::Ceiling => 2,
+        ForkCase::Compacted => 1,
+    };
+    for i in 0..count {
+        let floor = if i == 0 && matches!(case, ForkCase::Ceiling) {
+            300
+        } else {
+            0
+        };
+        let space = fork_copy(&team, original, floor).await;
+        eventually(endpoint, || async {
+            endpoint
+                .projection_inventory(original.space, None, 10)
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| c.message.space == space)
+        })
+        .await;
+    }
+    let mut copies = endpoint
+        .projection_inventory(original.space, None, 10)
+        .await
+        .unwrap();
+    copies.sort_by_key(|c| c.message.space);
+    let mut expected = None;
+    for (i, copy) in copies.iter().enumerate() {
+        let space = copy.message.space;
+        let policy = endpoint.managed_policy(space).await.unwrap();
+        let change = match case {
+            ForkCase::Compacted => PolicyChange {
+                retention_options: Some(RetentionOptions {
+                    allowed_triggers: Default::default(),
+                    compact_tombstones: true,
+                    force_mls_update: false,
+                    reporting: true,
+                }),
+                ..Default::default()
+            },
+            ForkCase::Ceiling if policy.retention_floor != DurationMs::ZERO => PolicyChange {
+                retention: rtk_types::RetentionClass::new(
+                    DurationMs::ZERO,
+                    Some(DurationMs::from_secs(240)),
+                ),
+                ..Default::default()
+            },
+            ForkCase::Waiting if i < 8 => PolicyChange {
+                retention: rtk_types::RetentionClass::new(
+                    DurationMs::from_secs(300),
+                    Some(DurationMs::from_days(30)),
+                ),
+                ..Default::default()
+            },
+            _ => {
+                expected = Some(copy.message);
+                continue;
+            }
+        };
+        let (id, _) = endpoint
+            .change_space_policy(space, policy.generation, change)
+            .await
+            .unwrap();
+        team.a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    if matches!(case, ForkCase::Compacted) {
+        let copy = copies[0].message;
+        let feed = team
+            .pki
+            .global_burn(&team.broker, &team.alice, copy, 2)
+            .await;
+        endpoint.apply_feeds(feed).await.unwrap();
+        let proof = endpoint.chain_checkpoint(copy.space).await.unwrap();
+        assert_eq!(
+            endpoint
+                .compact_tombstones(copy.space, vec![proof])
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(endpoint.history_entry(copy).await.unwrap().is_none());
+    }
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requested.clone();
+    team.broker.answer(
+        rtk_broker::wire::ops::BURN,
+        Box::new(move |_, _, frame| {
+            let burn = frame.open::<rtk_broker::wire::BurnSubmit>().unwrap();
+            seen.lock().unwrap().push(burn.request);
+            // Deliver the signed confirmation through the feed below.
+            Err(Outcome::TimedOut)
+        }),
+    );
+    let feed = team
+        .pki
+        .global_burn(&team.broker, &team.alice, original, 3)
+        .await;
+    endpoint.apply_feeds(feed).await.unwrap();
+    team.a.burn_copies().await.unwrap();
+    let requests = std::mem::take(&mut *requested.lock().unwrap());
+    assert_eq!(requests.len(), usize::from(expected.is_some()));
+    if let Some(copy) = expected {
+        let feed = team
+            .pki
+            .global_burn(&team.broker, &team.alice, copy, 4)
+            .await;
+        assert_eq!(
+            feed.statement.tombstones[0].statement.burn_authorization,
+            rtk_proto::BurnAuthorization::Explicit(requests[0].clone())
+        );
+        endpoint.apply_feeds(feed).await.unwrap();
+        assert!(!endpoint.message_tombstones(copy).await.unwrap().is_empty());
+    }
+    team.close().await;
+}
+
+#[tokio::test]
+async fn fork_burn_survives_a_conflicting_ceiling() {
+    delete_forks(ForkCase::Ceiling).await;
+}
+#[tokio::test]
+async fn fork_burn_skips_a_compacted_copy() {
+    delete_forks(ForkCase::Compacted).await;
+}
+#[tokio::test]
+async fn fork_burn_skips_eight_waiting_copies() {
+    delete_forks(ForkCase::Waiting).await;
 }

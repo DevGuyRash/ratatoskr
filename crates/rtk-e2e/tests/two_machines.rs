@@ -187,11 +187,15 @@ impl Machine {
         }
     }
     fn daemon(&self) -> Service {
+        self.daemon_with_stderr(Stdio::inherit())
+    }
+    fn daemon_with_stderr(&self, stderr: Stdio) -> Service {
         let child = self
             .command(rtk())
             .arg("--state-dir")
             .arg(&self.state)
             .args(["daemon", "run"])
+            .stderr(stderr)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
@@ -508,13 +512,16 @@ fn hears(machine: &Machine, text: &str) {
 
 #[test]
 fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
+    let port = rtk_testkit::free_port();
     let server = Server::set_up_with(
         Machine::new(),
-        rtk_testkit::free_port(),
+        port,
         "example.org",
         &[
             "--at-rest-encryption",
             "LUKS2 on both volumes",
+            "--encryption-layer",
+            "volume",
             "--backup-retention-days",
             "13",
         ],
@@ -526,6 +533,15 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "hello from the first machine");
     hears(&bob, "hello from the first machine");
+    let view = bob.done(&[
+        "space",
+        "get",
+        "--args",
+        &json!({"space": space}).to_string(),
+    ]);
+    let label = view["label_text"].as_str().unwrap();
+    let statement = format!("https://127.0.0.1:{port}/v1/operator-statement");
+    assert_eq!(label.matches(&statement).count(), 1, "{label}");
     let inventory = bob.done(&[
         "space",
         "inventory",
@@ -533,6 +549,8 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         &json!({"space": space}).to_string(),
     ]);
     let storage = inventory["operator_statements"].to_string();
+    assert!(storage.contains("§19 storage: declared"), "{storage}");
+    assert!(storage.contains(&statement), "{storage}");
     assert!(storage.contains("LUKS2 on both volumes"), "{storage}");
     assert!(
         storage.contains("file associations for up to 13 days after removal"),
@@ -545,8 +563,9 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let explained = bob.done(&["explain", "message", &id]);
     let limits = explained["detail"]["message"]["disclosures"]["limits"].to_string();
     assert!(
-        limits.contains("LUKS2 on both volumes")
-            && limits.contains("file associations for up to 13 days after removal"),
+        limits.contains("§19 storage: declared")
+            && limits.contains("LUKS2 on both volumes")
+            && limits.contains("file associations for up to 13 days after deletion"),
         "{limits}"
     );
     say(&bob, &space, "hello back from the second machine");
@@ -567,6 +586,25 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     std::fs::write(&invitation, server.invitation(&[])).unwrap();
     let with = format!("@{}", invitation.display());
     let carol = ada.done(&["--agent", "carol", "up", "--ticket", &with]);
+    let nested = ada.disk.path().join("work/carol/src");
+    std::fs::create_dir_all(&nested).unwrap();
+    let output = ada
+        .command(rtk())
+        .current_dir(nested)
+        .args(["--json", "--state-dir"])
+        .arg(&ada.state)
+        .arg("inbox")
+        .output()
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    assert!(
+        refused["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("another agent"),
+        "{refused}"
+    );
     let carol = carol["principal"].as_str().unwrap();
     // The operator gives names in the organization's domain (§13.9). Bob starts a conversation with
     // one, and nobody finds a name that was never given or was given up.
@@ -775,6 +813,97 @@ fn a_server_moves_to_another_machine() {
 }
 
 #[test]
+fn monitoring_never_replaces_a_missing_broker_seed() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let seed = server.directory.join("broker/broker.seed");
+    std::fs::remove_file(&seed).unwrap();
+    let output = server
+        .machine
+        .command(rtkd())
+        .args(["server", "check", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!seed.try_exists().unwrap());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("broker.seed"));
+    let out = server.directory.join("local.toml");
+    let local = server
+        .machine
+        .command(rtkd())
+        .args(["server", "local-connection", "--state-dir"])
+        .arg(&server.directory)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!local.status.success());
+    assert!(!seed.try_exists().unwrap() && !out.try_exists().unwrap());
+    let config =
+        rtk_broker::BrokerConfig::load(&server.directory.join("broker/broker.toml")).unwrap();
+    assert!(rtk_broker::logged_principals(&config).is_err());
+    assert!(!seed.try_exists().unwrap());
+}
+
+fn monitor(server: &Server) -> (bool, String) {
+    let output = server
+        .machine
+        .command(rtkd())
+        .args(["server", "check", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn monitoring_checks_the_served_certificate_until_restart() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let broker = server.directory.join("broker");
+    let key = |file| {
+        let pem = zeroize::Zeroizing::new(std::fs::read_to_string(broker.join(file)).unwrap());
+        rcgen::KeyPair::from_pem(&pem).unwrap()
+    };
+    let ca = std::fs::read_to_string(broker.join("ca.pem")).unwrap();
+    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca, key("ca-key.pem")).unwrap();
+    let mut leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    leaf.not_after = rcgen::date_time_ymd(1970, 1, 1)
+        + Duration::from_millis(now.as_millis())
+        + Duration::from_secs(86_400);
+    let cert = leaf.signed_by(&key("tls-key.pem"), &issuer).unwrap();
+    std::fs::write(broker.join("tls.pem"), cert.pem()).unwrap();
+    let running = server.run();
+    step(
+        &server.machine,
+        &[
+            "server",
+            "certificate",
+            "--dir",
+            server.directory.to_str().unwrap(),
+        ],
+    );
+    let (usable, said) = monitor(&server);
+    assert!(!usable && said.contains("The broker answers at"), "{said}");
+    assert!(
+        said.contains("BROKEN  The certificate served to members"),
+        "{said}"
+    );
+    assert!(said.contains("ok      The certificate on disk"), "{said}");
+    running.stop();
+    let running = server.run();
+    let (usable, said) = monitor(&server);
+    assert!(
+        usable && said.contains("ok      The certificate served to members"),
+        "{said}"
+    );
+    running.stop();
+}
+
+#[test]
 fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     let server = Server::set_up(rtk_testkit::free_port());
     let keep = |args: &[&str]| {
@@ -810,6 +939,10 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     hears(&bob, "before the restart");
     let (usable, answering) = keep(&["check", "--dir", &directory]);
     assert!(usable, "{answering}");
+    assert!(
+        answering.contains("§19 storage: unqualified"),
+        "{answering}"
+    );
     assert!(answering.contains("The broker answers at"), "{answering}");
     assert!(answering.contains("No independent witness"), "{answering}");
 
@@ -1692,6 +1825,12 @@ fn independent_witnesses_watch_a_server() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "watched by two");
     hears(&bob, "watched by two");
+    let args = json!({"space": space}).to_string();
+    bob.wait_for(&["space", "inventory", "--args", &args], |inventory| {
+        let statements = inventory["operator_statements"].to_string();
+        (statements.contains("Verified operator statement") && statements.contains("(logged)"))
+            .then_some(())
+    });
     // The journals' heads go to the witnesses once a minute.
     let deadline = Instant::now() + Duration::from_secs(130);
     while !server.directory.join("witnessed/heads.rce").exists() {
@@ -1981,6 +2120,11 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
     let _watching = [watched(&mut here), watched(&mut there)];
     let running = peer_operators(&here, &there);
+    let (_, said) = monitor(&here);
+    assert!(
+        said.contains("ok      The certificate served to example.net"),
+        "{said}"
+    );
     let (petra, petra_daemon, petra_id) = partner_member(&here);
     let (nils, nils_daemon, nils_id) = partner_member(&there);
     let status = petra.done(&["daemon", "status"]);
@@ -2218,4 +2362,79 @@ fn a_partner_that_claims_our_domain_is_refused() {
         std::fs::read(dir.join("broker/broker.toml")).unwrap(),
         before
     );
+}
+
+#[test]
+fn monitoring_audit_reads_the_requested_range_without_initializing_a_database() {
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+    use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
+    use rtk_types::{Generation, SpaceId, Timestamp};
+    let machine = Machine::new();
+    let path = machine.disk.path().join("audit.db");
+    let space = SpaceId::from_bytes([3; 16]);
+    let scope = rtk_proto::Scope::Space(space);
+    let read = || {
+        machine
+            .command(rtkd())
+            .args(["audit-log", "--database"])
+            .arg(&path)
+            .args(["--space", &space.to_string(), "--from", "2"])
+            .output()
+            .unwrap()
+    };
+    let key = SigningKey::generate(&mut SeededRng::from_seed([17; 32]), KeyClass::Broker);
+    let audit = rtk_broker::audit::AuditStore::open(&path).unwrap();
+    for id in [1u8, 2] {
+        let event = AuditEvent {
+            kind: AuditKind::RoleChanged,
+            subject: AuditSubject::Policy(Generation(u64::from(id))),
+            actor: None,
+            at: Timestamp::from_millis(10_000),
+        };
+        audit
+            .append(scope, [id; 32], event, Generation(1), &key)
+            .unwrap();
+    }
+    let all = audit.read(scope, 1, 256).unwrap();
+    assert_eq!(all.len(), 2);
+    let output = read();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!(&all[1..])
+    );
+    drop(audit);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, []).unwrap();
+    let output = read();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    assert!(!output.status.success());
+}
+
+#[test]
+fn monitoring_witness_key_is_the_key_used_in_the_signed_declaration() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let party = Machine::new();
+    party.receive(&server.directory.join("connection.toml"), "connection.toml");
+    let name = "north";
+    let output = party
+        .command(rtkd())
+        .args(["witness-key", "--state-dir"])
+        .arg(party.disk.path().join("witness"))
+        .args(["--name", name])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let public: rtk_kt::TransparencyPublicKey = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(public.name(), name);
+    let ca = rtk_testkit::TestCa::new();
+    let configured = journal_witness::configure(
+        party.command(rtkd()),
+        party.disk.path(),
+        name,
+        &ca.issue_localhost(),
+    );
+    let record: rtk_kt::WitnessRecord = serde_json::from_slice(&configured).unwrap();
+    record.verify_declaration().unwrap();
+    assert_eq!(record.public_key, public);
 }

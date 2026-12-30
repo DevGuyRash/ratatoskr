@@ -8,6 +8,11 @@ use rtk_sdk::services::{
 use std::path::Path;
 
 const HELP: &str = "\
+rtk-gateway installed-evidence                       public keys and verified service digest (Linux/macOS)
+rtk-gateway service STATE evidence                   installed Windows service, elevated administrator
+rtk-gateway service STATE provision CONFIG           transfer a fresh Windows enrollment
+rtk-gateway service STATE call OPERATION JSON        manage the installed Windows gateway
+rtk-gateway service STATE handoff PROPOSAL           consume a bearer credential on stdout
 rtk-gateway declare CONFIG OPERATOR INFRASTRUCTURE   record who operates this gateway, and where
 rtk-gateway enroll CONFIG TICKET|@FILE               present an enrollment ticket; prints the claim
 rtk-gateway install CONFIG APPROVAL|@FILE            install the identity the claim was answered with
@@ -23,6 +28,14 @@ CONFIG is a JSON file of paths and names. Credentials are private files, never U
 configuration values. Nothing is served before the operator's declaration is recorded.";
 
 fn main() {
+    use rtk_sdk::services::crypto::log::{Program, init};
+    let role = if std::env::args_os().nth(1).is_some_and(|s| s == "custodian") {
+        Program::Custodian
+    } else {
+        Program::Gateway
+    };
+    init(role, None);
+    api::register_diagnostics();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(rtk_sdk::services::env::STACK)
         .enable_all()
@@ -31,6 +44,7 @@ fn main() {
     rtk_sdk::services::env::on_main_stack(|| runtime.block_on(run()));
     // An inherited Windows control pipe can remain open during shutdown.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    rtk_sdk::services::env::log::exit(true);
 }
 
 async fn run() {
@@ -40,6 +54,11 @@ async fn run() {
             "{}",
             serde_json::json!({"outcome":error.outcome(),"reason":error.reason})
         );
+        rtk_sdk::services::env::log::failure(
+            rtk_sdk::services::env::log::Step::Gateway,
+            &error.outcome(),
+        );
+        rtk_sdk::services::env::log::exit(false);
         std::process::exit(i32::from(api::outcomes::exit_code(&error.outcome())));
     }
 }
@@ -62,6 +81,16 @@ async fn dispatch(args: &[std::ffi::OsString]) -> Result<()> {
     match args.as_slice() {
         ["--help" | "help"] => println!("{HELP}"),
         ["--version"] => println!("rtk-gateway {}", env!("CARGO_PKG_VERSION")),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ["installed-evidence"] => println!("{}", launch::installed_evidence().await?),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ["installed"] => launch::installed().await?,
+        #[cfg(windows)]
+        ["installed", state] => rtk_gateway::windows_service::run(Path::new(state)).await?,
+        #[cfg(windows)]
+        ["service", state, arguments @ ..] => {
+            rtk_gateway::windows_service::admin(Path::new(state), arguments).await?
+        }
         ["managed", config] => launch::run_managed(Path::new(config)).await?,
         ["run", config] => launch::run(launch::load(Path::new(config))?).await?,
         ["declare", config, operator, infrastructure] => {

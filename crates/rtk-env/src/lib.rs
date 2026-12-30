@@ -23,6 +23,7 @@
 mod clock;
 mod entry;
 pub mod failpoints;
+pub mod log;
 mod trace;
 
 pub use clock::{Clock, ManualClock, SystemClock};

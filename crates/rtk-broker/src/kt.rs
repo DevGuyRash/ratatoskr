@@ -58,6 +58,11 @@ pub(crate) struct KtRecord {
 }
 
 impl KtRecord {
+    /// Only the authenticated log update may supply publication metadata (§9.3).
+    pub(crate) fn published(keys: &BrokerKeys, entry: &JournalEntry) -> BrokerResult<LogUpdate> {
+        Ok(Self::open(keys, entry)?.update)
+    }
+
     fn covered(
         scope: Scope,
         kt_position: u64,
@@ -284,7 +289,7 @@ pub fn logged_principals(
     config: &crate::BrokerConfig,
 ) -> BrokerResult<std::collections::BTreeMap<PrincipalId, bool>> {
     let directory = &config.state.dir;
-    let keys = BrokerKeys::load_or_create(directory, crate::KT_KEY_NAME)?;
+    let keys = BrokerKeys::load(directory, crate::KT_KEY_NAME)?;
     let log = KtLog::open(
         &directory.join(DATABASE),
         crate::KT_ORIGIN,

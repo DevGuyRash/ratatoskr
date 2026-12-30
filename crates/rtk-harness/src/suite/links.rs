@@ -232,6 +232,7 @@ pub(super) async fn run(
             created_at: now,
             level: LinkLevel::L1,
             source_label: ConfidentialityLabel::Sealed,
+            view_kind: None,
             content_digest: [0; 32],
         };
         let ciphertext = linkbox::seal(

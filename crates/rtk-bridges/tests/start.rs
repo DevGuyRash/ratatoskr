@@ -145,7 +145,7 @@ impl Journey {
         let spaces = if cut_off { vec![self.s.space] } else { vec![] };
         self.s.world.held.send_replace(deployment::Held {
             spaces,
-            from_commit: false,
+            ..Default::default()
         });
     }
     /// What the bridge reads of the dialogue in the shared space, once it holds all that Bob sent.

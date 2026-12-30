@@ -241,6 +241,13 @@ fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
         Some(frame.open::<FloorChange>()?.space)
     } else if frame.is::<ForceClose>() {
         Some(frame.open::<ForceClose>()?.space)
+    } else if frame.is::<rtk_broker::wire::ProjectionBurn>() {
+        Some(
+            frame
+                .open::<rtk_broker::wire::ProjectionBurn>()?
+                .target
+                .space,
+        )
     } else if frame.is::<BurnSubmit>() {
         Some(frame.open::<BurnSubmit>()?.request.statement.target.space)
     } else {
@@ -335,6 +342,8 @@ pub struct BrokerClient {
     /// a place in the bounded command queue from a request that needs an answer.
     flush: Arc<tokio::sync::Notify>,
     status: watch::Receiver<ClientStatus>,
+    // Burn replay also reports losses. Only the driver keeps the channel open.
+    pub(crate) status_tx: std::sync::Weak<watch::Sender<ClientStatus>>,
     pub(crate) endpoint: Endpoint,
     native: bool,
     tasks: JoinSet<()>,
@@ -421,19 +430,28 @@ impl BrokerClient {
 
     /// Send a frame made by [`domain_frame`] and wait for its answer.
     pub(crate) async fn domain(&self, frame: Frame) -> Result<Frame> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(Command::Domain { frame, reply })
-            .map_err(|e| match e {
-                mpsc::error::TrySendError::Full(_) => SdkError::Outcome(Outcome::Overloaded),
-                mpsc::error::TrySendError::Closed(_) => {
-                    SdkError::Outcome(Outcome::TargetUnavailable)
-                }
-            })?;
-        tokio::time::timeout(EVIDENCE_ACK_DEADLINE, response)
-            .await
-            .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
-            .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))?
+        rtk_env::log::observe(
+            rtk_env::log::Step::Broker,
+            Some(EVIDENCE_ACK_DEADLINE),
+            async {
+                let (reply, response) = oneshot::channel();
+                self.commands
+                    .try_send(Command::Domain { frame, reply })
+                    .map_err(|e| match e {
+                        mpsc::error::TrySendError::Full(_) => {
+                            SdkError::Outcome(Outcome::Overloaded)
+                        }
+                        mpsc::error::TrySendError::Closed(_) => {
+                            SdkError::Outcome(Outcome::TargetUnavailable)
+                        }
+                    })?;
+                tokio::time::timeout(EVIDENCE_ACK_DEADLINE, response)
+                    .await
+                    .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+                    .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))?
+            },
+        )
+        .await
     }
 
     /// Start the driver for `endpoint` over connections from `connector`.
@@ -463,6 +481,8 @@ impl BrokerClient {
         let stop = Arc::new(tokio::sync::Notify::new());
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
+        let status_tx = Arc::new(status_tx);
+        let reports = Arc::downgrade(&status_tx);
         let mut tasks = JoinSet::new();
         let driver = drive(
             endpoint.clone(),
@@ -486,6 +506,7 @@ impl BrokerClient {
             stop,
             flush,
             status,
+            status_tx: reports,
             endpoint,
             native,
             tasks,
@@ -544,16 +565,13 @@ impl BrokerClient {
             .endpoint
             .run(|ctx| crate::sequencer::partners(ctx))
             .await?;
-        let followed = futures::future::join_all(
-            partners
-                .into_iter()
-                .map(|partner| async move { (partner, self.follow(partner).await) }),
-        );
-        for (partner, done) in followed.await {
+        let followed =
+            futures::future::join_all(partners.into_iter().map(|partner| self.follow(partner)));
+        for done in followed.await {
             match done {
                 Ok(()) => {}
                 Err(error) if receive::item_error(&error) => {
-                    tracing::info!(target: "rtk_sdk", org = %partner.org, outcome = %error.outcome(), "a partner's server did not answer everything; what is open waits");
+                    rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 }
                 Err(error) => return Err(error),
             }
@@ -851,41 +869,44 @@ impl BrokerClient {
         body: &B,
         timeout: Duration,
     ) -> Result<R> {
-        let frame = Frame::wrap(0, body)?;
-        if timeout.is_zero() || frame.encode()?.len() > rtk_proto::MAX_FRAME_LEN {
-            return Err(Outcome::Malformed.into());
-        }
-        // Session lifecycle and durable sends belong to this driver, not a control caller.
-        if frame.op.starts_with("session.")
-            || matches!(
-                frame.op.as_str(),
-                "send" | "receipts" | "denial" | "attempt.append"
-            )
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        if !self.status.borrow().in_session() {
-            return Err(Outcome::TargetUnavailable.into());
-        }
-        if let Some(space) = sequenced_in(&frame)? {
-            self.endpoint
-                .run(move |ctx| crate::contradiction::require_whole(ctx.tx, space))
-                .await?;
-        }
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(Command::Control { frame, reply })
-            .map_err(|error| {
-                SdkError::Outcome(match error {
-                    mpsc::error::TrySendError::Full(_) => Outcome::Overloaded,
-                    mpsc::error::TrySendError::Closed(_) => Outcome::TargetUnavailable,
-                })
-            })?;
-        let response = tokio::time::timeout(timeout, response)
-            .await
-            .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
-            .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))??;
-        Ok(response.open()?)
+        rtk_env::log::observe(rtk_env::log::Step::Broker, Some(timeout), async {
+            let frame = Frame::wrap(0, body)?;
+            if timeout.is_zero() || frame.encode()?.len() > rtk_proto::MAX_FRAME_LEN {
+                return Err(Outcome::Malformed.into());
+            }
+            // Session lifecycle and durable sends belong to this driver, not a control caller.
+            if frame.op.starts_with("session.")
+                || matches!(
+                    frame.op.as_str(),
+                    "send" | "receipts" | "denial" | "attempt.append"
+                )
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if !self.status.borrow().in_session() {
+                return Err(Outcome::TargetUnavailable.into());
+            }
+            if let Some(space) = sequenced_in(&frame)? {
+                self.endpoint
+                    .run(move |ctx| crate::contradiction::require_whole(ctx.tx, space))
+                    .await?;
+            }
+            let (reply, response) = oneshot::channel();
+            self.commands
+                .try_send(Command::Control { frame, reply })
+                .map_err(|error| {
+                    SdkError::Outcome(match error {
+                        mpsc::error::TrySendError::Full(_) => Outcome::Overloaded,
+                        mpsc::error::TrySendError::Closed(_) => Outcome::TargetUnavailable,
+                    })
+                })?;
+            let response = tokio::time::timeout(timeout, response)
+                .await
+                .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+                .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))??;
+            Ok(response.open()?)
+        })
+        .await
     }
 
     /// Submit or poll one authenticated admission handoff.  The broker keeps the response
@@ -984,14 +1005,17 @@ impl BrokerClient {
 
     /// Cancel a pending dial or close the established session, then wait for the driver to end.
     pub async fn stop(&self) -> Result<()> {
-        if self.commands.is_closed() {
-            return Err(Outcome::TargetUnavailable.into());
+        let already_closed = self.commands.is_closed();
+        if !already_closed {
+            self.stop.notify_one();
         }
-        self.stop.notify_one();
-        // Closing admission precedes sending session.close. Wait for the driver
-        // to drop its status sender before the last handle can abort it.
+        // Admission closes before session.close is sent. Even a second caller
+        // must wait for the driver to release its endpoint and status sender.
         let mut status = self.status();
         while status.changed().await.is_ok() {}
+        if already_closed {
+            return Err(Outcome::TargetUnavailable.into());
+        }
         Ok(())
     }
 
@@ -1041,10 +1065,14 @@ impl ApplyAttempts {
     fn failed(&mut self, at: (SpaceId, Seq), error: SdkError) -> Result<Option<SessionEnd>> {
         let attempts = count(&mut self.0, at);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "an item was not applied; ending the session so the broker delivers it again");
+            rtk_env::log::retry(
+                rtk_env::log::Step::Delivery,
+                u64::from(attempts),
+                &error.outcome(),
+            );
             return Err(error);
         }
-        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "an item cannot be applied; holding the client with the cursor before it");
+        rtk_env::log::failure(rtk_env::log::Step::Delivery, &error.outcome());
         Ok(Some(SessionEnd::Held {
             space: at.0,
             seq: at.1,
@@ -1088,10 +1116,14 @@ impl SendAttempts {
     fn unsettled(&mut self, id: OutboxId, error: SdkError) -> Result<Option<SessionEnd>> {
         let attempts = count(&mut self.settle, id);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "ending the session to retry refusal settlement");
+            rtk_env::log::retry(
+                rtk_env::log::Step::Outbox,
+                u64::from(attempts),
+                &error.outcome(),
+            );
             return Err(error);
         }
-        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a refusal cannot be recorded; holding the client with the message still queued");
+        rtk_env::log::failure(rtk_env::log::Step::Outbox, &error.outcome());
         Ok(Some(SessionEnd::SendHeld {
             space: None,
             entry: Some(id),
@@ -1104,10 +1136,14 @@ impl SendAttempts {
     fn failed(&mut self, blame: Blame, error: SdkError) -> Result<Option<SessionEnd>> {
         let attempts = count(&mut self.prepare, blame);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a queued message was not prepared; ending the session to prepare it again");
+            rtk_env::log::retry(
+                rtk_env::log::Step::Outbox,
+                u64::from(attempts),
+                &error.outcome(),
+            );
             return Err(error);
         }
-        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a queued message cannot be prepared; holding the client with the message still queued");
+        rtk_env::log::failure(rtk_env::log::Step::Outbox, &error.outcome());
         Ok(Some(SessionEnd::SendHeld {
             space: blame.0,
             entry: blame.1,
@@ -1152,10 +1188,10 @@ impl StepAttempts {
         };
         let attempts = count(&mut self.failed, step);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", ?step, %outcome, attempts, "a step of the session failed; ending the session to take it again");
+            rtk_env::log::retry(rtk_env::log::Step::Session, u64::from(attempts), &outcome);
             return SessionEnd::Lost(Some(outcome));
         }
-        tracing::error!(target: "rtk_sdk", ?step, %outcome, attempts, "a step of the session cannot be taken; holding the client");
+        rtk_env::log::failure(rtk_env::log::Step::Session, &outcome);
         SessionEnd::StepHeld { step, outcome }
     }
 }
@@ -1220,12 +1256,13 @@ async fn drive<C: Connector>(
     mut connector: C,
     mut commands: Commands,
     flush: Arc<tokio::sync::Notify>,
-    status: watch::Sender<ClientStatus>,
+    status: Arc<watch::Sender<ClientStatus>>,
     mut sending: bool,
     native: bool,
 ) {
     let required_proven = connector.required_proven().to_vec();
     let mut backoff = Backoff::new();
+    let mut reconnects = 0u64;
     let mut attempts = ApplyAttempts::default();
     let mut sends = SendAttempts::default();
     let mut steps = StepAttempts::default();
@@ -1318,7 +1355,7 @@ async fn drive<C: Connector>(
         match end {
             SessionEnd::Duplicate => {
                 if let Err(error) = endpoint.hold_duplicate().await {
-                    tracing::error!(target:"rtk_sdk", outcome=%error.outcome(), "device held but duplicate record could not be persisted");
+                    rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 }
                 status.send_replace(duplicate);
                 return;
@@ -1356,7 +1393,12 @@ async fn drive<C: Connector>(
                 return;
             }
             SessionEnd::Lost(outcome) => {
-                tracing::info!(target: "rtk_sdk", "broker session lost; reconnecting");
+                reconnects += 1;
+                rtk_env::log::retry(
+                    rtk_env::log::Step::Session,
+                    reconnects,
+                    outcome.as_ref().unwrap_or(&Outcome::TargetUnavailable),
+                );
                 status.send_replace(ClientStatus::Disconnected(outcome));
             }
         }
@@ -1489,7 +1531,7 @@ async fn read_feeds<T: FrameTransport>(
         let answer = loop {
             let Ok(frame) = tokio::time::timeout_at(deadline, session.transport.recv()).await
             else {
-                tracing::info!(target: "rtk_sdk", "the authority feeds did not come in time");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &Outcome::TimedOut);
                 return Ok(others);
             };
             let frame = frame?;
@@ -1504,14 +1546,14 @@ async fn read_feeds<T: FrameTransport>(
         };
         if answer.is::<Refused>() {
             let outcome = answer.open::<Refused>()?.outcome;
-            tracing::info!(target: "rtk_sdk", %outcome, "the authority feeds were refused");
+            rtk_env::log::failure(rtk_env::log::Step::Session, &outcome);
             return Ok(others);
         }
         match take_feeds(endpoint, None, query, &answer).await {
             Ok((FeedRound::Complete, _)) => return Ok(others),
             Ok(_) => {}
             Err(error) if receive::item_error(&error) => {
-                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "the authority feeds were not taken");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 return Ok(others);
             }
             Err(error) => return Err(error),
@@ -1548,11 +1590,13 @@ async fn handshake<T: FrameTransport>(
         nonce,
         offer: CapabilityOffer::local(endpoint.offered_capabilities().await?)?,
     };
+    let hello_at = rtk_env::log::Span::begin(rtk_env::log::Step::Challenge, None);
     transport.send(Frame::wrap(0, &hello)?).await?;
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
     let challenge: Signed<BrokerChallenge> = frame.open()?;
     let statement = challenge.verify(&endpoint.inner.trust.broker)?.clone();
     statement.check(&hello)?;
+    hello_at.finish(None);
     // Check the authenticated selection before signing it or sending credentials.
     if !proof.required.is_empty()
         && let Err(error) = endpoint.require_mechanisms(proof.required.to_vec()).await
@@ -1588,6 +1632,7 @@ async fn handshake<T: FrameTransport>(
         expires: endpoint.now().saturating_add(SESSION_LIFETIME),
     };
     let proof = Signed::sign(proof, keys.signing())?;
+    let proof_at = rtk_env::log::Span::begin(rtk_env::log::Step::Proof, None);
     crate::https::prove(
         endpoint,
         &key,
@@ -1614,6 +1659,7 @@ async fn handshake<T: FrameTransport>(
     if ready.session != statement.session {
         return Err(SdkError::Outcome(Outcome::SignatureInvalid));
     }
+    proof_at.finish(None);
     Ok(Ok(Session {
         transport,
         key,
@@ -2298,17 +2344,25 @@ async fn resume<T: FrameTransport>(
                 }
                 let lost = crate::contradiction::lost_from(ctx.tx, record.space)?;
                 let after = read_from(record.cursor, record.joined_at, lost);
+                let partner = crate::sequencer::partner(ctx.tx, record.space)?.is_some();
+                // A signed list of deletions can say how long the log is before the messages come.
+                // Every end this read finds has to reach as far, before anything is sent.
+                let held = match partner {
+                    true => record.cursor,
+                    false => record
+                        .cursor
+                        .max(crate::burn_sync::signed_length(ctx.tx, record.space)?),
+                };
                 // All that is asked together gets one answer, which would hide that a partner's broker
                 // refused its space (§18.1).
-                let alone = again.contains(&record.space)
-                    || crate::sequencer::partner(ctx.tx, record.space)?.is_some();
+                let alone = again.contains(&record.space) || partner;
                 cursors.push((
                     Cursor {
                         space: record.space,
                         after,
                     },
                     (
-                        record.cursor,
+                        held,
                         record.joined_at,
                         crate::transmission::generation(ctx.tx, record.space)?,
                     ),
@@ -2735,7 +2789,7 @@ async fn handle_frame(
                 Ok(()) => inflight.came(at),
                 Err(error) if !receive::item_error(&error) => return attempts.failed(at, error),
                 Err(error) => {
-                    tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "Welcome not compared");
+                    rtk_env::log::failure(rtk_env::log::Step::Delivery, &error.outcome());
                 }
             }
         }
@@ -2764,7 +2818,7 @@ async fn handle_frame(
             // the bound on attempts is spent.
             Err(error) if !receive::item_error(&error) => return attempts.failed(at, error),
             Err(error) => {
-                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not processed");
+                rtk_env::log::failure(rtk_env::log::Step::Delivery, &error.outcome());
             }
         }
     } else if frame.is::<SendAccepted>() {
@@ -2824,7 +2878,17 @@ async fn handle_frame(
             } else {
                 DurationMs::ZERO
             };
-            match refuse(endpoint, admission, outcome, wait).await {
+            let closed = outcome == Outcome::BrokerRecordRegressed;
+            let refused = refuse(endpoint, admission, outcome, wait).await;
+            if closed
+                && refused.is_ok()
+                && let Some(loss) = endpoint
+                    .run_changed(move |ctx| crate::contradiction::told(ctx, admission.space()))
+                    .await?
+            {
+                publish_regression(status, admission.space(), loss);
+            }
+            match refused {
                 Ok(true) => {
                     inflight.ids.remove(&id);
                     sends.settled(id);
@@ -2841,13 +2905,13 @@ async fn handle_frame(
         } else if let Some(spaces) = inflight.resumes.remove(&frame.corr) {
             // Where the broker does not know this device, a read says so, and what follows from it.
             if outcome != Outcome::NotFound && !spaces.is_empty() {
-                tracing::info!(target: "rtk_sdk", spaces = spaces.len(), %outcome, "spaces are resumed again later");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &outcome);
                 let draw = jitter(endpoint).await;
                 inflight.not_resumed(spaces, draw, retry_minimum(&frame)?);
             }
         } else if let Some(space) = inflight.reads.remove(&frame.corr) {
             if outcome != Outcome::NotFound {
-                tracing::info!(target: "rtk_sdk", %space, %outcome, "a space can't be read now");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &outcome);
                 let draw = jitter(endpoint).await;
                 inflight.resubscribe.insert(space);
                 inflight.unread_for(space, draw, retry_minimum(&frame)?);
@@ -2880,7 +2944,7 @@ async fn handle_frame(
             }
         } else if let Some((space, keys)) = inflight.reports.remove(&frame.corr) {
             if report_waits(&outcome) {
-                tracing::info!(target: "rtk_sdk", %outcome, "receipts are sent again later");
+                rtk_env::log::failure(rtk_env::log::Step::Delivery, &outcome);
                 let draw = jitter(endpoint).await;
                 inflight.not_reported(space, draw, retry_minimum(&frame)?);
             } else {
@@ -2986,13 +3050,9 @@ async fn handle_frame(
         if end.through < held {
             report_regression(endpoint, status, space, held, end.through).await?;
         } else if let Some(broker) = lost {
-            let (recovered, holds) = endpoint
-                .run_changed(move |ctx| {
-                    let recovered = crate::contradiction::recovered(ctx, space, &again)?;
-                    Ok((recovered, crate::contradiction::held(ctx.tx)?))
-                })
+            let recovered = endpoint
+                .run_changed(move |ctx| crate::contradiction::recovered(ctx, space, &again))
                 .await?;
-            endpoint.set_regressed(holds);
             if recovered {
                 // A new session reads what came after, and sends what was held.
                 return Ok(Some(SessionEnd::Lost(None)));
@@ -3006,14 +3066,23 @@ async fn handle_frame(
                 inflight.subscribed.get(&space).copied(),
             );
         }
+        if endpoint
+            .run(move |ctx| crate::burn_sync::read_to_end(ctx, space))
+            .await?
+        {
+            endpoint.notify();
+        }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
-        take_reports(endpoint, receipts, Vec::new()).await?;
+        take_reports(endpoint, receipts, Vec::new(), None).await?;
     } else if frame.is::<rtk_broker::wire::KeptReports>() {
         let page: rtk_broker::wire::KeptReports = frame.open()?;
         let Some((space, taken)) = inflight.kept_reads.remove(&frame.corr) else {
             return Ok(None);
         };
+        if page.space != space || page.lost_through.is_some_and(|lost| lost > page.through) {
+            return Err(Outcome::Malformed.into());
+        }
         let more = !page.reports.is_empty() && page.through > taken;
         let (mut receipts, mut denials) = (Vec::new(), Vec::new());
         for report in page.reports {
@@ -3025,7 +3094,10 @@ async fn handle_frame(
                 rtk_broker::wire::Report::Denial(_) => {}
             }
         }
-        take_reports(endpoint, Receipts { receipts }, denials).await?;
+        // An older primary can reuse report numbers. Never suppress an
+        // explicit eviction because an earlier connection reached that number.
+        let gap = page.lost_through.map(|lost| (space, lost));
+        take_reports(endpoint, Receipts { receipts }, denials, gap).await?;
         if more {
             inflight.kept.insert(space, page.through);
         }
@@ -3039,7 +3111,7 @@ async fn handle_frame(
         let none = Receipts {
             receipts: Vec::new(),
         };
-        take_reports(endpoint, none, vec![denial]).await?;
+        take_reports(endpoint, none, vec![denial], None).await?;
     } else if frame.is::<SessionClose>() {
         let close: SessionClose = frame.open()?;
         return Ok(Some(match close.reason {
@@ -3050,17 +3122,26 @@ async fn handle_frame(
     Ok(None)
 }
 
+pub(crate) const REPORT_GAP: &str = "reports-missing-through";
 const ACTIVATION_OVERLOAD: &str = "activation-overload";
 
 /// Take in what recipients reported of this device's messages, as it comes or from what the broker
 /// kept. Taking the same again changes nothing.
-async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Denial>) -> Result<()> {
-    if receipts.receipts.is_empty() && denials.is_empty() {
+async fn take_reports(
+    endpoint: &Endpoint,
+    receipts: Receipts,
+    denials: Vec<Denial>,
+    gap: Option<(SpaceId, u64)>,
+) -> Result<()> {
+    if receipts.receipts.is_empty() && denials.is_empty() && gap.is_none() {
         return Ok(());
     }
     endpoint.quorum_receipts(&receipts).await?;
     endpoint
         .run_changed(move |ctx| {
+            if let Some((space, lost)) = gap {
+                ctx.tx.put(REPORT_GAP, space.as_bytes(), &lost)?;
+            }
             for denial in denials {
                 // Slot pressure is historical, never a refusal or the outcome of a request.
                 // Replaying it must not overwrite a refusal from this or another recipient.
@@ -3101,19 +3182,32 @@ async fn report_regression(
         held: held.0,
         broker: broker.0,
     };
-    if endpoint
+    if let Some(loss) = endpoint
         .run_changed(move |ctx| crate::contradiction::regressed(ctx, of))
         .await?
     {
-        tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
-        endpoint.set_regressed(true);
-        status.send_replace(ClientStatus::BrokerRegressed {
-            space,
-            held,
-            broker,
-        });
+        rtk_env::log::failure(rtk_env::log::Step::Session, &Outcome::BrokerRecordRegressed);
+        publish_regression(status, space, loss);
     }
     Ok(())
+}
+
+pub(crate) fn publish_regression(
+    status: &watch::Sender<ClientStatus>,
+    space: SpaceId,
+    loss: crate::Regression,
+) {
+    status.send_if_modified(|current| {
+        if !current.in_session() {
+            return false;
+        }
+        *current = ClientStatus::BrokerRegressed {
+            space,
+            held: Seq(loss.held),
+            broker: Seq(loss.broker),
+        };
+        true
+    });
 }
 
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is

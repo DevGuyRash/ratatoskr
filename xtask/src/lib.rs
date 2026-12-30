@@ -26,6 +26,7 @@ pub mod forbid_unsafe;
 pub mod inventory;
 pub mod layouts;
 pub mod license;
+pub mod logging;
 pub mod minimal;
 pub mod notices;
 pub mod package;

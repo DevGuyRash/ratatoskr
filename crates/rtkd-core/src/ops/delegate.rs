@@ -444,6 +444,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
                         status: input.result.status,
                         output,
                         possible_duplicates: 0,
+                        output_unavailable: false,
                     },
                     input.generation,
                     input.reply_to,

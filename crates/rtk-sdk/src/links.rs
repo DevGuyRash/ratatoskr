@@ -21,6 +21,7 @@ use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
 use rtk_links::{
     LinkVerb, RetrievalMode,
     endpoint::{self as wire, activate_runner},
+    linkbox::ViewKind,
     machine::{Declaration, DropReceiver, IpClass, State},
     snapshot::{Snapshot, SnapshotAttachment, SnapshotMessage},
 };
@@ -43,8 +44,8 @@ pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
 pub(crate) use shortener::register_operations;
 pub use shortener::{
-    MAX_TAG_BYTES, MAX_TAGS, OpenShortening, SHORTEN, ShortReleased, ShortUrl, ShortenArgs,
-    ShortenSpec, UNSHORTEN, UnshortenArgs, short_share_url,
+    MAX_TAG_BYTES, MAX_TAGS, OpenShortening, SHORTEN, ShortCleanup, ShortReleased, ShortUrl,
+    ShortenArgs, ShortenSpec, UNSHORTEN, UnshortenArgs, short_share_url,
 };
 
 const RECORD: &str = "link-record";
@@ -1728,7 +1729,7 @@ impl CreationSystem<'_> {
                         let ticket = rtk_links::ticket::seal_box(
                             &fragment,
                             options,
-                            provenance(&declaration),
+                            provenance(&declaration, None),
                             &content,
                             ctx.inner.keys().signing(),
                             ctx.rng,
@@ -1737,18 +1738,18 @@ impl CreationSystem<'_> {
                         rtk_links::machine::NewLink::ticket(active, ticket).map_err(mapped)?
                     }
                     _ => {
-                        let content =
+                        let (kind, content) =
                             box_content(&state.input, &declaration.skipped, &messages, &contents)?;
                         let ciphertext = rtk_links::linkbox::seal(
                             &fragment,
                             options,
-                            provenance(&declaration),
+                            provenance(&declaration, Some(kind)),
                             &content,
                             ctx.inner.keys().signing(),
                             ctx.rng,
                         )
                         .map_err(mapped)?;
-                        rtk_links::machine::NewLink::new(active, Some(ciphertext), None)
+                        rtk_links::machine::NewLink::view(active, ciphertext, kind)
                             .map_err(mapped)?
                     }
                 };
@@ -1865,7 +1866,10 @@ pub(crate) fn capability(level: LinkLevel) -> Result<CapabilityId> {
 }
 
 /// What the creating device signs about a box it seals.
-fn provenance(declaration: &Declaration) -> rtk_links::linkbox::Provenance {
+fn provenance(
+    declaration: &Declaration,
+    view_kind: Option<ViewKind>,
+) -> rtk_links::linkbox::Provenance {
     rtk_links::linkbox::Provenance {
         link: declaration.link,
         creator: declaration.creator,
@@ -1873,6 +1877,7 @@ fn provenance(declaration: &Declaration) -> rtk_links::linkbox::Provenance {
         created_at: declaration.created_at,
         source_label: declaration.source_label,
         level: declaration.level,
+        view_kind,
         content_digest: [0; 32],
     }
 }
@@ -1884,7 +1889,7 @@ fn box_content(
     skipped: &[MessageRef],
     messages: &[Included],
     contents: &[Vec<Vec<u8>>],
-) -> Result<Zeroizing<Vec<u8>>> {
+) -> Result<(ViewKind, Zeroizing<Vec<u8>>)> {
     if input.paste {
         let [(.., body)] = messages else {
             return Err(Outcome::PolicyDenied.into());
@@ -1896,7 +1901,7 @@ fn box_content(
             return Err(Outcome::PolicyDenied.into());
         };
         let _ = body;
-        return Ok(Zeroizing::new(bytes.clone()));
+        return Ok((ViewKind::Paste, Zeroizing::new(bytes.clone())));
     }
     let mut snapshot = Snapshot {
         messages: Vec::new(),
@@ -1928,7 +1933,10 @@ fn box_content(
                 .collect(),
         });
     }
-    Ok(Zeroizing::new(snapshot.encode().map_err(mapped)?))
+    Ok((
+        ViewKind::Snapshot,
+        Zeroizing::new(snapshot.encode().map_err(mapped)?),
+    ))
 }
 
 impl BrokerClient {
@@ -2016,12 +2024,15 @@ impl BrokerClient {
             }
         };
         match outcome {
-            crate::EffectOutcome::Done { .. } => {}
+            crate::EffectOutcome::Done { .. } | crate::EffectOutcome::DoneWithoutAnswer { .. } => {}
             crate::EffectOutcome::Recovered { record }
                 if record.statement.status == rtk_proto::OutcomeStatus::Done => {}
             crate::EffectOutcome::OutcomeUnknown { reason } => {
                 return Err(Outcome::OutcomeUnknown { reason }.into());
             }
+            crate::EffectOutcome::FailedDefinite {
+                earlier_open: true, ..
+            } => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
             crate::EffectOutcome::FailedDefinite { response, .. } => {
                 let text = std::str::from_utf8(&response.body)
                     .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
@@ -2528,6 +2539,15 @@ struct PasteState {
     note: Option<crate::OutboxId>,
 }
 
+pub(crate) fn paste_spaces(ctx: &Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
+    Ok(ctx
+        .tx
+        .scan::<PasteState>(PASTE, &[])?
+        .into_iter()
+        .map(|(_, state)| state.space)
+        .collect())
+}
+
 impl Endpoint {
     /// Allocate the paste's note-to-self space once for the canonical paste `intent`.
     pub async fn prepare_paste(
@@ -2558,6 +2578,7 @@ impl Endpoint {
                     policy: None,
                     confidentiality: Confidentiality::Sealed,
                     discoverability: Discoverability::Private,
+                    default_burn: None,
                     retention: Some(retention),
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,

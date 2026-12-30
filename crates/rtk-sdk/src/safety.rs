@@ -13,7 +13,9 @@ use rtk_types::{
 pub(crate) const CONTROL: &str = "rtk-sdk.safety";
 const TREE: &str = "cancellation-tree";
 const CONSTRAINTS: &str = "request-constraints";
+const PENDING: &str = "native-pending-interrupt";
 const INTERRUPT: &str = "cooperative-interrupt";
+const UNKNOWN_CLEANUP: &str = "cancellation-unknown-cleanup";
 const NODE: &str = "cancellation-request";
 const RETIRED: &str = "cancellation-request-retired";
 const CHILD: &str = "cancellation-child";
@@ -111,11 +113,13 @@ fn tree(
     let mut rows = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     while let Some(id) = pending.pop() {
-        if rows.len() >= 65_536 || !seen.insert(id) {
+        if rows.len() >= CancellationTree::MAX_REQUESTS || !seen.insert(id) {
             return Err(Outcome::Malformed.into());
         }
         let (parent, cancellation) = node(ctx.tx, space, id)?;
         rows.push((id, if id == request { None } else { parent }, cancellation));
+        // A cut in shared closure evidence never releases a local executor
+        // from the cancellation of an ancestor it knows (§14.4).
         if descendants {
             pending.extend(
                 ctx.tx
@@ -127,6 +131,72 @@ fn tree(
     }
     Ok(CancellationTree::from_rows(rows)?)
 }
+/// The requester signed a cancellation whose body is unavailable (§14.4).
+/// Keep the execution gate closed without reconstructing cleanup or reasons.
+pub(crate) fn stop_known(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    if crate::request::load(ctx.tx, space, request)?.is_none()
+        && !ctx
+            .tx
+            .exists(HEADER_INDEX, &crate::request::key(space, request))?
+    {
+        return Ok(());
+    }
+    let mut known = tree(ctx, space, request, true)?;
+    if known.cancellation(request).is_none() {
+        known.cancel(request, Ok(()))?;
+        ctx.tx
+            .put(UNKNOWN_CLEANUP, &crate::request::key(space, request), &())?;
+        store_tree(ctx, space, &known)?;
+    }
+    Ok(())
+}
+
+/// A sequenced cancellation with no executor, or the later release of
+/// that executor, establishes a stop. Never invent completion of cleanup
+/// whose plan is unavailable or has steps still outstanding (§14.4).
+fn stop_unclaimed(
+    cancellation: &mut rtk_delivery::Cancellation,
+    at: Timestamp,
+    known: bool,
+) -> Result<()> {
+    use rtk_delivery::CancellationState;
+    if cancellation.state() == CancellationState::Requested {
+        cancellation.acknowledge()?;
+    }
+    if cancellation.state() == CancellationState::Acknowledged {
+        cancellation.stop()?;
+        if known
+            && let Err(error) = cancellation.cleanup(at)
+            && !matches!(error.outcome(), Outcome::PolicyDenied | Outcome::TimedOut)
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+/// The holder declined after the cancellation or its lease ended before
+/// another cancellation was sequenced. Preserve any declared cleanup.
+pub(crate) fn released(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    at: Timestamp,
+) -> Result<()> {
+    let key = crate::request::key(space, request);
+    if !ctx.tx.exists(NODE, &key)? && !ctx.tx.exists(RETIRED, &key)? {
+        return Ok(());
+    }
+    let mut known = tree(ctx, space, request, false)?;
+    if let Some(cancel) = known.cancellation_mut(request)
+        && crate::effect::unresolved_attempts(ctx, space, request)?.is_empty()
+    {
+        stop_unclaimed(cancel, at, !ctx.tx.exists(UNKNOWN_CLEANUP, &key)?)?;
+        store_tree(ctx, space, &known)?;
+    }
+    Ok(())
+}
+
 fn store_tree(ctx: &Ctx<'_>, space: SpaceId, tree: &CancellationTree) -> Result<()> {
     for (id, _, cancellation) in tree.rows() {
         let old = node(ctx.tx, space, id)?;
@@ -410,7 +480,12 @@ pub(crate) fn boundary_for_result(
     tree.check_boundary(request)?;
     Ok(())
 }
-fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: PrincipalId) -> Result<()> {
+fn requester(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    sender: PrincipalId,
+) -> Result<bool> {
     let requester = asked(ctx, space, request)?
         .ok_or(Outcome::NotFound)?
         .requester;
@@ -421,7 +496,7 @@ fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: Principa
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    Ok(())
+    Ok(requester == sender)
 }
 fn holder(
     ctx: &Ctx<'_>,
@@ -433,8 +508,8 @@ fn holder(
     at: Timestamp,
 ) -> Result<()> {
     let held = crate::request::require(ctx.tx, space, request)?;
-    if held.claim.is_none() && generation == Generation(0) {
-        return requester(ctx, space, request, sender);
+    if held.claim.is_none_or(|claim| claim.expires() <= at) && generation == Generation(0) {
+        return requester(ctx, space, request, sender).map(drop);
     }
     if held.claim.is_none_or(|claim| {
         claim.device != device || claim.generation != generation || claim.expires() <= at
@@ -474,7 +549,7 @@ pub(crate) fn apply(
             cleanup,
             reason,
         } => {
-            requester(ctx, space, request, sender)?;
+            let by_requester = requester(ctx, space, request, sender)?;
             if reason.trim().is_empty()
                 || reason.len() > 4096
                 || cleanup.len() > 1024
@@ -495,26 +570,18 @@ pub(crate) fn apply(
                 let Some(held) = crate::request::load(ctx.tx, space, id)? else {
                     continue;
                 };
-                if held.claim.is_some()
+                if held.claim.is_some_and(|claim| claim.expires() > at)
                     || !crate::effect::unresolved_attempts(ctx, space, id)?.is_empty()
                 {
                     continue;
                 }
                 let cancellation = tree.cancellation_mut(id).ok_or(Outcome::NotFound)?;
-                if cancellation.state() == rtk_delivery::CancellationState::Requested {
-                    cancellation.acknowledge()?;
-                    cancellation.stop()?;
-                    // With no executor and no cleanup, the four states can complete in
-                    // this same sequenced transaction. Real cleanup remains reportable.
-                    match cancellation.cleanup(at) {
-                        Ok(()) => {}
-                        Err(error)
-                            if matches!(
-                                error.outcome(),
-                                Outcome::PolicyDenied | Outcome::TimedOut
-                            ) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                stop_unclaimed(cancellation, at, true)?;
+                // For a requester's cancellation, request_close follows only
+                // the child edges shared by all members. An administrator's
+                // cancellation is local to holders of this sealed control.
+                if id != request && by_requester {
+                    continue;
                 }
                 let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
                 if lifecycle.state() == rtk_delivery::RequestState::Submitted {
@@ -613,6 +680,11 @@ pub(crate) fn apply(
                 Command::SafePoint { .. } => held.safe_point(at)?,
                 _ => held.report_could_not(at)?,
             }
+            if sender == ctx.principal()?
+                && !matches!(command, Command::AcknowledgeInterrupt { .. })
+            {
+                ctx.tx.delete(PENDING, &key)?;
+            }
             ctx.tx.put(INTERRUPT, &key, &held)?;
         }
     }
@@ -633,11 +705,26 @@ fn interrupt_key(message: MessageRef, principal: PrincipalId) -> Vec<u8> {
     key.extend_from_slice(principal.as_bytes());
     key
 }
+/// Ordinary mail has no deadline field. Both ends derive the same window from
+/// the signed delivery timestamp, even after a restart (§11.1, §14.6).
+pub(crate) fn interrupt_terms(
+    payload: &Payload,
+    delivered: Timestamp,
+) -> (Option<RequestId>, Timestamp) {
+    match payload {
+        Payload::Interrupt(terms) => (terms.request, terms.deadline),
+        _ => (
+            None,
+            delivered.saturating_add(rtk_types::DurationMs::from_secs(30)),
+        ),
+    }
+}
+
 pub(crate) fn notify(
     ctx: &mut Ctx<'_>,
     message: MessageRef,
     sender: PrincipalId,
-    payload: &rtk_proto::InterruptPayload,
+    payload: &Payload,
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, message.space)?;
     let me = ctx.principal()?;
@@ -650,6 +737,7 @@ pub(crate) fn notify(
     if !crate::dispatch::wake_rights(ctx, &record, sender).interrupt {
         return Ok(());
     }
+    let (request, deadline) = interrupt_terms(payload, original.annotation.statement.delivered_at);
     // A remote slot tracks issuance, not delivery or preemption. Only that recipient's signed control advances it past Notified.
     for recipient in header
         .wake_targets
@@ -663,8 +751,8 @@ pub(crate) fn notify(
         let key = interrupt_key(message, recipient);
         if !ctx.tx.exists(INTERRUPT, &key)? {
             let pending = CooperativeInterrupt::notify(
-                payload.request,
-                payload.deadline,
+                request,
+                deadline,
                 original.annotation.statement.delivered_at,
                 true,
                 Ok(()),
@@ -678,9 +766,10 @@ pub(crate) fn notify(
 
 /// Only the final dispatch minimum can authorize this device's safe-point transition.
 pub(crate) fn start_interrupt(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     message: MessageRef,
-    payload: &rtk_proto::InterruptPayload,
+    request: Option<RequestId>,
+    deadline: Timestamp,
 ) -> Result<()> {
     let me = ctx.principal()?;
     let key = interrupt_key(message, me);
@@ -689,17 +778,120 @@ pub(crate) fn start_interrupt(
     }
     let tier = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
         .map_or(rtk_types::WakeTier::A, |p| p.declaration.wake_tier);
-    let interrupt = CooperativeInterrupt::notify(
-        payload.request,
-        payload.deadline,
-        ctx.now,
-        true,
-        Ok(()),
-        tier,
-    )?;
-    ctx.tx.put(INTERRUPT, &key, &interrupt)
+    let interrupt = CooperativeInterrupt::notify(request, deadline, ctx.now, true, Ok(()), tier)?;
+    ctx.tx.put(INTERRUPT, &key, &interrupt)?;
+    if tier == rtk_types::WakeTier::A {
+        if ctx
+            .inner
+            .native_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            // A non-cancellable call is already committed. Never promise its return by a deadline.
+            queue_control(
+                ctx,
+                message.space,
+                Command::CouldNotInterrupt { interrupt: message },
+            )?;
+        } else {
+            ctx.tx.put(PENDING, &key, &(message, deadline))?;
+        }
+    }
+    Ok(())
 }
+
+fn queue_control(ctx: &mut Ctx<'_>, space: SpaceId, command: Command) -> Result<OutboxId> {
+    let thread = crate::space::load(ctx.tx, space)?.main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Control(ControlPayload::Domain {
+            name: CONTROL.into(),
+            body: rtk_codec::to_vec(&command)?,
+        }),
+    );
+    // The header states the change, so that the sequencer burns what the request's
+    // closure burns (§8.4). A claimed request is cancelled once its holder stopped.
+    let me = ctx.principal()?;
+    let cancelled = match command {
+        Command::Stopped {
+            request,
+            generation,
+        } => Some((request, rtk_proto::StateChange::Cancel, generation)),
+        Command::Cancel { request, .. } => crate::request::load(ctx.tx, space, request)?
+            .filter(|held| held.requester == me)
+            .map(|held| {
+                (
+                    request,
+                    if held.claim.is_none() && held.result.is_none() {
+                        rtk_proto::StateChange::Cancel
+                    } else {
+                        rtk_proto::StateChange::CancelDescendants
+                    },
+                    rtk_types::Generation(0),
+                )
+            }),
+        _ => None,
+    };
+    if let Some((request, change, generation)) = cancelled {
+        compose.request = Some(crate::outbox::RequestHeader {
+            request_id: request,
+            parent: None,
+            op_class: rtk_types::OpClass::Control,
+            effect_class: None,
+            capability: None,
+            effect_key: None,
+        });
+        compose.state_change = Some((change, generation));
+    }
+    crate::outbox::queue(ctx, compose)
+}
+
+/// Consume each pending stop once, in the same transaction as its report. A refusal
+/// must commit so the sender can see the report even if the runtime never retries.
+pub(crate) fn pause(ctx: &mut Ctx<'_>) -> Result<bool> {
+    let mut stopped = false;
+    for (key, (interrupt, deadline)) in ctx.tx.scan::<(MessageRef, Timestamp)>(PENDING, &[])? {
+        // A device may have left since dispatch. A stop it can no longer
+        // answer must not roll back the reports for its remaining spaces.
+        if ctx.now < deadline
+            && let Some(record) = crate::space::find(ctx.tx, interrupt.space)?
+            && crate::space::require_sendable(&record).is_ok()
+        {
+            queue_control(ctx, interrupt.space, Command::SafePoint { interrupt })?;
+            stopped = true;
+        }
+        ctx.tx.delete(PENDING, &key)?;
+    }
+    Ok(stopped)
+}
+
+struct NativeCall(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for NativeCall {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl Endpoint {
+    /// Run one non-cancellable Tier A model or tool call (§14.6). Drive
+    /// `next_dispatch` concurrently. A pending stop returns policy-denied
+    /// without polling the future. Calls already in progress run to completion.
+    pub async fn native_call<F: std::future::Future>(&self, call: F) -> Result<F::Output> {
+        let _active = self
+            .run_changed(|ctx| {
+                if pause(ctx)? {
+                    return Ok(None);
+                }
+                let calls = ctx.inner.native_calls.clone();
+                calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(Some(NativeCall(calls)))
+            })
+            .await?
+            .ok_or(Outcome::PolicyDenied)?;
+        Ok(call.await)
+    }
+
     /// Sequence a cancellation or safe-point report using the owning delivery machine (§14.4–14.6).
     pub async fn safety_control(&self, space: SpaceId, command: Command) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
@@ -716,43 +908,7 @@ impl Endpoint {
                 .raw()
                 .execute_batch("ROLLBACK TO safety_preview; RELEASE safety_preview")?;
             preview?;
-            let thread = crate::space::load(ctx.tx, space)?.main_thread;
-            let mut compose = Compose::new(
-                space,
-                thread,
-                Payload::Control(ControlPayload::Domain {
-                    name: CONTROL.into(),
-                    body: rtk_codec::to_vec(&command)?,
-                }),
-            );
-            // The header states the change, so that the sequencer burns what the request's
-            // closure burns (§8.4). A claimed request is cancelled once its holder stopped.
-            let cancelled = match command {
-                Command::Stopped {
-                    request,
-                    generation,
-                } => Some((request, generation)),
-                Command::Cancel { request, .. } => crate::request::load(ctx.tx, space, request)?
-                    .filter(|held| {
-                        held.claim.is_none()
-                            && held.result.is_none()
-                            && held.header.statement.sender_device == ctx.inner.device
-                    })
-                    .map(|_| (request, rtk_types::Generation(0))),
-                _ => None,
-            };
-            if let Some((request, generation)) = cancelled {
-                compose.request = Some(crate::outbox::RequestHeader {
-                    request_id: request,
-                    parent: None,
-                    op_class: rtk_types::OpClass::Control,
-                    effect_class: None,
-                    capability: None,
-                    effect_key: None,
-                });
-                compose.state_change = Some((rtk_proto::StateChange::Cancel, generation));
-            }
-            crate::outbox::queue(ctx, compose)
+            queue_control(ctx, space, command)
         })
         .await
     }

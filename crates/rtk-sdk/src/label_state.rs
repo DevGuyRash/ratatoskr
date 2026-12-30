@@ -102,8 +102,14 @@ fn cached_inputs(
         &generations,
         ctx.now,
     );
-    let facts =
-        crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        &declarations,
+        &record.policy,
+        &record.group.history,
+        &input,
+        &inventory,
+    )?;
     #[cfg(feature = "calls")]
     let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
@@ -804,12 +810,42 @@ pub(crate) fn record_event(ctx: &Ctx<'_>, space: SpaceId, event: &EvidenceEvent)
         {
             return Ok(());
         }
-        EvidenceEvent::Reconciliation(r)
-            if !book
+        EvidenceEvent::Reconciliation(r) => {
+            let decision = &r.statement;
+            let Some(entry) = book
                 .entries()
-                .any(|e| e.attempt().attempt_id == r.statement.attempt_id) =>
-        {
-            return Ok(());
+                .find(|e| e.attempt().attempt_id == decision.attempt_id)
+            else {
+                return Ok(());
+            };
+            // A person's decision can settle the effect without changing
+            // what the sink reported about this particular attempt.
+            if decision.ceremony.is_some()
+                && decision.effect_id == entry.attempt().effect_id
+                && decision.request_id == entry.attempt().request_id
+            {
+                use rtk_proto::DisclosureState;
+                match entry.state() {
+                    // A confirmation after restore preserves the acknowledgment.
+                    DisclosureState::Acknowledged | DisclosureState::EndpointClaimed
+                        if decision.resolution == rtk_proto::Resolution::ConfirmedDone =>
+                    {
+                        return Ok(());
+                    }
+                    // A refused repeat stays rejected. The decision names the
+                    // latest attempt, so it cannot identify which earlier post arrived.
+                    DisclosureState::Rejected
+                        if book.entries().any(|other| {
+                            other.attempt().effect_id == decision.effect_id
+                                && other.attempt().request_id == decision.request_id
+                                && other.state() == DisclosureState::Possible
+                        }) =>
+                    {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
         }
         EvidenceEvent::ApprovalConsumption(_) => return Ok(()),
         _ => {}
@@ -890,6 +926,11 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         .collect();
     let mut operator_statements = input.operator.statements.clone();
     operator_statements.extend(crate::operator_labels::storage_facts(ctx, space)?);
+    operator_statements.extend(crate::space_archive::notices(
+        &record.group.history,
+        input.roster.iter().map(|member| &member.certificate),
+    ));
+    operator_statements.extend(crate::transparency::operator_history(ctx)?);
     Ok(SpaceInventories {
         operator_statements,
         declarations: signed_declarations,

@@ -169,6 +169,21 @@ fn all_vectors() -> Vectors {
     }
 
     // Authority journal.
+    let deletion = Receipt::new(
+        ReceiptKind::Burned,
+        ReceiptSubject::Message(message_ref()),
+        Issuer::Device(device()),
+        at(1_500),
+    )
+    .unwrap();
+    v.add(
+        "authority-deletion-claim",
+        &AuthorityEvent::DeletionClaim {
+            space: space(),
+            sender: other_device(),
+            receipt: Box::new(Signed::sign(deletion, &keys.device).unwrap()),
+        },
+    );
     v.add(
         "authority-request-force-close",
         &AuthorityEvent::RequestForceClose {
@@ -340,6 +355,7 @@ fn all_vectors() -> Vectors {
                 2,
                 &SendMessage {
                     file_instruction: None,
+                    audit: None,
                     header: sent.deliver.header.clone(),
                     mls: vec![0xee; 8],
                     device_generation: 12,

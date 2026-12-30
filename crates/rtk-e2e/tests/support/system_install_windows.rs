@@ -241,7 +241,7 @@ fn change(seed: &str) -> Vec<String> {
             &[custody.to_str().unwrap(), "/grant", "*S-1-1-0:(OI)(CI)(F)"],
         ),
     );
-    for service in services() {
+    for service in all_services() {
         attempt(
             &format!("stop {service}"),
             quiet("sc.exe", &["stop", &service]),
@@ -278,6 +278,26 @@ fn change(seed: &str) -> Vec<String> {
 
 // ---- Helpers ------------------------------------------------------------------------------------
 
+/// Wait for the service manager before copying stores or checking recovery.
+fn set_running(name: &str, running: bool) {
+    let script = r"
+        $ErrorActionPreference = 'Stop'
+        $service = Get-Service -Name $env:RTK_SERVICE
+        if ($env:RTK_TARGET -eq 'Running') {
+            $service.Start()
+        } else {
+            $service.Stop()
+        }
+        $service.WaitForStatus($env:RTK_TARGET, [TimeSpan]::FromSeconds(120))
+    ";
+    must(
+        powershell()
+            .args(["-Command", script])
+            .env("RTK_SERVICE", name)
+            .env("RTK_TARGET", if running { "Running" } else { "Stopped" }),
+    );
+}
+
 /// The process of the Windows service `name`, once it has one.
 fn pid(name: &str) -> String {
     eventually(name, || {
@@ -291,7 +311,8 @@ fn pid(name: &str) -> String {
     })
 }
 
-struct Proof {
+#[derive(Clone)]
+pub(crate) struct Proof {
     directory: PathBuf,
     /// The password of the accounts made here.
     password: String,
@@ -340,7 +361,7 @@ impl Proof {
 
     /// `program` as `user`, with nothing of this environment: whether it succeeded, and what it
     /// printed and said.
-    fn as_user(
+    pub(crate) fn as_user(
         &self,
         user: &str,
         program: &Path,
@@ -389,6 +410,58 @@ impl Proof {
         serde_json::from_str(&stdout)
             .unwrap_or_else(|_| panic!("rtk {arguments:?}: {stdout}{stderr}"))
     }
+    pub(crate) fn gateway_isolated(&self, scanner: &rtk_testkit::canary::CanaryScanner) {
+        for name in all_services().into_iter().rev() {
+            set_running(&name, false);
+        }
+        let backup = rtk_testkit::private_tempdir().unwrap();
+        let kept = Self::kept(backup.path());
+        let mut paths = Vec::new();
+        let gateway = Service::Gateway;
+        for (place, copy) in &kept {
+            if place.starts_with(gateway.state().parent().unwrap())
+                || place.starts_with(gateway.custody_root())
+            {
+                assert!(scanner.scan_file(copy).unwrap().is_empty());
+                paths.push(place.clone());
+            }
+        }
+        assert!(paths.contains(&gateway.state().join("active/endpoint-keys/machine.key")));
+        let protected = gateway.custodian_state().join("custodian/machine.key");
+        let (_, copy) = kept.iter().find(|(p, _)| p == &protected).unwrap();
+        assert!(fs::metadata(copy).unwrap().len() > 32);
+        paths.push(data().join("credentials/gateway.link"));
+        let list = self.program("gateway-files.json");
+        fs::write(&list, serde_json::to_vec(&paths).unwrap()).unwrap();
+        for name in all_services() {
+            set_running(&name, true);
+        }
+        let target = pid(&gateway.user());
+        for (user, expected) in [(OPERATOR, &["open its own pipe"][..]), (OTHER, &[])] {
+            let (ok, text, why) = self.as_user(
+                user,
+                &self.program("program.exe"),
+                &["look", &target, list.to_str().unwrap()],
+                "",
+            );
+            assert!(ok, "{why}");
+            assert_eq!(
+                serde_json::from_str::<Vec<String>>(text.trim()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    pub(crate) fn weaken(&self, weak: bool) {
+        let action = if weak { "Add" } else { "Remove" };
+        must(powershell().args(["-Command",&format!("$ErrorActionPreference = 'Stop'; {action}-LocalGroupMember -SID S-1-5-32-544 -Member {OPERATOR}")]));
+    }
+
+    pub(crate) fn restart_gateway(&self) {
+        let name = Service::Gateway.user();
+        set_running(&name, false);
+        set_running(&name, true);
+    }
     /// The installer as this elevated administrator: `rtk install --system` the first time, and from
     /// then on the administrators' own executable.
     fn install(&self, options: &[String]) -> Value {
@@ -419,11 +492,10 @@ impl Proof {
     /// which is what it takes: where each file lies, and its copy.
     fn kept(copy: &Path) -> Vec<(PathBuf, PathBuf)> {
         rtk_ipc::ensure_secure_socket_dir(copy).unwrap();
-        // A pipe's marker is open to nobody while the pipe is there.
         let mut backup = Command::new(system("robocopy.exe"));
         backup
             .args([data().join("services").as_path(), copy])
-            .args(["/E", "/B", "/COPY:DT", "/DCOPY:T", "/XJ", "/XF", "*.sock"])
+            .args(["/E", "/B", "/COPY:DT", "/DCOPY:T", "/XJ"])
             .args(["/R:1", "/W:1", "/NP", "/NJH", "/NJS"]);
         let (status, out, err) = run(&mut backup);
         assert_eq!(status.code(), Some(1), "backup: {status} {out}{err}");
@@ -463,11 +535,21 @@ impl Proof {
     }
 }
 
+fn all_services() -> [String; 4] {
+    let [custodian, endpoint] = services();
+    [
+        custodian,
+        endpoint,
+        Service::Gateway.custodian_user(),
+        Service::Gateway.user(),
+    ]
+}
+
 fn nothing_is_there() {
     for path in [installed().parent().unwrap().to_owned(), data()] {
         assert!(!path.exists(), "{} is there", path.display());
     }
-    for service in services() {
+    for service in all_services() {
         assert!(!quiet("sc.exe", &["query", &service]), "{service} is there");
     }
 }
@@ -522,6 +604,10 @@ fn prove() {
         .unwrap();
     for (built, name) in [
         (rtk_testkit::bin_path("rtkd", "rtkd"), "rtkd.exe"),
+        (
+            rtk_testkit::bin_path("rtk-gateway", "rtk-gateway"),
+            "rtk-gateway.exe",
+        ),
         (rtk_testkit::bin_path("rtk-cli", "rtk"), "rtk.exe"),
         (std::env::current_exe().unwrap(), "program.exe"),
     ] {
@@ -548,7 +634,7 @@ fn prove() {
     }))
     .is_ok();
     if !passed {
-        for service in services() {
+        for service in all_services() {
             let (_, state, _) = run(Command::new(system("sc.exe")).args(["queryex", &service]));
             println!("---- {service}\n{state}");
             for log in ["service.log", "service.log.old"] {
@@ -611,6 +697,21 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
         proof.program("release/trust").to_str().unwrap().into(),
     ]);
 
+    let gateway = Release::new(proof.program("gateway-release"));
+    let signed = gateway.options(1, &proof.program("rtk-gateway.exe"), false);
+    first.extend([
+        "--gateway-executable".into(),
+        signed[1].clone(),
+        "--gateway-release".into(),
+        signed[3].clone(),
+        "--gateway-release-trust".into(),
+        proof
+            .program("gateway-release/trust")
+            .to_str()
+            .unwrap()
+            .into(),
+    ]);
+
     let mut unelevated = vec!["install", "--system"];
     unelevated.extend(first.iter().map(String::as_str));
     refused(&proof.rtk(OPERATOR, &unelevated), "policy-denied");
@@ -619,7 +720,7 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
 
     let [custodian, endpoint] = services();
     result(proof.install(&first));
-    for service in [&custodian, &endpoint] {
+    for service in &all_services() {
         pid(service);
         let configured = must(Command::new(system("sc.exe")).args(["qc", service]));
         assert!(
@@ -650,6 +751,18 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     let secret = proof.secret();
     proof.uses(&secret);
     proof.earns_sc2();
+    // An administrator can read each current log while the service writes to it.
+    // A consistent backup of the stores, like an upgrade, requires a clean stop.
+    for name in all_services() {
+        let running = pid(&name);
+        let log = data().join("services").join(&name).join("service.log");
+        fs::read(&log).unwrap_or_else(|error| panic!("read {}: {error}", log.display()));
+        assert_eq!(pid(&name), running);
+    }
+    proof.step("the administrator reads both service logs while the services run");
+    for name in all_services().into_iter().rev() {
+        set_running(&name, false);
+    }
     // The proof workspace is shared with the test accounts. Provision a
     // private directory for the backup before asking IPC to verify it.
     let backup = rtk_testkit::private_tempdir().unwrap();
@@ -669,6 +782,13 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
         }
     }
     backup.close().unwrap();
+    for name in all_services() {
+        set_running(&name, true);
+    }
+    assert_eq!(proof.up(), principal);
+    proof.earns_sc2();
+    proof.uses(&secret);
+    proof.step("the stopped services' files were copied and compared, and both services resumed with the same identity and SC-2");
     proof.step("the operator makes a secret with rtk, the person confirms it on a device of their own that an administrator admitted, the service's custodian uses it, and no file holds its value or the plain key");
 
     // ---- An agent under the operator's account, and another account ----
@@ -762,7 +882,30 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
 
     // ---- Upgrades ----
     let previous = rtk_crypto::sha256(&fs::read(installed()).unwrap());
-    let failed = proof.install(&release.options(2, &system("whoami.exe"), true));
+    let gateway_installed = installed().with_file_name("rtk-gateway.exe");
+    let old_gateway = rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap());
+    let candidate = proof.program("gateway-next.exe");
+    fs::write(
+        &candidate,
+        [fs::read(&gateway_installed).unwrap(), b"next".to_vec()].concat(),
+    )
+    .unwrap();
+    let upgrade = |mut daemon: Vec<String>, version| {
+        let signed = gateway.options(version, &candidate, false);
+        daemon.extend([
+            "--gateway-executable".into(),
+            signed[1].clone(),
+            "--gateway-release".into(),
+            signed[3].clone(),
+        ]);
+        proof.install(&daemon)
+    };
+    // The daemon fails before any service can act. Both programs must roll back together.
+    let failed = upgrade(release.options(2, &system("whoami.exe"), true), 2);
+    assert_eq!(
+        rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap()),
+        old_gateway
+    );
     let restored = fs::read(installed()).map(|bytes| rtk_crypto::sha256(&bytes));
     assert_eq!(
         restored.as_ref().ok(),
@@ -781,13 +924,17 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     let next = proof.program("rtkd-next.exe");
     // Windows runs a program with something behind its end, which makes other bytes of it.
     fs::write(&next, [fs::read(&rtkd).unwrap(), b"next".to_vec()].concat()).unwrap();
-    result(proof.install(&release.options(3, &next, true)));
+    result(upgrade(release.options(3, &next, true), 3));
+    assert_eq!(
+        rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap()),
+        rtk_crypto::sha256(&fs::read(candidate).unwrap())
+    );
     assert_eq!(fs::read(installed()).unwrap(), fs::read(&next).unwrap());
     assert_eq!(proof.up(), principal);
     proof.earns_sc2();
     proof.uses(&secret);
     proof.step(
-        "an upgrade keeps the identity and the secret, and one that does not come up is taken back",
+        "an upgrade keeps the identity and the secret, and both programs roll back together if startup fails before serving",
     );
 
     // ---- An operator who administers the computer ----
@@ -811,6 +958,12 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     member("Remove");
     proof.earns_sc2();
     proof.step("for an operator who administers the computer, or who comes to later, the service says that the keys do not count as separated, and why");
+
+    let fixture = proof.clone();
+    crate::installed_service::large_runtime(async move {
+        crate::installed_gateway::journey(OPERATOR, OTHER, fixture).await;
+    });
+    proof.step(crate::installed_gateway::PROOF);
 
     // ---- Removal ----
     refused(

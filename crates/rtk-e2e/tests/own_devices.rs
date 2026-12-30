@@ -111,6 +111,8 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec![],
         required_proven: Vec::new(),
+        keep_little: false,
+        default_burn: None,
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,
@@ -182,4 +184,77 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     .await;
     let seen = done(&bob, &["space", "get", "--args", &ask]).await;
     assert_ne!(seen["removed"], true, "{seen}");
+}
+
+/// §4.3, §6.11. An existing direct space reaches a linked daemon by the ordinary
+/// admission path, without either participant manually inviting the new device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_linking_a_daemon_brings_the_existing_pair() {
+    let founder = Daemon::start().await;
+    let peer = done(&founder, &["up"]).await["principal"].take();
+    let peer = org_daemons::text(&peer);
+    let (first, endpoint, _) = enrolled(&founder).await;
+    let direct = eventually("the founder accepts the conversation", async || {
+        let result = reply(&first, &["dm", peer]).await;
+        result["result"]["space"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(result)
+    })
+    .await;
+    let place = tempfile::tempdir().unwrap();
+    let phone = phone_of(&first, &place.path().join("controller")).await;
+    done(&founder, &["up"]).await;
+    let second = another_daemon(&founder, &first, &phone, &endpoint).await;
+
+    let ask = json!({"space": direct}).to_string();
+    let get = ["space", "get", "--args", &ask];
+    let proposal = eventually("a join or a question on the new machine", async || {
+        if reply(&second, &get).await["status"] == "completed" {
+            return Ok(None);
+        }
+        let list = done(&second, &["airlock", "list"]).await;
+        let item = list["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["space"] == direct);
+        item.map(|item| Some(item["proposal"].clone())).ok_or(list)
+    })
+    .await;
+    if let Some(proposal) = proposal {
+        let request = json!({"proposal": proposal}).to_string();
+        let shown = done(&second, &["proposal", "get", "--args", &request]).await;
+        let (_, answer) = phone.confirm(second.executable(), "confirm", &shown.to_string());
+        let accepted = reply(&second, &["confirm", "--args", &answer]).await;
+        assert_eq!(accepted["outcome"], "durably-queued", "{accepted}");
+    }
+    eventually(
+        "the original space is live on the linked machine",
+        async || {
+            let result = reply(&second, &get).await;
+            (result["result"]["space"] == direct)
+                .then_some(())
+                .ok_or(result)
+        },
+    )
+    .await;
+    assert_eq!(done(&second, &["dm", peer]).await["space"], direct);
+    let words = "from the linked machine";
+    let sent = reply(&second, &["send", "--space", &direct, "--text", words]).await;
+    assert!(
+        sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+        "{sent}"
+    );
+    eventually("the peer reads what the second daemon sent", async || {
+        let inbox = done(&founder, &["inbox"]).await;
+        inbox["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == words)
+            .then_some(())
+            .ok_or(inbox)
+    })
+    .await;
 }

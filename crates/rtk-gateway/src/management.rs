@@ -51,7 +51,7 @@ impl Parent {
         let output = tokio::net::unix::pipe::OpenOptions::new()
             .open_sender("/dev/stdout")
             .map_err(|_| Error::from(Outcome::TargetUnavailable))?;
-        let bytes = ipc::read_frame(&mut input, LIMIT)
+        let (_, bytes) = ipc::read_call(&mut input, LIMIT)
             .await
             .map_err(|e| Error::from(e.outcome()))?;
         let Request::GatewayStart(start) =
@@ -86,7 +86,7 @@ impl Parent {
 
     pub async fn serve(&mut self, gateway: &Arc<Gateway>, config: &GatewayConfig) -> Result<()> {
         loop {
-            let bytes = match ipc::read_frame(&mut self.input, LIMIT).await {
+            let (diagnostics, bytes) = match ipc::read_call(&mut self.input, LIMIT).await {
                 Ok(bytes) => bytes,
                 Err(ipc::IpcError::UnexpectedEof) => return Ok(()),
                 Err(error) => return Err(Error::from(error.outcome())),
@@ -99,7 +99,16 @@ impl Parent {
                     self.stopped = true;
                     return Ok(());
                 }
-                request => manage(gateway, config, request).await,
+                request => {
+                    diagnostics
+                        .operation(operation as usize)
+                        .scope(rtk_sdk::services::env::log::observe(
+                            rtk_sdk::services::env::log::Step::Gateway,
+                            None,
+                            manage(gateway, config, request),
+                        ))
+                        .await
+                }
             };
             self.send(operation, result).await?;
         }
@@ -400,10 +409,11 @@ async fn create(
     else {
         return Err(Outcome::UnsupportedForReachClass.into());
     };
-    if !input.secrets.is_empty()
-        && gateway.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3
-    {
-        return Err(Outcome::UnsupportedForReachClass.into());
+    if !input.secrets.is_empty() {
+        gateway.custodian.conformance().await?;
+        if gateway.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3 {
+            return Err(Outcome::UnsupportedForReachClass.into());
+        }
     }
     let space = gateway.endpoint.space_info(input.space).await?;
     // Members read this name beside what the delegate writes. It is no member's (§10.6).
@@ -516,9 +526,7 @@ fn delegate_view(
         credential_proposal,
         credential_file: None,
         started: false,
-        isolation: "isolated by the gateway's process and network boundary; compromise of the \
-                    gateway exposes every delegate under it"
-            .into(),
+        isolation: rtk_labels::catalog::GATEWAY_ISOLATION.into(),
         isolation_unavailable: None,
         exit: None,
         output: None,

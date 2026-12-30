@@ -691,6 +691,14 @@ fn kernel_confinement() {
     gate.write_all(b"q").unwrap();
     assert!(child.wait().unwrap().success());
     assert_eq!(child.evidence().unwrap_err().outcome(), Outcome::Failed);
+    // The private root itself lies below this workspace.
+    let mut request = SandboxRequest::new("/usr/bin/true");
+    request.workspace = Some(std::env::temp_dir());
+    let (_gate, inside) = UnixStream::pair().unwrap();
+    let mut child = launcher
+        .launch(request, inside)
+        .expect("temporary directory workspace");
+    assert!(child.wait().unwrap().success());
     // A setup failure never starts the target. Missing binaries are a definite I/O error before
     // any sandbox is claimed, while unavailable kernel layers use capability-absent.
     let (unused, gate) = UnixStream::pair().unwrap();

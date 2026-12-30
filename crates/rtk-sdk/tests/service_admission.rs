@@ -63,6 +63,7 @@ fn operator_statement(pki: &common::Pki) -> rtk_kt::SignedOperatorStatement {
             join_request_retention: "30 days".into(),
             call_metadata_retention: "none".into(),
             roles: Default::default(),
+            encryption_layer: None,
             at_rest_encryption: "encrypted disk".into(),
             backup_retention_ms: None,
             legal_demand_policy: "published".into(),
@@ -394,5 +395,88 @@ async fn withdrawal_stops_a_queued_derivative_grant_on_reconnect() {
             id: "consent.manifest".parse().unwrap()
         }
     );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_labels_name_only_the_operator_of_a_custodian() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 12_530, PrincipalKind::Human).await;
+    let gateway = Member::enroll_with_custody(
+        &pki,
+        12_531,
+        PrincipalKind::Service,
+        pki.feeds(1),
+        KeyCustody::OperatedBy(party("Acme Gateways")),
+    )
+    .await;
+    common::introduce(&owner, &gateway).await;
+    let sdk = &owner.endpoint;
+    let client = BrokerClient::start(sdk.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    for custodian in [owner.principal, gateway.principal] {
+        let space = sdk
+            .create_named_space(
+                pki.template(SpaceTemplate::Team),
+                SpaceKind::Group,
+                rtk_sdk::space_management::CreationOptions {
+                    name: "Archive".into(),
+                    policy: None,
+                    confidentiality: rtk_types::Confidentiality::Sealed,
+                    discoverability: rtk_types::Discoverability::Private,
+                    retention: None,
+                    group: rtk_mls::GroupPolicy {
+                        history: rtk_mls::HistoryPolicy::Archive {
+                            custodians: [custodian].into(),
+                            retention: DurationMs::from_days(7),
+                        },
+                        ..Default::default()
+                    },
+                    witness_k: None,
+                    kt_max_staleness: None,
+                    verified_within: None,
+                },
+            )
+            .await
+            .unwrap();
+        gateway
+            .endpoint
+            .prepare_join_egress(declaration(&gateway, space, "Acme hosting account"))
+            .await
+            .unwrap();
+        let pending = sdk
+            .admit(offer(&owner, &gateway, space).await.unwrap())
+            .await
+            .unwrap();
+        client.wait_accepted(pending.commit, WAIT).await.unwrap();
+        gateway
+            .endpoint
+            .accept_welcome(sdk.welcome(pending).await.unwrap())
+            .await
+            .unwrap();
+        let notice = "Acme Gateways can read archived content.";
+        for endpoint in [sdk, &gateway.endpoint] {
+            let view = endpoint.space_info(space).await.unwrap();
+            assert_eq!(
+                view.label_text.contains(notice),
+                custodian == gateway.principal
+            );
+        }
+        let said = sdk
+            .publish_gateway_inventory(space, Vec::new(), [party("Acme Gateways")].into())
+            .await
+            .unwrap();
+        client.wait_accepted(said, WAIT).await.unwrap();
+        let inventory = sdk.space_inventories(space).await.unwrap();
+        assert_eq!(
+            inventory
+                .combinations
+                .reductions
+                .iter()
+                .any(|rule| rule.id.as_str() == "LR-03"),
+            custodian == gateway.principal
+        );
+    }
     client.close().await;
 }

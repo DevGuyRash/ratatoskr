@@ -84,8 +84,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_millis(lease(shared).as_millis() + 1_000);
+    let mut retries = 0u64;
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_millis(lease(shared).as_millis() + 1_000);
+    let span = rtk_env::log::Span::begin(rtk_env::log::Step::Ownership, Some(deadline - started));
     loop {
         let mut tx = shared
             .journals
@@ -149,9 +151,12 @@ where
                 session
                     .ownership_until
                     .store(until.as_millis(), Ordering::Release);
+                span.finish(None);
                 return Ok(());
             }
         }
+        retries += 1;
+        rtk_env::log::retry(rtk_env::log::Step::Ownership, retries, &Outcome::Overloaded);
         tokio::select! {
             () = shared.cancel.cancelled() => return Err(BrokerError::refused(Outcome::TargetUnavailable)),
             () = tokio::time::sleep_until(deadline) => return Err(BrokerError::Overloaded { retry_after: lease(shared) }),

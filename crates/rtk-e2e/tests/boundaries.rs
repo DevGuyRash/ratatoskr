@@ -1,6 +1,9 @@
 //! Real shipped process boundaries and executable prerequisites for CANON-21.3-NOLEAK.
 #![cfg(unix)]
 #![forbid(unsafe_code)]
+#[cfg(target_os = "linux")]
+#[path = "support/broker_rows.rs"]
+mod broker_rows;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[cfg(target_os = "linux")]
@@ -135,7 +138,18 @@ async fn run_secret(backend: common::Backend) {
     let mut fixture = secret::Fixture::new(backend, &canary).await;
     let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
     secret::scan_endpoint(&scanner, endpoint_pid);
-    let (handle, proposal) = fixture.import(&canary).await;
+    let origin = fixture.api.origin();
+    let address = origin.strip_prefix("https://").unwrap();
+    let display = "pinned e2e credential";
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            assert_eq!(metadata["display_name"], display);
+            assert_eq!(
+                metadata["policy"]["contained_uses"][0]["destination"]["origin"],
+                origin
+            );
+        })
+        .await;
     secret::scan_endpoint(&scanner, endpoint_pid);
     let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
     let (status, response) = fixture
@@ -362,18 +376,44 @@ async fn run_secret(backend: common::Backend) {
         "an exhausted budget sends nothing"
     );
     secret::scan_endpoint(&scanner, endpoint_pid);
-    fixture.stop().await;
-    let mut files = 0;
-    scan_files(&scanner, fixture.daemon.state.path(), &mut files);
-    scan_files(&scanner, fixture.second.path(), &mut files);
-    scan_files(&scanner, fixture.env.dir.path(), &mut files);
-    if let Some(pg) = &fixture.env.pg {
-        scan_files(&scanner, pg.cluster.primary().data_dir(), &mut files);
+    // The custodian shares the PostgreSQL cluster. Inspect only the three broker databases
+    // for metadata and the whole cluster for the value.
+    let metadata =
+        CanaryScanner::new([display, origin.as_str(), address].map(|v| Canary::new(v).unwrap()))
+            .unwrap();
+    drop(fixture.daemon.process.take());
+    let mut broker = fixture.broker.take().unwrap();
+    broker.signal(nix::sys::signal::Signal::SIGINT);
+    assert!(broker.wait().await.success());
+    let stdout = broker.stdout();
+    assert!(String::from_utf8_lossy(&stdout).contains("rtk-broker listening on "));
+    for output in [stdout, broker.stderr()] {
+        assert!(scanner.scan(&output).is_empty());
+        assert!(metadata.scan(&output).is_empty());
     }
-    assert!(
-        files > 15,
-        "scan endpoint, custodian, broker, journals, logs, keys and confirmation captures"
-    );
+    broker_rows::inspect(&fixture.env, fixture.up.solo.space, |store, table, row| {
+        for value in row {
+            assert!(scanner.scan(value).is_empty(), "value in {store}.{table}");
+            let hits = metadata.scan(value);
+            assert!(hits.is_empty(), "metadata in {store}.{table}: {hits:?}");
+        }
+    })
+    .await;
+    fixture.stop().await;
+    let checked = |probe: &CanaryScanner, root: &Path| {
+        let mut files = 0;
+        scan_files(probe, root, &mut files);
+        assert!(files > 0, "empty scan of {}", root.display());
+    };
+    checked(&scanner, fixture.daemon.state.path());
+    checked(&scanner, fixture.second.path());
+    checked(&scanner, fixture.env.dir.path());
+    checked(&metadata, &fixture.env.path("secret-broker"));
+    if let Some(pg) = &fixture.env.pg {
+        checked(&scanner, pg.cluster.primary().data_dir());
+    } else {
+        checked(&metadata, fixture.env.dir.path());
+    }
 }
 #[cfg(target_os = "linux")]
 async fn confirm_refusal(
@@ -3927,6 +3967,8 @@ async fn relay_stays_in_the_secrets_space(backend: common::Backend) {
                 discoverability: rtk_types::Discoverability::Private,
                 required_capabilities: Vec::new(),
                 required_proven: Vec::new(),
+                keep_little: false,
+                default_burn: None,
                 retention: None,
                 policy: None,
                 profile: CryptoProfile::Standard,
@@ -4257,6 +4299,8 @@ async fn a_sealed_secret_is_forwarded_to_no_other_space_sqlite() {
                 discoverability: rtk_types::Discoverability::Private,
                 required_capabilities: Vec::new(),
                 required_proven: Vec::new(),
+                keep_little: false,
+                default_burn: None,
                 retention: None,
                 policy: None,
                 profile: CryptoProfile::Standard,
@@ -4785,6 +4829,8 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
                 discoverability: policy.discoverability,
                 required_capabilities: Vec::new(),
                 required_proven: Vec::new(),
+                keep_little: false,
+                default_burn: None,
                 retention: None,
                 policy: Some(policy.clone()),
                 profile: Default::default(),

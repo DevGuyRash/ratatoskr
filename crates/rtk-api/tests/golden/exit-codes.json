@@ -320,6 +320,10 @@
     3
   ],
   [
+    "secret-use-denied: unlisted shlink version",
+    3
+  ],
+  [
     "secret-use-denied: rate-limit",
     3
   ],

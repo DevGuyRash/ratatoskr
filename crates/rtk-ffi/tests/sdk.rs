@@ -575,6 +575,7 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
         certificate_signer: proof.device_key,
         credential: Signed::sign(
             PrincipalCredential {
+                enrollment_passkey: None,
                 home_nonce: None,
                 principal_id: principal,
                 kind: PrincipalKind::Human,
@@ -877,6 +878,7 @@ fn embedded_views_distinguish_the_author_from_the_member_who_shared() {
                     policy: None,
                     confidentiality: rtk_types::Confidentiality::Sealed,
                     discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
                     retention: None,
                     group: rtk_mls::GroupPolicy {
                         history: rtk_mls::HistoryPolicy::ReShare,

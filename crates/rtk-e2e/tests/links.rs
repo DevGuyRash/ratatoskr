@@ -215,6 +215,59 @@ fn verify_box(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_requests_leave_pastes_for_the_holder() {
+    check_paste(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_requests_reject_snapshot_shaped_files() {
+    check_paste(false).await;
+}
+
+async fn check_paste(once: bool) {
+    let (daemon, up) = bootstrap().await;
+    let certificate = creator(&daemon, &up).await;
+    let mut agent = reader(&daemon, Reach::R2);
+    let encoded = rtk_links::snapshot::Snapshot::default().encode().unwrap();
+    let args = if once {
+        vec!["paste", "--once"]
+    } else {
+        vec!["paste"]
+    };
+    let files = [b"file\x00\xff".as_slice(), encoded.as_slice()];
+    for content in files {
+        let (status, pasted) = daemon.cli(&args, Some(content)).await;
+        assert!(status.success(), "{}", pasted["reply"]["outcome"]);
+        let result = &pasted["reply"]["result"];
+        let url = result["share_url"].as_str().unwrap();
+        let request = LinkOpenRequest {
+            link: serde_json::from_value(result["link"].clone()).unwrap(),
+            credential_transfer: None,
+            passphrase_transfer: None,
+            capability_ref: None,
+        };
+        let response = if once {
+            daemon.call::<ops::LinkRedeem>(&request).await
+        } else {
+            daemon.call::<ops::LinkOpen>(&request).await
+        };
+        assert_eq!(response.reply.outcome(), Some(&Outcome::TargetMismatch));
+        assert_eq!(
+            open(&mut agent, &certificate, url, once, None)
+                .await
+                .unwrap(),
+            content
+        );
+        if once {
+            assert_eq!(
+                open(&mut agent, &certificate, url, true, None).await,
+                Err(Outcome::NotFound)
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
     let (daemon, up) = bootstrap().await;
     let certificate = creator(&daemon, &up).await;
@@ -296,6 +349,8 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
     // A valid age envelope alone cannot vouch for the contents.
     let parsed = OpenUrl::parse(url).unwrap();
     let fetched = agent.fetch(parsed.destination().url()).await.unwrap();
+    let guide = fetched.headers["ratatoskr-link"].to_str().unwrap();
+    assert!(guide.contains("L1 view repeatable") && guide.contains("age"));
     let identity: age::x25519::Identity = parsed.fragment.identity_text().parse().unwrap();
     let mut altered = zeroize::Zeroizing::new(age::decrypt(&identity, &fetched.body).unwrap());
     *altered.last_mut().unwrap() ^= 1;
@@ -328,6 +383,8 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
     // a passphrase the reader must distinguish excessive work from a missing factor.
     let parsed = OpenUrl::parse(url).unwrap();
     let fetched = agent.fetch(parsed.destination().url()).await.unwrap();
+    let guide = fetched.headers["ratatoskr-link"].to_str().unwrap();
+    assert!(guide.contains("L2 view repeatable") && guide.contains("passphrase"));
     let identity: age::x25519::Identity = parsed.fragment.identity_text().parse().unwrap();
     let middle = age::decrypt(&identity, &fetched.body).unwrap();
     let salt = middle.windows(3).position(|w| w == b" s=").unwrap();

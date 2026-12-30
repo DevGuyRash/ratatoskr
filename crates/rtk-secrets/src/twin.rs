@@ -264,6 +264,7 @@ pub struct TwinGate {
     operation: String,
     principal: PrincipalId,
     schema: ProjectionSchema,
+    /// Only a completed match resets the reissue limit (§7.11), even across recovery.
     reissued: bool,
     quarantined: bool,
     dropped: BTreeSet<String>,
@@ -409,7 +410,6 @@ impl TwinGate {
         }
         *ledgers = next;
         self.pending = None;
-        self.reissued = false;
         self.completed.insert(release);
         Ok(())
     }
@@ -435,7 +435,6 @@ impl TwinGate {
         }
         *ledgers = next;
         self.pending = None;
-        self.reissued = false;
         self.completed.insert(release);
         Ok(true)
     }

@@ -157,6 +157,7 @@ pub fn publish_builds(
     test_result: Result<(), String>,
 ) -> Result<(), String> {
     let publication = (|| {
+        write_w5(results)?;
         let gaps = crate::results::unproven(results)?;
         std::fs::write(
             results.join("backend-gaps.json"),
@@ -467,4 +468,49 @@ fn test_result(
         outcome,
     };
     rtk_codec::to_vec(&run).map_err(|e| e.to_string())
+}
+
+// PRD §15.3, §21.3. Read the CI runner's per-program output, never an aggregate
+// exit code. These observations cannot grant a capability or qualify a release.
+fn write_w5(results: &Path) -> Result<(), String> {
+    let log = results.join("programs/rtk-e2e.test.extensions.log");
+    let output = match std::fs::read(&log) {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("{}: {error}", log.display())),
+    };
+    let mut native = BTreeMap::new();
+    for backend in ["sqlite", "postgres"] {
+        for boundary in 1..=5 {
+            native.insert(format!("{backend}_pb{boundary}"), "not observed");
+        }
+    }
+    for line in String::from_utf8_lossy(&output).lines() {
+        if let Some((name, status)) = line
+            .strip_prefix("test whole_journey::")
+            .and_then(|line| line.split_once(" ... "))
+            && let Some(state) = native.get_mut(name)
+        {
+            *state = match status.trim() {
+                "FAILED" => "failed",
+                _ if *state == "failed" => "failed",
+                "ok" => "passed",
+                s if s.starts_with("ignored") => "skipped",
+                _ => continue,
+            };
+        }
+    }
+    let report = serde_json::json!({
+        "status":"open",
+        "scope":"Linux workspace test log, keyed HTTP extension, no release credit",
+        "native":native,
+        "missing":["bound-use HTTP with relay, projection and partitioned budget",
+                   "full fault combinations and independent argument privacy evidence",
+                   "qualifying durable-storage measurements"]
+    });
+    std::fs::write(
+        results.join("w5.json"),
+        serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
 }

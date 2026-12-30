@@ -413,9 +413,18 @@ impl EncapsulatedRequest {
         if message.content().len() > limits.response_bytes {
             return Err(Error::new(ErrorKind::ResponseTooLarge));
         }
+        let mut headers = http::HeaderMap::new();
+        let name = crate::fetch::LINK_GUIDE;
+        if let Some(value) = message.header().get(name.as_bytes()) {
+            headers.insert(
+                name,
+                http::HeaderValue::from_bytes(value)
+                    .map_err(|_| Error::new(ErrorKind::InvalidOhttp))?,
+            );
+        }
         Ok(HttpResponse {
             status,
-            headers: http::HeaderMap::new(),
+            headers,
             body: Zeroizing::new(message.content().to_vec()),
             first_byte_written: true,
             internal_exception: None,
@@ -555,6 +564,16 @@ impl Gateway {
 pub struct GatewayResponse(ServerResponse);
 impl GatewayResponse {
     pub fn encapsulate(self, status: http::StatusCode, body: &[u8]) -> Result<Vec<u8>> {
+        self.encapsulate_with_link_guide(status, body, None)
+    }
+
+    /// Keep the link instructions inside the encrypted response. No other headers pass.
+    pub fn encapsulate_with_link_guide(
+        self,
+        status: http::StatusCode,
+        body: &[u8],
+        guide: Option<&http::HeaderValue>,
+    ) -> Result<Vec<u8>> {
         if body.len() > MAX_RESPONSE_BYTES {
             return Err(Error::new(ErrorKind::ResponseTooLarge));
         }
@@ -563,6 +582,9 @@ impl GatewayResponse {
             .try_into()
             .map_err(|_| Error::new(ErrorKind::InvalidOhttp))?;
         let mut message = bhttp::Message::response(status);
+        if let Some(value) = guide {
+            message.put_header(crate::fetch::LINK_GUIDE.as_bytes(), value.as_bytes());
+        }
         message.write_content(body);
         let mut bytes = Zeroizing::new(Vec::new());
         message

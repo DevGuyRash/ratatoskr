@@ -37,7 +37,7 @@ fn every_receipt_kind_is_built_only_by_its_issuer_role() {
     }
     let claims: Vec<_> = ReceiptKind::ALL.iter().filter(|k| k.is_claim()).collect();
     assert_eq!(claims.len(), 4);
-    assert_eq!(ReceiptKind::ALL.len(), 15);
+    assert_eq!(ReceiptKind::ALL.len(), 16);
 }
 
 #[test]
@@ -133,6 +133,7 @@ fn a_secret_carries_its_creators_statement_and_one_without_it_keeps_its_encoding
     payload.authority = Some(
         Signed::sign(
             SecretAuthority {
+                forward_signature: None,
                 onward: None,
                 creator: principal(),
                 device: device(),

@@ -1,5 +1,6 @@
-//! PRD §17.5. Each part starts in its own guest from the installed base.
-const PARTS: [&str; 8] = [
+//! PRD §17.5. Each part starts in its own guest. Personal, journey and partner-bridge start from scratch.
+const PARTS: [&str; 9] = [
+    "personal",
     "custody",
     "veiled",
     "upgrades",

@@ -192,7 +192,14 @@ fn earned(
         let info = rtk_mls::Group::from_space(record.space).info(provider, validation)?;
         Ok((info.members, info.epoch))
     })?;
-    space::earned_label(ctx, record.space, next, &roster, epoch)
+    space::earned_label(
+        ctx,
+        record.space,
+        next,
+        &record.group.history,
+        &roster,
+        epoch,
+    )
 }
 
 impl Endpoint {

@@ -25,15 +25,84 @@ enum Peer {
         socket: PathBuf,
         token: Arc<ipc::ClientToken>,
     },
-    Remote(Arc<Remote>),
+    Separate(Arc<Separate>),
 }
 
-type Publication = Option<([u8; 32], custodian::protocol::CustodianIdentity)>;
-struct Remote {
-    client: custodian::remote::RemoteClient,
+enum Transport {
+    Remote(Box<custodian::remote::RemoteClient>),
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    Installed(PathBuf),
+}
+struct Publication {
+    identity: custodian::protocol::CustodianIdentity,
+    digest: Option<[u8; 32]>,
+    issued: u64,
+    applied: u64,
+}
+
+impl Publication {
+    fn new(identity: custodian::protocol::CustodianIdentity) -> Self {
+        Self {
+            identity,
+            digest: None,
+            issued: 0,
+            applied: 0,
+        }
+    }
+
+    fn begin(&mut self) -> (u64, Option<[u8; 32]>) {
+        self.issued += 1;
+        (self.issued, self.digest)
+    }
+
+    // An observation can arrive after a later withdrawal or a repair of the very same digest.
+    fn update(&mut self, observation: u64, digest: Option<[u8; 32]>) {
+        if observation >= self.applied {
+            self.applied = observation;
+            self.digest = digest;
+        }
+    }
+}
+
+struct Separate {
+    client: Transport,
     published: std::sync::Mutex<Publication>,
 }
-impl Remote {
+impl Separate {
+    fn class(&self) -> CustodianClass {
+        match &self.client {
+            Transport::Remote(_) => CustodianClass::Sc1,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Transport::Installed(_) => CustodianClass::Sc2,
+        }
+    }
+
+    async fn exchange(
+        &self,
+        call: custodian::protocol::GateCall,
+        digest: Option<[u8; 32]>,
+    ) -> Result<(
+        custodian::protocol::GateAnswer,
+        Option<[u8; 32]>,
+        custodian::protocol::CustodianIdentity,
+    )> {
+        match &self.client {
+            Transport::Remote(client) => {
+                let (answer, seen) = client
+                    .call(call, digest)
+                    .await
+                    .map_err(|e| Error::new(e.outcome, e.reason))?;
+                Ok((answer, seen.accepted_digest().ok(), seen.identity))
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Transport::Installed(state) => {
+                let reply =
+                    rtk_sdk::secret_driver::installed::exchange(state, digest, call).await?;
+                Ok((reply.answer, reply.verified, reply.identity))
+            }
+        }
+    }
+
     fn standing(&self) -> std::sync::MutexGuard<'_, Publication> {
         self.published
             .lock()
@@ -41,21 +110,55 @@ impl Remote {
     }
 }
 
+pub(crate) fn verified_digest(
+    identity: &custodian::protocol::CustodianIdentity,
+    answer: custodian::protocol::GateAnswer,
+    accepted: Option<[u8; 32]>,
+) -> Result<[u8; 32]> {
+    let custodian::protocol::GateAnswer::Conformance(statement) = answer else {
+        return Err(Outcome::Malformed.into());
+    };
+    let checked = statement
+        .verify(&identity.statement_key)
+        .map_err(|e| Error::from(e.outcome()))?;
+    let digest = checked.digest().map_err(|e| Error::from(e.outcome()))?;
+    if checked.custodian_key != identity.custodian_key
+        || accepted.is_some_and(|seen| seen != digest)
+    {
+        return Err(Outcome::SignatureInvalid.into());
+    }
+    Ok(digest)
+}
+
 impl CustodianClient {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) async fn installed(state: &Path) -> Result<Self> {
+        let reply = rtk_sdk::secret_driver::installed::exchange(
+            state,
+            None,
+            custodian::protocol::GateCall::Conformance,
+        )
+        .await?;
+        Ok(Self(Peer::Separate(Arc::new(Separate {
+            client: Transport::Installed(state.to_owned()),
+            published: std::sync::Mutex::new(Publication::new(reply.identity)),
+        }))))
+    }
+
     pub fn remote(config: &custodian::RemoteConfig) -> Result<Self> {
-        let (client, _) = config.open().map_err(|e| Error::new(e.outcome, e.reason))?;
-        Ok(Self(Peer::Remote(Arc::new(Remote {
-            client,
-            published: Default::default(),
+        let (client, identity) = config.open().map_err(|e| Error::new(e.outcome, e.reason))?;
+        Ok(Self(Peer::Separate(Arc::new(Separate {
+            client: Transport::Remote(Box::new(client)),
+            published: std::sync::Mutex::new(Publication::new(identity)),
         }))))
     }
 
     pub(crate) fn identity(&self) -> Option<custodian::protocol::CustodianIdentity> {
         match &self.0 {
-            Peer::Remote(remote) => remote
-                .standing()
-                .as_ref()
-                .map(|(_, identity)| identity.clone()),
+            Peer::Separate(remote) => {
+                let state = remote.standing();
+                state.digest.map(|_| state.identity.clone())
+            }
             _ => None,
         }
     }
@@ -63,39 +166,62 @@ impl CustodianClient {
     /// The class the member inventory may state. A configured machine alone earns nothing.
     pub fn class(&self) -> CustodianClass {
         match &self.0 {
-            Peer::Remote(remote) if remote.standing().is_some() => CustodianClass::Sc1,
+            Peer::Separate(remote) if remote.standing().digest.is_some() => remote.class(),
             _ => CustodianClass::Sc3,
         }
     }
 
     /// Journal the device certificate for the organization's authority to publish.
     /// A changed statement or failed refresh withdraws the old class immediately.
-    pub(crate) async fn refresh(
+    pub async fn refresh(
         &self,
         endpoint: &rtk_sdk::Endpoint,
         broker: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
-        let Peer::Remote(remote) = &self.0 else {
+        let Peer::Separate(remote) = &self.0 else {
             return Ok(());
         };
-        *remote.standing() = None;
-        let (_, seen) = remote
-            .client
-            .call(custodian::protocol::GateCall::Conformance, None)
-            .await
-            .map_err(|e| Error::new(e.outcome, e.reason))?;
-        let identity = &seen.identity;
-        let accepted = seen.accepted_digest().ok();
+        let (observation, _) = remote.standing().begin();
+        let checked = Self::publication(remote, observation, endpoint, broker).await;
+        remote
+            .standing()
+            .update(observation, checked.as_ref().ok().copied().flatten());
+        checked.map(drop)
+    }
+
+    async fn publication(
+        remote: &Separate,
+        observation: u64,
+        endpoint: &rtk_sdk::Endpoint,
+        broker: &rtk_sdk::BrokerClient,
+    ) -> Result<Option<[u8; 32]>> {
+        let (answer, accepted, identity) = remote
+            .exchange(custodian::protocol::GateCall::Conformance, None)
+            .await?;
+        let digest = verified_digest(&identity, answer, accepted)?;
+        // Never carry a superseded statement through the publication wait.
+        {
+            let mut standing = remote.standing();
+            if observation < standing.applied {
+                return Ok(None);
+            }
+            let pinned = &standing.identity;
+            if identity.statement_key != pinned.statement_key
+                || (identity.custodian_key != pinned.custodian_key
+                    && !identity.earlier.contains(&pinned.custodian_key))
+            {
+                return Err(Outcome::Fenced.into());
+            }
+            if *pinned != identity || standing.digest != accepted {
+                standing.identity = identity.clone();
+                standing.update(observation, None);
+            }
+        }
         let class = if accepted.is_some() {
-            CustodianClass::Sc1
+            remote.class()
         } else {
             CustodianClass::Sc3
         };
-        let digest = seen
-            .statement
-            .statement
-            .digest()
-            .map_err(|e| Error::from(e.outcome()))?;
         endpoint
             .certify_custodian(
                 identity.custodian_key,
@@ -107,9 +233,10 @@ impl CustodianClient {
             .await?;
         endpoint.state_custodian(broker).await?;
         if endpoint.custodian_in_log(broker).await? {
-            *remote.standing() = accepted.map(|digest| (digest, seen.identity));
+            Ok(accepted)
+        } else {
+            Ok(None)
         }
-        Ok(())
     }
 
     pub async fn call(
@@ -124,18 +251,21 @@ impl CustodianClient {
             .await
             .map_err(|_| Error::from(Outcome::TargetUnavailable))?
             .map_err(|e| Error::from(e.outcome())),
-            Peer::Remote(remote) => {
-                let digest = remote.standing().as_ref().map(|(digest, _)| *digest);
+            Peer::Separate(remote) => {
+                let (observation, digest) = remote.standing().begin();
                 if call.needs_class() && digest.is_none() {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
-                let response = remote.client.call(call.clone(), digest).await;
-                if !matches!(&response, Ok((_, seen)) if seen.accepted_digest().ok() == digest) {
-                    *remote.standing() = None;
+                let response = remote.exchange(call.clone(), digest).await;
+                if digest.is_some()
+                    && !matches!(&response, Ok((answer, seen, identity)) if *seen == digest && *identity == remote.standing().identity
+                    && !matches!(answer, custodian::protocol::GateAnswer::Refused(Outcome::UnsupportedForRecipient)))
+                {
+                    // It speaks for the evidence it was sent with, not for what a refresh
+                    // established meanwhile.
+                    remote.standing().update(observation, None);
                 }
-                response
-                    .map(|(answer, _)| answer)
-                    .map_err(|e| Error::new(e.outcome, e.reason))
+                response.map(|(answer, _, _)| answer)
             }
         }
     }
@@ -173,6 +303,7 @@ impl CustodianProcess {
         #[cfg(windows)]
         command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
         let mut child = command
+            .envs(rtk_sdk::services::env::log::child_env())
             .arg("custodian")
             .arg(state)
             .arg(principal.to_string())
@@ -439,7 +570,7 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
 
 // The owned inherited pipe reports EOF even when the gateway
 // is killed and cannot run Drop. No background stdin reader can outlive shutdown.
-async fn parent_closed() {
+pub(crate) async fn parent_closed() {
     #[cfg(windows)]
     let mut pipe = tokio::io::stdin();
     #[cfg(unix)]

@@ -14,10 +14,7 @@ pub(super) async fn dispatch(
                     input.space,
                     input.title.clone(),
                     input.retention,
-                    input.default_burn.map(|burn| rtk_proto::HeaderBurnClass {
-                        triggers: rtk_types::BurnClass::new(burn.triggers),
-                        hide_until_floor: burn.hide_until_floor,
-                    }),
+                    input.default_burn.map(Into::into),
                 )
                 .await
                 .map_err(domain)?;

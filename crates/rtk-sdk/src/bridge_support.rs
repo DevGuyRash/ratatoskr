@@ -3,8 +3,7 @@
 //! These accessors answer only what the outbound gates need: who authored a held message,
 //! whether it is view-limited or burned, the author's sealed `derivative_policy`, and the
 //! author's published consent projection. Sealed content is returned only to a caller that
-//! already holds the message (`bridge_message`); a secret payload is reduced to its handle
-//! here, so no envelope or policy can reach a platform adapter.
+//! already holds the message (`bridge_message`). Bridges read only `message_facts` for secrets.
 use crate::{Endpoint, Result, SdkError};
 use rtk_policy::ProjectionStore;
 use rtk_proto::{DerivativePolicy, Payload, SealedBody};
@@ -31,7 +30,7 @@ pub struct MessageFacts {
 }
 
 /// A held message prepared for an outbound bridge gate. The payload has already passed the
-/// retention gate; a secret shows only its handle.
+/// retention gate. Only native readers can see a secret handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeMessage {
     pub facts: MessageFacts,
@@ -59,7 +58,7 @@ fn outbound_gate(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
         {
             Err(Outcome::PolicyInputStale.into())
         }
-        Ok(()) => Ok(()),
+        Ok(()) => crate::derivation::source_gate(ctx, &crate::receive::held(ctx.tx, message)?),
     }
 }
 
@@ -113,15 +112,7 @@ impl Endpoint {
             let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let body = SealedBody::from_plaintext(&plaintext)?;
-            let payload = match &body.payload {
-                Payload::Secret(secret) => Payload::Secret(rtk_proto::SecretPayload {
-                    handle: secret.handle.clone(),
-                    envelopes: Vec::new(),
-                    policy: Vec::new(),
-                    authority: None,
-                }),
-                other => other.clone(),
-            };
+            let payload = crate::receive::visible_payload(ctx, message.space, &body.payload)?;
             Ok(BridgeMessage {
                 facts,
                 payload,
@@ -632,11 +623,7 @@ impl Endpoint {
             let projection = rtk_policy::ConsentProjection {
                 principal: me,
                 space,
-                cg: old
-                    .as_ref()
-                    .map_or(0, |p| p.cg)
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                cg: crate::derivation::next_generation(ctx, space, me, old.as_ref())?,
                 value: old.map_or(rtk_proto::DerivativeValue::WithinSpace, |p| p.value),
                 bridge_attachments: named,
                 published_at: ctx.now,

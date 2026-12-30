@@ -2,7 +2,10 @@
 //! results cross the supervisor channel; the loopback listener retains its network namespace.
 //! The confined tool's output socket is handed to the custodian's session with the listener, so
 //! its stdout and stderr reach the endpoint only scrubbed (§7.11 scrubbing, §17.5).
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    custody::control::{self, WAIT, read, write},
+};
 use rtk_crypto::VerifyingKey;
 use rtk_custodian::{
     Custodian, UseLedgerEntry,
@@ -13,10 +16,8 @@ use rtk_ipc::{ClientToken, TokenRegistry, UnixPeerListener};
 use rtk_proto::Signed;
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, net::TcpListener, path::Path, sync::Arc, time::Duration};
+use std::{future::Future, net::TcpListener, path::Path, sync::Arc};
 use tokio::{net::UnixStream, sync::Mutex};
-
-const WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ProxyRequest {
@@ -64,34 +65,6 @@ enum Decision {
     Refuse(Outcome),
 }
 
-async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
-    let bytes = rtk_codec::to_vec(value).map_err(super::custody::domain)?;
-    tokio::time::timeout(
-        WAIT,
-        rtk_ipc::write_frame(stream, &bytes, rtk_custodian::protocol::MAX_CALL_BYTES),
-    )
-    .await
-    .map_err(|_| Error::refused(Outcome::TimedOut, "proxy control write"))??;
-    Ok(())
-}
-async fn read<T: for<'de> Deserialize<'de> + Serialize>(stream: &mut UnixStream) -> Result<T> {
-    let bytes = tokio::time::timeout(
-        WAIT,
-        rtk_ipc::read_frame(stream, rtk_custodian::protocol::MAX_CALL_BYTES),
-    )
-    .await
-    .map_err(|_| Error::refused(Outcome::TimedOut, "proxy control read"))??;
-    rtk_codec::from_slice_with_limits(
-        &bytes,
-        rtk_codec::Limits {
-            max_size: rtk_custodian::protocol::MAX_CALL_BYTES,
-            max_depth: 48,
-            max_seq_len: 65536,
-        },
-    )
-    .map_err(|_| Error::malformed("proxy control record"))
-}
-
 #[derive(Clone)]
 pub(crate) struct ProxyConnection {
     pub info: ProxyInfo,
@@ -107,16 +80,7 @@ impl ProxyConnection {
         listener: TcpListener,
         output: std::os::unix::net::UnixStream,
     ) -> Result<Self> {
-        let mut stream = UnixStream::connect(socket).await?;
-        if rtk_ipc::peer_credentials(&stream)?.uid != custodian_uid {
-            return Err(Error::denied("proxy peer"));
-        }
-        rtk_ipc::write_frame(
-            &mut stream,
-            token.authorization_header().as_str().as_bytes(),
-            256,
-        )
-        .await?;
+        let stream = control::connect(socket, custodian_uid, token).await?;
         let std_stream = stream.into_std()?;
         let std_stream = tokio::task::spawn_blocking(move || {
             std_stream.set_nonblocking(false)?;
@@ -130,7 +94,7 @@ impl ProxyConnection {
         .await
         .map_err(|_| Error::refused(Outcome::Failed, "proxy descriptor task"))??;
         let mut stream = UnixStream::from_std(std_stream)?;
-        let answer: std::result::Result<ProxyInfo, Outcome> = read(&mut stream).await?;
+        let answer: std::result::Result<ProxyInfo, Outcome> = read(&mut stream, WAIT).await?;
         let info = answer.map_err(|outcome| Error::refused(outcome, "proxy session"))?;
         Ok(Self {
             info,
@@ -139,7 +103,7 @@ impl ProxyConnection {
     }
     pub async fn next_event(&self) -> Result<ProxyEvent> {
         // No use is in progress here, so an ended session leaves none in doubt.
-        read(&mut *self.stream.lock().await)
+        read(&mut *self.stream.lock().await, WAIT)
             .await
             .map_err(|error| match error {
                 Error::Ipc(rtk_ipc::IpcError::UnexpectedEof) => Error::refused(
@@ -149,28 +113,35 @@ impl ProxyConnection {
                 error => error,
             })
     }
-    pub async fn authorize(&self, call: UseCall) -> Result<UseAnswer> {
+    pub async fn authorize(
+        &self,
+        call: UseCall,
+        gate: Option<control::Gate<'_>>,
+    ) -> Result<UseAnswer> {
         let mut stream = self.stream.lock().await;
         write(&mut stream, &Decision::Permit(Box::new(call))).await?;
         // A lost or unreadable reply after sending the permit cannot prove
         // whether the custodian performed the use.
-        read(&mut stream).await.map_err(|error| match error {
-            Error::Refused {
-                outcome: Outcome::TimedOut,
-                ..
-            } => error,
-            _ => Error::refused(
-                Outcome::OutcomeUnknown { reason: None },
-                "proxy use completion",
-            ),
-        })
+        control::receive(&mut stream, self.info.request_deadline(), gate)
+            .await
+            .map_err(|error| match error {
+                Error::Refused {
+                    outcome: Outcome::TimedOut,
+                    ..
+                } => error,
+                _ => Error::refused(
+                    Outcome::OutcomeUnknown { reason: None },
+                    "proxy use completion",
+                ),
+            })
     }
     /// A sequenced use's reserve preflight for the pending request, whose content only the
     /// custodian's session holds: `None` when this use's winner is already held in custody.
     pub async fn preflight(&self, call: UseCall) -> Result<Option<UseAnswer>> {
         let mut stream = self.stream.lock().await;
         write(&mut stream, &Decision::Preflight(Box::new(call))).await?;
-        let answer: std::result::Result<Option<UseAnswer>, Outcome> = read(&mut stream).await?;
+        let answer: std::result::Result<Option<UseAnswer>, Outcome> =
+            read(&mut stream, WAIT).await?;
         answer.map_err(|outcome| Error::refused(outcome, "sequenced use preflight"))
     }
     pub async fn refuse(&self, outcome: Outcome) -> Result<()> {
@@ -202,14 +173,7 @@ impl ProxyServer {
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(shutdown);
         let work = async {
-            let (mut stream, _) = tokio::time::timeout(WAIT, self.listener.accept())
-                .await
-                .map_err(|_| Error::refused(Outcome::TimedOut, "proxy accept"))??;
-            let token = rtk_ipc::read_secret_frame(&mut stream, 256).await?;
-            let header =
-                std::str::from_utf8(&token).map_err(|_| Error::denied("proxy authentication"))?;
-            self.tokens.verify_authorization(header)?;
-            drop(token);
+            let stream = control::accept(&self.listener, &self.tokens).await?;
             let std_stream = stream.into_std()?;
             let (std_stream, listener, output) = tokio::task::spawn_blocking(move || {
                 std_stream.set_nonblocking(false)?;
@@ -250,6 +214,7 @@ impl ProxyServer {
                 &std::result::Result::<ProxyInfo, Outcome>::Ok(proxy.info().clone()),
             )
             .await?;
+            let completion_wait = proxy.info().request_deadline();
             // Only this session reads the tool's stdout and stderr; they leave it scrubbed.
             let collector = proxy.output_collector();
             let output = UnixStream::from_std(output)?;
@@ -290,7 +255,7 @@ impl ProxyServer {
                 // Preflights for this request run here, where its content is; then its one
                 // decision follows.
                 let decision = loop {
-                    match read(&mut stream).await? {
+                    match read(&mut stream, WAIT).await? {
                         Decision::Preflight(mut call) => {
                             let answer = if pending.credential_required
                                 && call.passport.statement.use_name == pending.use_name
@@ -321,23 +286,27 @@ impl ProxyServer {
                             result: rtk_proto::UseResult::Refused(outcome),
                             ledger: None,
                             reserve: None,
+                            retry_ready: false,
                             before_call: false,
                         };
-                        let answer = if pending
-                            .authorize
-                            .send(Ok(ProxyPermit::Credential(call)))
-                            .is_err()
-                        {
-                            // The tool went away before the handler received permission.
-                            refused(Outcome::TargetUnavailable)
-                        } else {
-                            match tokio::time::timeout(WAIT, pending.completed).await {
-                                Ok(Ok(answer)) => answer,
-                                Ok(Err(_)) => refused(Outcome::OutcomeUnknown { reason: None }),
-                                Err(_) => refused(Outcome::TimedOut),
+                        let answer = async {
+                            if pending
+                                .authorize
+                                .send(Ok(ProxyPermit::Credential(call)))
+                                .is_err()
+                            {
+                                // The tool went away before the handler received permission.
+                                refused(Outcome::TargetUnavailable)
+                            } else {
+                                match tokio::time::timeout(completion_wait, pending.completed).await
+                                {
+                                    Ok(Ok(answer)) => answer,
+                                    Ok(Err(_)) => refused(Outcome::OutcomeUnknown { reason: None }),
+                                    Err(_) => refused(Outcome::TimedOut),
+                                }
                             }
                         };
-                        write(&mut stream, &answer).await?;
+                        control::complete(&mut stream, pending.ready, answer).await?;
                     }
                 }
             }

@@ -92,6 +92,7 @@ pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
     frame: &Frame,
+    visibility: &crate::session::Visibility,
 ) -> BrokerResult<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -135,9 +136,14 @@ where
     }
     for space in &query.spaces {
         let head = member_head(shared, *space, caller).await?;
-        let (through, _) = crate::space::observe(shared, *space, at).await?;
-        logs.push((*space, through));
         scopes.insert(Scope::Space(*space), Some(head));
+    }
+    visibility.established().await;
+    for space in &query.spaces {
+        let observed = crate::space::observe(shared, *space, at).await?;
+        if let Some(through) = observed.through {
+            logs.push((*space, through));
+        }
     }
     let mut after = BTreeMap::new();
     for cursor in &query.cursors {

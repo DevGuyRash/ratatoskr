@@ -1781,6 +1781,46 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
     assert_eq!(observed.bindings.len(), 1);
     assert_eq!(observed.bindings[0].decode().unwrap(), binding);
     assert!(!observed.revoked);
+    let page = api::completed(
+        a.call::<ops::KeyList>(&PrincipalPageRequest {
+            principal,
+            cursor: None,
+            limit: 10,
+        })
+        .await,
+    );
+    let listed = page
+        .items
+        .iter()
+        .find(|item| item.key == observed.key)
+        .unwrap();
+    for card in [&observed, listed] {
+        let json = serde_json::to_value(card).unwrap();
+        let pairs = json["attestations"].as_array().unwrap();
+        assert_eq!(pairs.len(), 1);
+        let pair = &pairs[0];
+        assert_eq!(pair["purpose"], "controller");
+        assert!(
+            pair["controller_to_key"]
+                .as_str()
+                .unwrap()
+                .contains(&principal.to_string())
+        );
+        assert!(
+            pair["key_to_principal"]
+                .as_str()
+                .unwrap()
+                .contains(&principal.to_string())
+        );
+        assert_eq!(
+            pair["expiry"],
+            serde_json::to_value(binding.expiry).unwrap()
+        );
+        assert_eq!(
+            json["external_status_warning"],
+            "external-status-stale: An external revocation could be unseen."
+        );
+    }
     let revocation = rtk_identity::RevocationRecord {
         id: rtk_proto::RevocationId::from_bytes([108; 16]),
         target: rtk_proto::RevocationTarget::ExternalBinding { principal, key },
@@ -1827,6 +1867,7 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
     };
     assert!(result.key.as_ref().unwrap().revoked);
     let detail = result.detail.unwrap();
+    assert_eq!(detail["role_binding_evidence"], "unreviewed");
     assert!(
         detail["properties"]
             .as_array()
@@ -1834,6 +1875,7 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
             .iter()
             .any(
                 |property| property["name"] == "role binding live at a fresh KT head"
+                    && property["assurance"] == "unavailable"
                     && property["holds"] == false
             )
     );
@@ -2141,7 +2183,8 @@ async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let mut source = proposed_send(f.space, None);
-    source.burn = Some(BurnChoice {
+    source.burn = Some(MessageBurnChoice {
+        request: None,
         triggers: vec![rtk_types::BurnTrigger::ViewOnce],
         hide_until_floor: false,
     });

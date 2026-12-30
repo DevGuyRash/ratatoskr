@@ -19,6 +19,7 @@ fn scans_stored_bytes_logs_and_outputs_without_disclosing_the_canary() {
         (b"-_8gQS8_", Encoding::Base64),
         (b"fbff20412f3f", Encoding::Hex),
         (b"FBfF20412F3f", Encoding::Hex),
+        (b"\x18\xfb\x18\xff\x18 \x18A\x18/\x18?", Encoding::Numbers),
         (b"%Fb%fF%20A%2f%3F", Encoding::Url),
         (b"%fb%ff+A%2F%3f", Encoding::Url),
         (b"%FB%FF%20%41%2F%3F", Encoding::Url),
@@ -43,6 +44,16 @@ fn scans_stored_bytes_logs_and_outputs_without_disclosing_the_canary() {
             .outcome()
             .to_string(),
         "target-unavailable"
+    );
+}
+
+#[test]
+fn small_and_expanded_integers_in_one_byte_sequence() {
+    let scanner = CanaryScanner::new([Canary::new(vec![0, 23, 24, 255, 1]).unwrap()]).unwrap();
+    let hits = scanner.scan(&[0x85, 0, 23, 0x18, 24, 0x18, 255, 1]);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.encoding == Encoding::Numbers && hit.offset == 1)
     );
 }
 

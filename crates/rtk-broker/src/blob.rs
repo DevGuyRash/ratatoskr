@@ -742,6 +742,7 @@ impl BlobStore {
         get: &BlobGet,
         device: DeviceId,
         now: Timestamp,
+        visibility: &crate::session::Visibility,
     ) -> BrokerResult<BlobChunk> {
         let dir = self.path(get.space, &get.blob);
         if tx
@@ -772,7 +773,7 @@ impl BlobStore {
         if upload_lifetime(uploaded(&dir).await?, &changes, original, introduction)?.0 <= now {
             return Err(BrokerError::not_found());
         }
-        self.chunk(get).await
+        self.chunk(get, visibility).await
     }
 
     pub(crate) async fn read_use(
@@ -781,6 +782,7 @@ impl BlobStore {
         get: &BlobGet,
         message: rtk_types::MessageRef,
         now: Timestamp,
+        visibility: &crate::session::Visibility,
     ) -> BrokerResult<BlobChunk> {
         self.require_authority(tx).await?;
         let bytes = tx
@@ -803,16 +805,21 @@ impl BlobStore {
         if usage.end.is_some_and(|end| end <= now) || usage.lifetime(&changes).0 <= now {
             return Err(BrokerError::not_found());
         }
-        self.chunk(get).await
+        self.chunk(get, visibility).await
     }
 
-    async fn chunk(&self, get: &BlobGet) -> BrokerResult<BlobChunk> {
+    async fn chunk(
+        &self,
+        get: &BlobGet,
+        visibility: &crate::session::Visibility,
+    ) -> BrokerResult<BlobChunk> {
         let Some(chunks) = self.sealed(get.space, &get.blob).await? else {
             return Err(BrokerError::not_found());
         };
         if get.index >= chunks {
             return Err(BrokerError::not_found());
         }
+        visibility.established().await;
         let chunk = read_optional(&self.path(get.space, &get.blob).join(get.index.to_string()))
             .await?
             .ok_or_else(BrokerError::not_found)?;

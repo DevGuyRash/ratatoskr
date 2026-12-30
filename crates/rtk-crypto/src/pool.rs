@@ -214,8 +214,10 @@ where
         done: Condvar::new(),
     });
     let completer = Completer(Some(Arc::clone(&shared)));
+    let context = rtk_env::log::Context::current();
     let packaged: Job = Box::new(move || {
-        let result = catch_unwind(AssertUnwindSafe(job)).map_err(|_| PoolError::JobPanicked);
+        let result = catch_unwind(AssertUnwindSafe(|| context.enter(job)))
+            .map_err(|_| PoolError::JobPanicked);
         completer.finish(result);
     });
     (packaged, Pending { shared })

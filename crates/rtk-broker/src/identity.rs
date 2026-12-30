@@ -423,6 +423,13 @@ struct Announced {
 }
 
 impl Recoveries {
+    /// Was this precise journal entry accepted as a recovery by code (§9.3)?
+    pub(crate) fn recorded_at(&self, position: u64) -> bool {
+        self.announced
+            .iter()
+            .any(|event| event.position == position)
+    }
+
     /// The recovered device that `device` is in the set through, if any.
     pub(crate) fn through(&self, mut device: rtk_types::DeviceId) -> Option<rtk_types::DeviceId> {
         for _ in 0..=self.admitters.len() {
@@ -1544,7 +1551,7 @@ where
 /// this broker's roster of the space holds them, with what admitted the principal's devices
 /// there (at most [`EVIDENCE`] of them); refused as not found otherwise, so a read learns
 /// nothing about a space or a principal the caller does not share.
-async fn co_member<P, J>(
+pub(crate) async fn co_member<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     space: rtk_types::SpaceId,
@@ -1659,6 +1666,8 @@ async fn from_home<P, J>(
     read: &IdentityLogRead,
     space: rtk_types::SpaceId,
     reader: rtk_types::PrincipalId,
+    visibility: &crate::session::Visibility,
+    slots: &crate::lanes::PeerSlots,
     evidence: Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
 ) -> BrokerResult<IdentityLog>
 where
@@ -1672,37 +1681,59 @@ where
     if evidence.is_empty() {
         return Err(BrokerError::not_found());
     }
-    // A routing hint never changes the audience of an admission receipt.
-    for receipt in &evidence {
-        let validation = &receipt.statement.validation.statement;
-        if validation.permission.statement.principal != read.principal
-            || validation.permission.statement.org != org
-        {
-            return Err(unavailable());
-        }
-        validation.check_home(org)?;
-    }
     // A receipt is for its own signing home only. Do not reveal it to a
     // different partner merely because both are pinned for this org.
-    let mut answers = futures::stream::FuturesUnordered::new();
-    for home in federation.homes(org) {
-        let key = federation.peer_key(home).ok_or_else(unavailable)?;
-        let theirs: Vec<_> = evidence
-            .iter()
-            .filter(|receipt| receipt.statement.validation.verify(&key).is_ok())
-            .cloned()
-            .collect();
-        if !theirs.is_empty() {
-            answers.push(federation.journal_read(
-                home,
-                read.principal,
-                read.after,
-                space,
-                reader,
-                theirs,
-            ));
+    let homes: Vec<_> = federation
+        .homes(org)
+        .filter_map(|home| Some((home, federation.peer_key(home)?)))
+        .collect();
+    let sequencer = shared.keys.verifying_key();
+    let principal = read.principal;
+    let asked = crate::space::run_compute(shared, move || {
+        // A routing hint never changes the audience of an admission receipt.
+        for receipt in &evidence {
+            let validation = &receipt.statement.validation.statement;
+            if validation.permission.statement.principal != principal
+                || validation.permission.statement.org != org
+            {
+                return Err(BrokerError::refused(Outcome::TargetUnavailable));
+            }
+            validation.check_home(org)?;
         }
+        let permits = crate::identity_admission::permits;
+        Ok(homes
+            .iter()
+            .filter_map(|(home, key)| {
+                let theirs: Vec<_> = evidence
+                    .iter()
+                    .filter(|receipt| permits(receipt, key, &sequencer, principal, space).is_ok())
+                    .cloned()
+                    .collect();
+                (!theirs.is_empty()).then_some((*home, theirs))
+            })
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    if asked.is_empty() {
+        return Err(unavailable());
     }
+    // One session place for the read. Each pending call also uses its actual
+    // partner's share, released on completion or when another answer wins.
+    let _place = slots.reserve(&shared.limits)?;
+    // Only a proven admission gives the home the longer time to answer.
+    visibility.established().await;
+    let mut answers: futures::stream::FuturesUnordered<_> = asked
+        .into_iter()
+        .map(|(home, theirs)| {
+            let federation = &federation;
+            async move {
+                let _partner = slots.partner(home, &shared.limits)?;
+                federation
+                    .journal_read(home, principal, read.after, space, reader, theirs)
+                    .await
+            }
+        })
+        .collect();
     let mut refusal = unavailable();
     while let Some(result) = answers.next().await {
         match result {
@@ -1751,6 +1782,34 @@ where
     Ok(Some(page(shared, principal, after).await?))
 }
 
+/// The local sequencer authenticates the creator at creation and signs a
+/// receipt for each later admission. A pending roster entry proves nothing.
+pub(crate) async fn verify_local_membership<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    space: rtk_types::SpaceId,
+    evidence: Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
+    proof_required: bool,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if proof_required {
+        let key = shared.keys.verifying_key();
+        let valid = crate::space::run_compute(shared, move || {
+            Ok(evidence.iter().any(|receipt| {
+                crate::identity_admission::permits(receipt, &key, &key, principal, space).is_ok()
+            }))
+        })
+        .await?;
+        if !valid {
+            return Err(BrokerError::not_found());
+        }
+    }
+    Ok(())
+}
+
 /// Read a principal's identity journal, with a receipt for every identity event: the caller's
 /// own principal's, another principal's under its org identity authority's access, or that of
 /// a principal of a space the caller is a member of, through that space.
@@ -1758,6 +1817,8 @@ pub(crate) async fn log<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: IdentityLogRead,
+    visibility: &crate::session::Visibility,
+    slots: &crate::lanes::PeerSlots,
 ) -> BrokerResult<IdentityLog>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1770,28 +1831,27 @@ where
                 let (evidence, proof_required) =
                     co_member(shared, caller, space, read.principal).await?;
                 if !journal_homed_here(shared, read.principal).await? {
-                    return from_home(shared, &read, space, caller.principal, evidence).await;
-                }
-                if proof_required {
-                    let key = shared.keys.verifying_key();
-                    let principal = read.principal;
-                    let valid = crate::space::run_compute(shared, move || {
-                        Ok(evidence.iter().any(|receipt| {
-                            crate::identity_admission::permits(
-                                receipt, &key, &key, principal, space,
-                            )
-                            .is_ok()
-                        }))
-                    })
-                    .await?;
-                    if !valid {
+                    if evidence.is_empty() {
                         return Err(BrokerError::not_found());
                     }
+                    return from_home(
+                        shared,
+                        &read,
+                        space,
+                        caller.principal,
+                        visibility,
+                        slots,
+                        evidence,
+                    )
+                    .await;
                 }
+                verify_local_membership(shared, read.principal, space, evidence, proof_required)
+                    .await?;
             }
             (None, None) => return Err(BrokerError::not_found()),
         }
     }
+    visibility.established().await;
     page(shared, read.principal, read.after).await
 }
 

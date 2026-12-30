@@ -439,6 +439,46 @@ async fn after_n_reads_takes_one_acknowledged_view_at_a_time() {
         bob.message_view(message).await.unwrap_err().outcome(),
         Outcome::TargetBurned
     );
+    let proof = bob.view_tombstone(message).await.unwrap().unwrap();
+    assert_eq!(proof.tombstone.message_ref().unwrap(), message);
+    assert_eq!(proof.annotation.statement.message_ref(), message);
+    assert_eq!(
+        proof.deletion.statement.kind(),
+        rtk_proto::ReceiptKind::Burned
+    );
+    assert!(
+        w.alice
+            .endpoint
+            .view_tombstone(message)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let receipts = bob.signed_receipts(message).await.unwrap();
+    let attempts: Vec<_> = receipts
+        .iter()
+        .filter(|r| r.statement.kind() == rtk_proto::ReceiptKind::DispatchAttempted)
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_ne!(attempts[0], attempts[1]);
+    let rtk_proto::BurnAuthorization::PerPrincipal { view_claims } =
+        proof.tombstone.burn_authorization
+    else {
+        panic!("local views")
+    };
+    assert_eq!(view_claims.len(), 2);
+    for attempt in &attempts {
+        assert!(view_claims.contains(&rtk_retention::integrity::receipt_digest(attempt).unwrap()));
+    }
+    let key = rtk_crypto::KeyStore::signing_key(&*w.bob.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    for attempt in attempts {
+        assert_eq!(
+            attempt.verify(&key.verifying_key()).unwrap().subject(),
+            &rtk_proto::ReceiptSubject::Message(message)
+        );
+    }
     w.close().await;
 }
 
@@ -857,6 +897,7 @@ async fn a_message_with_counted_views_is_not_forked_by_its_reader() {
                     policy: None,
                     confidentiality: rtk_types::Confidentiality::Sealed,
                     discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
                     retention: None,
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,

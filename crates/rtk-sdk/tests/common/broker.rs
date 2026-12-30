@@ -53,6 +53,8 @@ struct SpaceLog {
     senders: BTreeMap<Seq, DeviceId>,
     effects: BTreeMap<RequestId, EffectClass>,
     claims: BTreeMap<RequestId, ClaimCoordinator>,
+    /// The connected devices of those a request names that have not declined it (§6.6).
+    willing: BTreeMap<RequestId, BTreeSet<DeviceId>>,
     last_at: rtk_types::Timestamp,
 }
 
@@ -87,6 +89,7 @@ fn routed(deliver: &Deliver, principal: rtk_types::PrincipalId) -> Deliver {
 
 #[derive(Default)]
 struct State {
+    send_audit: BTreeMap<rtk_types::HeaderDigest, rtk_proto::SendAudit>,
     spaces: BTreeMap<SpaceId, SpaceLog>,
     sessions: BTreeMap<u64, SessionHandle>,
 }
@@ -100,7 +103,8 @@ struct Told {
     kept_reads: Vec<u64>,
     kept_probe: Option<OverloadProbe<u64>>,
     silent_kept: bool,
-    kept_denial: Option<Denial>,
+    lost_through: Option<u64>,
+    kept_denials: Vec<Denial>,
     silent_reads: bool,
     report_probe: Option<(DeviceId, Seq, OverloadProbe<()>)>,
     read_probe: Option<OverloadProbe<rtk_proto::CursorRead>>,
@@ -262,6 +266,8 @@ struct Inner<P, J> {
 /// as a broker on the way that does not hold the journal could change it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalPage {
+    /// One delayed signed answer from the home, then normal service.
+    SlowOnce,
     /// The page, its progress signed.
     Genuine,
     EmptyProgress,
@@ -438,6 +444,11 @@ where
                 entries.push(entry);
             }
         }
+        self.show_journal(entries);
+    }
+
+    /// Show endpoints `entries` as the whole journal.
+    pub fn show_journal(&self, entries: Vec<rtk_proto::JournalEntry>) {
         *self.inner.shown_journal.lock().unwrap() = Some(entries);
     }
 
@@ -485,6 +496,7 @@ where
                     head,
                     at: self.inner.clock.now(),
                     claims: self.claim_generations(query.space).await,
+                    gaps: self.inner.gaps.lock().unwrap().clone(),
                 },
                 &self.inner.key,
             )
@@ -1137,6 +1149,16 @@ where
             .silent_kept = true;
     }
 
+    pub fn lose_reports(&self, space: SpaceId, through: u64) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .lost_through = Some(through);
+    }
+
     pub fn keep_denial(&self, denial: Denial) {
         let space = denial.message.space;
         self.inner
@@ -1145,7 +1167,8 @@ where
             .unwrap()
             .entry(space)
             .or_default()
-            .kept_denial = Some(denial);
+            .kept_denials
+            .push(denial);
     }
 
     pub fn kept_reads(&self, space: SpaceId) -> Vec<u64> {
@@ -1263,6 +1286,7 @@ where
         Signed::sign(
             DeliveryAnnotation {
                 readmitted: None,
+                claim_exhausted: false,
                 space,
                 seq,
                 generation: Generation(1),
@@ -1422,6 +1446,16 @@ where
     }
 
     /// The messages and commits sequenced in a space, in order.
+    pub async fn send_audit(&self, message: rtk_types::MessageRef) -> Option<rtk_proto::SendAudit> {
+        self.inner
+            .state
+            .lock()
+            .await
+            .send_audit
+            .get(&message.header_digest)
+            .copied()
+    }
+
     pub async fn log(&self, space: SpaceId) -> Vec<Deliver> {
         self.inner
             .primary
@@ -1454,6 +1488,7 @@ where
         let claims = self.claim_generations(space).await;
         let proof = Signed::sign(
             rtk_sdk::EvidenceHead {
+                gaps: Default::default(),
                 space,
                 nonce,
                 head,
@@ -1589,6 +1624,7 @@ where
                 senders: BTreeMap::new(),
                 effects: BTreeMap::new(),
                 claims: BTreeMap::new(),
+                willing: BTreeMap::new(),
                 last_at: rtk_types::Timestamp::from_millis(0),
             },
         );
@@ -1758,8 +1794,39 @@ where
                         rtk_codec::from_slice(&body).ok()?;
                     Frame::wrap(frame.corr, &reply).ok()?
                 }
+                Ok(body) if frame.is::<rtk_broker::wire::CheckProjection>() => Frame::wrap(
+                    frame.corr,
+                    &rtk_codec::from_slice::<rtk_broker::wire::ProjectionStatus>(&body).ok()?,
+                )
+                .ok()?,
                 Ok(body) => Frame { body, ..frame },
                 Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
+            }]);
+        }
+        if frame.op == rtk_broker::burn_feed::CLOSED {
+            // Of a space whose feed is refused as lost: a journal without any decision.
+            let query: Signed<rtk_broker::burn_feed::Query> =
+                rtk_codec::from_slice(&frame.body).ok()?;
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            let query = query.verify(&key).ok()?.clone();
+            let genesis = rtk_proto::JournalHead::genesis(Scope::Space(query.space));
+            let head = self.signs(rtk_retention::feed::ClosedFeedHead {
+                space: query.space,
+                journal: rtk_proto::FeedHead {
+                    position: genesis.position,
+                    hash: genesis.hash.0,
+                },
+                at: self.inner.clock.now(),
+            });
+            let page = self.signs(rtk_broker::burn_feed::ClosedPage {
+                query,
+                evidence: Vec::new(),
+                entries: Vec::new(),
+                head,
+            });
+            return Some(vec![Frame {
+                body: rtk_codec::to_vec(&page).ok()?,
+                ..frame
             }]);
         }
         if frame.op == "burn.sync" {
@@ -1955,17 +2022,18 @@ where
                 return None;
             }
             let reports: Vec<_> = state
-                .kept_denial
-                .clone()
+                .kept_denials
+                .iter()
                 .filter(|_| taken == 0)
+                .cloned()
                 .map(Report::Denial)
-                .into_iter()
                 .collect();
-            let through = taken + reports.len() as u64;
+            let through = taken.max(state.lost_through.unwrap_or_default()) + reports.len() as u64;
             return Some(vec![
                 Frame::wrap(
                     frame.corr,
                     &KeptReports {
+                        lost_through: state.lost_through,
                         space,
                         reports,
                         through,
@@ -2056,6 +2124,7 @@ where
             readmitted = rtk_broker::wire::readmitted_device(&commit.adds, &commit.removes);
             let send = SendMessage {
                 file_instruction: None,
+                audit: None,
                 header: commit.header,
                 mls: commit.mls,
                 device_generation: commit.device_generation,
@@ -2202,6 +2271,10 @@ where
             if pages == JournalPage::StallAfterFirst && read.after != 0 {
                 return Some(Vec::new());
             }
+            if pages == JournalPage::SlowOnce {
+                self.serve_journal_pages(JournalPage::Genuine);
+                tokio::time::sleep(std::time::Duration::from_secs(21)).await;
+            }
             let position = read.after + 1;
             let at = rtk_types::Timestamp::from_millis(position);
             let event = rtk_proto::AuthorityEvent::ControllerSetChange(
@@ -2261,6 +2334,7 @@ where
                 // Answered above.
                 JournalPage::Kept | JournalPage::Withheld => return None,
                 JournalPage::Genuine
+                | JournalPage::SlowOnce
                 | JournalPage::EmptyProgress
                 | JournalPage::StallAfterFirst => rtk_broker::wire::IdentityLog {
                     progress: Some(progress(position, &signer)?),
@@ -2714,6 +2788,43 @@ where
             &apply_nothing::<P::ApplyTxn>,
         )
         .await;
+        if let Ok(AppendOutcome::Committed(_)) = &result {
+            match &append.event {
+                EvidenceEvent::Reconciliation(record) => {
+                    self.inner
+                        .gaps
+                        .lock()
+                        .unwrap()
+                        .remove(&record.statement.request_id);
+                }
+                EvidenceEvent::Outcome(outcome)
+                    if outcome.statement.status == rtk_proto::OutcomeStatus::Done
+                        && self
+                            .inner
+                            .gaps
+                            .lock()
+                            .unwrap()
+                            .contains(&outcome.statement.request_id) =>
+                {
+                    let entries = self.evidence_entries(append.space).await;
+                    if entries.iter().any(|entry| {
+                        matches!(
+                            EvidenceEvent::from_body(entry.body()),
+                            Ok(EvidenceEvent::Attempt(a))
+                                if a.record().statement.effect_class == rtk_types::EffectClass::E2
+                                    && outcome.statement.matches_attempt(&a.record().statement)
+                        )
+                    }) {
+                        self.inner
+                            .gaps
+                            .lock()
+                            .unwrap()
+                            .remove(&outcome.statement.request_id);
+                    }
+                }
+                _ => {}
+            }
+        }
         if result.is_ok()
             && matches!(append.event, EvidenceEvent::Attempt(_))
             && let Some((clock, by)) = self.inner.after_attempt.lock().unwrap().take()
@@ -2791,6 +2902,18 @@ where
         let mut state = self.inner.state.lock().await;
         if self.ensure_space(&mut state, header.space).await.is_err() {
             return refuse(Outcome::TargetUnavailable);
+        }
+        let named: BTreeSet<_> = match &header.audience {
+            rtk_proto::Audience::Principals(named) if header.kind == rtk_types::Kind::Request => {
+                let of = state.sessions.values();
+                of.filter(|session| named.contains(&session.principal))
+                    .map(|session| session.device)
+                    .collect()
+            }
+            _ => BTreeSet::new(),
+        };
+        if let Some(action) = send.audit {
+            state.send_audit.insert(digest, action);
         }
         let log = state.spaces.get_mut(&header.space).unwrap();
         let request = SendRequest {
@@ -2887,6 +3010,15 @@ where
         {
             log.effects.insert(header.request_id, class);
         }
+        if !named.is_empty() {
+            log.willing.insert(header.request_id, named);
+        }
+        // As the broker does: it alone says that whoever was asked has declined.
+        let claim_exhausted = header.claimed_state_change == Some(StateChange::Decline)
+            && log
+                .willing
+                .get_mut(&header.request_id)
+                .is_some_and(|willing| willing.remove(&device) && willing.is_empty());
         // As the broker does: no item is dated before the one it follows.
         let now = now.max(log.last_at);
         log.last_at = now;
@@ -2905,6 +3037,7 @@ where
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 readmitted,
+                claim_exhausted,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,

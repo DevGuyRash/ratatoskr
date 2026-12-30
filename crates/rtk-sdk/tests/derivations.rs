@@ -63,10 +63,22 @@ async fn approve(
     a.wait_accepted(id, WAIT).await.unwrap();
 }
 
+#[derive(Clone, Copy)]
+enum Poll {
+    First,
+    Floor,
+    Failure,
+    Removed,
+    RemovedWithDamagedTime,
+    RemovedWithProof,
+}
+
 async fn derivatives<P, J>(
     pki: &Pki,
     broker: &common::TestBroker<P, J>,
     ahead: Option<common::OffClock>,
+    clock: common::OffClock,
+    polling: Option<Poll>,
 ) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -76,6 +88,7 @@ async fn derivatives<P, J>(
     let carol = Member::enroll(pki, 6103, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     introduce(&alice, &carol).await;
+    broker.serve_evidence();
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
@@ -393,7 +406,8 @@ async fn derivatives<P, J>(
     // What Alice's own storage fails to return while the export is made is a fault of her
     // storage, not a refusal of the export: the source's body or its record, and the record of the
     // destination. The call is not sent, the request is not failed for good, and the export is
-    // made once the storage reads.
+    // made once the storage reads. A device whose clock is off by more than two may differ cannot
+    // read the journal, which a second try needs, so there only the first try is made.
     let damages: Vec<(&str, Damage<'_>)> = vec![
         (
             "a source that is gone",
@@ -408,7 +422,8 @@ async fn derivatives<P, J>(
             Box::new(|| DamagedBody::space_record_missing(&alice, destination)),
         ),
     ];
-    for (round, (what, damage)) in damages.into_iter().enumerate() {
+    let tries = if ahead.is_some() { 0 } else { damages.len() };
+    for (round, (what, damage)) in damages.into_iter().take(tries).enumerate() {
         let during = DamagedCall {
             inner: &system,
             damage,
@@ -446,7 +461,289 @@ async fn derivatives<P, J>(
     .await;
     let content = carol.endpoint.derived_content(copy).await.unwrap();
     assert_eq!(broker.ends(copy).await, Some(end));
+    assert_eq!(
+        broker.send_audit(copy).await,
+        content
+            .manifest
+            .statement
+            .declassified
+            .then_some(rtk_proto::SendAudit::Declassified)
+    );
     assert_eq!(content.manifest.statement.selection, plan);
+    let public = broker
+        .log(destination)
+        .await
+        .into_iter()
+        .find(|d| d.annotation.statement.message_ref() == copy)
+        .unwrap()
+        .header;
+    if let Some(case) = polling {
+        use rtk_broker::wire::{ProjectionStatus, ops};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+        let queries = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let binding = content.manifest.statement.binding.unwrap();
+        let status = ProjectionStatus {
+            end: rtk_proto::Signed::sign(
+                rtk_proto::ProjectionEnd {
+                    checked_at: pki.now(),
+                    burned: true,
+                    selection: rtk_proto::ProjectionEnd::selection(binding.salt, &plan.sources)
+                        .unwrap(),
+                    sequencer: pki.broker.verifying_key(),
+                },
+                &pki.broker,
+            )
+            .unwrap(),
+        };
+        let count = queries.clone();
+        broker.answer(
+            ops::CHECK_PROJECTION,
+            Box::new(move |_, _, _| {
+                count.fetch_add(1, SeqCst);
+                Ok(rtk_codec::to_vec(&status).unwrap())
+            }),
+        );
+        let count = attempts.clone();
+        broker.answer(
+            ops::PROJECTION_BURN,
+            Box::new(move |_, _, _| {
+                count.fetch_add(1, SeqCst);
+                Err(Outcome::PolicyDenied)
+            }),
+        );
+        if matches!(case, Poll::First) {
+            c.burn_copies().await.unwrap();
+            assert_eq!(
+                queries.load(SeqCst),
+                0,
+                "the initial check reveals the arrival time"
+            );
+        }
+        if matches!(case, Poll::Floor) {
+            let generation = alice
+                .endpoint
+                .space_info(destination)
+                .await
+                .unwrap()
+                .policy_generation;
+            let (change, _) = alice
+                .endpoint
+                .change_space_policy(
+                    destination,
+                    generation,
+                    rtk_sdk::space_management::PolicyChange {
+                        retention: rtk_types::RetentionClass::new(
+                            DurationMs::from_secs(180),
+                            Some(DurationMs::from_days(30)),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let seq = a.wait_accepted(change, WAIT).await.unwrap();
+            eventually(&carol.endpoint, || async {
+                carol.endpoint.space_info(destination).await.unwrap().cursor >= seq
+            })
+            .await;
+        }
+        clock.advance(DurationMs::from_secs(65));
+        if !matches!(case, Poll::Removed | Poll::RemovedWithDamagedTime) {
+            c.burn_copies().await.unwrap();
+            assert_eq!(queries.load(SeqCst), 1);
+        }
+        let before = attempts.load(SeqCst);
+        if matches!(case, Poll::RemovedWithProof) {
+            assert_eq!(
+                before, 1,
+                "the destination has received a verified burn attempt"
+            );
+        }
+        if matches!(
+            case,
+            Poll::Removed | Poll::RemovedWithDamagedTime | Poll::RemovedWithProof
+        ) {
+            let removal = alice
+                .endpoint
+                .remove_device(destination, carol.device)
+                .await
+                .unwrap();
+            a.wait_accepted(removal, WAIT).await.unwrap();
+            eventually(&carol.endpoint, || async {
+                carol.endpoint.space_info(destination).await.unwrap().state
+                    == rtk_sdk::SpaceState::Removed
+            })
+            .await;
+            clock.advance(DurationMs::from_secs(20));
+            // A check while away unschedules the copy. Leave the schedule in place
+            // when testing a Welcome that needs to replace a damaged visit.
+            if !matches!(case, Poll::RemovedWithDamagedTime) {
+                c.burn_copies().await.unwrap();
+                assert_eq!(
+                    queries.load(SeqCst) + attempts.load(SeqCst),
+                    if matches!(case, Poll::Removed) {
+                        0
+                    } else {
+                        1 + before
+                    }
+                );
+            }
+            // The old session must not consume the new Add before the Welcome.
+            c.stop().await.unwrap();
+            let invite = alice
+                .endpoint
+                .invite(destination, carol.principal)
+                .await
+                .unwrap();
+            let offer = match carol.endpoint.consider_invitation(invite).await.unwrap() {
+                rtk_sdk::JoinDecision::Offer(offer) => *offer,
+                rtk_sdk::JoinDecision::Held { .. } => {
+                    common::accept_from_airlock(&carol, destination).await
+                }
+                rtk_sdk::JoinDecision::Declined => panic!("return declined"),
+            };
+            let pending = alice.endpoint.admit(offer).await.unwrap();
+            a.wait_accepted(pending.commit, WAIT).await.unwrap();
+            let welcome = alice.endpoint.welcome(pending).await.unwrap();
+            if matches!(case, Poll::RemovedWithDamagedTime) {
+                // Only the reverse index was damaged while Carol was away.
+                DamagedBody::record_changed(
+                    &carol,
+                    "projection-check-time",
+                    DamagedBody::message_key(copy),
+                    |bytes| bytes.clear(),
+                );
+            }
+            carol.endpoint.accept_welcome(welcome).await.unwrap();
+            let back = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+            back.connected(WAIT).await.unwrap();
+            clock.advance(DurationMs::from_secs(20));
+            back.burn_copies().await.unwrap();
+            back.close().await;
+            if matches!(case, Poll::RemovedWithDamagedTime) {
+                assert_eq!(
+                    queries.load(SeqCst),
+                    1,
+                    "one new visit replaced the old one"
+                );
+            }
+            assert_eq!(
+                attempts.load(SeqCst),
+                before + 1,
+                "old copy after readmission"
+            );
+        } else if matches!(case, Poll::Floor) {
+            for _ in 0..4 {
+                clock.advance(DurationMs::from_secs(2));
+                c.burn_copies().await.unwrap();
+            }
+            assert_eq!(attempts.load(SeqCst), 0, "premature burn under a floor");
+            clock.advance(DurationMs::from_secs(150));
+            c.burn_copies().await.unwrap();
+            assert_eq!(attempts.load(SeqCst), 1);
+        } else if matches!(case, Poll::Failure) {
+            assert_eq!(before, 1);
+            for _ in 0..2 {
+                clock.advance(DurationMs::from_secs(2));
+                c.burn_copies().await.unwrap();
+            }
+            assert_eq!(attempts.load(SeqCst), 1, "refusal must back off");
+            clock.advance(DurationMs::from_secs(10));
+            c.burn_copies().await.unwrap();
+            assert_eq!(attempts.load(SeqCst), 2);
+            clock.advance(DurationMs::from_secs(6));
+            c.burn_copies().await.unwrap();
+            assert_eq!(attempts.load(SeqCst), 2, "the second wait grows");
+        }
+        a.close().await;
+        b.close().await;
+        c.close().await;
+        return;
+    }
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let capture = seen.clone();
+    broker.answer(
+        rtk_broker::wire::ops::CHECK_PROJECTION,
+        Box::new(move |_, _, frame| {
+            let check = frame.open::<rtk_broker::wire::CheckProjection>().unwrap();
+            *capture.lock().unwrap() = Some((check, frame.body.clone()));
+            Err(Outcome::PolicyDenied)
+        }),
+    );
+    clock.advance(DurationMs::from_secs(65));
+    assert_eq!(c.burn_copies().await.unwrap(), 0);
+    let (question, bytes) = seen.lock().unwrap().take().unwrap();
+    assert_eq!(question.sources, plan.sources);
+    let query = serde_json::to_value(&question).unwrap();
+    let limits = carol
+        .endpoint
+        .message_disclosures(copy)
+        .await
+        .unwrap()
+        .limits;
+    let transition = serde_json::to_value(public.statement.claimed_state_change).unwrap();
+    let fields = transition["follow-burn"].as_object().unwrap();
+    assert_eq!(
+        (
+            query.as_object().unwrap().len(),
+            fields.len(),
+            limits
+                .iter()
+                .any(|s| s.contains("Projection deletion is pending")),
+            limits.iter().any(|s| s.contains("could not be checked"))
+        ),
+        (2, 1, false, true),
+        "question, public grant, deletion pending, failed check"
+    );
+    assert!(query.get("salt").is_some() && query.get("sources").is_some());
+    assert!(
+        !bytes
+            .windows(32)
+            .any(|w| w == copy.header_digest.as_bytes())
+    );
+    assert!(
+        fields.contains_key("grant"),
+        "the grant says nothing about files"
+    );
+    let shown = content.manifest.statement.without_source();
+    assert!(
+        serde_json::to_value(shown)
+            .unwrap()
+            .get("binding")
+            .is_none()
+    );
+    let binding = content.manifest.statement.binding.unwrap();
+    assert_eq!(question.salt, binding.salt);
+    assert_ne!(binding.opening, question.salt);
+    let selection = rtk_proto::ProjectionEnd::selection(question.salt, &question.sources).unwrap();
+    let status = rtk_proto::Signed::sign(
+        rtk_proto::ProjectionEnd {
+            checked_at: pki.now(),
+            burned: false,
+            selection,
+            sequencer: pki.broker.verifying_key(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    assert!(
+        serde_json::to_value(&status.statement)
+            .unwrap()
+            .get("copy")
+            .is_none()
+    );
+    let mut proof = rtk_proto::ProjectionProof {
+        answer: status,
+        opening: question.salt,
+    };
+    assert!(proof.check_binding(&public).is_err());
+    proof.opening = binding.opening;
+    proof.check_binding(&public).unwrap();
+    assert!(proof.authorizes(&public).is_err());
     let damage = DamagedBody::record_changed(
         &carol,
         "projection-manifest",
@@ -610,20 +907,62 @@ async fn derivatives<P, J>(
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projections_on_sqlite() {
+    let clock = common::OffClock::default();
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    derivatives(&pki, &pki.sqlite_broker(), None, clock, None).await;
     // Only the sequencer runs ahead. The projector must use the source's
     // sequenced date even when its own clock has not reached that date yet.
-    let mut pki = common::system_pki();
+    let readers = common::OffClock::default();
+    let mut pki = Pki::new(std::sync::Arc::new(readers.clone()));
     let ahead = common::OffClock::default();
     let clock = std::mem::replace(&mut pki.clock, std::sync::Arc::new(ahead.clone()));
     let broker = pki.sqlite_broker();
     pki.clock = clock;
-    derivatives(&pki, &broker, Some(ahead)).await;
+    derivatives(&pki, &broker, Some(ahead), readers, None).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projections_on_postgresql() {
-    let pki = common::system_pki();
+    let readers = common::OffClock::default();
+    let pki = Pki::new(std::sync::Arc::new(readers.clone()));
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    derivatives(&pki, &broker, None).await;
+    derivatives(&pki, &broker, None, readers, None).await;
+}
+
+async fn poll(case: Poll) {
+    // Stay behind MLS time when a returning reader generates a new KeyPackage.
+    let clock = common::OffClock::new(-120_000);
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    derivatives(&pki, &pki.sqlite_broker(), None, clock, Some(case)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_defers_the_first_question() {
+    poll(Poll::First).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_waits_for_the_floor() {
+    poll(Poll::Floor).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_backs_off_after_refusal() {
+    poll(Poll::Failure).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_stops_checks_after_removal() {
+    poll(Poll::Removed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_projection_check_time_does_not_block_readmission() {
+    poll(Poll::RemovedWithDamagedTime).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_stops_burns_after_removal() {
+    poll(Poll::RemovedWithProof).await;
 }

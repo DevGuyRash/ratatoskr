@@ -589,6 +589,7 @@ fn operator() -> rtk_kt::OperatorStatement {
         link_webhook_log_retention: "test lifetime".into(),
         join_request_retention: "test lifetime".into(),
         call_metadata_retention: "test lifetime".into(),
+        encryption_layer: None,
         at_rest_encryption: "test fixture only".into(),
         backup_retention_days: None,
         legal_demand_policy: "test fixture only".into(),
@@ -2669,6 +2670,7 @@ async fn a_secret_end_crosses_the_link_live_and_on_member_resume() {
         epoch: 1,
         franking_tag: rtk_crypto::FrankingTag([0; 32]),
         readmitted: None,
+        claim_exhausted: false,
     };
     for (key, body) in [
         (&world.b_pki.broker, notice),

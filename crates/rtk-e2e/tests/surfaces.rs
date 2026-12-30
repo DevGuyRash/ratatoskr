@@ -733,6 +733,15 @@ struct Broker {
     running: Option<rtk_sdk::local_broker::LocalSequencer>,
 }
 impl Broker {
+    fn copy_from(&self, source: &std::path::Path) {
+        copy(source, &self.directory);
+        let path = self.directory.join("broker.toml");
+        let mut config: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["state"]["dir"] = self.directory.to_str().unwrap().into();
+        std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    }
+
     async fn stop(&mut self) {
         self.running.take().unwrap().shutdown().await;
     }
@@ -782,7 +791,7 @@ async fn a_person_accepts_what_a_restored_broker_lost_and_work_goes_on() {
         running: None,
     };
     f.broker.shutdown().await;
-    copy(&f.dirs[0].path().join("broker"), &broker.directory);
+    broker.copy_from(&f.dirs[0].path().join("broker"));
     broker.start().await;
     let key = f.devices[1].clone();
     let bob = Member::start(f.dirs.pop().unwrap(), key, &address).await;
@@ -934,7 +943,7 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
         running: None,
     };
     f.broker.shutdown().await;
-    copy(&f.dirs[0].path().join("broker"), &broker.directory);
+    broker.copy_from(&f.dirs[0].path().join("broker"));
     broker.start().await;
     let key = f.devices[1].clone();
     let mut bob = Member::start(f.dirs.pop().unwrap(), key, &address).await;
@@ -1030,4 +1039,95 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
     bob.say(id(&solo), "my other space goes on").await;
     bob.hears(id(&solo), "my other space goes on").await;
     broker.stop().await;
+}
+
+/// PRD §8.6. A stopped endpoint keeps the header until the operator supplies its signed proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn monitoring_compact_tombstones_requires_a_covering_checkpoint() {
+    use rtk_sdk::space_management::{PolicyChange, RetentionOptions};
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let mut f = Fixture::with_members(2).await;
+    let runtime = &f.members[0];
+    let (space, info) = runtime.own_space().await.unwrap();
+    let owner = runtime.endpoint();
+    let known = owner.managed_policy(space).await.unwrap().generation;
+    let (change, _) = owner
+        .change_space_policy(
+            space,
+            known,
+            PolicyChange {
+                retention_options: Some(RetentionOptions {
+                    allowed_triggers: Default::default(),
+                    compact_tombstones: true,
+                    force_mls_update: false,
+                    reporting: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let client = runtime.sequencer().await.unwrap();
+    client.wait_accepted(change, WAIT).await.unwrap();
+    let sent = owner
+        .send(rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            Payload::Text(rtk_proto::TextPayload {
+                text: "burn then compact".into(),
+                supersedes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    client.wait_accepted(sent, WAIT).await.unwrap();
+    let target = owner.sent_ref(sent).await.unwrap();
+    client
+        .burn(owner.request_burn(target).await.unwrap())
+        .await
+        .unwrap();
+    client.synchronize_burns().await.unwrap();
+    let checkpoint = owner.chain_checkpoint(space).await.unwrap();
+    drop(client);
+    for member in f.members.drain(..) {
+        stop(std::sync::Arc::into_inner(member).unwrap()).await;
+    }
+    let state = f.dirs[0].path();
+    let path = state.join("checkpoints.rce");
+    let compact = |proofs: Vec<Signed<rtk_proto::Checkpoint>>| {
+        std::fs::write(&path, rtk_codec::to_vec(&proofs).unwrap()).unwrap();
+        std::process::Command::new(&binary)
+            .args(["compact-tombstones", "--state-dir"])
+            .arg(state)
+            .args(["--space", &space.to_string(), "--checkpoints"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let refused = compact(vec![]);
+    assert!(!refused.status.success(), "{refused:?}");
+    let before = team::open_runtime(state).await;
+    assert!(
+        before
+            .endpoint()
+            .history_entry(target)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    stop(before).await;
+    let done = compact(vec![checkpoint]);
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(serde_json::from_slice::<usize>(&done.stdout).unwrap(), 1);
+    let after = team::open_runtime(state).await;
+    assert!(
+        after
+            .endpoint()
+            .history_entry(target)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    stop(after).await;
+    f.close().await;
 }

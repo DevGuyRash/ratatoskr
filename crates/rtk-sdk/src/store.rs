@@ -26,7 +26,8 @@ use crate::error::{Result, SdkError};
 
 // Includes files beside the database. Revision 3 uses bare IDs in filenames.
 // Revision 4 requires the signed retention-floor control in stored messages.
-const ENDPOINT_LAYOUT: u32 = 0x5254_4b04;
+// Revision 5 separates saved E2 inputs from the evidence log and indexes their expiry.
+const ENDPOINT_LAYOUT: u32 = 0x5254_4b05;
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
 
@@ -380,6 +381,7 @@ impl Db {
                 tx,
                 lookup: &lookup,
                 looking: preview,
+                replay_checks: Default::default(),
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -407,6 +409,8 @@ pub(crate) struct Tx<'a> {
     lookup: &'a RecordLookup<'a>,
     /// This one only looks (§21.5): nothing may be saved in it, a cache included.
     pub(crate) looking: bool,
+    /// Requests whose replay inputs may have ended in this transaction.
+    pub(crate) replay_checks: std::cell::RefCell<std::collections::BTreeSet<Vec<u8>>>,
 }
 
 type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;
@@ -594,6 +598,8 @@ impl Tx<'_> {
                 | "label-member-host-parties"
                 | "label-current-devices"
                 | kind::PARTNER_ORG
+                | crate::operator_labels::HOME_ORIGIN
+                | crate::transparency::OPERATORS
                 | "label-operator-signer"
                 | "label-operator-effects"
                 | "label-operator-parties"
@@ -619,6 +625,36 @@ impl Tx<'_> {
         prefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, T)>> {
         self.scan_after(kind, prefix, None, usize::MAX)
+    }
+
+    /// Page through jobs independently of whether every payload still decodes.
+    pub(crate) fn keys_after(
+        &self,
+        kind: &str,
+        prefix: &[u8],
+        after: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut query = self.tx.prepare(
+            "SELECT key FROM sdk_records WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3",
+        )?;
+        let rows = query.query_map(
+            params![
+                kind,
+                after.max(prefix),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| row.get(0),
+        )?;
+        let mut keys = Vec::new();
+        for row in rows {
+            let key: Vec<u8> = row?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            keys.push(key);
+        }
+        Ok(keys)
     }
 
     /// At most `limit` records of `kind` whose key starts with `prefix` and sorts after

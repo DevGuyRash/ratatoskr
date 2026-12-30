@@ -16,8 +16,17 @@ pub const MAX_HEADER_BYTES: usize = 4096;
 const PW_PREFIX: &str = "rtk-linkbox-pw/1 argon2id ";
 const CONTAINER: &[u8] = b"rtk-linkbox/1\n";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewKind {
+    Paste,
+    Snapshot,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
+    /// The creator's signed interpretation of a view. Older and non-view boxes are opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_kind: Option<ViewKind>,
     pub link: LinkId,
     pub creator: PrincipalId,
     pub device: DeviceId,

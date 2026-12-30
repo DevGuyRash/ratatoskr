@@ -32,7 +32,7 @@ use std::{
     fs,
     io::Write,
     os::unix::{
-        fs::{MetadataExt, PermissionsExt, chown},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -295,10 +295,10 @@ fn must(command: &mut Command) -> String {
     assert!(status.success(), "{command:?}: {status} {stdout} {stderr}");
     stdout
 }
-fn systemctl(arguments: &[&str]) -> String {
+pub(crate) fn systemctl(arguments: &[&str]) -> String {
     must(Command::new("/usr/bin/systemctl").args(arguments))
 }
-fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(crate) fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     command
         .uid(uid)
@@ -308,7 +308,7 @@ fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
         .current_dir("/");
     command
 }
-fn uid(user: &str) -> u32 {
+pub(crate) fn uid(user: &str) -> u32 {
     nix::unistd::User::from_name(user)
         .unwrap()
         .unwrap()
@@ -573,7 +573,7 @@ fn with(mut options: Vec<String>, more: &[&str]) -> Vec<String> {
     options
 }
 
-fn pid(unit: &str) -> String {
+pub(crate) fn pid(unit: &str) -> String {
     systemctl(&["show", "--property=MainPID", "--value", unit])
         .trim()
         .to_owned()
@@ -622,8 +622,8 @@ pub fn guest() {
     };
     report.write(false);
     let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if name == "base" {
-            large_runtime(Box::pin(base(&mut report)));
+        if name == "base" || name == "personal" {
+            large_runtime(Box::pin(base(&mut report, name == "personal")));
         } else {
             large_runtime(Box::pin(part(&name, &mut report)));
         }
@@ -633,6 +633,8 @@ pub fn guest() {
         for unit in [
             "rtkd-custodian",
             "rtkd-run",
+            "rtkd-custodian-gateway",
+            "rtkd-gateway",
             "rtkd-custodian-bridge-slack",
             "rtkd-bridge-slack",
             "rtkd-custodian-bridge-discord",
@@ -654,7 +656,11 @@ async fn part(name: &str, report: &mut Report) {
     }
     let world = World::restore().await;
     match name {
-        "custody" => Box::pin(custody(&world, report)).await,
+        "custody" => {
+            Box::pin(crate::installed_gateway::journey("operator", "other")).await;
+            report.step(crate::installed_gateway::PROOF);
+            Box::pin(custody(&world, report)).await;
+        }
         "upgrades" => Box::pin(upgrades(&world, report)).await,
         "organization" => {
             Box::pin(organized_bridge(world.release.options(&world.rtkd, true))).await;
@@ -684,8 +690,81 @@ async fn part(name: &str, report: &mut Report) {
     }
 }
 
+/// §5.1. Exercise a full parent independently of the service's read-only mount.
+async fn full_parent(env: &common::Env) {
+    let above = Path::new("/run/full-parent");
+    let home = above.join("personal");
+    fs::create_dir(above).unwrap();
+    must(
+        Command::new("/usr/bin/mount")
+            .args(["-t", "tmpfs", "-o", "nr_inodes=2", "tmpfs"])
+            .arg(above),
+    );
+    fs::create_dir(&home).unwrap();
+    must(
+        Command::new("/usr/bin/mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&home),
+    );
+    assert_eq!(
+        fs::create_dir(above.join("probe")).unwrap_err().kind(),
+        std::io::ErrorKind::StorageFull
+    );
+    let state = home.join("broker");
+    rtk_sdk::local_broker::prepare(&state, env.org.anchor.clone(), rtk_testkit::free_port())
+        .unwrap();
+    let config = rtk_broker::BrokerConfig::load(&state.join("broker.toml")).unwrap();
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    assert_eq!(broker.mode(), rtk_broker::ServingMode::Serving);
+    broker.shutdown().await;
+    // A direct restore command must reject a copied configuration before it
+    // touches the original, including when launched without SDK preparation.
+    let stale = home.join("copy/broker/broker.toml");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::copy(state.join("broker.toml"), &stale).unwrap();
+    let (status, _, why) = run(Command::new("/usr/bin/timeout")
+        .arg("20")
+        .arg(program("rtkd"))
+        .args(["broker", "--restored", "--config"])
+        .arg(&stale));
+    assert!(
+        !status.success() && why.contains("[state] dir") && why.contains(&*stale.to_string_lossy()),
+        "{why}"
+    );
+    let counters = fs::read_dir(&home)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".ratatoskr-progress-")
+        })
+        .unwrap()
+        .path();
+    assert!(counters.join("primary").is_file());
+    chown(&counters, Some(OTHER), None).unwrap();
+    let refusal = rtk_broker::launch(&config, false)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        refusal.contains(&*counters.to_string_lossy())
+            && refusal.contains("private access")
+            && refusal.contains("--restored"),
+        "{refusal}"
+    );
+    chown(&counters, Some(0), None).unwrap();
+    let original = rtk_broker::launch(&config, false).await.unwrap();
+    assert_eq!(original.mode(), rtk_broker::ServingMode::Serving);
+    original.shutdown().await;
+    for path in [home.as_path(), above] {
+        must(Command::new("/usr/bin/umount").arg(path));
+    }
+}
+
 /// The installation, from nothing to services that earn SC-2.
-async fn base(report: &mut Report) {
+async fn base(report: &mut Report, personal: bool) {
     for (name, id) in [("operator", OPERATOR), ("other", OTHER), ("phone", PHONE)] {
         must(Command::new("/usr/bin/useradd").args([
             "--create-home",
@@ -707,7 +786,24 @@ async fn base(report: &mut Report) {
     .unwrap();
     let bridge = format!("slack={}", bridge.display());
     let [pin, trust] = release.trust();
-    let first = ["--operator", "operator", &pin, &trust, "--bridge", &bridge];
+    let gateway = Release::new("gateway-release");
+    let executable = program("rtk-gateway");
+    let proof = gateway.options(&executable, false);
+    let root = gateway.path("release-trust.rce");
+    let first = [
+        "--operator",
+        "operator",
+        &pin,
+        &trust,
+        "--bridge",
+        &bridge,
+        "--gateway-executable",
+        &proof[1],
+        "--gateway-release",
+        &proof[3],
+        "--gateway-release-trust",
+        &root,
+    ];
 
     // ---- Refusals before anything changes ----
     let unprivileged = rtk(
@@ -749,6 +845,8 @@ async fn base(report: &mut Report) {
     for (unit, user) in [
         ("rtkd-custodian.service", "rtk-custodian"),
         ("rtkd-run.service", "rtk-endpoint"),
+        ("rtkd-gateway.service", "rtk-gateway"),
+        ("rtkd-custodian-gateway.service", "rtk-gateway-custodian"),
         ("rtkd-custodian-bridge-slack.service", "rtk-custodian"),
         ("rtkd-bridge-slack.service", "rtk-bridge-slack"),
     ] {
@@ -767,6 +865,42 @@ async fn base(report: &mut Report) {
     );
     let endpoint_state = Service::Endpoint.state();
     let slack = Service::parse("bridge-slack").unwrap();
+    // Starting a personal broker creates real solo history. A new remote broker
+    // cannot replace that history, so exercise the two installations in separate guests.
+    if personal {
+        for service in [Service::Endpoint, slack] {
+            let name = service.name();
+            eventually("the installed personal broker", || {
+                let up = rtk(OPERATOR, &["--service", &name, "up"], b"");
+                let state = service.state();
+                let listening = fs::read_to_string(state.join("broker/port"))
+                    .ok()
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+                    .is_some_and(|port| {
+                        std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+                    });
+                let observed = fs::read_dir(state).unwrap().flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".ratatoskr-progress-")
+                        && entry.path().join("primary").is_file()
+                });
+                let ready = if service == Service::Endpoint {
+                    up["reply"]["status"] == "completed"
+                } else {
+                    up["reply"]["outcome"] == "separation-required"
+                };
+                (ready && listening && observed)
+                    .then_some(())
+                    .ok_or_else(|| format!("{name}: {up}"))
+            });
+        }
+        full_parent(&env).await;
+        report.step("a full parent leaves the writable volume usable and incorrect counter ownership is reported before serving");
+        report.step("the endpoint and bridge run their own brokers under ProtectSystem=strict, with counters in their writable state directories");
+        return;
+    }
     let bootstrap = |directory: &Path| -> rtkd_core::endpoint::PublicBootstrap {
         rtk_codec::from_slice(&fs::read(directory.join("endpoint-bootstrap.rce")).unwrap()).unwrap()
     };
@@ -1144,9 +1278,13 @@ async fn custody(world: &World, report: &mut Report) {
     // authority feed first, so this answer also says that the bridge is attached to its broker.
     let bridge = result(rtk(OPERATOR, &["--service", "bridge-slack", "up"], b""));
     eventually("the bridge refuses a use outside an adapter", || {
-        let put = put_with("bridge-slack", &bridge, value, |policy| {
-            contained_use(policy, api)
-        });
+        let put = put_with(
+            "bridge-slack",
+            &bridge,
+            &bridge["solo"]["space"],
+            value,
+            |policy| contained_use(policy, api),
+        );
         if put["reply"]["outcome"] == "secret-use-denied: outside adapter" {
             Ok(())
         } else {
@@ -1354,7 +1492,16 @@ async fn upgrades(world: &World, report: &mut Report) {
     use_once();
 
     // ---- Upgrades ----
-    let next = env.path("rtkd-next");
+    // Keep the candidate on the host-backed share and compare files in chunks.
+    // The guest's root is tmpfs and rollback itself needs both versions there.
+    let check_installed = |expected: &Path| {
+        must(
+            Command::new("/usr/bin/cmp")
+                .arg("/opt/ratatoskr/rtkd")
+                .arg(expected),
+        );
+    };
+    let next = Path::new(PROOF).join("rtkd-next");
     fs::copy(rtkd, &next).unwrap();
     fs::OpenOptions::new()
         .append(true)
@@ -1375,7 +1522,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     // A version that opens the service's own store and then fails on that of an agent it made has
     // served nobody: the previous one comes back, with the stores it left.
     let minted = must(as_user(OPERATOR, program("rtkd")).args(["token", "--service", "endpoint"]));
-    let before = fs::read("/opt/ratatoskr/rtkd").unwrap();
+    check_installed(rtkd);
     let only_new = Path::new("/etc/systemd/system/rtkd-run.service.d");
     fs::create_dir_all(only_new).unwrap();
     fs::write(
@@ -1393,7 +1540,7 @@ async fn upgrades(world: &World, report: &mut Report) {
             .contains("the previous version is installed again"),
         "{failed}"
     );
-    assert_eq!(fs::read("/opt/ratatoskr/rtkd").unwrap(), before);
+    check_installed(rtkd);
     earns_sc2("endpoint");
     use_once();
     // The agent the service made is there too, with the credential it had.
@@ -1401,10 +1548,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     fs::remove_dir_all(only_new).unwrap();
     systemctl(&["daemon-reload"]);
     installed(&release.options(&next, true));
-    assert_eq!(
-        fs::read("/opt/ratatoskr/rtkd").unwrap(),
-        fs::read(&next).unwrap()
-    );
+    check_installed(&next);
     assert!(!Path::new("/opt/ratatoskr/rtkd.previous").exists());
     earns_sc2("endpoint");
     earns_sc2("bridge-slack");
@@ -1425,10 +1569,7 @@ async fn upgrades(world: &World, report: &mut Report) {
             .contains("previous version"),
         "{failed}"
     );
-    assert_eq!(
-        fs::read("/opt/ratatoskr/rtkd").unwrap(),
-        fs::read(&next).unwrap()
-    );
+    check_installed(&next);
     for service in ["endpoint", "bridge-slack"] {
         earns_sc2(service);
         refused(
@@ -1508,7 +1649,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     // passes for a person's either.
     let invitation = result(as_agent(&minted, &["enroll".into(), "--add-device".into()]));
     let device = machine("minted", OPERATOR, Service::Endpoint);
-    let answer = device.join(&env.path("rtkd-next"), &invitation);
+    let answer = device.join(&next, &invitation);
     refused(&as_agent(&minted, &answer), "separation-required");
     report.step("the operator mints an agent its own credential, and another user cannot; the agent cannot admit a device of its own");
 }
@@ -1541,6 +1682,10 @@ async fn removal(world: &World, report: &mut Report) {
         "/var/lib/rtk-custodian",
         "/var/lib/rtk-endpoint",
         "/var/lib/rtk-bridge-slack",
+        "/var/lib/rtk-gateway",
+        "/var/lib/rtk-gateway-custodian",
+        "/etc/systemd/system/rtkd-gateway.service",
+        "/etc/systemd/system/rtkd-custodian-gateway.service",
         "/etc/ratatoskr/install.json",
         "/etc/ratatoskr/credentials",
         "/etc/ratatoskr/operator",
@@ -1937,7 +2082,51 @@ fn veiled(api: &CredentialApi, value: &str) {
         fs::copy(library, target).unwrap();
     }
     let up = result(rtk(OPERATOR, &["--service", "endpoint", "up"], b""));
-    let handle = create_with("endpoint", &up, value, |policy| {
+    // The group owner holds andon, which a solo space lacks. Confer the two secret rights in that
+    // same space so that the stop below actually governs these uses.
+    let space = &result(team("endpoint"))["space"];
+    let role = json!({
+        "space": space, "role": "operator", "if_generation": 0,
+        "rights": ["secret:create", "secret:use"], "holders": [up["principal"]],
+        "constraints": [], "parents": [], "expires": null, "reason": "run the check"
+    });
+    refused(
+        &rtk(
+            OPERATOR,
+            &[
+                "--service",
+                "endpoint",
+                "role",
+                "create",
+                "--args",
+                &role.to_string(),
+            ],
+            b"",
+        ),
+        "durably-queued",
+    );
+    let member = json!({"space": space, "principal": up["principal"]});
+    eventually("the operator can use secrets and stop execution", || {
+        let view = result(rtk(
+            OPERATOR,
+            &[
+                "--service",
+                "endpoint",
+                "authority",
+                "get",
+                "--args",
+                &member.to_string(),
+            ],
+            b"",
+        ));
+        let rights = view["rights"].as_array().unwrap();
+        ["secret:create", "secret:use", "andon"]
+            .iter()
+            .all(|right| rights.contains(&json!(right)))
+            .then_some(())
+            .ok_or_else(|| view.to_string())
+    });
+    let handle = create_in("endpoint", &up, space, value, |policy| {
         policy["acknowledgments"] = json!([]);
         policy["veiled_uses"] = json!([{
             "form": {"kind": "env", "name": "API_TOKEN"},
@@ -1950,40 +2139,158 @@ fn veiled(api: &CredentialApi, value: &str) {
         }]);
     });
     let before = api.authorized();
-    let ran = rtk(
-        OPERATOR,
-        &[
-            "--service",
-            "endpoint",
-            "run",
-            "--secret",
-            &format!("V={handle}@veiled"),
-            "--",
-            "/usr/bin/sh",
-            "-c",
-            "curl --fail --silent --show-error --data '{\"use\":\"veiled-0\",\"parameters\":{}}' \"$V\"",
-        ],
-        b"",
-    );
-    let ran = result(ran);
+    let mounted = || {
+        rtk(
+            OPERATOR,
+            &[
+                "--service",
+                "endpoint",
+                "run",
+                "--secret",
+                &format!("V={handle}@veiled"),
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                "curl --fail --silent --show-error --data '{\"use\":\"veiled-0\",\"parameters\":{}}' \"$V\"",
+            ],
+            b"",
+        )
+    };
+    let spent = || {
+        let panel = result(rtk(
+            OPERATOR,
+            &[
+                "--service",
+                "endpoint",
+                "security",
+                "secret",
+                &handle.to_string(),
+            ],
+            b"",
+        ));
+        panel["answer"]["secret"]["bits_spent"]
+            .as_f64()
+            .expect("observation charge")
+    };
+    let began = Instant::now();
+    let ran = result(mounted());
+    assert!(began.elapsed() >= Duration::from_secs(15));
     assert_eq!(ran["exit"], 0, "{ran}");
     assert_eq!(
         serde_json::from_str::<Value>(ran["output"].as_str().unwrap().trim()).unwrap(),
         json!({"symbol": 2})
     );
+    assert_eq!(spent(), 2.0);
+    // Block image preparation until the startup deadline. The mounted tool, HTTP
+    // session and control channel must all wait past their old 30-second limits.
+    let program = directory.join("program");
+    fs::remove_file(&program).unwrap();
+    nix::unistd::mkfifo(&program, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
+    let stalled = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&program)
+        .unwrap();
+    let began = Instant::now();
+    let (failed, direct) = std::thread::scope(|scope| {
+        let api_call = scope.spawn(|| secret_use(space, &handle, "veiled-0", json!({})));
+        (mounted(), api_call.join().unwrap())
+    });
+    drop(stalled);
+    fs::remove_file(&program).unwrap();
+    fs::write(&program, &bash).unwrap();
+    refused(&failed, "capability-absent");
+    refused(&direct, "capability-absent");
+    assert!(began.elapsed() >= Duration::from_secs(40));
+    assert_eq!(spent(), 2.0);
     // Two concurrent uses by the same principal must both receive their
     // own charged symbol. Neither may take the other's release slot.
     let start = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         let ask = || {
             start.wait();
-            let answer = result(secret_use(&up, &handle, "veiled-0", json!({})));
+            let answer = result(secret_use(space, &handle, "veiled-0", json!({})));
             assert_eq!(answer["output"], json!({"symbol":2}));
         };
         let concurrent = scope.spawn(ask);
         ask();
         concurrent.join().unwrap();
     });
+    assert_eq!(spent(), 6.0);
+    // Hold the image read open until the space has applied a stop. Opening the
+    // write end nonblocking succeeds only once a reader has reached startup.
+    let stop = |raised: bool| {
+        let request = json!({"space": space, "control": "stop-execution", "scope": "space", "raised": raised});
+        let reply = rtk(
+            OPERATOR,
+            &[
+                "--service",
+                "endpoint",
+                "andon",
+                "--args",
+                &request.to_string(),
+            ],
+            b"",
+        );
+        refused(&reply, "durably-queued");
+        eventually("space stop applied", || {
+            let list = result(rtk(
+                OPERATOR,
+                &[
+                    "--service",
+                    "endpoint",
+                    "andon",
+                    "list",
+                    "--args",
+                    &json!({"space": space}).to_string(),
+                ],
+                b"",
+            ));
+            let active = list["andons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["scope"] == "space" && item["stop_execution"] == true);
+            (active == raised)
+                .then_some(())
+                .ok_or_else(|| list.to_string())
+        });
+    };
+    let mut answers = Vec::new();
+    for tool in [false, true] {
+        fs::remove_file(&program).unwrap();
+        nix::unistd::mkfifo(&program, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
+        let answer = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                if tool {
+                    mounted()
+                } else {
+                    secret_use(space, &handle, "veiled-0", json!({}))
+                }
+            });
+            let writer = eventually("custodian reading the image", || {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(&program)
+                    .map_err(|error| error.to_string())
+            });
+            let mut image = fs::OpenOptions::new().write(true).open(&program).unwrap();
+            drop(writer);
+            stop(true);
+            image.write_all(&bash).unwrap();
+            drop(image);
+            pending.join().unwrap()
+        });
+        stop(false);
+        answers.push((answer, spent()));
+    }
+    for (answer, bits) in answers {
+        refused(&answer, "policy-denied");
+        assert_eq!(bits, 6.0, "{answer}");
+    }
     assert_eq!(api.authorized(), before);
 }
 fn custody_root() -> PathBuf {
@@ -2020,13 +2327,19 @@ fn contained_use(policy: &mut Value, api: &CredentialApi) {
     }]);
 }
 /// What `service` answers to `rtk secret put` of `value` with these `uses`.
-fn put_with(service: &str, up: &Value, value: &str, uses: impl FnOnce(&mut Value)) -> Value {
+fn put_with(
+    service: &str,
+    up: &Value,
+    space: &Value,
+    value: &str,
+    uses: impl FnOnce(&mut Value),
+) -> Value {
     let golden: Value = serde_json::from_slice(include_bytes!(
         "../../../rtk-api/tests/golden/requests.json"
     ))
     .unwrap();
     let mut metadata = golden["secret.put"]["metadata"].clone();
-    metadata["space"] = up["solo"]["space"].clone();
+    metadata["space"] = space.clone();
     metadata["recipients"] = json!([up["principal"]]);
     metadata["display_name"] = "operator's credential".into();
     metadata["origin"] = "import".into();
@@ -2060,7 +2373,16 @@ fn create_with(
     value: &str,
     uses: impl FnOnce(&mut Value),
 ) -> SecretHandleId {
-    let put = put_with(service, up, value, uses);
+    create_in(service, up, &up["solo"]["space"], value, uses)
+}
+fn create_in(
+    service: &str,
+    up: &Value,
+    space: &Value,
+    value: &str,
+    uses: impl FnOnce(&mut Value),
+) -> SecretHandleId {
+    let put = put_with(service, up, space, value, uses);
     refused(&put, "imported, pending-activation");
     let proposal = result(rtk(
         OPERATOR,
@@ -2140,11 +2462,11 @@ fn use_once(service: &str, api: &CredentialApi, handle: &SecretHandleId) {
     assert_eq!(api.authorized(), before + 1);
 }
 /// The operator's `rtk secret use` at the endpoint service, in the principal's own space.
-fn secret_use(up: &Value, handle: &SecretHandleId, name: &str, args: Value) -> Value {
+fn secret_use(space: &Value, handle: &SecretHandleId, name: &str, args: Value) -> Value {
     let mut request = [0; 16];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request);
     let ask = json!({
-        "space": up["solo"]["space"],
+        "space": space,
         "request": rtk_types::RequestId::from_bytes(request),
         "handle": handle,
         "use_name": name,
@@ -2173,7 +2495,12 @@ fn use_through_the_api(up: &Value, api: &CredentialApi, handle: &SecretHandleId,
     };
     let before = api.authorized();
     for path in ["/resource", "/resource/named"] {
-        let answer = result(secret_use(up, handle, "contained-0", get(path)));
+        let answer = result(secret_use(
+            &up["solo"]["space"],
+            handle,
+            "contained-0",
+            get(path),
+        ));
         assert_eq!(answer["output"]["status"], 200, "{path}");
         assert_eq!(answer["reveal_equivalent"], true);
         let body = data_encoding::BASE64
@@ -2188,7 +2515,12 @@ fn use_through_the_api(up: &Value, api: &CredentialApi, handle: &SecretHandleId,
     }
     let sent = api.authorized();
     assert_eq!(sent, before + 2);
-    let outside = secret_use(up, handle, "contained-0", get("/examplebucket/key"));
+    let outside = secret_use(
+        &up["solo"]["space"],
+        handle,
+        "contained-0",
+        get("/examplebucket/key"),
+    );
     refused(&outside, "secret-use-denied");
     assert_eq!(api.authorized(), sent);
 }

@@ -34,7 +34,7 @@ pub use resume::{Resumed, resume, resume_with};
 const TRUST: &str = "trust.rce";
 const CONNECTION: &str = "connection.toml";
 /// What a new server says about a practice its operator has not declared yet.
-const UNDECLARED: &str = "not declared by the operator";
+const UNDECLARED: &str = rtk_kt::StorageDeclaration::UNDECLARED;
 /// How long a certificate of the server's own authority is valid: within what public ones may be.
 const CERTIFICATE_DAYS: i64 = 397;
 const AUTHORITY_DAYS: i64 = 3650;
@@ -79,6 +79,7 @@ pub struct Setup {
     /// move between stores.
     pub journals: Option<PathBuf>,
     /// Storage practices the operator declares to members (§19).
+    pub encryption_layer: Option<rtk_kt::EncryptionLayer>,
     pub at_rest_encryption: Option<String>,
     pub backup_retention_days: Option<u64>,
     /// Who runs this server, under which law and on whose infrastructure: the statement every
@@ -162,7 +163,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     let journals = journals::Journals::read(setup.journals.as_deref())?;
     if setup
         .backup_retention_days
-        .is_some_and(|days| days.checked_mul(86_400_000).is_none())
+        .is_some_and(|days| days > rtk_kt::StorageDeclaration::MAX_DAYS)
     {
         return Err(Error::malformed("backup retention in days"));
     }
@@ -242,15 +243,16 @@ pub fn local_connection(state: &Path) -> Result<Connection> {
         .map_err(domain)?
         .server
         .listen;
+    let (key, kt) = rtk_sdk::local_broker::existing_identity(&broker).map_err(domain)?;
     let connection = Connection {
         broker: RemoteBrokerProvision {
             endpoint: format!("wss://{listen}/v1/ws"),
             ca: std::fs::read(broker.join("tls.der"))?,
-            broker: rtk_sdk::local_broker::key(&broker).map_err(domain)?,
+            broker: key,
             anchor: rtk_codec::from_slice(&std::fs::read(broker.join(TRUST))?).map_err(domain)?,
             addresses: vec![listen.ip()],
         },
-        kt: rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?,
+        kt,
         witness_routes: Default::default(),
     };
     connection.validate().map_err(domain)?;
@@ -493,6 +495,9 @@ fn configuration(
 ) -> Result<String> {
     let undeclared = UNDECLARED;
     let journals = journals.configuration()?;
+    let layer = setup.encryption_layer.map_or_else(String::new, |v| {
+        format!("encryption_layer = {}\n", quoted(v.name()))
+    });
     let backups = setup.backup_retention_days.map_or_else(
         || "# backup_retention_days = ...  # unknown until declared\n".to_owned(),
         |days| format!("backup_retention_days = {days}\n"),
@@ -513,7 +518,7 @@ fn configuration(
          client_ip_retention = \"{undeclared}\"\nsession_log_retention = \"{undeclared}\"\n\
          audit_log_retention = \"{undeclared}\"\ndelivery_record_retention = \"{undeclared}\"\n\
          link_webhook_log_retention = \"{undeclared}\"\njoin_request_retention = \"{undeclared}\"\n\
-         call_metadata_retention = \"{undeclared}\"\nat_rest_encryption = {encryption}\n\
+         call_metadata_retention = \"{undeclared}\"\n{layer}at_rest_encryption = {encryption}\n\
          legal_demand_policy = \"{undeclared}\"\ntransparency_report_cadence = \"{undeclared}\"\n\
          roles = [\"enrollment-service\"]\n{backups}\
          \n[operator.independence]\ncontrolling_entity = {operator}\nadministrators = [{operator}]\n\
@@ -522,7 +527,7 @@ fn configuration(
         chain = path_text(&tls.chain)?,
         key = path_text(&tls.key)?,
         state = path_text(broker)?,
-        encryption = quoted(setup.at_rest_encryption.as_deref().unwrap_or(undeclared)),
+        encryption = quoted(setup.at_rest_encryption.as_deref().unwrap_or_default()),
         operator = quoted(&setup.operator),
         jurisdiction = quoted(&setup.jurisdiction),
         infrastructure = quoted(&setup.infrastructure),

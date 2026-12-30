@@ -92,6 +92,7 @@ impl Api {
                 delegate: rtk_types::DelegateClass::D2,
                 basis: ClassBasis::Declared,
                 s2_guidance: None,
+                x2_unavailable: None,
                 unavailable: vec![],
             },
             running: vec![DaemonRole::Endpoint],
@@ -566,6 +567,7 @@ impl OrderedReceipts {
                 let annotation = rtk_proto::Signed::sign(
                     rtk_proto::DeliveryAnnotation {
                         readmitted: None,
+                        claim_exhausted: false,
                         space,
                         seq,
                         generation: rtk_types::Generation(1),
@@ -1270,6 +1272,8 @@ pub(crate) fn support_create() -> SpaceCreateRequest {
         discoverability: rtk_types::Discoverability::Private,
         required_capabilities: vec![],
         required_proven: Vec::new(),
+        keep_little: false,
+        default_burn: None,
         retention: None,
         policy: None,
         profile: CryptoProfile::Standard,

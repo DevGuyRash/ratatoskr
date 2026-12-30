@@ -1099,6 +1099,28 @@ pub(crate) fn standing(
     Ok(standing)
 }
 
+/// A bridge keeps only the fact of a secret (§7.11), even when reading history
+/// after its attachment ended. A pair names its bridge in the membership lock.
+pub(crate) fn check_secret_reader(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<()> {
+    let me = ctx.principal()?;
+    if matches!(space::load(ctx.tx, space)?.policy.kind,
+        space::SpaceKind::BridgedPair { bridge, .. } if bridge == me)
+    {
+        return Err(Outcome::NotVisible.into());
+    }
+    for table in [ANNOUNCED, PAST] {
+        if ctx
+            .tx
+            .scan::<HeldAttachment>(table, space.as_bytes())?
+            .iter()
+            .any(|(_, row)| row.attachment.bridge == me)
+        {
+            return Err(Outcome::NotVisible.into());
+        }
+    }
+    Ok(())
+}
+
 /// Whether `principal` is attached as a bridge to any space this device knows.
 pub(crate) fn is_attached(ctx: &crate::endpoint::Ctx<'_>, principal: PrincipalId) -> Result<bool> {
     let rows = ctx.tx.scan::<HeldAttachment>(ANNOUNCED, &[])?;
@@ -1270,6 +1292,7 @@ pub(crate) fn apply_announced(
         Judgment::Record,
     )?;
     crate::let_in::announced(ctx.tx, space, roster, declaration.registration, bridge)?;
+    crate::egress::attached(ctx, space, &row)?;
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
 

@@ -151,6 +151,17 @@ pub(super) async fn fill(
         {
             let client = runtime.sequencer().await?;
             let status = ping(&client, entry.view.space, PingHookAction::Inspect(id)).await?;
+            entry.view.last_ping_possible_duplicates =
+                status
+                    .last_delivery
+                    .as_ref()
+                    .and_then(|signed| match signed.statement.subject() {
+                        rtk_proto::ReceiptSubject::Ping {
+                            possible_duplicates,
+                            ..
+                        } => *possible_duplicates,
+                        _ => None,
+                    });
             entry.view.last_ping_delivery = status
                 .last_delivery
                 .as_ref()

@@ -367,6 +367,7 @@ fn notice(
         Signed::sign(
             rtk_proto::DeliveryAnnotation {
                 readmitted: None,
+                claim_exhausted: false,
                 space,
                 seq,
                 generation: rtk_types::Generation(1),
@@ -1344,5 +1345,69 @@ async fn posture_lookup_checks_the_stored_device_binding() {
             .statement
             .device,
         member.device
+    );
+}
+
+/// §4.5 and §12.3. An inner signature made with a different device key
+/// cannot authorize a grant under the current leaf. It must not stall the queue.
+#[tokio::test]
+async fn a_grant_with_a_stale_signing_key_does_not_block_the_outbox() {
+    #[derive(serde::Serialize)]
+    struct Conferral {
+        statement: Signed<rtk_sdk::GrantIssuance>,
+        postures: Vec<Signed<rtk_sdk::MemberPosture>>,
+    }
+    let (_, _broker, member, space) = holder(8151).await;
+    let endpoint = &member.endpoint;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let old = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(8152),
+        KeyClass::Device,
+    );
+    let grant = rtk_sdk::GrantIssuance {
+        space,
+        issuer: member.principal,
+        device: member.device,
+        grants: vec![],
+        capability: rtk_proto::CapabilityRef(Vec::new()),
+        revocation: vec![],
+        constraints: Default::default(),
+    };
+    let queued = endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Control(ControlPayload::Domain {
+                name: "rtk-sdk.grant/2".into(),
+                body: rtk_codec::to_vec(&Conferral {
+                    statement: Signed::sign(grant, &old).unwrap(),
+                    postures: vec![],
+                })
+                .unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    let next = endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Text(rtk_proto::TextPayload {
+                text: "after rotation".into(),
+                supersedes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let mut batch = endpoint.outbox_batch(128).await.unwrap();
+    assert_eq!(
+        endpoint.outbox_status(queued).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(rtk_types::Outcome::SignatureInvalid)
+    );
+    batch.extend(endpoint.outbox_batch(128).await.unwrap());
+    assert!(
+        batch
+            .iter()
+            .any(|(id, send)| *id == next && send.audit.is_none())
     );
 }

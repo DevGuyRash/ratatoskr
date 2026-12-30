@@ -142,6 +142,10 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    pub fn space(self) -> SpaceId {
+        self.space
+    }
+
     pub fn latest(self, tx: &Tx<'_>) -> Result<bool> {
         Ok(generation(tx, self.space)? == self.generation)
     }
@@ -199,6 +203,16 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>
         .ok_or(Outcome::Overloaded)?;
     ctx.tx.put(GENERATION, entry.space.as_bytes(), &next)?;
     retry.attempts += 1;
+    rtk_env::log::Context::for_request(entry.meta.request_id).enter(|| {
+        rtk_env::log::link(Some(entry.meta.request_id), None, None);
+        if retry.attempts > 1 {
+            rtk_env::log::retry(
+                rtk_env::log::Step::Outbox,
+                u64::from(retry.attempts - 1),
+                &Outcome::OutcomeUnknown { reason: None },
+            );
+        }
+    });
     let refused = refusals(ctx.tx, id)?;
     policy.max_attempts = u32::MAX;
     retry.due = match ctx.retry_after(
@@ -362,6 +376,11 @@ pub(crate) fn answer(
     // A later routing failure says nothing about an earlier unanswered
     // attempt. Overload spends time but no ambiguous-attempt allowance.
     let retry = match outcome {
+        // The message waits as for any other loss, until the broker has its record again.
+        Outcome::BrokerRecordRegressed => {
+            crate::contradiction::told(ctx, entry.space)?;
+            crate::contradiction::lost(ctx.tx, entry.space)?
+        }
         Outcome::TargetUnavailable => {
             let retry = retry_unavailable(ctx, id)?;
             if !retry && unanswered_before(ctx, id)? {

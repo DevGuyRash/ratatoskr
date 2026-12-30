@@ -181,6 +181,22 @@ pub(crate) struct Received {
     pub issuer: HpkeEnvelope,
 }
 
+impl Received {
+    /// A repeated handover carries the latest signed source observation,
+    /// even when the custodian restarted after the first one expired.
+    pub(crate) async fn refresh_standing(&mut self, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
+        if self.policy.carry_key.is_some() {
+            self.facts.standing = Some(Box::new(
+                endpoint
+                    .carried_proof(self.gift)
+                    .await
+                    .map_err(crate::ops::domain)?,
+            ));
+        }
+        Ok(())
+    }
+}
+
 const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
 /// The ends of this principal's own secrets, by handle ([`End`]).
@@ -199,6 +215,15 @@ pub(crate) fn load_rotation(state: &Path, handle: SecretHandleId) -> Result<Opti
 }
 pub(crate) fn load_received(state: &Path, handle: SecretHandleId) -> Result<Option<Received>> {
     load_from(state, RECEIVED, handle)
+}
+/// The same accepted recipient policy takes precedence for briefing and use.
+/// The custodian inventory supplies the live generation, never a staged rotation.
+pub(crate) fn briefing_policy(state: &Path, handle: SecretHandleId) -> Result<UsePolicy> {
+    require_not_ended(state, handle)?;
+    if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
+        return Ok(received.policy);
+    }
+    Ok(load(state, handle)?.policy)
 }
 pub(crate) fn save_received(state: &Path, received: &Received) -> Result<()> {
     save_in(state, RECEIVED, received.policy.handle, received)
@@ -733,7 +758,8 @@ impl Usable {
         endpoint: &rtk_sdk::Endpoint,
     ) -> Result<Self> {
         require_not_ended(state, handle)?;
-        if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
+        if let Some(mut received) = load_received(state, handle)?.filter(|held| held.accepted) {
+            received.refresh_standing(endpoint).await?;
             let payload = received.payload.ok_or_else(over)?;
             return Ok(Self {
                 space: received.facts.space,
@@ -770,10 +796,11 @@ impl Usable {
             space: record.space,
             gift: record.gift()?,
             facts: AcceptFacts {
+                repair: None,
+                standing: None,
                 creator_root: record.creator.root,
                 space: record.space,
                 sequencer: Some(sequencer),
-                twin_of: None,
                 origin: crate::ops::secret::creation_origin(&record)?,
                 relay_signers: record.signers.clone(),
                 activation: None,

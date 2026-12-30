@@ -54,6 +54,14 @@ impl BrokerKeys {
         Self::from_seed(&seed, log_name)
     }
 
+    /// Read an existing identity without initializing a missing one.
+    pub fn load(dir: &Path, log_name: &str) -> BrokerResult<Self> {
+        let path = dir.join(SEED_FILE);
+        let seed = read_seed(&path)
+            .map_err(|error| BrokerError::Config(format!("{}: {error}", path.display())))?;
+        Self::from_seed(&seed, log_name)
+    }
+
     /// Derive the keys from a seed (in-process brokers and tests).
     pub fn from_seed(seed: &[u8; 32], log_name: &str) -> BrokerResult<Self> {
         let signing_seed = derive(seed, b"signing")?;
@@ -350,7 +358,22 @@ pub fn export_journal_key(state: &Path, target: &Path) -> BrokerResult<()> {
         .map_err(|error| unusable(target, error))
 }
 
-/// Whether `state` holds a broker's seed.
+/// Separate the public counter directory name from the reservation used by
+/// copies of one installation. Neither the broker ID nor the location is a secret.
+pub(crate) fn personal_identity(state: &Path) -> BrokerResult<(BrokerId, Zeroizing<[u8; 32]>)> {
+    let seed = load_or_create_seed(&state.join(SEED_FILE))?;
+    let broker = BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)?.broker_id();
+    Ok((broker, derive(&seed, b"personal-instance-lock")?))
+}
+
+/// Inspect an existing installation without creating any files at its old path.
+pub(crate) fn existing_broker(state: &Path) -> std::io::Result<BrokerId> {
+    let seed = read_seed(&state.join(SEED_FILE))?;
+    Ok(BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)
+        .map_err(std::io::Error::other)?
+        .broker_id())
+}
+
 pub(crate) fn has_seed(state: &Path) -> bool {
     state.join(SEED_FILE).exists()
 }

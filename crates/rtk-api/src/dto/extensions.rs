@@ -60,6 +60,12 @@ pub struct ExtensionRemoveRequest {
 pub struct ExtensionRemoval {
     #[schemars(with = "Via<RegistrationId>")]
     pub instance: RegistrationId,
+    /// Requests whose external call this device began and whose outcome it does not know. Another
+    /// device with the extension installed may still finish them.
+    #[schemars(with = "Vec<Via<RequestId>>")]
+    pub open_effects: Vec<RequestId>,
+    /// What to know about them. Absent where none is open.
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -77,6 +83,15 @@ pub struct ExtensionInstallation {
     pub plaintext_recipient: bool,
     /// Every destination the extension was declared with before it could receive anything.
     pub destinations: Vec<String>,
+}
+
+/// The grant request and, for network access, who can read saved calls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionGrantView {
+    #[serde(flatten)]
+    pub grant: RequestView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosure: Option<String>,
 }
 
 /// Send one signed `ext:grant:<capability>` request (PRD §16.4). It binds the capability to an
@@ -159,7 +174,11 @@ pub struct ExtensionInvocation {
     /// The accepted result message that closed the request.
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub completion: Option<MessageRef>,
-    pub value: i32,
+    /// The extension's call took effect, and what it returned is not available here. The request is
+    /// closed. The extension had no answer to work with, so nothing it returned is passed on.
+    pub answer_unavailable: bool,
+    /// What the extension returned. Absent where the answer to its call is not available.
+    pub value: Option<i32>,
     pub output: Vec<ExtensionOutput>,
 }
 

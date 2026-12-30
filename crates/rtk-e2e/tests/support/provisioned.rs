@@ -290,7 +290,16 @@ async fn deployment(
     moderator: Option<usize>,
     enrollment: &(EnrollAs, bool),
 ) -> (Vec<Daemon>, Process, String) {
-    deployment_with_faults(env, configs, introduced, moderator, enrollment, None).await
+    deployment_with_faults(
+        env,
+        configs,
+        introduced,
+        moderator,
+        enrollment,
+        (None, ""),
+        None,
+    )
+    .await
 }
 
 pub async fn restricted_team(
@@ -304,7 +313,47 @@ pub async fn restricted_team(
         true,
         None,
         &(EnrollAs::Agent, true),
-        Some(faults),
+        (Some(faults), ""),
+        None,
+    )
+    .await
+}
+
+/// PRD §21.3: the same two agents with an independent journal and a second trusted
+/// organization whose operator can revoke a device while both agents are off.
+/// For PB4 add an independent reader and, when enrolling a real second
+/// device, pin the live log and let the devices declare custody. A static
+/// declaration of separation would preclude first enrollment.
+pub async fn journal_team(
+    env: &Env,
+    enroll_device: bool,
+    configure: &(dyn Fn(&Path) + Sync),
+) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        if enroll_device {
+            &["", "", ""]
+        } else {
+            &["", ""]
+        },
+        !enroll_device,
+        None,
+        &(EnrollAs::Agent, !enroll_device),
+        (None, ""),
+        Some(configure),
+    )
+    .await
+}
+
+pub async fn strangers_with_rates(env: &Env, rates: &str) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &[""],
+        false,
+        None,
+        &(EnrollAs::Agent, true),
+        (None, rates),
+        None,
     )
     .await
 }
@@ -315,7 +364,8 @@ async fn deployment_with_faults(
     introduced: bool,
     moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
-    faults: Option<&str>,
+    (faults, broker_extra): (Option<&str>, &str),
+    journal: Option<&(dyn Fn(&Path) + Sync)>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -364,7 +414,20 @@ async fn deployment_with_faults(
     let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
         .unwrap()
         .verifying_key();
-    let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &[&anchor], "");
+    let mut anchors = vec![&anchor];
+    if journal.is_some() {
+        anchors.push(&env.org.anchor);
+    }
+    let broker_config = write_config_for(
+        env,
+        &broker_state,
+        &Stores::main(env),
+        &anchors,
+        broker_extra,
+    );
+    if let Some(configure) = journal {
+        configure(&broker_config);
+    }
     if let Some(index) = moderator {
         let who = identities[index].credential.statement.principal_id;
         let named = format!("[operator]\nmoderators = [\"{who}\"]\n");

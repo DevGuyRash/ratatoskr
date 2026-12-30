@@ -300,14 +300,42 @@ impl AuditStore {
         if max > 256 {
             return Err(BrokerError::refused(rtk_types::Outcome::Malformed));
         }
-        Ok(self.db.with_txn(|tx| {
-            let mut query = tx.prepare("SELECT record FROM audit_records WHERE scope=?1 AND position>=?2 ORDER BY position LIMIT ?3").map_err(sql)?;
-            let mut rows = query.query(rusqlite::params![rtk_codec::to_vec(&scope).map_err(sql)?, i64::try_from(from).map_err(sql)?, i64::try_from(max).map_err(sql)?]).map_err(sql)?;
-            let mut records = Vec::new();
-            while let Some(row) = rows.next().map_err(sql)? { let bytes: Vec<u8> = row.get(0).map_err(sql)?; records.push(rtk_codec::from_slice(&bytes).map_err(sql)?); }
-            Ok(records)
-        })?)
+        Ok(self.db.with_txn(|tx| read_records(tx, scope, from, max))?)
     }
+}
+
+/// Inspect an existing audit file without initializing or upgrading its schema (§9.3).
+pub fn read_file(
+    path: &std::path::Path,
+    scope: Scope,
+    from: u64,
+) -> BrokerResult<Vec<Signed<AuditRecord>>> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql)?;
+    Ok(read_records(&db, scope, from, 256)?)
+}
+
+fn read_records(
+    db: &rusqlite::Connection,
+    scope: Scope,
+    from: u64,
+    max: usize,
+) -> Result<Vec<Signed<AuditRecord>>, StoreError> {
+    let mut query = db.prepare("SELECT record FROM audit_records WHERE scope=?1 AND position>=?2 ORDER BY position LIMIT ?3").map_err(sql)?;
+    let mut rows = query
+        .query(rusqlite::params![
+            rtk_codec::to_vec(&scope).map_err(sql)?,
+            i64::try_from(from).map_err(sql)?,
+            i64::try_from(max).map_err(sql)?
+        ])
+        .map_err(sql)?;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next().map_err(sql)? {
+        let bytes: Vec<u8> = row.get(0).map_err(sql)?;
+        records.push(rtk_codec::from_slice(&bytes).map_err(sql)?);
+    }
+    Ok(records)
 }
 
 pub(crate) fn delivery_source(
@@ -340,6 +368,14 @@ fn observed(
         })
     };
     match row.action {
+        Action::Reported(message, action) => push(
+            rtk_proto::tagged_digest("ratatoskr.audit.send-decision", &(message, action))?,
+            match action {
+                rtk_proto::SendAudit::GrantIssued => K::GrantIssued,
+                rtk_proto::SendAudit::Declassified => K::Declassified,
+            },
+            S::Message(message),
+        ),
         Action::Delivered(message) => push(
             delivery_source(message, row.actor)?,
             K::Delivered,
@@ -455,12 +491,34 @@ where
                     .position()
                     .checked_add(1)
                     .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::Overloaded))?;
-                // Neither other record is an accountability event of §9.3: the KT log is its own
-                // public history, and a status is its issuer's signed statement.
+                // Only first publication counts. Handle aliases, key rotations
+                // and republishing the same roster add no device.
+                if scope == crate::kt::scope(&shared.keys)? {
+                    let update = crate::kt::KtRecord::published(&shared.keys, &entry)?;
+                    if let rtk_kt::LookupIdentifier::Principal(principal) = update.identifier {
+                        for certificate in update.entry.devices {
+                            let device = certificate.device;
+                            events.push(SourceEvent {
+                                source: rtk_proto::tagged_digest(
+                                    "ratatoskr.audit.device-added",
+                                    &(principal, device),
+                                )?,
+                                event: AuditEvent {
+                                    kind: K::DeviceAdded,
+                                    subject: S::Device(device),
+                                    actor: None,
+                                    at: update.recorded_at,
+                                },
+                                generation: entry.generation(),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                     continue;
                 };
-                let at = data
+                let mut at = data
                     .burn_proof
                     .as_ref()
                     .map_or(shared.now(), |proof| proof.0.statement.time);
@@ -503,6 +561,24 @@ where
                                 header_digest: notice.header_digest,
                             }),
                         )
+                    }
+                    rtk_proto::AuthorityEvent::IdentityRecord {
+                        principal,
+                        ref record,
+                    } => {
+                        let Some(stamp) = data.sequenced_at else {
+                            continue;
+                        };
+                        if !rtk_identity::IdentityRecord::decode(record)
+                            .is_ok_and(|record| record.is_recovery_by_code())
+                            || !crate::identity::recoveries(shared, principal)
+                                .await?
+                                .recorded_at(entry.position())
+                        {
+                            continue;
+                        }
+                        at = stamp;
+                        (K::Recovery, S::Principal(principal))
                     }
                     rtk_proto::AuthorityEvent::RoleDowngrade { space, .. } => {
                         (K::RoleChanged, S::Space(space))

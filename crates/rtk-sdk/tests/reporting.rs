@@ -23,6 +23,7 @@ async fn reporting<P, J>(
     let alice = Member::enroll(pki, 6401, PrincipalKind::Human).await;
     let bob = Member::enroll(pki, 6402, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
+    broker.serve_evidence();
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();

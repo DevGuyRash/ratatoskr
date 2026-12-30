@@ -232,6 +232,7 @@ fn preflight_reports_unknown_consent_and_full_template_policy() {
         ceremony_required: true,
         unavailable: vec![],
         andons: vec![],
+        absence_warning: None,
         space_creation: None,
         template_policy: Some(rtk_policy::SpaceTemplate::Team.policy()),
     };
@@ -419,4 +420,13 @@ fn listing_edits_preserve_explicit_withdrawals_through_typed_forwarding() {
             assert_request(request);
         }
     }
+}
+
+#[test]
+fn a_burn_request_names_a_message_dependency_only() {
+    let request = RequestId::from_bytes([31; 16]);
+    let choice = json!({"request":request,"triggers":["on-dispute-close"]});
+    let burn: MessageBurnChoice = serde_json::from_value(choice.clone()).unwrap();
+    assert_eq!(burn.request, Some(request));
+    assert!(serde_json::from_value::<BurnChoice>(choice).is_err());
 }

@@ -261,6 +261,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
             "result",
             Payload::Result(ResultPayload {
                 possible_duplicates: 0,
+                output_unavailable: false,
                 request: request(),
                 status: ResultStatus::Failed(Outcome::BudgetDenied),
                 output: vec![4],
@@ -419,6 +420,7 @@ pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &
     let digest = signed.digest().unwrap();
     let annotation = DeliveryAnnotation {
         readmitted: None,
+        claim_exhausted: false,
         space: space(),
         seq: Seq(42),
         generation: Generation(2),
@@ -991,6 +993,7 @@ pub fn device_certificate(keys: &Keys, admitted_by: Admitter) -> DeviceCertifica
 
 pub fn principal_credential(keys: &Keys) -> PrincipalCredential {
     PrincipalCredential {
+        enrollment_passkey: None,
         home_nonce: None,
         principal_id: principal(),
         kind: PrincipalKind::Agent,
@@ -1131,6 +1134,7 @@ pub fn bundle_items(keys: &Keys) -> Vec<BundleItem> {
         BundleItem::Secret(secret_payload()),
         BundleItem::Outbound(SendMessage {
             file_instruction: None,
+            audit: None,
             header: sent.deliver.header,
             mls: vec![56; 16],
             device_generation: 12,

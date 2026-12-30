@@ -158,6 +158,7 @@ impl Hook {
             rtk_proto::ReceiptKind::WebhookDelivered,
             rtk_proto::ReceiptSubject::Ping {
                 registration: evidence.registration,
+                possible_duplicates: Some(evidence.possible_duplicates),
                 event: evidence.event.as_str().to_owned(),
             },
             rtk_proto::Issuer::Broker(broker),

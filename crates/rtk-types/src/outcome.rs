@@ -77,6 +77,8 @@ string_enum! {
     pub enum SecretUseDeniedReason {
         /// The request falls outside the bound-use adapter's closed grammar.
         OutsideAdapter => "outside adapter",
+        /// The pinned shared server did not report a listed version (Appendix E5).
+        UnlistedShlink => "unlisted shlink version",
         /// This custodian's sliding window for the use is full (§7.11).
         RateLimit => "rate-limit",
     }
@@ -167,6 +169,22 @@ macro_rules! outcome_enum {
             #[cfg(test)]
             pub(crate) fn unit_variants() -> Vec<Self> {
                 vec![$(Self::$uv),+]
+            }
+
+            /// A closed outcome name with no caller-supplied qualifiers (§9.3).
+            pub fn diagnostic_name(&self) -> &'static str {
+                match self {
+                    $(Self::$uv => $us,)+
+                    Self::WakeDenied { .. } => WAKE_DENIED,
+                    Self::WakeDowngraded { .. } => WAKE_DOWNGRADED,
+                    Self::BoundViolated { .. } => BOUND_VIOLATED.trim_end_matches(':'),
+                    Self::UnsupportedRequirement { .. } => UNSUPPORTED_REQUIREMENT.trim_end_matches(':'),
+                    Self::SecretUseDenied { .. } => SECRET_USE_DENIED,
+                    Self::OutcomeUnknown { .. } => OUTCOME_UNKNOWN,
+                    Self::CapabilityWithdrawn { .. } => CAPABILITY_WITHDRAWN.trim_end_matches(':'),
+                    Self::ProhibitedCombination { .. } => PROHIBITED_COMBINATION.trim_end_matches(':'),
+                    Self::ExtensionBudgetExceeded { .. } => EXTENSION_BUDGET_EXCEEDED.trim_end_matches(':'),
+                }
             }
 
             fn unit_str(&self) -> Option<&'static str> {

@@ -152,7 +152,7 @@ mod error;
 mod evidence;
 mod extension;
 pub mod external;
-pub use egress::{EgressGrowth, StandingPath};
+pub use egress::{EgressGrowth, OrgDestinations, StandingPath};
 pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
 pub use link_enroll::{EnrollSpec, LinkAnswer, LinkEnrollment};
 pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};
@@ -163,7 +163,8 @@ mod transparent;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
 pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
 pub use transparency::{
-    KtSource, MonitorState, OperatorObservation, TransparencyStatus, alert_id, describe_alert,
+    KtSource, MonitorState, OperatorChange, OperatorObservation, TransparencyStatus, alert_id,
+    describe_alert,
 };
 mod gateway_inventory;
 mod governance;
@@ -197,7 +198,7 @@ pub use contact::{
 };
 mod join_link;
 pub use introduction::Introduction;
-pub use space_archive::{ArchivedMessage, SpaceArchive};
+pub use space_archive::{ArchivedMessage, SpaceArchive, archive_warning};
 mod keys;
 mod label_state;
 mod ledger_retention;
@@ -389,7 +390,7 @@ pub use push::{PingDecision, PushPlatform, PushStatus};
 pub use qr::QrReceiver;
 pub use quiet_hours::{BrokerQuietHours, QuietHoursReach, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
-pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
+pub use read_claim::{ReadClaimGrant, ReadClaimRequest, ViewTombstone};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
 pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
@@ -416,6 +417,7 @@ pub use rtk_retention::report::REPORTING_LIMITS;
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
 pub use secret_delivery::SecretDeliveryRequest;
 pub use secret_gate::SecretGateState;
+pub use secret_proof::is_carried_gift;
 pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use secret_word::SECRET_WORD_LASTS;
 pub use space::{

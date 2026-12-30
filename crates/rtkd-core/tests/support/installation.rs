@@ -102,6 +102,7 @@ fn named(name: &str) -> SystemInstaller {
         release: Some(at(".release")),
         conformance: Some(at(".conformance")),
         cell_init: None,
+        gateway: None,
         release_trust: Some(Path::new(RELEASE).join("release-trust.rce")),
         bridges: Default::default(),
         networks: Default::default(),
@@ -386,7 +387,61 @@ fn image() {
     );
     named_alone.apply().unwrap();
 
+    // A separate release line, with its own version floor and trust.
+    let gateway = Desk::open(Path::new("/gateway-desk")).unwrap();
+    let trust = Path::new(RELEASE).join("gateway-trust");
+    std::fs::write(
+        &trust,
+        rtk_codec::to_vec(&gateway.trust().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut add = kept.clone();
+    let mut build = released(&gateway, "gateway-one", 1, None);
+    add.gateway = Some(rtkd_core::service::GatewayRelease {
+        executable: build.executable.take().unwrap(),
+        release: build.release.take().unwrap(),
+        trust: Some(trust),
+    });
+    std::fs::write(Path::new(RELEASE).join("gateway-one"), b"wrong").unwrap();
+    assert!(add.apply().is_err());
+    assert!(!at("opt/ratatoskr/rtk-gateway").exists());
+    std::fs::write(Path::new(RELEASE).join("gateway-one"), b"gateway-one").unwrap();
+    add.apply().unwrap();
+    let accounts = std::fs::read_to_string(at("etc/passwd")).unwrap();
+    let id = |name: &str| {
+        accounts
+            .lines()
+            .find(|line| line.starts_with(name))
+            .unwrap()
+            .split(':')
+            .nth(2)
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    assert_ne!(id("rtk-gateway:"), id("rtk-gateway-custodian:"));
+    assert_ne!(id("rtk-custodian:"), id("rtk-gateway-custodian:"));
+    assert_eq!(
+        owner("var/lib/rtk-gateway-custodian"),
+        (id("rtk-gateway-custodian:"), 0o700)
+    );
+    assert_eq!(owner("etc/ratatoskr/credentials/gateway.link"), (0, 0o600));
+    assert_eq!(owner("opt/ratatoskr/rtk-gateway"), (0, 0o755));
+    let next = released(&gateway, "gateway-two", 2, None);
+    let mut update = kept.clone();
+    update.gateway = Some(rtkd_core::service::GatewayRelease {
+        executable: next.executable.unwrap(),
+        release: next.release.unwrap(),
+        trust: None,
+    });
+    update.apply().unwrap();
+    assert!(add.apply().is_err(), "gateway rollback");
     interrupted_upgrade(&desk, &kept, &failing);
+    assert_eq!(
+        std::fs::read(at("opt/ratatoskr/rtk-gateway")).unwrap(),
+        b"gateway-two"
+    );
+    assert_eq!(owner("opt/ratatoskr/rtk-gateway"), (0, 0o755));
 
     swapped_configuration(&kept, &at("etc/ratatoskr/bridge-bridge-slack.toml"));
 
@@ -395,6 +450,8 @@ fn image() {
         "opt/ratatoskr",
         "etc/ratatoskr",
         "var/lib/rtk-custodian",
+        "var/lib/rtk-gateway",
+        "var/lib/rtk-gateway-custodian",
         "var/lib/rtk-installer",
         "etc/systemd/system/rtkd-run.service",
         "etc/systemd/system/multi-user.target.wants/rtkd-run.service",
@@ -417,6 +474,8 @@ fn interrupted_upgrade(desk: &Desk, kept: &SystemInstaller, failing: &dyn Fn(&st
     let stores = [
         "var/lib/rtk-endpoint/keys",
         "var/lib/rtk-custodian/endpoint/secrets",
+        "var/lib/rtk-gateway/keys",
+        "var/lib/rtk-gateway-custodian/gateway/secrets",
     ];
     let write = |text: &str| {
         for store in stores {

@@ -153,6 +153,15 @@ impl World {
     }
 
     async fn send_burning(&self, text: &str, wake: WakeLevel, view_once: bool) -> MessageRef {
+        self.send_with_grant(text, wake, view_once).await.0
+    }
+
+    async fn send_with_grant(
+        &self,
+        text: &str,
+        wake: WakeLevel,
+        view_once: bool,
+    ) -> (MessageRef, WakeLevel) {
         let endpoint = self.sender.endpoint();
         let thread = endpoint.space_info(self.space).await.unwrap().main_thread;
         let mut compose = Compose::new(
@@ -181,7 +190,10 @@ impl World {
             .wait_accepted(id, governance::WAIT)
             .await
             .unwrap();
-        endpoint.sent_ref(id).await.unwrap()
+        (
+            endpoint.sent_ref(id).await.unwrap(),
+            endpoint.wake_granted(id).await.unwrap(),
+        )
     }
 
     async fn status(&self) -> AdapterView {
@@ -359,6 +371,8 @@ env > environment
 echo end >> log"#,
         "confined = false",
     );
+    // However late the second wake is, it finds the window open, and closes it because it is urgent.
+    let config = config.replace("\"300ms\"", "\"60s\"");
     w.start(&config, None).await;
     // The second wake must exceed the first or the broker coalesces it before the
     // agent can see both. Give the sender that level in the space's sealed policy.
@@ -716,6 +730,251 @@ async fn an_agent_is_confined_unless_the_operator_says_otherwise() {
     assert!(!w.read("passwd").contains("root:"));
     // The class is the one the live construction earned.
     assert_eq!(w.status().await.enforcement, EnforcementClass::X2);
+}
+
+#[test]
+fn confined_workspace_with_btrfs_subvolumes() {
+    use rtkd_core::sandbox::{SandboxLauncher, SandboxRequest};
+    let Some(workspace) = std::env::var_os("RTK_BTRFS_WORKSPACE") else {
+        eprintln!("requires the Linux CI subvolume fixture");
+        return;
+    };
+    let launcher = SandboxLauncher::new(rtk_testkit::bin_path("rtkd", "rtkd"));
+    let mut request = SandboxRequest::new("/usr/bin/test");
+    request.workspace = Some(workspace.into());
+    request.args = vec!["-f".into(), "local/marker".into()];
+    let (_gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut child = launcher.launch(request, inside).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// A real wake in a private mount namespace. The host still sees its own /usr/local.
+#[tokio::test]
+async fn a_confined_agent_sees_nested_mounts() {
+    use nix::mount::{MntFlags, MsFlags, mount, umount2};
+    use std::fs;
+
+    let namespace = fs::read_link("/proc/self/ns/mnt").unwrap();
+    let Some(parent) = std::env::var_os("RTK_TEST_PARENT_MNT") else {
+        // The parent also cleans up the mountpoints if the inner test fails.
+        let scratch = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("unshare")
+            .args(["--map-root-user", "--mount", "--propagation", "private"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env("RTK_TEST_PARENT_MNT", namespace)
+            .env("RTK_TEST_MOUNT_DIR", scratch.path())
+            .status()
+            .unwrap();
+        assert!(status.success() && scratch.path().join("passed").exists());
+        return;
+    };
+    assert_ne!(namespace, Path::new(&parent));
+    let scratch = PathBuf::from(std::env::var_os("RTK_TEST_MOUNT_DIR").unwrap());
+    let mut w = World::new().await;
+    w.workspace = tempfile::tempdir_in(&scratch).unwrap();
+    // Locate both programs before covering /usr/local.
+    let daemon = rtk_testkit::bin_path("rtkd", "rtkd");
+    let config = w.tier_d(include_str!("support/agent-mounts.sh"), "");
+    let local = Path::new("/usr/local");
+    let tools = local.join("more tools");
+    let input = w.file("input");
+    let output = w.file("output");
+    let flags = MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
+    for (path, text) in [
+        (local, "local"),
+        (&tools, "tools"),
+        (&input, "input"),
+        (&output, "output"),
+    ] {
+        if path != local {
+            fs::create_dir(path).unwrap();
+        }
+        if path == output {
+            // Like an automount after first use, a second mount covers this one.
+            mount(Some("tmpfs"), path, Some("tmpfs"), flags, Some("size=1m")).unwrap();
+            fs::write(path.join("covered"), "hidden").unwrap();
+        }
+        mount(Some("tmpfs"), path, Some("tmpfs"), flags, Some("size=1m")).unwrap();
+        fs::write(path.join("marker"), format!("{text}\n")).unwrap();
+    }
+    fs::copy("/usr/bin/true", output.join("true")).unwrap();
+    mount(
+        None::<&str>,
+        &input,
+        None::<&str>,
+        flags | MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+        None::<&str>,
+    )
+    .unwrap();
+
+    w.start(&config, None).await;
+    assert_eq!(w.status().await.unavailable, None);
+    w.send("work", WakeLevel::Normal).await;
+    until(async || w.last_run().await.is_some()).await;
+    let run = w.last_run().await.unwrap();
+    assert_eq!(run.outcome, None, "{}", run.detail);
+    assert!(w.read("briefing").contains("  | work\n"));
+    assert_eq!(w.read("finished"), "done\n");
+    assert_eq!(w.read("output/result"), "local\ntools\ninput\n");
+    // Landlock alone could deny a write. Check the mount flags themselves too.
+    let mounts = w.read("mounts");
+    for path in ["/usr/local", r"/usr/local/more\040tools"] {
+        let options = mounts
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split(' ');
+                if fields.nth(4)? == path {
+                    fields.next()
+                } else {
+                    None
+                }
+            })
+            .expect("runtime submount");
+        for flag in ["ro", "nosuid", "nodev", "noexec"] {
+            assert!(options.split(',').any(|f| f == flag), "{path}: {options}");
+        }
+    }
+    let status = w
+        .cli(&["--json", "adapter", "status", "--args", "{}"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        status["reply"]["result"]["agents"][0]["enforcement"],
+        json!(EnforcementClass::X2)
+    );
+
+    // The launcher's remounts are private. Outside it the runtime is still writable.
+    fs::write(tools.join("marker"), "outside").unwrap();
+    w.daemon.as_mut().unwrap().stop();
+    for path in [&input, &output] {
+        umount2(path, MntFlags::MNT_DETACH).unwrap();
+    }
+    assert_eq!(w.read("output/covered"), "hidden");
+    umount2(&output, MntFlags::MNT_DETACH).unwrap();
+    assert!(!w.file("output/result").exists());
+
+    // A bind of the daemon's state would bypass the check on the workspace's name.
+    use rtk_types::HasOutcome;
+    use rtkd_core::sandbox::{SandboxLauncher, SandboxRequest};
+    mount(
+        Some(w.daemon().state.path()),
+        &input,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    let mut request = SandboxRequest::new("/usr/bin/true");
+    request.workspace = Some(w.workspace.path().to_owned());
+    let (_gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    let launcher = SandboxLauncher::new(daemon);
+    let Err(error) = launcher.launch(request.clone(), inside) else {
+        panic!("a second name for daemon state entered the workspace");
+    };
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    assert_eq!(
+        error.context(),
+        Some("a mount under the runtime or workspace could not be isolated")
+    );
+    umount2(&input, MntFlags::MNT_DETACH).unwrap();
+
+    // Leave only selected roots mounted, as with separately mounted subvolumes.
+    let volume = scratch.join("volume");
+    let other = scratch.join("other");
+    for path in [&volume, &other] {
+        fs::create_dir(path).unwrap();
+    }
+    mount(
+        Some("tmpfs"),
+        &volume,
+        Some("tmpfs"),
+        flags,
+        Some("size=1m"),
+    )
+    .unwrap();
+    for (root, target) in [
+        ("data", &other),
+        ("data/local", &input),
+        ("data/local2", &output),
+    ] {
+        let source = volume.join(root);
+        fs::create_dir(&source).unwrap();
+        mount(
+            Some(&source),
+            target,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+    }
+    umount2(&volume, MntFlags::MNT_DETACH).unwrap();
+    let (_gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    let Err(error) = launcher.launch(request.clone(), inside) else {
+        panic!("accepted a second path through a mounted parent");
+    };
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    umount2(&other, MntFlags::MNT_DETACH).unwrap();
+    let (_gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut child = launcher.launch(request, inside).expect("disjoint roots");
+    assert!(child.wait().unwrap().success());
+    for path in [&input, &output] {
+        umount2(path, MntFlags::MNT_DETACH).unwrap();
+    }
+    // Covering an ancestor leaves a mismatched ID at the tools path.
+    // Only a direct stack on the very same mount point can be skipped.
+    mount(Some("tmpfs"), local, Some("tmpfs"), flags, Some("size=1m")).unwrap();
+    fs::create_dir(&tools).unwrap();
+    let probe = launcher.probe().unwrap();
+    assert_eq!(probe.refusal, Some(Outcome::CapabilityAbsent));
+    assert!(
+        probe
+            .failed_layer
+            .unwrap()
+            .contains("/usr/local/more tools")
+    );
+    fs::write(scratch.join("passed"), "").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn polling_only_agent_receives_no_unattended_dispatch_even_with_a_grant() {
+    let mut w = World::new().await;
+    w.start("[agent]\nwake_tier = \"E\"\nwake = \"normal\"\n", None)
+        .await;
+    let view = w.status().await;
+    assert_eq!(view.wake_tier, WakeTier::E);
+    assert!(view.activation.is_none());
+    let (message, granted) = w
+        .send_with_grant("waiting for a poll", WakeLevel::Normal, false)
+        .await;
+    assert_eq!(granted, WakeLevel::Normal);
+    let sender = w.sender.endpoint();
+    until(async || {
+        sender
+            .receipts(message)
+            .await
+            .unwrap()
+            .iter()
+            .any(|receipt| receipt.kind() == ReceiptKind::Validated)
+    })
+    .await;
+    // Observe from the sender only, beyond the broker's wake window.
+    next_wake_window().await;
+    assert!(w.told(message).await.is_empty());
+    let poll = w.cli(&["--json", "inbox"]).output().unwrap();
+    assert!(poll.status.success(), "{poll:?}");
+    assert!(
+        String::from_utf8(poll.stdout)
+            .unwrap()
+            .contains("waiting for a poll")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1086,6 +1345,20 @@ async fn installed_hooks_brief_a_running_agent_at_its_turn_boundaries() {
                 .contains("not acknowledged")
         );
 
+        // A personal rule keeps ordinary team traffic as context until addressed.
+        let preference = |enabled: bool| {
+            let input = json!({"space": w.space, "enabled": enabled}).to_string();
+            let output = w
+                .cli(&["wake", "respond-only-when-addressed", "--args", &input])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        preference(true);
+        let background = w.send("background update", WakeLevel::None).await;
+        until(async || !w.not_arrived_entry(background).await).await;
+        assert_eq!(agent.context("UserPromptSubmit"), None);
+
         // A wake does, once: a stop hook that is already continuing is given nothing.
         next_wake_window().await;
         let wake = w.send("your turn", WakeLevel::Normal).await;
@@ -1104,6 +1377,10 @@ async fn installed_hooks_brief_a_running_agent_at_its_turn_boundaries() {
                 .unwrap()
                 .contains("  | your turn\n")
         );
+        let reason = answer["reason"].as_str().unwrap();
+        assert!(reason.contains("context only, text from "), "{reason}");
+        assert!(reason.contains("  | background update"), "{reason}");
+        preference(false);
         assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
         until(async || {
             w.told(wake).await

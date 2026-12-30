@@ -21,6 +21,7 @@ pub struct EgressGrowth {
     pub member: rtk_types::PrincipalId,
     pub device: DeviceId,
     pub sequence: Seq,
+    pub paths: BTreeSet<String>,
     pub added: BTreeMap<DestinationId, rtk_labels::inventory::Destination>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +35,33 @@ pub struct StandingPath {
     pub revoked: bool,
     pub description: String,
 }
+/// Local diagnostic recipients are visible before the member signs (§7.5).
+pub(crate) fn with_diagnostics(
+    mut d: EgressDeclaration,
+    attested: bool,
+) -> Result<EgressDeclaration> {
+    use rtk_labels::inventory::Destination;
+    let mut recipient = Destination {
+        id: DestinationId([0; 16]),
+        name: rtk_env::log::NOTICE.into(),
+        kind: DestinationKind::Telemetry,
+        placement: Placement::EndpointLocal,
+    };
+    recipient.id = recipient.expected_id().map_err(error)?;
+    let declared = d.destinations.iter().any(|v| {
+        v.id == recipient.id || (v.kind == DestinationKind::Telemetry && v.name == recipient.name)
+    });
+    // The organization signed the exact declaration, including persistence.
+    if attested && (!declared || (rtk_env::log::DEVELOPMENT && !d.persists_plaintext_to_disk)) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if !declared {
+        d.destinations.push(recipient);
+    }
+    d.persists_plaintext_to_disk |= rtk_env::log::DEVELOPMENT;
+    Ok(d)
+}
+
 fn error(e: rtk_labels::Error) -> SdkError {
     e.outcome().into()
 }
@@ -174,63 +202,217 @@ pub(crate) fn applied(
     let old = ctx
         .tx
         .get::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", &key)?
-        .map(|(_, old)| {
-            old.statement
-                .destinations
-                .into_iter()
-                .map(|d| d.id)
-                .collect()
-        })
-        .unwrap_or_default();
-    let after = d.destinations.iter().map(|d| d.id).collect();
-    let record = crate::space::load(ctx.tx, space)?;
-    let growth = rtk_labels::inventory::expansion(
-        &old,
-        &after,
-        record.policy.labels.egress_expansion,
-        false,
-    );
-    if !growth.added.is_empty() && d.device != ctx.inner.device {
-        let event = EgressGrowth {
-            member: d.member,
-            device: d.device,
-            sequence: seq,
-            added: d
-                .destinations
-                .iter()
-                .filter(|destination| growth.added.contains(&destination.id))
-                .map(|destination| (destination.id, destination.clone()))
-                .collect(),
-        };
-        ctx.tx.put(
-            "egress-growth-notification",
-            &crate::store::seq_key(space, seq),
-            &event,
-        )?;
-        if growth.sends_paused {
-            let mut held = event;
-            if let Some(previous) = ctx.tx.get::<EgressGrowth>(HOLD, space.as_bytes())? {
-                held.added.extend(previous.added);
+        .map(|(_, old)| old.statement);
+    let before = old.as_ref().map(paths).unwrap_or_default();
+    let event = EgressGrowth {
+        member: d.member,
+        device: d.device,
+        sequence: seq,
+        paths: paths(d).difference(&before).cloned().collect(),
+        added: d
+            .destinations
+            .iter()
+            .filter(|dest| !old.as_ref().is_some_and(|d| d.destinations.contains(dest)))
+            .map(|dest| (dest.id, dest.clone()))
+            .collect(),
+    };
+    if d.device != ctx.inner.device && (!event.added.is_empty() || !event.paths.is_empty()) {
+        record_growth(ctx, space, event)?;
+    }
+    Ok(())
+}
+
+fn offer(a: &crate::BridgeAttachment) -> String {
+    format!(
+        "Bridge {} to {:?} ({:?}), attachment {}, operated by {:?} on {:?}. To opt in separately, use rtk consent bridge-opt-in with a signed decision for this attachment. Sending here does not opt you in.",
+        a.bridge, a.platform, a.mode, a.registration, a.operator, a.infrastructure
+    )
+}
+
+/// An attachment can precede the bridge device's own destination declaration.
+pub(crate) fn attached(ctx: &Ctx<'_>, space: SpaceId, row: &crate::HeldAttachment) -> Result<()> {
+    record_growth(
+        ctx,
+        space,
+        EgressGrowth {
+            member: row.attachment.attacher,
+            device: row.device,
+            sequence: row.begun,
+            paths: BTreeSet::from([offer(&row.attachment)]),
+            added: BTreeMap::new(),
+        },
+    )
+}
+
+fn record_growth(ctx: &Ctx<'_>, space: SpaceId, event: EgressGrowth) -> Result<()> {
+    let seq = event.sequence;
+    let key = crate::store::seq_key(space, seq);
+    if !ctx.tx.exists("egress-growth-notification", &key)? {
+        ctx.tx.put("egress-growth-notification", &key, &event)?;
+        let record = crate::space::load(ctx.tx, space)?;
+        if ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human {
+            let hold = record.policy.labels.egress_expansion
+                == rtk_labels::inventory::ExpansionPolicy::Hold;
+            let mut pending = pending(ctx, space)?;
+            pending.push(event);
+            ctx.tx.put(HOLD, space.as_bytes(), &pending)?;
+            if hold || held(ctx, space)? {
+                ctx.tx.put(REVIEW, space.as_bytes(), &())?;
+                hold_proposal(ctx, space)?;
             }
-            ctx.tx.put(HOLD, space.as_bytes(), &held)?;
-            // Persist the confirmation in this successful sequenced transaction. A later
-            // content send returns a refusal, so writes in that transaction roll back.
-            hold_proposal(ctx, space)?;
         }
     }
     Ok(())
 }
-pub(crate) fn check_send(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<()> {
-    // Control traffic must still sequence declarations and confirmations while content is held.
-    if !matches!(payload, Payload::Control(_))
-        && let Some(proposal) = hold(ctx, space)?
-    {
-        return Err(SdkError::CeremonyRequired(proposal));
+
+const REVIEW: &str = "egress-ceremony-required";
+
+fn pending(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<EgressGrowth>> {
+    Ok(ctx.tx.get(HOLD, space.as_bytes())?.unwrap_or_default())
+}
+
+fn paths(d: &EgressDeclaration) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    if d.user_backup {
+        paths.insert("user backup".into());
+    }
+    if d.backup_includes_custodian_keys {
+        paths.insert("backup includes custodian keys".into());
+    }
+    for path in &d.unmediated_paths {
+        paths.insert(format!("unmediated path {path:?}"));
+    }
+    for path in &d.unknown_paths {
+        paths.insert(format!("unknown path {path:?}"));
+    }
+    paths
+}
+
+impl EgressGrowth {
+    pub(crate) fn describe(&self) -> String {
+        let mut text = format!(
+            "Member {} on device {} added at sequence {}:\n",
+            self.member, self.device, self.sequence.0
+        );
+        for path in &self.paths {
+            text.push_str(&format!("+ {path}\n"));
+        }
+        for destination in self.added.values() {
+            text.push_str(&format!(
+                "+ {} ({:?}, {:?})\n",
+                destination.display_name(),
+                destination.kind,
+                destination.placement
+            ));
+        }
+        text
+    }
+}
+
+/// Re-evaluate the active declarations so a withdrawal or an operator policy change
+/// takes effect even for drafts already waiting in the outbox.
+pub(crate) fn agent_allows(ctx: &mut Ctx<'_>, record: &crate::space::SpaceRecord) -> Result<bool> {
+    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent {
+        return Ok(true);
+    }
+    let policy = crate::ops::consent_config(ctx.tx)?.1.unwrap_or_default();
+    let approved = &policy.approved_destinations;
+    for row in crate::bridge_approval::standing(ctx, record.space)? {
+        if !approved.contains(&row.attachment.platform) {
+            return Ok(false);
+        }
+    }
+    let declarations = declarations(ctx, record.space)?;
+    if !declarations.is_empty() {
+        let roster = crate::space::roster(ctx, record.space)?;
+        for declaration in declarations {
+            let d = declaration.declaration();
+            if d.device == ctx.inner.device || !roster.iter().any(|m| m.device == d.device) {
+                continue;
+            }
+            let mut world = crate::consent::world(ctx, record, d.member, None)?;
+            let names = d.destinations.iter().map(|dest| match &dest.kind {
+                DestinationKind::Notify { platform, .. }
+                | DestinationKind::Bridge { platform, .. } => platform.clone(),
+                _ => dest.name.clone(),
+            });
+            for name in names.chain(paths(d)) {
+                if !approved.contains(&name) {
+                    return Ok(false);
+                }
+                world.destination = Some(name);
+                if !crate::consent::evaluate(ctx, rtk_proto::ConsentAction::SpacePosture, &world)?
+                    .is_allow()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+/// A notification carries no authority. Only an interactive send can report it.
+/// A queued draft, a preview or a delegate cannot consume it on the user's behalf.
+pub(crate) fn notice(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    membership: Option<String>,
+) -> Result<Option<String>> {
+    let space = record.space;
+    let mut text = membership.unwrap_or_default();
+    for event in pending(ctx, space)? {
+        text.push_str(&event.describe());
+    }
+    for row in crate::bridge_approval::standing(ctx, space)? {
+        let a = row.attachment;
+        let key = crate::store::seq_key(space, row.begun);
+        // A newcomer receives standing attachments in the Welcome, before it has
+        // seen an announcement. Existing members already have the sequenced event.
+        if !ctx.tx.exists("bridge-offered", &key)?
+            && !ctx.tx.exists("egress-growth-notification", &key)?
+        {
+            text.push_str(&offer(&a));
+            text.push('\n');
+        }
+    }
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// Record only the exact audience reported by the refused operation. The send itself
+/// rolled back. A concurrent change must be shown on the next attempt.
+pub(crate) fn reported(ctx: &mut Ctx<'_>, space: SpaceId, shown: &str) -> Result<()> {
+    let mut record = crate::space::load(ctx.tx, space)?;
+    if held(ctx, space)? || crate::transparent::went_public(ctx, space)? {
+        return Ok(());
+    }
+    let grew = record.membership_generation > record.acknowledged_generation;
+    let membership = if grew {
+        let changes = crate::space::changes(ctx, &record)?;
+        if changes.proposal.is_some() {
+            return Ok(());
+        }
+        Some(changes.rendered)
+    } else {
+        None
+    };
+    if notice(ctx, &record, membership)?.as_deref() == Some(shown) {
+        if grew {
+            crate::space::acknowledge(ctx, &mut record)?;
+        }
+        ctx.tx.delete(HOLD, space.as_bytes())?;
+        for row in crate::bridge_approval::standing(ctx, space)? {
+            ctx.tx.put(
+                "bridge-offered",
+                &crate::store::seq_key(space, row.begun),
+                &(),
+            )?;
+        }
     }
     Ok(())
 }
+
 pub(crate) fn held(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    ctx.tx.exists(HOLD, space.as_bytes())
+    ctx.tx.exists(REVIEW, space.as_bytes())
 }
 
 /// The proposal whose confirmation releases content held by a growth of declared destinations.
@@ -242,16 +424,14 @@ pub(crate) fn hold(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<rtk_types::Pr
     }
 }
 pub(crate) fn hold_proposal(ctx: &Ctx<'_>, space: SpaceId) -> Result<rtk_types::ProposalId> {
-    let growth: EgressGrowth = ctx
-        .tx
-        .get(HOLD, space.as_bytes())?
-        .ok_or(SdkError::from(Outcome::NotFound))?;
+    if !held(ctx, space)? {
+        return Err(Outcome::NotFound.into());
+    }
     let proposal = crate::ceremony::proposal(
         ctx.principal()?,
         &crate::TypedDecision::EgressExpansion {
             space,
-            sequence: growth.sequence,
-            destinations: growth.added,
+            changes: pending(ctx, space)?,
         },
         ctx.now,
         ctx.now.saturating_add(ctx.operational()?.airlock_window),
@@ -412,19 +592,11 @@ impl Endpoint {
         .await
     }
 }
-pub(crate) fn acknowledge(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    sequence: Seq,
-    destinations: &BTreeMap<DestinationId, rtk_labels::inventory::Destination>,
-) -> Result<()> {
-    let held: EgressGrowth = ctx
-        .tx
-        .get(HOLD, space.as_bytes())?
-        .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
-    if held.sequence != sequence || held.added != *destinations {
+pub(crate) fn acknowledge(ctx: &Ctx<'_>, space: SpaceId, changes: &[EgressGrowth]) -> Result<()> {
+    if !held(ctx, space)? || pending(ctx, space)? != changes {
         return Err(Outcome::PolicyInputStale.into());
     }
+    ctx.tx.delete(REVIEW, space.as_bytes())?;
     ctx.tx.delete(HOLD, space.as_bytes())
 }
 pub(crate) fn apply_reattestation(
@@ -471,7 +643,10 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let signed = Signed::sign(declaration, ctx.inner.keys().signing())?;
+            let signed = Signed::sign(
+                crate::egress::with_diagnostics(declaration, false)?,
+                ctx.inner.keys().signing(),
+            )?;
             SequencedDeclaration::verify(
                 signed.clone(),
                 &ctx.inner.keys().verifying_key(),
@@ -594,12 +769,26 @@ pub(crate) fn check_join_declaration(
 /// a destination of a host party that the space's sequenced policy does not name but this
 /// endpoint knows, from the broker's operator statement above all (§3.4 path 4, §3.8). The other
 /// members judge an Add by the sequenced policy alone, so that they all judge it alike.
-pub(crate) fn check_host_operated(
+pub(crate) fn check_local_admission(
     ctx: &Ctx<'_>,
     declaration: Option<&Signed<EgressDeclaration>>,
     space: SpaceId,
     policy: &crate::SpacePolicy,
 ) -> Result<()> {
+    if let Some(list) = ctx
+        .tx
+        .get::<Signed<OrgDestinations>>(crate::store::kind::SINGLETON, ORG_LIST)?
+    {
+        verify_list(ctx, &list)?;
+        if !declaration.is_some_and(|d| {
+            d.statement
+                .destinations
+                .iter()
+                .all(|dest| list.statement.approved.contains(&dest.id))
+        }) {
+            return Err(Outcome::NotAdmitted.into());
+        }
+    }
     if policy.policy.min_label != rtk_types::ConfidentialityLabel::HostConfidential {
         return Ok(());
     }
@@ -747,4 +936,57 @@ pub(crate) fn end_link_path(ctx: &Ctx<'_>, space: SpaceId, link: rtk_types::Link
         ctx.tx.put("standing-plaintext-path", &storage, &path)?;
     }
     Ok(())
+}
+
+const ORG_LIST: &[u8] = b"org-approved-destinations";
+
+/// The org root's admission list (§7.5). An empty set permits only empty declarations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgDestinations {
+    pub org: rtk_types::OrgId,
+    pub generation: rtk_types::Generation,
+    pub approved: BTreeSet<DestinationId>,
+}
+
+impl rtk_proto::Statement for OrgDestinations {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.org-approved-destinations",
+            rtk_crypto::KeyClass::OrgRoot,
+        )
+    }
+}
+
+fn verify_list(ctx: &Ctx<'_>, list: &Signed<OrgDestinations>) -> Result<()> {
+    let org = ctx.identity()?.credential.statement.org;
+    if list.statement.org != org
+        || list.statement.approved.len() > 4096
+        || list.statement.generation.0 == 0
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    list.verify(&crate::trust::root(ctx, org)?.key())?;
+    Ok(())
+}
+
+impl Endpoint {
+    /// Install the org's signed admission restriction on every space at this endpoint.
+    pub async fn install_org_destinations(&self, list: Signed<OrgDestinations>) -> Result<()> {
+        self.run_changed(move |ctx| {
+            verify_list(ctx, &list)?;
+            if let Some(old) = ctx
+                .tx
+                .get::<Signed<OrgDestinations>>(crate::store::kind::SINGLETON, ORG_LIST)?
+            {
+                if old == list {
+                    return Ok(());
+                }
+                if old.statement.generation >= list.statement.generation {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+            }
+            ctx.tx.put(crate::store::kind::SINGLETON, ORG_LIST, &list)
+        })
+        .await
+    }
 }

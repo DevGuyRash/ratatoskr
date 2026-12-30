@@ -63,6 +63,7 @@ impl Process {
                 .unwrap()
         };
         command
+            .env("RTK_LOG_DIRECTORY", rtk_testkit::test_logs())
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(output(&stdout))
@@ -247,7 +248,7 @@ impl Daemon {
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
         let authorization =
             zeroize::Zeroizing::new(token.authorization_header().as_str().to_owned());
-        let mut command = Command::new(executable);
+        let mut command = rtk_testkit::crash_command(executable);
         command
             .args(["run", "--state-dir"])
             .arg(state)
@@ -261,10 +262,6 @@ impl Daemon {
         }
         if partner_test {
             command.env("RTK_E2E_PARTNERS", "1");
-        }
-        // What the daemon logs, for whoever looks for the cause of a failure.
-        if let Some(filter) = std::env::var_os("RTK_E2E_LOG") {
-            command.env("RUST_LOG", filter);
         }
         let mut process = Process::spawn(command, &state.join("captures"), "daemon");
         process
@@ -417,6 +414,7 @@ impl Daemon {
         let state = self.state.path();
         command
             .env_clear()
+            .env("RTK_LOG_DIRECTORY", rtk_testkit::test_logs())
             .env("RTK_API_SOCKET", state.join("api/rtkd.sock"));
         // `up` binds the folder it runs in to its device (§4.4), so each daemon has its own, and so
         // has an agent that the command names. That one's credential comes from the daemon.

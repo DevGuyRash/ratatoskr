@@ -103,6 +103,8 @@ pub mod ops {
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
     pub const BURN: &str = "authority.burn";
+    pub const CHECK_PROJECTION: &str = "authority.check-projection";
+    pub const PROJECTION_BURN: &str = "authority.projection-burn";
     /// [`RevokeSubmit`](super::RevokeSubmit).
     pub const REVOKE: &str = "authority.revoke";
     /// [`PrincipalStatusSubmit`](super::PrincipalStatusSubmit).
@@ -250,6 +252,9 @@ pub enum Report {
 /// A page of the reports kept for the calling device; empty when none is left.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptReports {
+    /// Highest report number evicted without acknowledgment. Never advances on an ACK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_through: Option<u64>,
     /// The space.
     pub space: SpaceId,
     /// The reports, oldest first.
@@ -857,6 +862,25 @@ pub struct Accepted {
     pub data: Option<Vec<u8>>,
 }
 
+/// Possession of the exact original references permits only this one-bit
+/// question. No destination name or source header crosses the boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckProjection {
+    pub sources: Vec<MessageRef>,
+    pub salt: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionStatus {
+    pub end: Signed<rtk_proto::ProjectionEnd>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionBurn {
+    pub target: MessageRef,
+    pub end: rtk_proto::ProjectionProof,
+}
+
 /// An explicit burn by a holder of `burn` (§8.4): the signed request names the message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BurnSubmit {
@@ -920,31 +944,7 @@ pub enum RemovalGround {
     RecoveryCode,
 }
 
-/// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
-/// An enrollment-link issuer records `probationary = true` before releasing the credential;
-/// only a later authority-signed version may end that probation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrincipalStatus {
-    /// The principal whose enrollment this describes.
-    pub principal: PrincipalId,
-    /// Its issuing org.
-    pub org: OrgId,
-    /// Monotonically increasing status version, starting at one.
-    pub version: u64,
-    /// Whether principal-level probation is in force.
-    pub probationary: bool,
-    /// Authority issuance time.
-    pub issued_at: Timestamp,
-}
-
-impl rtk_proto::Statement for PrincipalStatus {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.broker.principal-status",
-            rtk_crypto::KeyClass::IdentityAuthority,
-        )
-    }
-}
+pub use rtk_identity::PrincipalStatus;
 
 /// Authority-signed enrollment status, transportable through any authenticated session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1226,6 +1226,12 @@ pub struct IntroductionCards {
 pub enum IntroductionStep {
     /// The sender's invitation.
     Introduce(serde_bytes::ByteBuf),
+    /// Retry with an existing shared roster the recipient's broker can check (§12.9).
+    /// The proposed space stays sealed.
+    FromMember {
+        shared_space: SpaceId,
+        sealed: serde_bytes::ByteBuf,
+    },
     /// The recipient's answer. A later answer replaces it until the sender admits one.
     Answer(serde_bytes::ByteBuf),
     /// The recipient's refusal of the Welcome it was sent: it takes no part in the join, and asks
@@ -1687,6 +1693,13 @@ frame_body!(
     ops::APPROVAL_CONSUMPTION_STATUS
 );
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
+frame_body!(CheckProjection, AUTHORITY_CAP, ops::CHECK_PROJECTION);
+frame_body!(
+    ProjectionStatus,
+    AUTHORITY_CAP,
+    "authority.projection-status"
+);
+frame_body!(ProjectionBurn, AUTHORITY_CAP, ops::PROJECTION_BURN);
 frame_body!(IdentitySubmit, AUTHORITY_CAP, ops::IDENTITY_SUBMIT);
 frame_body!(IdentityReceipt, AUTHORITY_CAP, ops::IDENTITY_RECEIPT);
 frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);
@@ -2226,6 +2239,9 @@ pub enum LogRecord {
 /// A sequenced application message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageRecord {
+    /// The coordinator's decision on this decline, retained for catch-up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claim_exhausted: bool,
     /// The sender-signed header.
     pub header: SignedHeader,
     /// The MLS ciphertext, or the clear message, as it was sent.
@@ -2488,6 +2504,7 @@ impl Signer<'_> {
         };
         let annotation = DeliveryAnnotation {
             readmitted,
+            claim_exhausted: matches!(record,LogRecord::Message(message) if message.claim_exhausted),
             space,
             seq,
             generation,

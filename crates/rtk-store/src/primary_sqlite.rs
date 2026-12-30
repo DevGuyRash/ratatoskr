@@ -51,6 +51,18 @@ impl SqlitePrimaryStore {
     }
     fn new(path: Option<&Path>) -> StoreResult<Self> {
         let database = Database::open(path, migrate)?;
+        Self::from_database(path, database)
+    }
+
+    /// §5.1. Open under the embedded broker's exclusive lock. The flag means that the
+    /// separately retained record is newer. Declare a restore before using the store.
+    pub fn open_observed(path: &Path, record: &Path) -> StoreResult<(Self, bool)> {
+        Self::check_layout(path)?;
+        let (database, older) = Database::open_observed(path, migrate, record)?;
+        Ok((Self::from_database(Some(path), database)?, older))
+    }
+
+    fn from_database(path: Option<&Path>, database: Database) -> StoreResult<Self> {
         let path = path
             .map(std::fs::canonicalize)
             .transpose()
@@ -152,6 +164,24 @@ impl PrimaryStore for SqlitePrimaryStore {
                 )
                 .map_err(sqlite_error)?;
                 Ok(())
+            })
+            .await
+    }
+    async fn generation(&self, space: SpaceId) -> StoreResult<Generation> {
+        self.database
+            .read(move |db| {
+                check_active_space(db, space)?;
+                let generation = db
+                    .query_row(
+                        "SELECT generation FROM sequencer WHERE space_id=?1",
+                        [space.as_bytes()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?;
+                generation.map_or(Ok(Generation(0)), |found| {
+                    i64_u64(found, "generation").map(Generation)
+                })
             })
             .await
     }
@@ -307,20 +337,7 @@ impl SequencedTxn for SqliteSequencedTxn {
         Ok(item)
     }
     async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
-        let space = self.space;
-        self.session
-            .call(move |db| {
-                let sql = "SELECT ciphertext FROM space_log
-                       WHERE space_id=?1 AND seq=?2 AND burned=0";
-                db.query_row(
-                    sql,
-                    params![space.as_bytes(), u64_i64(seq.0, "sequence")?],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_error)
-            })
-            .await
+        read_ciphertext(&mut self.session, self.space, seq).await
     }
     async fn queue_recipients(
         &mut self,
@@ -385,6 +402,23 @@ impl SequencedTxn for SqliteSequencedTxn {
     async fn queue(&mut self, recipient: DeviceId) -> StoreResult<Vec<Seq>> {
         let s = self.space;
         self.session.call(move |db| { let mut q=db.prepare("SELECT seq FROM queue_pointers WHERE space_id=?1 AND recipient=?2 ORDER BY seq").map_err(sqlite_error)?; let rows=q.query_map(params![s.as_bytes(),recipient.as_bytes()],|r|r.get::<_,i64>(0)).map_err(sqlite_error)?; rows.map(|r|i64_u64(r.map_err(sqlite_error)?,"sequence").map(Seq)).collect() }).await
+    }
+    async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
+        let space = self.space;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    "DELETE FROM queue_pointers WHERE space_id=?1 AND recipient=?2 AND seq=?3",
+                    params![
+                        space.as_bytes(),
+                        recipient.as_bytes(),
+                        u64_i64(seq.0, "sequence")?
+                    ],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
     }
     async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
         let space = self.space;
@@ -555,6 +589,8 @@ fn check_lease(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreR
 }
 /// Transactional derived journal state and progress on the shard writer.
 pub struct SqliteApplyTxn {
+    // A different shard owns deployment state. Keep its writer until this commit.
+    deployment: Option<Session>,
     database: Database,
     lease: Option<SequencerLease>,
     reservations: Reservations,
@@ -613,6 +649,35 @@ async fn apply_session(
         }
         Ok(())
     }).await
+}
+
+impl SqlitePrimaryStore {
+    async fn begin_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+        root: &Self,
+    ) -> StoreResult<(SqliteApplyTxn, Option<Vec<u8>>)> {
+        let mut tx = self
+            .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
+            .await?;
+        tx.session
+            .call(move |db| check_active_space(db, space))
+            .await?;
+        // The first shard's BEGIN IMMEDIATE serializes all starts, irrespective of
+        // state.dir. No other shard is needed while its writer is held.
+        if self.path != root.path {
+            tx.deployment = Some(apply_session(&root.database, Scope::Deployment, None).await?);
+        }
+        let session = tx.deployment.as_mut().unwrap_or(&mut tx.session);
+        let completed = session
+            .call(move |db| {
+                journal_values(db, JournalKind::Evidence, Scope::Deployment, &[key])
+                    .map(|mut values| values.pop().flatten())
+            })
+            .await?;
+        Ok((tx, completed))
+    }
 }
 
 impl crate::ObjectJournalIndex for SqlitePrimaryStore {
@@ -676,6 +741,13 @@ impl crate::ObjectJournalIndex for SqlitePrimaryStore {
 }
 
 impl JournalApplier for SqlitePrimaryStore {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        self.begin_mark(space, key, self).await
+    }
     type ApplyTxn = SqliteApplyTxn;
     async fn begin_apply(
         &self,
@@ -693,6 +765,7 @@ impl JournalApplier for SqlitePrimaryStore {
                 })
                 .await?;
             Ok(SqliteApplyTxn {
+                deployment: None,
                 session,
                 kind,
                 head,
@@ -802,6 +875,26 @@ impl JournalApplier for SqlitePrimaryStore {
             .await
     }
 }
+async fn read_ciphertext(
+    session: &mut Session,
+    space: SpaceId,
+    seq: Seq,
+) -> StoreResult<Option<Vec<u8>>> {
+    session
+        .call(move |db| {
+            let sql = "SELECT ciphertext FROM space_log
+                       WHERE space_id=?1 AND seq=?2 AND burned=0";
+            db.query_row(
+                sql,
+                params![space.as_bytes(), u64_i64(seq.0, "sequence")?],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_error)
+        })
+        .await
+}
+
 impl ApplyTxn for SqliteApplyTxn {
     fn staging_directory(&self) -> Option<PathBuf> {
         match &self.reservations {
@@ -975,6 +1068,9 @@ impl ApplyTxn for SqliteApplyTxn {
         self.session
             .call(move |db| write_claim(db, space_scope(scope)?, &claim))
             .await
+    }
+    async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
+        read_ciphertext(&mut self.session, space_scope(self.head.scope)?, seq).await
     }
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let scope = self.head.scope;

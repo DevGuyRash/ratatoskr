@@ -1066,6 +1066,7 @@ async fn a_stranger_joins_300_members() {
                 policy: Some(policy),
                 discoverability: rtk_types::Discoverability::Listed,
                 confidentiality: rtk_types::Confidentiality::Sealed,
+                default_burn: None,
                 retention: None,
                 group: Default::default(),
                 witness_k: None,

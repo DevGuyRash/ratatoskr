@@ -62,6 +62,9 @@ const NOTICE_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_depth: 24,
     max_seq_len: 256,
 };
+// The broker allows thirty seconds for an admitted page, which it may have to ask the principal's
+// home for, plus its lookup round.
+const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 /// How long an identity submission waits for the sequencer's receipt.
 const SUBMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// Identity-log pages one read of a journal takes at most, each of at most the broker's page of
@@ -2120,7 +2123,7 @@ impl Endpoint {
                 space: None,
                 org: None,
             };
-            let page: IdentityLog = client.request(&read, SUBMIT_TIMEOUT).await?;
+            let page: IdentityLog = client.request(&read, PAGE_TIMEOUT).await?;
             let (through, _, _) = checked(&key, principal, after, page.clone())?;
             pages.push(page);
             if through == after {
@@ -2384,13 +2387,7 @@ impl Endpoint {
             if let Some((_, through, notices)) = saved.filter(|(signer, _, _)| *signer == key) {
                 (through, notices, None)
             } else {
-                // A space's sequencer may have to ask the broker of the principal's home first.
-                let wait = if read.space.is_some() {
-                    std::time::Duration::from_secs(40)
-                } else {
-                    SUBMIT_TIMEOUT
-                };
-                let page: IdentityLog = client.request(&read, wait).await?;
+                let page: IdentityLog = client.request(&read, PAGE_TIMEOUT).await?;
                 self.run(move |ctx| {
                     let (through, notices, read_at) = checked(&key, principal, after, page)?;
                     if through > after && read_through(ctx, principal)? <= after {
@@ -2592,7 +2589,8 @@ impl Endpoint {
         let mut turns = self.run(member_reads).await?;
         let mut reading = FuturesUnordered::new();
         let width = if news.is_some() { 7 } else { 1 };
-        let cutoff = tokio::time::Instant::now() + SUBMIT_TIMEOUT;
+        // One slow page does not end the round for the journals behind it.
+        let cutoff = tokio::time::Instant::now() + PAGE_TIMEOUT;
         let mut issued = 0;
         loop {
             // Seven general places, plus one for a direct home read even behind a
@@ -2691,7 +2689,7 @@ impl Endpoint {
                         space: (!own).then_some(space),
                         org: if own { None } else { org },
                     },
-                    SUBMIT_TIMEOUT,
+                    PAGE_TIMEOUT,
                 )
                 .await?;
             if !page.entries.is_empty() {

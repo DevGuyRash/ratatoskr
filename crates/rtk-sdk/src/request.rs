@@ -428,6 +428,7 @@ pub(crate) fn close(
     })?;
     tx.put("request-lifecycle", &lifecycle_key, &lifecycle)?;
     crate::request_close::changed(tx, held.space, held.request_id())?;
+    crate::effect::replay::changed(tx, held.space, held.request_id());
     held.result = Some((status, message));
     store(tx, &held)
 }

@@ -49,6 +49,9 @@ impl<P: JournalApplier> PrimaryStore for Watch<'_, P> {
     async fn ensure_space(&self, s: SpaceId) -> StoreResult<()> {
         self.primary.ensure_space(s).await
     }
+    async fn generation(&self, s: SpaceId) -> StoreResult<Generation> {
+        self.primary.generation(s).await
+    }
     async fn advance_generation(&self, s: SpaceId, g: Generation, h: BrokerId) -> StoreResult<()> {
         self.primary.advance_generation(s, g, h).await
     }

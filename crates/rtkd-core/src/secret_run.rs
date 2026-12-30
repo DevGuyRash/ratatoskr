@@ -141,8 +141,8 @@ pub(crate) mod implementation {
         policy_keys: Arc<rtk_crypto::FileKeyStore>,
         principal: rtk_types::PrincipalId,
         record: crate::secret_state::Usable,
-        /// Where the daemon keeps the ends of this principal's own secrets.
-        state_dir: PathBuf,
+        /// The caller and endpoint whose authority is rechecked at guest readiness.
+        context: Arc<DispatchContext>,
         /// The revoked principals and devices among those the secret descends from.
         revoked: Vec<Vec<u8>>,
         /// The mounted clauses: the mount's own, or every allowed operation of a typed mount's
@@ -213,7 +213,10 @@ pub(crate) mod implementation {
             if let Some(live) = &self.behalf {
                 live.require_active()?;
             }
-            crate::secret_state::require_not_ended(&self.state_dir, self.record.policy.handle)?;
+            crate::secret_state::require_not_ended(
+                &self.context.state_dir,
+                self.record.policy.handle,
+            )?;
             crate::bound_use::require_path(
                 &self.endpoint,
                 self.record.space,
@@ -510,7 +513,7 @@ pub(crate) mod implementation {
             let started = ledger.is_some();
             self.decided.store(true, Ordering::SeqCst);
             self.binding.begun.store(true, Ordering::SeqCst);
-            let work = self.proxy.authorize(call);
+            let work = self.proxy.authorize(call, None);
             let answer = match ledger {
                 Some(ledger) => {
                     provider_budget::watch(
@@ -691,7 +694,18 @@ pub(crate) mod implementation {
                 }
                 None => {
                     binding.begun.store(true, Ordering::SeqCst);
-                    let answer = proxy.authorize(call).await?;
+                    let gate = binding
+                        .clause(&request.use_name)?
+                        .form
+                        .is_veiled()
+                        .then_some(crate::custody::control::Gate {
+                            context: &binding.context,
+                            record: &binding.record,
+                            name: &request.use_name,
+                            enforcement: binding.enforcement,
+                            behalf: binding.behalf.as_deref(),
+                        });
+                    let answer = proxy.authorize(call, gate).await?;
                     let refused = matches!(answer.result, UseResult::Refused(_));
                     if refused && !answer.in_doubt() {
                         binding.begun.store(false, Ordering::SeqCst);
@@ -857,7 +871,11 @@ pub(crate) mod implementation {
             rtk_sdk::EffectOutcome::Done { .. } => Ok(()),
             // The custodian's definite refusal (budget, rate, policy, revocation, expiry)
             // is the run's outcome, in the PRD's exact words.
-            rtk_sdk::EffectOutcome::FailedDefinite { response, .. } => {
+            rtk_sdk::EffectOutcome::FailedDefinite {
+                response,
+                result: Some(_),
+                ..
+            } => {
                 let answer: rtk_custodian::protocol::UseAnswer =
                     rtk_codec::from_slice(&response.body)
                         .map_err(|_| Error::malformed("secret effect answer"))?;
@@ -870,12 +888,16 @@ pub(crate) mod implementation {
                 Outcome::OutcomeUnknown { reason },
                 "secret effect outcome",
             )),
-            rtk_sdk::EffectOutcome::Recovered { .. } | rtk_sdk::EffectOutcome::Abandoned => {
-                Err(Error::refused(
-                    Outcome::Failed,
-                    "secret effect ended without this run's call",
-                ))
-            }
+            rtk_sdk::EffectOutcome::DoneWithoutAnswer { .. } => Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "the secret was used, and this run does not have the answer",
+            )),
+            rtk_sdk::EffectOutcome::FailedDefinite { result: None, .. }
+            | rtk_sdk::EffectOutcome::Recovered { .. }
+            | rtk_sdk::EffectOutcome::Abandoned => Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "secret effect ended without this run's call",
+            )),
         }
     }
 
@@ -1056,9 +1078,9 @@ pub(crate) mod implementation {
         let used = Arc::new(AtomicBool::new(false));
         let result = async {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
-            crate::secret_reception::carry_feed(&endpoint,&peer,mount.handle).await?;
+            crate::secret_reception::carry_feed(&endpoint,&peer,mount.handle, record.policy.carry_key.as_ref().map(|_| record.gift)).await?;
             crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
-            let binding = Binding { approvals: context.lifecycle.approvals.clone(), caller: context.caller.map(|caller| caller.token), invocation, endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone(), used: used.clone() };
+            let binding = Binding { approvals: context.lifecycle.approvals.clone(), caller: context.caller.map(|caller| caller.token), invocation, endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, context: context.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone(), used: used.clone() };
             // Recheck D4 in this cell. Only the creator publishes the grant.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
@@ -1082,7 +1104,7 @@ pub(crate) mod implementation {
             let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
             ToolBootstrap { environment, files: BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]) }.send(&mut gate)?;
             drop(gate);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let deadline = tokio::time::Instant::now() + proxy.info.request_deadline();
             let mut pending = next_event(proxy.clone());
             let ended = async {
                 match &binding.behalf {

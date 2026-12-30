@@ -79,7 +79,10 @@ async fn make_links(env: &Env, address: SocketAddr, count: usize) -> Vec<live_li
     links
 }
 
-async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made]) {
+async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made], reference: bool) {
+    // The broker also holds ordinary misses until its LINK_LOOKUP deadline.
+    // Only the smoke workload tolerates a transient miss after that long.
+    const LINK_LOOKUP: Duration = Duration::from_millis(250);
     let start = Instant::now();
     // Ten independent readers, each below the ordinary 120/min per-address limit.
     let clients: Vec<_> = (1..=10)
@@ -96,14 +99,20 @@ async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made]) {
             let made = &links[i % links.len()];
             async move {
                 sleep_until(start + Duration::from_millis(60 * i as u64)).await;
-                let response = client
-                    .request(
-                        "GET",
-                        &live_links::url(made.declaration.link),
-                        Vec::new(),
-                        &[],
-                    )
-                    .await;
+                let path = live_links::url(made.declaration.link);
+                let mut retries = if reference { 0 } else { 3 };
+                let response = loop {
+                    let sent = Instant::now();
+                    let response = client.request("GET", &path, Vec::new(), &[]).await;
+                    let elapsed = sent.elapsed();
+                    if !reference || response.status != 200 {
+                        eprintln!("W6 fetch {i} returned {} in {elapsed:?}", response.status);
+                    }
+                    if response.status != 404 || elapsed < LINK_LOOKUP || retries == 0 {
+                        break response;
+                    }
+                    retries -= 1;
+                };
                 assert_eq!(
                     response.status,
                     200,
@@ -119,7 +128,7 @@ async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made]) {
         links.len(),
         start.elapsed()
     );
-    if links.len() == 20 {
+    if reference {
         assert!(start.elapsed() < Duration::from_secs(61));
     }
 }
@@ -702,7 +711,7 @@ async fn workload(reference: bool) {
     let load = async {
         let (timed, (), ()) = tokio::join!(
             traffic,
-            fetch(&env, address, &links),
+            fetch(&env, address, &links, reference),
             mirrors.rate_limited(&pki, broker.running.authority(), start),
         );
         if reference {

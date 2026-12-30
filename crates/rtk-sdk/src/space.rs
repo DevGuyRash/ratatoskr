@@ -885,6 +885,11 @@ pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
         Some(old) if old.policy.generation == record.policy.generation => {}
         old => {
             if let Some(old) = old {
+                if old.policy.retention_floor != record.policy.retention_floor
+                    || old.policy.retention_ceiling != record.policy.retention_ceiling
+                {
+                    crate::derivation::reconsider_burns(tx, record.space)?;
+                }
                 store_retention_envelope(tx, old.space, &old.policy.envelope()?)?;
             }
             store_retention_envelope(tx, record.space, &record.policy.envelope()?)?;
@@ -1132,6 +1137,9 @@ pub(crate) fn check_policy(
 /// consent manifest is evaluated against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invitation {
+    /// An ordinary direct open can yield to a crossing proposal (§6.11).
+    /// Explicit new topics and invitations to existing spaces cannot.
+    pub reuse_direct: bool,
     /// The inviter already shares the space with another organization (§18.7).
     pub shared_with_partner: bool,
     /// Legacy invitation-time inputs. New invitations hand them over only with the Welcome.
@@ -1176,6 +1184,8 @@ pub struct Invitation {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Invitation")]
 struct InvitationFieldsV2 {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reuse_direct: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shared_with_partner: bool,
     label_snapshot: crate::LabelStateSnapshot,
@@ -1418,6 +1428,8 @@ pub struct AirlockItem {
     pub who: crate::Who,
     /// An introduction from a principal sharing no space with this one; otherwise an `ask`.
     pub introduction: bool,
+    /// Whether the membership lock is this principal's note-to-self (§6.11).
+    pub solo: bool,
     /// Whether it opens a direct space with the sender.
     pub direct: bool,
     /// What the inviter calls the space: untrusted.
@@ -1549,24 +1561,35 @@ pub struct MemberClasses {
     pub declared_wake_tier: Option<rtk_types::WakeTier>,
 }
 
+pub(crate) fn declared_classes(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+    key: &rtk_crypto::VerifyingKey,
+) -> Result<Option<rtk_identity::DeviceClasses>> {
+    Ok(
+        crate::posture::declared(ctx.tx, &ctx.inner.trust, device, ctx.clock)?
+            .filter(|posture| posture.principal == principal)
+            .and_then(|posture| match posture.issued {
+                Some(issued) => issued.device_classes(device, key).cloned(),
+                None => Some(rtk_identity::DeviceClasses {
+                    device,
+                    enforcement: posture.declaration.enforcement,
+                    wake_tier: posture.declaration.wake_tier,
+                    unmediated_paths: posture.declaration.unmediated_paths,
+                }),
+            }),
+    )
+}
+
 fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberClasses> {
-    let declaration = crate::posture::declared(ctx.tx, &ctx.inner.trust, member.device, ctx.clock)?
-        .filter(|posture| posture.principal == member.principal)
-        .and_then(|posture| match posture.issued {
-            Some(issued) => issued
-                .device_classes(member.device, &member.device_key)
-                .map(|classes| (classes.enforcement, classes.wake_tier)),
-            None => Some((
-                posture.declaration.enforcement,
-                posture.declaration.wake_tier,
-            )),
-        });
+    let declaration = declared_classes(ctx, member.principal, member.device, &member.device_key)?;
     Ok(MemberClasses {
         principal: member.principal,
         device: member.device,
         endpoint_reach: rtk_types::ReachClass::R3,
-        declared_enforcement: declaration.map(|d| d.0),
-        declared_wake_tier: declaration.map(|d| d.1),
+        declared_enforcement: declaration.as_ref().map(|d| d.enforcement),
+        declared_wake_tier: declaration.map(|d| d.wake_tier),
     })
 }
 
@@ -1840,7 +1863,7 @@ impl Endpoint {
             return Ok(DirectSpace::Existing(space));
         }
         let (space, invitation) = self
-            .run_changed(move |ctx| propose_direct(ctx, template, peer, note))
+            .run_changed(move |ctx| propose_direct(ctx, template, peer, note, !new))
             .await?;
         Ok(DirectSpace::Proposed {
             space,
@@ -1946,6 +1969,7 @@ impl Endpoint {
                     inviter: statement.inviter,
                     who: entry.who.clone(),
                     introduction: entry.introduction,
+                    solo: matches!(statement.group.membership, MembershipLock::Solo(_)),
                     direct: matches!(statement.group.membership, MembershipLock::Pair(..)),
                     name: statement.policy.name.clone(),
                     label: statement.policy.label,
@@ -2064,18 +2088,35 @@ impl Endpoint {
         .await
     }
 
-    /// Solo spaces this device still belongs to (§4.6). Selecting candidates from
-    /// the records avoids evaluating other spaces' labels and verification.
+    /// Solo spaces this device still belongs to (§4.6), including transient pastes.
     pub async fn solo_spaces(&self) -> Result<Vec<SpaceId>> {
-        self.run(|ctx| {
-            Ok(all(ctx.tx)?
-                .into_iter()
-                .filter(|record| {
-                    record.policy.kind == SpaceKind::Solo
-                        && !matches!(record.state, SpaceState::Rejoining | SpaceState::Removed)
-                })
-                .map(|record| record.space)
-                .collect())
+        self.solo_candidates(false).await.map(|(spaces, _)| spaces)
+    }
+
+    /// Usable note-to-self spaces and whether this device ever belonged to one (§4.6).
+    /// A transient paste is not a notebook, whatever its display name.
+    pub async fn note_spaces(&self) -> Result<(Vec<SpaceId>, bool)> {
+        self.solo_candidates(true).await
+    }
+
+    async fn solo_candidates(&self, notes_only: bool) -> Result<(Vec<SpaceId>, bool)> {
+        self.run(move |ctx| {
+            let pastes = if notes_only {
+                crate::links::paste_spaces(ctx)?
+            } else {
+                BTreeSet::new()
+            };
+            let mut usable = Vec::new();
+            let mut known = false;
+            for record in all(ctx.tx)? {
+                if record.policy.kind == SpaceKind::Solo && !pastes.contains(&record.space) {
+                    known = true;
+                    if !matches!(record.state, SpaceState::Rejoining | SpaceState::Removed) {
+                        usable.push(record.space);
+                    }
+                }
+            }
+            Ok((usable, known))
         })
         .await
     }
@@ -2728,7 +2769,14 @@ fn initial_policy(
         template.policy.incident_retention_floor_days.unwrap_or(0),
     ));
     let mut policy = SpacePolicy {
-        labels: Default::default(),
+        labels: rtk_labels::labels::SpaceLabelPolicy {
+            egress_expansion: if template.policy.expansion_hold {
+                rtk_labels::inventory::ExpansionPolicy::Hold
+            } else {
+                rtk_labels::inventory::ExpansionPolicy::Notify
+            },
+            ..Default::default()
+        },
         name: template.template.id().to_owned(),
         retention_options: None,
         template: template.template,
@@ -2942,6 +2990,44 @@ pub(crate) fn view(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
     describe(ctx, space, false)
 }
 
+fn interval(value: DurationMs) -> String {
+    let ms = value.as_millis();
+    if ms == 0 {
+        return "zero".into();
+    }
+    for (unit, name) in [
+        (86_400_000, "day"),
+        (3_600_000, "hour"),
+        (60_000, "minute"),
+        (1_000, "second"),
+        (1, "millisecond"),
+    ] {
+        if ms.is_multiple_of(unit) {
+            let n = ms / unit;
+            return if n == 1 {
+                format!("one {name}")
+            } else {
+                format!("{n} {name}s")
+            };
+        }
+    }
+    unreachable!("every interval is a whole number of milliseconds")
+}
+
+fn burn_condition(trigger: &rtk_types::BurnTrigger) -> String {
+    use rtk_types::BurnTrigger::*;
+    match trigger {
+        AfterAck => "when every recipient endpoint acknowledges".into(),
+        AfterDuration { after } => format!("after {} from sequencing", interval(*after)),
+        AtTime { at } => format!("at Unix time {} milliseconds", at.as_millis()),
+        ViewOnce => "after one view".into(),
+        AfterNReads { n } => format!("after {n} read attempts"),
+        OnOperationalClose => "when the request closes".into(),
+        OnDisputeClose => "when the dispute closes".into(),
+        OnSpaceClose => "when the space closes".into(),
+    }
+}
+
 fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo> {
     let record = load(ctx.tx, space)?;
     rtk_env::failpoint!(&format!("endpoint.describe.{space}"))?;
@@ -2959,10 +3045,18 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         Some(snapshot) => (snapshot.epoch, snapshot.members),
         None => (0, Vec::new()),
     };
-    let label = earned_label(ctx, record.space, &record.policy, &roster, epoch)?;
+    let label = earned_label(
+        ctx,
+        record.space,
+        &record.policy,
+        &record.group.history,
+        &roster,
+        epoch,
+    )?;
     let (shown_label, label_text) = match bridged_label(&record.group.membership) {
         Some((shown, mut text)) => {
             label.append_device_disclosures(&mut text);
+            label.append_operator_statements(&mut text);
             (shown, text)
         }
         None => {
@@ -2990,7 +3084,30 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
-    for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
+    if !record.policy.default_burn.triggers.is_none() {
+        let policy = &record.policy;
+        let ceiling = policy
+            .retention_ceiling
+            .map_or_else(|| "none".to_owned(), interval);
+        let triggers = policy
+            .default_burn
+            .triggers
+            .triggers()
+            .iter()
+            .map(burn_condition)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        label_text.push_str(&format!(
+            "\nBy default the sending device marks messages to burn {triggers}, whichever comes first. The server follows each message’s header and the space limits. Minimum retention is {}, maximum is {ceiling} from sequencing. Threads can override the default. Messages with burn triggers are excluded from history backups and archives.",
+            interval(policy.retention_floor)
+        ));
+        label_text.push_str(" Offline devices can miss messages and may need readmission if space controls expire. Metadata, old storage pages and outside copies may last indefinitely. Deletion receipts are claims. Key erasure also needs epoch changes and every key copy gone.");
+        for line in crate::operator_labels::storage_facts(ctx, space)? {
+            label_text.push('\n');
+            label_text.push_str(&line);
+        }
+    }
+    for line in crate::space_archive::notices(&record.group.history, &roster) {
         label_text.push('\n');
         label_text.push_str(&line);
     }
@@ -3065,6 +3182,7 @@ pub(crate) fn earned_label(
     ctx: &Ctx<'_>,
     space: SpaceId,
     policy: &SpacePolicy,
+    history: &rtk_mls::HistoryPolicy,
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
@@ -3086,7 +3204,8 @@ pub(crate) fn earned_label(
         &generations,
         ctx.now,
     );
-    let facts = crate::runtime_facts::facts(ctx, &declarations, policy, &input, &inventory)?;
+    let facts =
+        crate::runtime_facts::facts(ctx, &declarations, policy, history, &input, &inventory)?;
     let mut decision = rtk_labels::labels::evaluate(&input, ctx.now);
     rtk_labels::combinations::apply_reductions(&mut decision, &facts);
     crate::label_state::history(ctx.tx, space)?.qualify_current(
@@ -3330,6 +3449,7 @@ fn invite_by(
         .get(LEGACY_LABELS, space.as_bytes())?
         .unwrap_or(label_snapshot);
     let invitation = Invitation {
+        reuse_direct: false,
         shared_with_partner: !crate::partner::orgs_in(ctx, space)?.is_empty(),
         label_snapshot,
         space,
@@ -3362,12 +3482,13 @@ fn propose_direct(
     template: TemplateDocument,
     peer: PrincipalId,
     note: Option<String>,
+    reuse_direct: bool,
 ) -> Result<(SpaceId, Signed<Invitation>)> {
     // It invites the peer, whom this device could not admit either (§4.6): said now, and not once
     // the peer has answered.
     crate::identity_journal::require_high_risk(ctx)?;
     let planned = plan_space(ctx, template, SpaceKind::Direct { peer }, None)?;
-    let invitation = invite_planned(ctx, &planned, peer, note)?;
+    let invitation = invite_planned(ctx, &planned, peer, note, reuse_direct)?;
     ctx.tx
         .put(kind::DIRECT_PROPOSAL, planned.space.as_bytes(), &planned)?;
     Ok((planned.space, invitation))
@@ -3379,6 +3500,7 @@ pub(crate) fn invite_planned(
     planned: &ProposedSpace,
     invitee: PrincipalId,
     note: Option<String>,
+    reuse_direct: bool,
 ) -> Result<Signed<Invitation>> {
     check_note(note.as_deref())?;
     let mut policy = planned.policy.clone();
@@ -3387,6 +3509,7 @@ pub(crate) fn invite_planned(
         .entry(invitee)
         .or_insert_with(|| expected_rights(&planned.policy, invitee));
     let invitation = Invitation {
+        reuse_direct,
         shared_with_partner: false,
         label_snapshot: Default::default(),
         space: planned.space,
@@ -3544,7 +3667,9 @@ fn admission_world(
         via_bridge: bridged,
         ..Default::default()
     };
-    let action = if direct || bridged {
+    // A device joining its own principal's existing direct space answers
+    // an admission request. Opening contact with the other principal is separate.
+    let action = if (direct && inviter != ctx.principal()?) || bridged {
         ConsentAction::Contact
     } else {
         ConsentAction::Admission
@@ -3653,6 +3778,32 @@ pub(crate) fn consent_withdrawn(
         || linked_refusal(ctx, &record.policy, &held, &world, ctx.now)?)
 }
 
+/// Rights can outlive the last MLS leaf. Only an authenticated current roster
+/// of an operational space establishes that the principals still share it (§6.11).
+pub(crate) fn shared_space(
+    ctx: &mut Ctx<'_>,
+    peer: PrincipalId,
+    eligible: impl Fn(SpaceId) -> Result<bool>,
+) -> Result<Option<SpaceId>> {
+    let me = ctx.principal()?;
+    for record in all(ctx.tx)?.into_iter().filter(SpaceRecord::is_operational) {
+        if eligible(record.space)?
+            && crate::endpoint::with_mls_read(ctx, |p, v| {
+                let snapshot = Group::from_space(record.space).info(p, v)?;
+                Ok(snapshot.active
+                    && snapshot
+                        .members
+                        .iter()
+                        .any(|member| member.principal == peer)
+                    && snapshot.members.iter().any(|member| member.principal == me))
+            })?
+        {
+            return Ok(Some(record.space));
+        }
+    }
+    Ok(None)
+}
+
 /// The invitee's consent to an invitation, and whether it is an introduction. Opening a direct
 /// space is `contact` (§6.11): with a principal sharing a space, the manifest's `allow`, `ask`
 /// or `deny` decides it; with one sharing none it is an introduction, which lands in the
@@ -3697,26 +3848,8 @@ fn admission_consent_at(
     {
         return Ok((rtk_proto::ConsentDecision::Allow, false));
     }
-    // Rights can outlive the last MLS leaf. Only an authenticated current roster of an
-    // operational space establishes that both principals still share a space (§6.11).
-    let mut shares_a_space = false;
-    for record in all(ctx.tx)?.into_iter().filter(SpaceRecord::is_operational) {
-        shares_a_space = crate::endpoint::with_mls_read(ctx, |p, v| {
-            let snapshot = Group::from_space(record.space).info(p, v)?;
-            Ok(snapshot.active
-                && snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.principal == invitation.inviter)
-                && snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.principal == identity.certificate.statement.principal))
-        })?;
-        if shares_a_space {
-            break;
-        }
-    }
+    let shares_a_space = invitation.inviter == ctx.principal()?
+        || shared_space(ctx, invitation.inviter, |_| Ok(true))?.is_some();
     let direct = matches!(invitation.group.membership, MembershipLock::Pair(..));
     let (action, mut world) = admission_world(
         ctx,
@@ -3945,6 +4078,7 @@ fn consider_by(
             } else {
                 crate::ceremony::TypedDecision::AirlockAsk(Box::new(
                     crate::ceremony::AirlockDecision {
+                        archived: statement.group.history.weaker_forward_secrecy(),
                         shared_with_partner: statement.shared_with_partner,
                         foreign_sequencer,
                         space: statement.space,
@@ -4025,7 +4159,7 @@ pub(crate) fn join_offer(
         &invitation.statement.policy,
         ctx.now,
     )?;
-    crate::egress::check_host_operated(
+    crate::egress::check_local_admission(
         ctx,
         egress.as_ref(),
         invitation.statement.space,
@@ -4822,7 +4956,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         &record.policy,
         ctx.now,
     )?;
-    crate::egress::check_host_operated(ctx, offer.egress.as_ref(), space, &record.policy)?;
+    crate::egress::check_local_admission(ctx, offer.egress.as_ref(), space, &record.policy)?;
     if let Some(d) = &offer.egress {
         ctx.tx.put(
             "admission-egress",
@@ -5457,6 +5591,9 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         paired_at: None,
     };
     store(ctx.tx, &record)?;
+    if joins_again {
+        crate::derivation::readmitted(ctx, space)?;
+    }
     crate::let_in::joined(ctx, space, rejoined && !joins_again)?;
     // The state as it stands after the Add replaces the invitation's, which was signed before it.
     // Everything in it was sequenced by then, so it is judged at that time.
@@ -5467,7 +5604,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         commit_seq,
         (statement.inviter_device, statement.inviter),
         &inviter_key,
-        &welcome.state,
+        (&welcome.state, &welcome.checkpoint.statement.chain_heads),
         behind.as_ref(),
     );
     ctx.now = local_now;
@@ -5590,11 +5727,11 @@ pub(crate) fn commit_accepted(
             }
             let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
             let data = admission_data(ctx.tx, space, consent.statement.key_package_ref, me.device)?;
-            if let Some(id) = data.bridge
-                && replaces.is_none()
+            let device = data.certificate.statement.device;
+            if replaces.is_none()
+                && let Some(binding) =
+                    crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
             {
-                let device = data.certificate.statement.device;
-                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
                 crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             if let Some(redemption) = &data.redemption {
@@ -5655,7 +5792,7 @@ pub(crate) fn commit_accepted(
         CommitPurpose::Rotate(_) => crate::device_rotation::rotated(ctx.tx, space)?,
     }
     let actual_group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.policy))?;
-    crate::space_management::commit_applied(ctx, &mut record, me.device, &actual_group)?;
+    crate::space_management::commit_applied(ctx, &mut record, me.device, seq, &actual_group)?;
     store(ctx.tx, &record)?;
     if record.state != SpaceState::Removed {
         let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
@@ -5877,11 +6014,11 @@ pub(crate) fn record_commit(
                 added.key_package_ref,
                 summary.committer.device,
             )?;
-            if let Some(id) = data.bridge
-                && !readmitted.contains(&added.certificate.device)
+            let device = added.certificate.device;
+            if !readmitted.contains(&added.certificate.device)
+                && let Some(binding) =
+                    crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
             {
-                let device = added.certificate.device;
-                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
                 crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             crate::governance::arrived(
@@ -5938,6 +6075,7 @@ pub(crate) fn record_commit(
         ctx,
         &mut record,
         summary.committer.device,
+        seq,
         &summary.policy,
     )?;
     let adds: Vec<DeviceId> = summary.adds.iter().map(|a| a.certificate.device).collect();
@@ -6168,6 +6306,7 @@ pub(crate) fn record_admission_data(
         ]
         .concat();
         ctx.tx.put("admission-egress", &key, d)?;
+        crate::egress::applied(ctx, space, seq, d)?;
         ctx.tx.put("egress-sequenced", &key, &(seq, d))?;
     }
     if let Some(intent) = &data.join_intent {

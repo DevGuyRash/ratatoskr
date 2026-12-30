@@ -2,7 +2,6 @@
 //! and receipts, burns what waited for it, and publishes what lets a member check the burn.
 mod common;
 use common::*;
-use rtk_broker::burn_feed::{Page, Query};
 use rtk_proto::{
     BurnAuthorization, Frame, HeaderBurnClass, Issuer, Receipt, ReceiptKind, ReceiptSubject,
     Receipts, SendAccepted, Signed, StateChange,
@@ -15,7 +14,19 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
-    a_restore_cannot_skip_a_lost_predecessor_to_close => lost_before_close;
+    a_conflicting_sender_closes_only_one_space => conflicting_sender;
+    a_deletion_cannot_erase_another_message_at_its_position => conflicting_burn;
+    a_policy_cannot_take_another_messages_position => conflicting_policy;
+    a_conflicting_close_closes_only_one_space => conflicting_close;
+    a_backup_between_commit_and_publication_accounts_for_both_notices => pending_notice;
+    a_deferred_secret_end_keeps_its_signed_time => deferred_end;
+    two_decisions_for_one_position_close_only_one_space => claimed_twice;
+    replay_counts_each_missing_message_once_across_restart => several_burns;
+    a_gap_closes_its_space_and_applies_every_later_decision => lost_before_burn;
+    a_space_closed_by_a_gap_takes_nothing_from_timers_or_claims => closed_to_timers;
+    a_restored_server_issues_the_same_deletion_notices_again => same_notices;
+    replay_reserves_the_deleted_message_number => restored_burn;
+    a_lost_predecessor_of_a_close_closes_only_its_space => lost_before_close;
     idle_feed_time_and_claims_survive_clock_rollback => idle_feed;
     editors_cannot_extend_a_projected_right => editor;
     publication_rechecks_an_already_closed_request => resume_request;
@@ -25,6 +36,7 @@ on_both! {
     expired_authority_cannot_burn_or_close => ends;
     a_clock_step_back_does_not_predate_the_message => rollback;
     published_rights_end_at_the_deadline => rights_end;
+    repeated_close_does_not_resolve_a_dispute => repeated_close;
     evidence_burns_only_after_the_dispute_window => dispute_close;
     a_closed_space_takes_nothing_new_and_stays_closed => space_close;
     acknowledgments_burn_when_the_last_recipient_gave_one => after_ack;
@@ -64,37 +76,14 @@ async fn burned(
     broker: &rtk_crypto::VerifyingKey,
     target: MessageRef,
 ) -> Option<BurnAuthorization> {
-    let query = Query {
-        space: target.space,
-        after: 0,
-        nonce: random32(),
-    };
-    let frame = client.corr_frame(Frame {
-        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-        op: "burn.sync".into(),
-        corr: 0,
-        body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
-    });
-    let response = client.call_frame(frame).await;
-    let page: Signed<Page> = rtk_codec::from_slice(&response.body).unwrap();
-    page.verify(broker)
-        .unwrap()
-        .entries
-        .iter()
-        .find_map(|entry| {
-            let (tombstone, _) = entry.verify(broker).unwrap().proof.as_ref()?;
-            assert!(tombstone.statement.time <= page.statement.head.statement.at);
-            (tombstone.statement.seq == target.seq)
-                .then(|| tombstone.statement.burn_authorization.clone())
-        })
+    let page = feed_page(client, broker, target.space).await;
+    page.entries.iter().find_map(|entry| {
+        let (tombstone, _) = entry.verify(broker).unwrap().proof.as_ref()?;
+        assert!(tombstone.statement.time <= page.head.statement.at);
+        (tombstone.statement.seq == target.seq)
+            .then(|| tombstone.statement.burn_authorization.clone())
+    })
 }
-fn random32() -> [u8; 32] {
-    let mut bytes = [0; 32];
-    bytes[..16].copy_from_slice(&random16());
-    bytes[16..].copy_from_slice(&random16());
-    bytes
-}
-
 async fn burns(
     client: &mut Client,
     broker: &rtk_crypto::VerifyingKey,
@@ -115,6 +104,45 @@ async fn burns(
 /// Long enough for the sequencer's maintenance to have run.
 async fn settle() {
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+}
+
+async fn repeated_close(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let request = Spec::request(EffectClass::E1);
+    let sent = post(&mut owner, space, 0, &request, |header| {
+        burns_on(header, BurnTrigger::OnDisputeClose)
+    })
+    .await
+    .unwrap();
+    let target = sequenced(&sent).0;
+    for (change, generation) in [
+        (StateChange::Claim, 1),
+        (StateChange::DeadLetter, 1),
+        (StateChange::Dispute, 0),
+        (StateChange::DeadLetter, 1),
+    ] {
+        let spec = Spec::claim(request.request, change, Generation(generation));
+        post(&mut owner, space, 0, &spec, |_| {}).await.unwrap();
+        clock.advance(DurationMs::from_secs(1));
+    }
+    owner.close().await;
+    clock.advance(DurationMs::from_days(45));
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    settle().await;
+    assert_eq!(burned(&mut owner, &broker.key, target).await, None);
+    let resolve = Spec::claim(request.request, StateChange::ResolveDispute, Generation(0));
+    post(&mut owner, space, 0, &resolve, |_| {}).await.unwrap();
+    burns(&mut owner, &broker.key, target).await;
+    owner.close().await;
 }
 
 /// PRD §6.5, §8.4 `on-dispute-close`: evidence outlives the operational close. Its burn follows
@@ -921,20 +949,12 @@ async fn feed_time(
     key: &rtk_crypto::VerifyingKey,
     space: SpaceId,
 ) -> Timestamp {
-    let query = Query {
-        space,
-        after: 0,
-        nonce: random32(),
-    };
-    let frame = client.corr_frame(Frame {
-        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-        op: "burn.sync".into(),
-        corr: 0,
-        body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
-    });
-    let response = client.call_frame(frame).await;
-    let page: Signed<Page> = rtk_codec::from_slice(&response.body).unwrap();
-    page.verify(key).unwrap().head.verify(key).unwrap().at
+    feed_page(client, key, space)
+        .await
+        .head
+        .verify(key)
+        .unwrap()
+        .at
 }
 
 async fn idle_feed(env: Env) {
@@ -985,6 +1005,335 @@ async fn idle_feed(env: Env) {
 }
 
 async fn lost_before_close(env: Env) {
+    missing_predecessor(env, false).await;
+}
+
+async fn lost_before_burn(env: Env) {
+    missing_predecessor(env, true).await;
+}
+
+/// PRD §19: the primary is older than an ordinary message or commit, and the journals name later
+/// positions. What some member may hold cannot be given out again, so that space takes nothing
+/// new. Everything the journals decided behind the gap still counts, and other spaces go on.
+async fn missing_predecessor(env: Env, burn: bool) {
+    use rtk_broker::wire::{RevokeSubmit, SecretRevocationAck};
+    use rtk_proto::{RevocationId, RevocationTarget};
+    let (id, guest) = (env.org.identity(), env.org.identity());
+    let removed = env.org.device_of(id.principal);
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let other = create_space(&mut owner).await;
+    let doomed = send_text(&mut owner, space, 1, b"deleted behind the gap").await;
+    let kept = send_text(&mut owner, space, 1, b"before backup").await;
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let handle = rtk_types::SecretHandleId::from_bytes(random16());
+    let revoke = |target| RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target,
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let lost = if burn {
+        let lost = add_members(&mut owner, space, 1, &[&env.org.identity()]).await;
+        let sent = send_text(&mut owner, space, 2, b"after admission").await;
+        assert_eq!(sequenced(&sent).0.seq.0, lost + 1);
+        delete_message(&mut owner, &sent).await;
+        delete_message(&mut owner, &doomed).await;
+        let secret = revoke(RevocationTarget::Secret { space, handle });
+        open_or_refusal::<SecretRevocationAck>(&owner.call(&secret).await).unwrap();
+        let device = revoke(RevocationTarget::Device {
+            principal: id.principal,
+            device: removed.device,
+        });
+        open_or_refusal::<rtk_broker::wire::AuthorityAck>(&owner.call(&device).await).unwrap();
+        lost
+    } else {
+        let sent = send_text(&mut owner, space, 1, b"ordinary message").await;
+        let lost = sequenced(&sent).0.seq.0;
+        let closed = post(&mut owner, space, 1, &close_statement(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(sequenced(&closed).0.seq.0, lost + 1);
+        lost
+    };
+    owner.close().await;
+    broker.stop().await;
+
+    // The first start replays, the second finds what it stored, and the third is another node's.
+    let taken_over = Stores {
+        state: "another-node".into(),
+        ..restored.clone()
+    };
+    for (start, stores) in [&restored, &restored, &taken_over].into_iter().enumerate() {
+        if start == 2 {
+            carry_tenure(&env.path(&restored.state), &env.path(&taken_over.state));
+        }
+        let broker = env
+            .start_with(stores, env.seed, Start::default(), None)
+            .await;
+        assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+        assert_eq!(broker.report.failures, []);
+        assert_eq!(broker.report.closed_spaces, [(space, rtk_types::Seq(lost))]);
+        let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+        let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+
+        // Nothing new, whoever asks: a message, a commit, a request, a deletion or a policy.
+        let refusal = Err(Outcome::BrokerRecordRegressed);
+        for spec in [
+            Spec::text(),
+            Spec::request(EffectClass::E2),
+            close_statement(),
+        ] {
+            assert_eq!(
+                post(&mut owner, space, 1, &spec, |_| {}).await.map(drop),
+                refusal
+            );
+        }
+        assert_eq!(
+            post(&mut member, space, 1, &Spec::text(), |_| {})
+                .await
+                .map(drop),
+            refusal
+        );
+        let stranger = env.org.identity();
+        let adds = commit(&id, space, 1, Generation(1), &[&stranger], &[]);
+        assert_eq!(
+            refused(&owner.call(&adds).await),
+            Outcome::BrokerRecordRegressed
+        );
+        let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+        policy.generation = Generation(2);
+        let change = rtk_broker::wire::PolicyChange { space, policy };
+        assert_eq!(
+            refused(&owner.call(&change).await),
+            Outcome::BrokerRecordRegressed
+        );
+        // It signs no length, and says why.
+        assert_eq!(
+            feed_refusal(&mut member, space).await,
+            Outcome::BrokerRecordRegressed
+        );
+
+        // Every deletion is there with its proof all the same, for a member who was away.
+        let mut burned = Vec::new();
+        let page = closed_page(&mut member, &broker.key, space).await.unwrap();
+        for entry in &page.entries {
+            let record = entry.verify(&broker.key).unwrap();
+            if let Some(notice) = &record.notice {
+                let (tombstone, _) = record.proof.as_ref().expect("the proof of a deletion");
+                assert_eq!(tombstone.statement.notice().unwrap(), *notice);
+                burned.push(notice.seq);
+            }
+        }
+        assert_eq!(burned.contains(&sequenced(&doomed).0.seq), burn);
+        let last = page.entries.last().unwrap().statement.head.position;
+        assert_eq!(page.head.statement.journal.position, last);
+        assert_eq!(
+            closed_page(&mut owner, &broker.key, other)
+                .await
+                .unwrap_err(),
+            Outcome::PolicyInputStale,
+            "a space that is whole says how long it is"
+        );
+
+        // What it still has is read, without what was deleted behind the gap.
+        resume(&mut member, space, 0).await;
+        let shown = items_through(&mut member, sequenced(&kept).0.seq.0, WAIT).await;
+        let bodies: Vec<_> = shown.iter().filter_map(Item::body).collect();
+        assert!(bodies.iter().any(|body| body == b"before backup"));
+        assert_eq!(
+            bodies.iter().any(|body| body == b"deleted behind the gap"),
+            !burn
+        );
+        if burn {
+            assert!(
+                Client::establish(broker.addr, &env.ca, &removed, Binding::Exporter)
+                    .await
+                    .is_err(),
+                "a device removed behind the gap stays out"
+            );
+            let feed = endpoint_feed(&mut member, &broker.key, space).await;
+            assert!(feed.feeds.is_some());
+            assert!(feed.logs.is_empty(), "no read credit for a closed log");
+            // The sender already saw a position beyond the hole.
+            let sent = endpoint_feed(&mut owner, &broker.key, space).await;
+            assert!(sent.logs.is_empty());
+            assert!(feed.revoked_secrets.iter().any(|end| end.handle == handle));
+            assert!(
+                feed.burns
+                    .iter()
+                    .any(|gone| gone.seq == sequenced(&doomed).0.seq)
+            );
+        }
+
+        // The other space takes messages, and signs its length.
+        let next = send_text(&mut owner, other, 0, b"after restore").await;
+        let page = feed_page(&mut owner, &broker.key, other).await;
+        assert_eq!(page.head.statement.through, sequenced(&next).0.seq);
+        owner.close().await;
+        member.close().await;
+        broker.stop().await;
+        assert_eq!(positions_from(&env, &restored, space, lost).await, 0);
+    }
+}
+
+/// How many positions of `space` the log in `stores` holds from `first` on.
+async fn positions_from(env: &Env, stores: &Stores, space: SpaceId, first: u64) -> i64 {
+    env.query_count_in(
+        stores,
+        Db::Primary,
+        "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq>=$2",
+        &[
+            SqlParam::Bytes(space.as_bytes().to_vec()),
+            SqlParam::Int(first.try_into().unwrap()),
+        ],
+    )
+    .await
+}
+
+/// Ask with a signed question, as a device's own client does.
+async fn ask<Q: rtk_proto::Statement>(client: &mut Client, op: &str, query: Q) -> Frame {
+    let frame = client.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: op.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
+    });
+    client.call_frame(frame).await
+}
+
+fn all_deletions(space: SpaceId) -> rtk_broker::burn_feed::Query {
+    rtk_broker::burn_feed::Query {
+        space,
+        after: 0,
+        nonce: [random16(), random16()].concat().try_into().unwrap(),
+    }
+}
+
+async fn feed_refusal(client: &mut Client, space: SpaceId) -> Outcome {
+    refused(&ask(client, "burn.sync", all_deletions(space)).await)
+}
+
+/// The deletions of a space for which the broker signs no length.
+async fn closed_page(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    space: SpaceId,
+) -> Result<rtk_broker::burn_feed::ClosedPage, Outcome> {
+    let op = rtk_broker::burn_feed::CLOSED;
+    let reply = ask(client, op, all_deletions(space)).await;
+    if reply.op != op {
+        return Err(refused(&reply));
+    }
+    let page: Signed<rtk_broker::burn_feed::ClosedPage> =
+        rtk_codec::from_slice(&reply.body).unwrap();
+    let page = page.verify(broker).unwrap();
+    page.head.verify(broker).unwrap();
+    Ok(page.clone())
+}
+
+async fn endpoint_feed(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    space: SpaceId,
+) -> rtk_broker::endpoint_feeds::FeedSnapshot {
+    let query = rtk_broker::endpoint_feeds::FeedQuery {
+        nonce: [random16(), random16()].concat().try_into().unwrap(),
+        device: client.id.device,
+        spaces: vec![space],
+        cursors: Vec::new(),
+    };
+    let reply = ask(client, "endpoint.feeds", query.clone()).await;
+    let signed: Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
+        rtk_codec::from_slice(&reply.body).unwrap();
+    rtk_proto::endpoint_feeds::verified(&signed, &query, broker).unwrap();
+    signed.statement
+}
+
+/// PRD §19: a deadline that passes, and an attempt somebody claimed before the loss, add nothing
+/// to a space that a restore closed. What is due is held back from readers all the same.
+async fn closed_to_timers(env: Env) {
+    let (id, guest) = (env.org.identity(), env.org.identity());
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let request = request_and_claim(&mut owner, space, EffectClass::E2).await;
+    let due = now().saturating_add(DurationMs::from_secs(15));
+    let timed = post(&mut owner, space, 1, &Spec::text(), |header| {
+        burns_on(header, BurnTrigger::AtTime { at: due })
+    })
+    .await
+    .unwrap();
+    let kept = send_text(&mut owner, space, 1, b"stays").await;
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let lost = send_text(&mut owner, space, 1, b"lost").await;
+    let lost = sequenced(&lost).0.seq.0;
+    let gone = send_text(&mut owner, space, 1, b"deleted").await;
+    delete_message(&mut owner, &gone).await;
+    owner.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.report.closed_spaces, [(space, rtk_types::Seq(lost))]);
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let started = attempt(&id, space, request, Generation(1), EffectClass::E2);
+    assert_eq!(
+        refused(&owner.call(&started).await),
+        Outcome::BrokerRecordRegressed
+    );
+    let scope = rtk_proto::Scope::Space(space);
+    let decided = env.journal_head(Db::Authority, scope).await.position;
+    let wait = due.as_millis().saturating_sub(now().as_millis());
+    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+    settle().await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    resume(&mut member, space, 0).await;
+    let shown = items_through(&mut member, sequenced(&kept).0.seq.0, WAIT).await;
+    let has_content =
+        |item: &Item| matches!(item, Item::Message(deliver) if !deliver.mls.is_empty());
+    assert!(
+        shown
+            .iter()
+            .any(|item| has_content(item) && item.body().unwrap() == b"stays")
+    );
+    assert!(
+        shown
+            .iter()
+            .filter(|item| item.seq() == sequenced(&timed).0.seq.0)
+            .all(|item| !has_content(item)),
+        "what is due is not shown"
+    );
+    assert_eq!(
+        env.journal_head(Db::Authority, scope).await.position,
+        decided,
+        "the timer decided nothing"
+    );
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+    assert_eq!(positions_from(&env, &restored, space, lost).await, 0);
+}
+
+/// PRD §19: messages sent and deleted one after the other. Each notice stands between two of
+/// them, so only a journal that says where it stood accounts for every position. A device that has
+/// a notice from before the loss gets the same one again: the position, the time and the item.
+async fn same_notices(env: Env) {
     let id = env.org.identity();
     let broker = env.start(Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
@@ -995,43 +1344,357 @@ async fn lost_before_close(env: Env) {
     let restored = older_primary(&env).await;
     let broker = env.start(Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
-    let lost = send_text(&mut owner, space, 0, b"ordinary message").await;
-    let closed = post(&mut owner, space, 0, &close_statement(), |_| {})
-        .await
-        .unwrap();
-    assert_eq!(sequenced(&closed).0.seq.0, sequenced(&lost).0.seq.0 + 1);
+    let mut last = 0;
+    for body in [b"first".as_slice(), b"second"] {
+        let sent = send_text(&mut owner, space, 0, body).await;
+        delete_message(&mut owner, &sent).await;
+        last = sequenced(&sent).0.seq.0 + 1;
+    }
+    owner.close().await;
+    let before = notices(&env, &broker, &id, space, last).await;
+    assert_eq!(before.len(), 2);
+    broker.stop().await;
+    // Restored later than the notices' own time.
+    settle().await;
+
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.report.closed_spaces, []);
+    let after = notices(&env, &broker, &id, space, last).await;
+    assert_eq!(
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>()
+    );
+    for (first, again) in before.values().zip(after.values()) {
+        assert!(first.same_item(again), "{first:?} and {again:?}");
+        assert_eq!(first.delivered_at, again.delivered_at);
+    }
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let next = send_text(&mut owner, space, 0, b"after restore").await;
+    assert_eq!(sequenced(&next).0.seq.0, last + 1);
     owner.close().await;
     broker.stop().await;
+}
+
+async fn restored_burn(env: Env) {
+    restore_burns(env, false).await;
+}
+
+async fn several_burns(env: Env) {
+    restore_burns(env, true).await;
+}
+
+async fn restore_burns(env: Env, several: bool) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let old = send_text(&mut owner, space, 0, b"before backup").await;
+    owner.close().await;
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let sent = send_text(&mut owner, space, 0, b"ordinary message").await;
+    let target = sequenced(&sent).0;
+    let second = if several {
+        Some(send_text(&mut owner, space, 0, b"another message").await)
+    } else {
+        None
+    };
+    // Journal order deliberately differs from the sender chain.
+    let first_target = second.as_ref().unwrap_or(&sent);
+    let first = delete_message(&mut owner, first_target).await;
+    let notice = if second.is_some() {
+        let repeated = delete_message(&mut owner, first_target).await;
+        assert!(repeated.deduplicated);
+        assert_eq!(repeated.position, first.position);
+        delete_message(&mut owner, &sent).await;
+        delete_message(&mut owner, &old).await;
+        // Two missing messages, then three distinct notices.
+        target.seq.0 + 4
+    } else {
+        target.seq.0 + 1
+    };
+    owner.close().await;
+    broker.stop().await;
+
     let broker = env
-        .start_with(
-            &restored,
-            env.seed,
-            Start {
-                restored: true,
-                ..Start::default()
-            },
-            None,
-        )
+        .start_with(&restored, env.seed, Start::default(), None)
         .await;
-    assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
-    // Local-only restore alone also fails closed. Require the specific gap.
-    assert!(broker.report.failures.contains(&(
-        rtk_store::JournalKind::Authority,
-        rtk_proto::Scope::Space(space),
-        rtk_store::RestoreFailure::HashChainGap
-    )));
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let page = feed_page(&mut owner, &broker.key, space).await;
+    assert!(page.entries.iter().any(|entry| {
+        entry
+            .verify(&broker.key)
+            .unwrap()
+            .proof
+            .as_ref()
+            .is_some_and(|(t, _)| t.statement.seq == target.seq)
+    }));
+    assert_eq!(page.head.verify(&broker.key).unwrap().through.0, notice);
     assert_eq!(
         env.query_count_in(
             &restored,
             Db::Primary,
-            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq>=$2",
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2",
             &[
                 SqlParam::Bytes(space.as_bytes().to_vec()),
-                SqlParam::Int(sequenced(&lost).0.seq.0.try_into().unwrap())
+                SqlParam::Int(notice.try_into().unwrap())
             ]
         )
         .await,
-        0
+        1
+    );
+    owner.close().await;
+    broker.stop().await;
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let next = send_text(&mut owner, space, 0, b"after restore").await;
+    assert_eq!(sequenced(&next).0.seq.0, notice + 1);
+    owner.close().await;
+    broker.stop().await;
+}
+
+enum Conflict {
+    Sender,
+    Burn,
+    Policy,
+    Close,
+}
+async fn conflicting_sender(env: Env) {
+    divergent(env, Conflict::Sender).await;
+}
+async fn conflicting_burn(env: Env) {
+    divergent(env, Conflict::Burn).await;
+}
+async fn conflicting_policy(env: Env) {
+    divergent(env, Conflict::Policy).await;
+}
+
+async fn conflicting_close(env: Env) {
+    divergent(env, Conflict::Close).await;
+}
+
+/// Two members continue independently from the same backup. Only the second
+/// history has a journal entry. Restoring the first must preserve its messages.
+async fn divergent(env: Env, conflict: Conflict) {
+    let (id, guest) = (env.org.identity(), env.org.identity());
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let other = create_space(&mut owner).await;
+    member.close().await;
+    owner.close().await;
+    broker.stop().await;
+    let old = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    let first = send_text(&mut member, space, 1, b"original")
+        .await
+        .annotation
+        .statement
+        .seq;
+    send_text(&mut member, space, 1, b"also original").await;
+    member.close().await;
+    broker.stop().await;
+
+    let broker = env.start_with(&old, env.seed, Start::default(), None).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let gap = match conflict {
+        Conflict::Policy => {
+            let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+            policy.generation = Generation(2);
+            open_or_refusal::<rtk_broker::wire::AuthorityAck>(
+                &owner
+                    .call(&rtk_broker::wire::PolicyChange { space, policy })
+                    .await,
+            )
+            .unwrap();
+            first
+        }
+        Conflict::Close => {
+            let closed = post(&mut owner, space, 1, &close_statement(), |_| {})
+                .await
+                .unwrap();
+            assert_eq!(sequenced(&closed).0.seq, first);
+            first
+        }
+        Conflict::Sender | Conflict::Burn => {
+            let mut sent = send_text(&mut owner, space, 1, b"replacement").await;
+            assert_eq!(sent.annotation.statement.seq, first);
+            if matches!(conflict, Conflict::Sender) {
+                send_text(&mut owner, space, 1, b"also replaced").await;
+                sent = send_text(&mut owner, space, 1, b"follows both").await;
+            }
+            delete_message(&mut owner, &sent).await;
+            sent.annotation.statement.seq
+        }
+    };
+    owner.close().await;
+    broker.stop().await;
+
+    let broker = env.start(Start::default()).await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    assert_eq!(env.query_count(Db::Primary,
+        "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND NOT burned AND length(ciphertext)>0",
+        &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(first.0.try_into().unwrap())]).await, 1);
+    assert_eq!(broker.report.closed_spaces, [(space, gap)]);
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut owner, other, 0, b"unaffected").await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+async fn pending_notice(env: Env) {
+    use rtk_broker::wire::SecretRevocationAck;
+    let id = env.org.identity();
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    let process = Process::spawn(&config, None, false).await;
+    let mut owner = Client::connect(process.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let base = send_text(&mut owner, space, 0, b"before")
+        .await
+        .annotation
+        .statement
+        .seq
+        .0;
+    owner.close().await;
+    process.stop().await;
+    let mut process =
+        Process::spawn(&config, Some("broker.after_authority_commit=crash"), false).await;
+    let mut owner = Client::connect(process.addr, &env.ca, &id).await;
+    assert!(owner.try_call(&end_secret(space)).await.is_none());
+    assert!(!process.exit().await.success());
+    drop(owner);
+    let backup = older_primary(&env).await;
+
+    let mut before = Vec::new();
+    for stores in [Stores::main(&env), backup] {
+        let config = write_config_for(&env, &state, &stores, &[&env.org.anchor], "");
+        let process = Process::spawn(&config, None, false).await;
+        assert_eq!(process.mode, "Serving");
+        let mut owner = Client::connect(process.addr, &env.ca, &id).await;
+        if before.is_empty() {
+            open_or_refusal::<SecretRevocationAck>(&owner.call(&end_secret(space)).await).unwrap();
+        }
+        resume(&mut owner, space, base).await;
+        let delivered = items_through(&mut owner, base + 2, WAIT).await;
+        let pair: Vec<_> = delivered.iter().filter(|item| matches!(item, Item::Notice(n) if matches!(n.notice, rtk_broker::wire::Notice::SecretRevoked(_))))
+            .map(|item| item.annotation().statement.clone()).collect();
+        assert_eq!(pair.len(), 2, "before restore: {before:?}");
+        if before.is_empty() {
+            before = pair;
+        } else {
+            for (again, original) in pair.iter().zip(&before) {
+                assert!(again.same_item(original));
+            }
+            assert_eq!(
+                send_text(&mut owner, space, 0, b"after")
+                    .await
+                    .annotation
+                    .statement
+                    .seq
+                    .0,
+                base + 3
+            );
+        }
+        owner.close().await;
+        process.stop().await;
+    }
+}
+
+/// PRD §19: a restored copy ran beside the server it was taken from. Both wrote into the same
+/// journals, which then name one position for two items: the copy's notice and a message that the
+/// server deleted. Nobody can tell which one members hold, so that space closes there.
+async fn claimed_twice(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let other = create_space(&mut owner).await;
+    send_text(&mut owner, space, 0, b"before").await;
+    owner.close().await;
+    broker.stop().await;
+    let copy = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let sent = send_text(&mut owner, space, 0, b"deleted later").await;
+    owner.close().await;
+    broker.stop().await;
+
+    // The server runs, and nobody has used the space yet.
+    let broker = env.start(Start::default()).await;
+    let config = write_config_for(&env, &env.path("copy"), &copy, &[&env.org.anchor], "");
+    let mut beside =
+        Process::spawn(&config, Some("broker.after_authority_commit=crash"), false).await;
+    let mut client = Client::connect(beside.addr, &env.ca, &id).await;
+    assert!(client.try_call(&end_secret(space)).await.is_none());
+    assert!(!beside.exit().await.success());
+    drop(client);
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    delete_message(&mut owner, &sent).await;
+    owner.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&copy, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    assert_eq!(broker.report.failures, []);
+    let contested = sequenced(&sent).0.seq;
+    assert_eq!(broker.report.closed_spaces, [(space, contested)]);
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut owner, other, 0, b"unaffected").await;
+    owner.close().await;
+    broker.stop().await;
+    assert_eq!(positions_from(&env, &copy, space, contested.0).await, 0);
+}
+
+async fn deferred_end(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let deleted = send_text(&mut owner, space, 0, b"before").await;
+    owner.close().await;
+    broker.stop().await;
+    let old = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let lost = send_text(&mut owner, space, 0, b"missing")
+        .await
+        .annotation
+        .statement
+        .seq;
+    delete_message(&mut owner, &deleted).await;
+    owner.close().await;
+    broker.stop().await;
+    let copy = snapshot_primary(&env, "complete_copy").await;
+    let broker = env.start_with(&old, env.seed, Start::default(), None).await;
+    assert_eq!(broker.report.closed_spaces, [(space, lost)]);
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    open_or_refusal::<rtk_broker::wire::SecretRevocationAck>(&owner.call(&end_secret(space)).await)
+        .unwrap();
+    owner.close().await;
+    broker.stop().await;
+    let last = lost.0 + 2;
+    let broker = env.start(Start::default()).await;
+    let first = notices(&env, &broker, &id, space, last).await;
+    broker.stop().await;
+    settle().await;
+    let broker = env
+        .start_with(&copy, env.seed, Start::default(), None)
+        .await;
+    let again = notices(&env, &broker, &id, space, last).await;
+    assert!(
+        first[&last].same_item(&again[&last]),
+        "{first:?} and {again:?}"
     );
     broker.stop().await;
 }

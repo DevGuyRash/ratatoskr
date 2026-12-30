@@ -25,7 +25,7 @@ use crate::store::{Tx, kind, seq_key};
 /// One quoting reply of a target: `(reply, quoted target, excerpt digest)`.
 type QuoteEntry = (MessageRef, MessageRef, [u8; 32]);
 
-fn quote_key(target: MessageRef, reply: MessageRef) -> Vec<u8> {
+pub(crate) fn reply_key(target: MessageRef, reply: MessageRef) -> Vec<u8> {
     let mut key = seq_key(target.space, target.seq);
     key.extend_from_slice(&reply.seq.0.to_be_bytes());
     key
@@ -67,6 +67,9 @@ pub(crate) fn derived(
     body: Option<&SealedBody>,
 ) -> Result<()> {
     let message = record.reference();
+    if let Some(body) = body {
+        crate::effect::replay::burned(tx, &body.payload);
+    }
     crate::attachment::clear_cache(tx, message)?;
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;
@@ -113,6 +116,7 @@ pub(crate) fn derived(
                 tx.delete("proposal-request", &key)?;
             }
         }
+        crate::effect::replay::changed(tx, message.space, header.request_id);
         request.op.clear();
         crate::request::store(tx, &request)?;
         tx.clear_secret(
@@ -144,7 +148,8 @@ pub(crate) fn derived(
     if let Some(target) = body.and_then(|b| b.reply_to).or(evidence.flatten())
         && target.space == message.space
     {
-        tx.delete(kind::QUOTE, &quote_key(target, message))?;
+        tx.delete(kind::QUOTE, &reply_key(target, message))?;
+        tx.delete(kind::REPLIED_TO, &reply_key(target, message))?;
     }
     tx.delete(kind::REDACTION, &key)?;
     Ok(())
@@ -172,7 +177,7 @@ pub(crate) fn track_quote(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> 
 
 fn index_quote(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) -> Result<()> {
     let entry: QuoteEntry = (reply, target, digest);
-    tx.put(kind::QUOTE, &quote_key(target, reply), &entry)
+    tx.put(kind::QUOTE, &reply_key(target, reply), &entry)
 }
 
 /// This device's own `reply` was sequenced with an excerpt of `target` that its copy here lost while it
@@ -255,7 +260,7 @@ fn redact(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) 
     if let Some(record) = &mut record
         && in_the_clear(record)
     {
-        record.mls.clear();
+        record.erase_frame();
         tx.put(kind::MESSAGE, &key, record)?;
     }
     if let Some(record) = record
@@ -308,6 +313,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
         || tx.get_secret(kind::MESSAGE, &key)?.is_some()
         || tx.exists(crate::reporting::EVIDENCE, &key)?
         || !record.mls.is_empty()
+        || !record.bundled.is_empty()
         || request_left
         || outbox_left
         || tx.exists(kind::THREAD_TITLE_INDEX, &key)?
@@ -316,7 +322,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
             .is_empty()
         || tx.exists(kind::REGISTER_INDEX, &key)?
         || tx.exists(kind::NOTICE, &key)?
-        || tx.exists(kind::REPLIED_TO, &key)?
+        || crate::dispatch::replied_to(tx, message)?
         || tx.exists(kind::ANSWERED, &key)?
         || !tx
             .scan::<crate::ops::MentionResult>(kind::MENTION_RESULT, &key)?

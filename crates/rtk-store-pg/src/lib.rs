@@ -67,35 +67,40 @@ impl TransactionClient {
     }
 
     async fn commit_sequenced(mut self, require_e1: bool) -> StoreResult<()> {
-        if require_e1 {
-            self.check_e1().await?;
-        } else {
-            self.simple_query("SELECT 1").await.map_err(pg_error)?;
-        }
-        self.batch_execute("COMMIT").await.map_err(|error| {
-            // Constraint/serialization failures explicitly abort. A lost connection,
-            // server shutdown or canceled synchronous-commit wait cannot prove rollback.
-            if error.code().is_some_and(|code| {
-                code.code().starts_with("23")
+        rtk_env::log::transaction(
+            async {
+                if require_e1 {
+                    self.check_e1().await?;
+                } else {
+                    self.simple_query("SELECT 1").await.map_err(pg_error)?;
+                }
+                self.batch_execute("COMMIT").await.map_err(|error| {
+                    // Constraint/serialization failures explicitly abort. A lost connection,
+                    // server shutdown or canceled synchronous-commit wait cannot prove rollback.
+                    if error.code().is_some_and(|code| {
+                        code.code().starts_with("23")
                     || (code.code().starts_with("40")
                         && code
                             != &tokio_postgres::error::SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN)
-            }) {
-                pg_error(error)
-            } else {
-                StoreError::CommitUnknown
+                    }) {
+                        pg_error(error)
+                    } else {
+                        StoreError::CommitUnknown
+                    }
+                })?;
+                // Removing the quorum can release a COMMIT already waiting on replication.
+                // Once sent, its local effects may exist even if we cannot acknowledge them.
+                if require_e1 {
+                    observe_primary(&self)
+                        .await
+                        .and_then(Durability::require_e1)
+                        .map_err(|_| StoreError::CommitUnknown)?;
+                }
+                self.0.take(); // Only a successfully committed session returns to the pool.
+                Ok(())
             }
-        })?;
-        // Removing the quorum can release a COMMIT already waiting on replication.
-        // Once sent, its local effects may exist even if we cannot acknowledge them.
-        if require_e1 {
-            observe_primary(&self)
-                .await
-                .and_then(Durability::require_e1)
-                .map_err(|_| StoreError::CommitUnknown)?;
-        }
-        self.0.take(); // Only a successfully committed session returns to the pool.
-        Ok(())
+            .await,
+        )
     }
 }
 
@@ -437,6 +442,19 @@ impl PrimaryStore for PostgresPrimaryStore {
     async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
         PostgresPrimaryStore::ensure_space(self, space).await
     }
+    async fn generation(&self, space: SpaceId) -> StoreResult<Generation> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT generation FROM sequencer WHERE space_id=$1",
+                &[&space_bytes(space)],
+            )
+            .await
+            .map_err(pg_error)?
+            .map_or(Ok(Generation(0)), |row| {
+                i64_u64(row.get(0), "generation").map(Generation)
+            })
+    }
     async fn advance_generation(
         &self,
         space: SpaceId,
@@ -569,18 +587,7 @@ impl SequencedTxn for PgSequencedTxn {
         Ok(item)
     }
     async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
-        let seq = u64_i64(seq.0, "sequence")?;
-        let client = self.client.take().ok_or(StoreError::Backend(
-            "primary transaction unavailable".into(),
-        ))?;
-        let sql = "SELECT ciphertext FROM space_log
-                   WHERE space_id=$1 AND seq=$2 AND NOT burned";
-        let result = client
-            .query_opt(sql, &[&space_bytes(self.space), &seq])
-            .await
-            .map(|row| row.map(|r| r.get(0)))
-            .map_err(pg_error);
-        client.finish(&mut self.client, result)
+        read_ciphertext(&mut self.client, self.space, seq).await
     }
     async fn queue_recipients(
         &mut self,
@@ -647,6 +654,24 @@ impl SequencedTxn for PgSequencedTxn {
         ))?;
         let result=async { client.query("SELECT seq FROM queue_pointers WHERE space_id=$1 AND recipient=$2 ORDER BY seq", &[&space_bytes(self.space),&recipient.as_bytes().as_slice()]).await.map_err(pg_error)?.into_iter().map(|r|i64_u64(r.get(0),"sequence").map(Seq)).collect() }.await;
         client.finish(&mut self.client, result)
+    }
+    async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
+        let seq = u64_i64(seq.0, "sequence")?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = client
+            .execute(
+                "DELETE FROM queue_pointers WHERE space_id=$1 AND recipient=$2 AND seq=$3",
+                &[
+                    &space_bytes(self.space),
+                    &recipient.as_bytes().as_slice(),
+                    &seq,
+                ],
+            )
+            .await
+            .map_err(pg_error);
+        client.finish(&mut self.client, result).map(|_| ())
     }
     async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
         let client = self.client.take().ok_or(StoreError::Backend(
@@ -871,7 +896,7 @@ impl PostgresJournalStore {
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
             .map_err(journal_error)?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }
     async fn client(&self) -> StoreResult<Pooled> {
@@ -913,6 +938,66 @@ impl PostgresJournalStore {
 }
 
 impl JournalStore for PostgresJournalStore {
+    async fn recovery(&self) -> StoreResult<Option<rtk_store::Recovery>> {
+        self.client()
+            .await?
+            .query_opt("SELECT record FROM journal_recovery WHERE id=1", &[])
+            .await
+            .map_err(journal_error)?
+            .map(|row| {
+                rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0))
+                    .map_err(|e| StoreError::Invalid(e.to_string()))
+            })
+            .transpose()
+    }
+
+    async fn save_recovery(&self, record: &rtk_store::Recovery) -> StoreResult<()> {
+        let (next, previous) = record.transition()?;
+        let client = self.client().await?;
+        let changed = match previous {
+            None => {
+                client
+                    .execute(
+                        "INSERT INTO journal_recovery VALUES(1,$1) ON CONFLICT DO NOTHING",
+                        &[&next],
+                    )
+                    .await
+            }
+            Some(old) => {
+                client
+                    .execute(
+                        "UPDATE journal_recovery SET record=$1 WHERE id=1 AND record=$2",
+                        &[&next, &old],
+                    )
+                    .await
+            }
+        }
+        .map_err(journal_error)?;
+        if changed != 1 {
+            return Err(StoreError::Fenced);
+        }
+        Ok(())
+    }
+
+    async fn holder(&self, scope: Scope) -> StoreResult<Option<BrokerId>> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT holder_id FROM journal_heads WHERE scope=$1",
+                &[&scope_bytes(scope)?],
+            )
+            .await
+            .map_err(journal_error)?
+            .and_then(|row| row.get::<_, Option<Vec<u8>>>(0))
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map(BrokerId::from_bytes)
+                    .map_err(|_| StoreError::Invalid("journal holder length".into()))
+            })
+            .transpose()
+    }
+
     async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
         self.client()
             .await?
@@ -990,9 +1075,29 @@ impl JournalStore for PostgresJournalStore {
         position: u64,
         max: usize,
     ) -> StoreResult<Vec<JournalEntry>> {
+        self.read_page(scope, position, max, usize::MAX).await
+    }
+    async fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        bytes: usize,
+    ) -> StoreResult<Vec<JournalEntry>> {
         let client = self.client().await?;
         let limit = i64::try_from(max).unwrap_or(i64::MAX);
-        let rows = client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0) ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(journal_error)?;
+        let rows = if let Ok(bound) = i64::try_from(bytes) {
+            // Limit before transferring bytea values into the client.
+            client.query("WITH page AS (
+                SELECT position, generation, prev_hash, dedup_key, body, hash
+                FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0)
+                ORDER BY position LIMIT $3)
+                SELECT * FROM (SELECT *, sum(octet_length(body)) OVER (ORDER BY position) AS used FROM page) entries
+                WHERE position=GREATEST($2,1) OR used <= $4 ORDER BY position",
+                &[&scope_bytes(scope)?, &u64_i64(position,"storage integer")?, &limit, &bound]).await.map_err(journal_error)?
+        } else {
+            client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0) ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(journal_error)?
+        };
         rows.into_iter()
             .map(|row| row_to_entry(scope, row))
             .collect()
@@ -1194,7 +1299,43 @@ async fn journal_values(
         .collect()
 }
 
+async fn lock_progress(
+    client: &Pooled,
+    kind: JournalKind,
+    scope: Scope,
+) -> StoreResult<JournalHead> {
+    client
+        .execute(
+            "INSERT INTO journal_progress VALUES ($1,$2,0,0,$3) ON CONFLICT DO NOTHING",
+            &[
+                &kind.name(),
+                &scope_bytes(scope)?,
+                &EntryHash::GENESIS.0.as_slice(),
+            ],
+        )
+        .await
+        .map_err(pg_error)?;
+    let row=client.query_one("SELECT position,generation,hash FROM journal_progress WHERE kind=$1 AND scope=$2 FOR UPDATE", &[&kind.name(),&scope_bytes(scope)?]).await.map_err(pg_error)?;
+    progress_head(scope, row)
+}
+
 impl JournalApplier for PostgresPrimaryStore {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        let mut tx = self
+            .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
+            .await?;
+        let client = tx.client.as_mut().ok_or(StoreError::Fenced)?;
+        lock_progress(client, JournalKind::Evidence, Scope::Deployment).await?;
+        let completed = journal_values(client, JournalKind::Evidence, Scope::Deployment, &[key])
+            .await?
+            .pop()
+            .flatten();
+        Ok((tx, completed))
+    }
     type ApplyTxn = PgApplyTxn;
     async fn begin_apply(
         &self,
@@ -1221,19 +1362,7 @@ impl JournalApplier for PostgresPrimaryStore {
                 }
             }
         }
-        client
-            .execute(
-                "INSERT INTO journal_progress VALUES ($1,$2,0,0,$3) ON CONFLICT DO NOTHING",
-                &[
-                    &kind.name(),
-                    &scope_bytes(scope)?,
-                    &EntryHash::GENESIS.0.as_slice(),
-                ],
-            )
-            .await
-            .map_err(pg_error)?;
-        let row=client.query_one("SELECT position,generation,hash FROM journal_progress WHERE kind=$1 AND scope=$2 FOR UPDATE", &[&kind.name(),&scope_bytes(scope)?]).await.map_err(pg_error)?;
-        let head = progress_head(scope, row)?;
+        let head = lock_progress(&client, kind, scope).await?;
         if lease.is_some() {
             check_restore(&client, true).await?;
         }
@@ -1332,6 +1461,25 @@ impl JournalApplier for PostgresPrimaryStore {
         row.try_get(0).map_err(pg_error)
     }
 }
+async fn read_ciphertext(
+    slot: &mut Option<TransactionClient>,
+    space: SpaceId,
+    seq: Seq,
+) -> StoreResult<Option<Vec<u8>>> {
+    let seq = u64_i64(seq.0, "sequence")?;
+    let client = slot.take().ok_or(StoreError::Backend(
+        "primary transaction unavailable".into(),
+    ))?;
+    let sql = "SELECT ciphertext FROM space_log
+                   WHERE space_id=$1 AND seq=$2 AND NOT burned";
+    let result = client
+        .query_opt(sql, &[&space_bytes(space), &seq])
+        .await
+        .map(|row| row.map(|r| r.get(0)))
+        .map_err(pg_error);
+    client.finish(slot, result)
+}
+
 impl ApplyTxn for PgApplyTxn {
     async fn journal_io<R: Send>(&mut self, io: impl Future<Output = R> + Send) -> StoreResult<R> {
         // Share one deadline across the head, dedup, append and page reads.
@@ -1606,6 +1754,9 @@ impl ApplyTxn for PgApplyTxn {
             async { write_claim(&client, space_scope(self.head.scope)?, &claim).await }.await;
         client.finish(&mut self.client, result)
     }
+    async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
+        read_ciphertext(&mut self.client, space_scope(self.head.scope)?, seq).await
+    }
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),
@@ -1800,7 +1951,12 @@ fn row_to_entry(scope: Scope, row: Row) -> StoreResult<JournalEntry> {
     })
 }
 fn pg_error(error: impl std::fmt::Debug) -> StoreError {
-    StoreError::Backend(format!("{error:?}"))
+    let failure = StoreError::Backend(format!("{error:?}"));
+    rtk_env::log::failure(
+        rtk_env::log::Step::Transaction,
+        &rtk_types::HasOutcome::outcome(&failure),
+    );
+    failure
 }
 
 fn i64_u64(value: i64, field: &'static str) -> StoreResult<u64> {

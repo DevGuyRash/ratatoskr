@@ -123,6 +123,7 @@
         {
           "timeout-minutes": 10,
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "env": { "RTK_SETUP_BTRFS": "${{ startsWith(matrix.part, 'tests-') }}" },
           "run": ".github/linux/setup.sh"
         },
         {
@@ -160,7 +161,7 @@
       "name": "Workspace on macos-15",
       "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
       "runs-on": "macos-15",
-      "timeout-minutes": 45,
+      "timeout-minutes": 90,
       "steps": [
         {
           "timeout-minutes": 10,
@@ -174,6 +175,13 @@
           "run": "rustup toolchain install"
         },
         {
+          "name": "Check user classes, delivery and retry after restart",
+          "env": {
+            "TESTS": "-p rtk-e2e --test first_use native_user_restart_and_retry -- --exact"
+          },
+          "run": "bash .github/run-tests.sh"
+        },
+        {
           "run": "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"
         }
       ]
@@ -182,7 +190,7 @@
       "name": "Workspace on windows-2025",
       "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
       "runs-on": "windows-2025",
-      "timeout-minutes": 45,
+      "timeout-minutes": 90,
       "env": {
         "AWS_LC_SYS_PREBUILT_NASM": "1"
       },
@@ -202,6 +210,13 @@
         {
           "timeout-minutes": 10,
           "run": "rustup toolchain install"
+        },
+        {
+          "name": "Check user classes, delivery and retry after restart",
+          "env": {
+            "TESTS": "-p rtk-e2e --test first_use native_user_restart_and_retry -- --exact"
+          },
+          "run": "bash .github/run-tests.sh"
         },
         {
           "run": "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"
@@ -308,6 +323,7 @@
         {
           "timeout-minutes": 10,
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "env": { "RTK_SETUP_BTRFS": "${{ contains(matrix.tests, 'ops_agents') }}" },
           "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
         },
         {
@@ -607,6 +623,11 @@
             "RTK_PROVE_ON_THIS_MAC": "1"
           },
           "run": "cargo test --locked -p rtk-e2e --test system_install_macos"
+        },
+        {
+          "name": "Check interrupted HTTP uses in a separate custodian process",
+          "if": "${{ !cancelled() }}",
+          "run": "cargo test --locked -p rtk-custodian --features adapter-reference --test http_use an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call -- --exact"
         },
         {
           "name": "Keep the proof",

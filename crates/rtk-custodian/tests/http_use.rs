@@ -29,6 +29,8 @@ struct Acme {
     reflect: bool,
     /// Override `get_order`'s reply for each credential independently.
     read_replies: BTreeMap<String, serde_json::Value>,
+    /// Of every four reads the first two disagree and the last two fail.
+    failing_reissue: Option<usize>,
     /// `create_order` returns this as the order `id`.
     echo: Option<String>,
     redirect: bool,
@@ -103,6 +105,12 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
             return Reply::Hangup;
         }
         let reply = if let Some(order) = seen.path.strip_prefix("/v1/orders/") {
+            if let Some(count) = s.failing_reissue.as_mut() {
+                *count += 1;
+                if (*count - 1) % 4 >= 2 {
+                    return Reply::Json(500, json!({"error": "unavailable"}));
+                }
+            }
             if let Some(body) = s.read_replies.get(&key) {
                 return Reply::Json(200, body.clone());
             }
@@ -362,6 +370,33 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     assert_eq!(entry.event, LedgerEvent::Use);
     assert_eq!(entry.use_class, Some(UseClass::Mediated(MraClass::Mra3)));
     assert_eq!(entry.use_name, "bound:acme-http:create_order");
+    let encoded = serde_json::to_value(entry).unwrap();
+    let signed: rtk_proto::Signed<rtk_proto::Receipt> =
+        serde_json::from_value(encoded["receipt"].clone()).expect("secret-used receipt");
+    let receipt = signed
+        .verify(&world.custodian.identity().statement_key)
+        .unwrap();
+    assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::SecretUsed);
+    assert!(receipt.kind().is_claim());
+    assert_eq!(
+        rtk_custodian::UseLedgerEntry::verify_receipt(
+            answer.ledger.as_ref().unwrap(),
+            &world.custodian.identity().statement_key,
+        )
+        .unwrap(),
+        Some(receipt)
+    );
+    let panel = world.custodian.explain(policy.handle).await.unwrap();
+    assert!(panel.ledger.contains(answer.ledger.as_ref().unwrap()));
+    assert_eq!(receipt.observed_at(), entry.at);
+    assert_eq!(
+        receipt.subject(),
+        &rtk_proto::ReceiptSubject::SecretUse {
+            handle: policy.handle,
+            use_name: "bound:acme-http:create_order".into(),
+            destination: world.fake.origin.clone(),
+        }
+    );
     assert_eq!(entry.destination, world.fake.origin);
     assert_eq!(entry.attempt, Some(attempt_id));
     assert_eq!(entry.outcome, None);
@@ -687,6 +722,13 @@ async fn redirects_are_not_followed_and_lost_or_oversized_answers_are_outcome_un
         Outcome::OutcomeUnknown { reason: None }
     );
     assert_eq!(world.fake.seen().len(), 1, "the redirect was not followed");
+    let entries = world.custodian.ledger(policy.handle, 0).await.unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.statement.event == LedgerEvent::Use)
+    );
+    assert!(entries.iter().all(|e| e.statement.receipt.is_none()));
     world.acme.lock().unwrap().redirect = false;
 
     world.acme.lock().unwrap().oversize = true;
@@ -3506,7 +3548,45 @@ mod untrusted_responses {
                 [b"first-credential", b"second-credential"],
                 |_| rtk_custodian::adapter::harness::FakeResponse { status, body: bytes.clone() },
             );
-            prop_assert!(report.is_ok());
+            let report = report.unwrap();
+            prop_assert!(report.broken.is_empty());
+            prop_assert_eq!(report.condition(), None);
+
+            use rtk_custodian::adapter::{Finish, PlanInput, StepResult};
+            use rtk_types::{HasOutcome, PrincipalId, Timestamp};
+            let manifest = adapter.manifest();
+            let input = PlanInput {
+                model_reservation: None,
+                operation: manifest.operation("create_order").unwrap(),
+                params: &order(1),
+                content: None,
+                clause: &clause,
+                domain: manifest.domain,
+                caller: PrincipalId::from_bytes([0; 16]),
+                now: Timestamp::from_millis(0),
+                expires: Timestamp::from_millis(1000),
+                ext_key: None,
+            };
+            // Always exercise a successful projection, even when the arbitrary input is invalid.
+            let example = serde_json::to_vec(&json!({"outcome":"created","id":"ord-7","extra":body})).unwrap();
+            for (code, data, required) in [(201, &example, true), (status, &bytes, false)] {
+                match adapter.finish(&input, StepResult::Http {status: code, body: data}) {
+                    Ok(Finish::Output(projection)) => {
+                        prop_assert!((200..300).contains(&code));
+                        let source: serde_json::Value = serde_json::from_slice(data).unwrap();
+                        let released: serde_json::Value = serde_json::from_slice(&projection.release(|_| true)).unwrap();
+                        prop_assert!(matches!(source["outcome"].as_str(), Some("created" | "rejected")));
+                        prop_assert!(source["id"].as_str().is_some_and(|id| id.len() <= 64));
+                        let allowed = json!({"outcome": source["outcome"], "id": source["id"]});
+                        prop_assert_eq!(released, allowed);
+                    }
+                    Err(error) => {
+                        prop_assert!(!required);
+                        prop_assert_eq!(error.outcome(), Outcome::Failed);
+                    }
+                    _ => prop_assert!(false, "unexpected adapter completion"),
+                }
+            }
         }
     }
 }
@@ -4704,45 +4784,56 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
         assert_eq!(query.device, rtk_types::DeviceId::from_bytes([AGENT; 16]));
         query
     };
-    let page = |q: &FeedQuery, signer: &SigningKey, position, complete: bool, revoked_secrets| {
-        let head = FeedHead {
-            position,
-            hash: [4; 32],
-        };
-        let at = world.env.now();
-        let snapshot = FeedSnapshot {
-            nonce: q.nonce,
-            device: q.device,
-            spaces: q.spaces.clone(),
-            after: q.cursors.clone(),
-            cursors: vec![FeedCursor {
-                scope: Scope::Space(space()),
+    let snapshot =
+        |q: &FeedQuery, signer: &SigningKey, position, complete: bool, revoked_secrets, logs| {
+            let head = FeedHead {
                 position,
-                hash: EntryHash([3; 32]),
-            }],
-            feeds: complete.then(|| {
-                Signed::sign(
-                    AuthorityFeeds {
-                        revocation_head: Some((head, at)),
-                        burn_head: Some((head, at)),
-                        revoked_tokens: vec![],
-                        tombstones: vec![],
-                        kt_head: None,
-                        kt_at: None,
-                    },
-                    signer,
-                )
-                .unwrap()
-            }),
-            revoked_secrets,
-            burns: vec![],
-            logs: vec![(space(), rtk_types::Seq(5))],
+                hash: [4; 32],
+            };
+            let at = world.env.now();
+            let snapshot = FeedSnapshot {
+                nonce: q.nonce,
+                device: q.device,
+                spaces: q.spaces.clone(),
+                after: q.cursors.clone(),
+                cursors: vec![FeedCursor {
+                    scope: Scope::Space(space()),
+                    position,
+                    hash: EntryHash([3; 32]),
+                }],
+                feeds: complete.then(|| {
+                    Signed::sign(
+                        AuthorityFeeds {
+                            revocation_head: Some((head, at)),
+                            burn_head: Some((head, at)),
+                            revoked_tokens: vec![],
+                            tombstones: vec![],
+                            kt_head: None,
+                            kt_at: None,
+                        },
+                        signer,
+                    )
+                    .unwrap()
+                }),
+                revoked_secrets,
+                burns: vec![],
+                logs,
+            };
+            GateCall::ApplyFeed {
+                admission: None,
+                handle,
+                snapshot: rtk_codec::to_vec(&Signed::sign(snapshot, signer).unwrap()).unwrap(),
+            }
         };
-        GateCall::ApplyFeed {
-            admission: None,
-            handle,
-            snapshot: rtk_codec::to_vec(&Signed::sign(snapshot, signer).unwrap()).unwrap(),
-        }
+    let page = |q: &FeedQuery, signer: &SigningKey, position, complete, ends| {
+        snapshot(
+            q,
+            signer,
+            position,
+            complete,
+            ends,
+            vec![(space(), rtk_types::Seq(5))],
+        )
     };
     let stale = async || {
         assert_eq!(
@@ -4818,7 +4909,15 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
     let last = ask().await;
     assert_eq!(last.cursors[0].position, 2);
     assert!(matches!(
-        answer_gate(c, page(&last, &broker, 3, true, vec![end])).await,
+        answer_gate(c, snapshot(&last, &broker, 3, true, vec![], vec![])).await,
+        GateAnswer::Done
+    ));
+    // A closed log grants no new read credit, but its journal still ends the secret.
+    stale().await;
+    let closed = ask().await;
+    assert_eq!(closed.cursors[0].position, 3);
+    assert!(matches!(
+        answer_gate(c, snapshot(&closed, &broker, 4, true, vec![end], vec![])).await,
         GateAnswer::Done
     ));
     assert!(c.explain(handle).await.unwrap().revoked);
@@ -5485,4 +5584,48 @@ async fn a_high_value_read_never_releases_a_single_unpriced_response() {
     world.acme.lock().unwrap().reflect = false;
     refusal(&world.custodian.use_secret(call()).await);
     assert_eq!(reads(), 6);
+}
+
+#[tokio::test]
+async fn a_mismatch_is_remembered_when_the_reissue_fails() {
+    let world = World::start(true).await;
+    let (primary, twin) = exchanged_pair(&world).await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    {
+        let mut acme = world.acme.lock().unwrap();
+        acme.reflect = true;
+        acme.failing_reissue = Some(0);
+    }
+    let call = || {
+        cell.call(
+            &world.creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        )
+    };
+    refusal(&world.custodian.use_secret(call()).await);
+    let reads = || {
+        world
+            .fake
+            .seen()
+            .iter()
+            .filter(|s| s.path == "/v1/orders/o1")
+            .count()
+    };
+    assert_eq!(reads(), 4);
+    assert_eq!(
+        done(&world.custodian.use_secret(call()).await),
+        rtk_custodian::protocol::SEALED
+    );
+    assert_eq!(reads(), 6);
+    for handle in [primary.handle, twin.handle] {
+        assert_eq!(
+            world.custodian.explain(handle).await.unwrap().spent_bits,
+            1.0
+        );
+    }
 }

@@ -63,6 +63,11 @@ pub async fn conformance<J: JournalStore + Clone + 'static>(journal: J) {
         matches!(journal.append_cas(scope,2,lease,first.hash(),first.dedup_key(),vec![0]).await.unwrap(),AppendOutcome::Deduplicated(e) if e==first)
     );
     assert!(journal.read_from(scope, 0, 0).await.unwrap().is_empty());
+    assert_eq!(
+        journal.read_page(scope, 0, 10, 0).await.unwrap(),
+        std::slice::from_ref(&first)
+    );
+    assert!(journal.read_page(scope, 0, 0, 0).await.unwrap().is_empty());
     journal
         .advance_generation(scope, Generation(2), BrokerId::from_bytes([92; 32]))
         .await

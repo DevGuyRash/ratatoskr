@@ -190,6 +190,8 @@ impl PlatformTransport for FakeTransport {
         };
         if response.status.is_success() {
             rtk_sdk::CallResult::Done(observed)
+        } else if rtk_delivery::definite_refusal(response.status.as_u16()) {
+            rtk_sdk::CallResult::Refused(observed)
         } else {
             rtk_sdk::CallResult::Ambiguous(observed)
         }

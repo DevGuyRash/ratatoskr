@@ -131,9 +131,12 @@ impl Manager {
             .map_err(|_| Error::refused(Outcome::Overloaded, "gateway management busy"))?;
         // The exchange goes on when its caller goes away: the gateway serves others, and half a
         // frame would leave nothing to do but end it.
-        tokio::spawn(exchange(slot, state.to_owned(), request))
-            .await
-            .map_err(|_| Error::refused(Outcome::Failed, "gateway management"))?
+        tokio::spawn(rtk_env::log::task(
+            rtk_env::log::Step::Gateway,
+            exchange(slot, state.to_owned(), request),
+        ))
+        .await
+        .map_err(|_| Error::refused(Outcome::Failed, "gateway management"))?
     }
 }
 
@@ -164,6 +167,7 @@ async fn exchange(
                 .arg(state.join("gateway.json"))
                 .env_clear()
                 .envs(crate::process::child_environment())
+                .envs(rtk_env::log::child_env())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
@@ -186,7 +190,7 @@ async fn exchange(
     };
     let bytes = serde_json::to_vec(&request).map_err(|_| Error::malformed("gateway request"))?;
     let exchange = async {
-        rtk_ipc::write_frame(&mut process.input, &bytes, LIMIT).await?;
+        rtk_ipc::write_call(&mut process.input, &bytes, LIMIT).await?;
         let response = rtk_ipc::read_frame(&mut process.output, LIMIT).await?;
         operation
             .spec()

@@ -85,6 +85,9 @@ pub enum SdkError {
     /// client completes (§20.1). Fetch it with [`Endpoint::proposal`](crate::Endpoint::proposal).
     #[error("ceremony-required: {0}")]
     CeremonyRequired(rtk_types::ProposalId),
+    /// A notify-only change shown before a human sends (§4.3).
+    #[error("Audience changed in {0}. Nothing sent. Review the changes and retry.\n{1}")]
+    AudienceChanged(rtk_types::SpaceId, String),
     /// An agent's first message to a transparent space since that is public (§6.2): refused once,
     /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
     #[error("policy-denied: the space is public now")]
@@ -116,6 +119,10 @@ pub enum SdkError {
     /// `policy-input-stale`, and why.
     #[error("policy-input-stale: {}", CLOCKS_APART)]
     ClocksApart,
+    /// This device carries as many gifts of one maker out of a space as it can keep up:
+    /// `overloaded`, and why.
+    #[error("overloaded: {}", CARRIES_ENOUGH)]
+    CarriesEnough,
     /// What a machine asks for counts but for its dates, which this device's clock reaches within a
     /// minute: `policy-input-stale`, and why. Asked again then, it is granted.
     #[error("policy-input-stale: {}", DATED_AHEAD)]
@@ -158,6 +165,8 @@ pub enum NotifyRefused {
 /// What a person is told for [`SdkError::ClocksApart`].
 pub const CLOCKS_APART: &str =
     "the clocks of this machine and of the server are more than a minute apart; set both right";
+/// What a person is told for [`SdkError::CarriesEnough`].
+const CARRIES_ENOUGH: &str = "this device already carries 256 secrets of that giver out of this space, and keeps no more of them usable. Nothing was sent. Let another member forward it, or wait until one of the others has ended";
 /// What a person is told for [`SdkError::DatedAhead`].
 pub const DATED_AHEAD: &str = "the clock of the machine that asks is a little ahead of this one's; ask again in a minute at most";
 
@@ -284,7 +293,7 @@ impl HasOutcome for SdkError {
             SdkError::Pool(error) => error.outcome(),
             SdkError::Net(error) => error.outcome(),
             SdkError::Wake(error) => error.outcome(),
-            SdkError::ReplyStopped(_) => Outcome::PolicyDenied,
+            SdkError::AudienceChanged(..) | SdkError::ReplyStopped(_) => Outcome::PolicyDenied,
             SdkError::Codec(error) => error.outcome(),
             SdkError::IncompatibleInstallation => Outcome::CapabilityAbsent,
             SdkError::Failpoint(_) => Outcome::Failed,
@@ -297,7 +306,7 @@ impl HasOutcome for SdkError {
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
             SdkError::Consent(why) => why.outcome(),
-            SdkError::LookupLimited(_) => Outcome::Overloaded,
+            SdkError::LookupLimited(_) | SdkError::CarriesEnough => Outcome::Overloaded,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
             SdkError::Link(error) => error.outcome(),
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
@@ -313,7 +322,7 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
-            SdkError::CardsPending | SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::AudienceChanged(..) | SdkError::CardsPending | SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),
             SdkError::Withheld(why) => Some(why.to_string()),
@@ -324,6 +333,7 @@ impl HasOutcome for SdkError {
             SdkError::Link(error) => error.explanation(),
             SdkError::LookupLimited(reason) => Some((*reason).to_owned()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
+            SdkError::CarriesEnough => Some(CARRIES_ENOUGH.to_owned()),
             SdkError::DatedAhead => Some(DATED_AHEAD.to_owned()),
             SdkError::NotifyRefused(why) => Some(why.to_string()),
             _ => None,
@@ -333,6 +343,8 @@ impl HasOutcome for SdkError {
     fn retry_after(&self) -> Option<rtk_types::DurationMs> {
         match self {
             SdkError::Link(error) => error.retry_after(),
+            // A place comes free when a gift ends, which is no matter of moments.
+            SdkError::CarriesEnough => Some(rtk_types::DurationMs::from_hours(1)),
             _ => None,
         }
     }

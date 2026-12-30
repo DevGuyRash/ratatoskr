@@ -145,6 +145,22 @@ async fn restore_covers_completed_and_interrupted_relocation_targets() {
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].request_id, record.request_id);
         source.move_space_to(&target, space, lease).await.unwrap();
+        // A second start must observe completion on the first shard even after
+        // the claim moved outside the initial layout.
+        let key = DedupKey([42; 32]);
+        let mut root = router
+            .begin_apply(JournalKind::Evidence, Scope::Deployment, None)
+            .await
+            .unwrap();
+        root.put(key, vec![9]).await.unwrap();
+        root.commit().await.unwrap();
+        let (mut marking, finished) = router.begin_gap_mark(space, key).await.unwrap();
+        assert_eq!(finished, Some(vec![9]));
+        assert_eq!(
+            marking.claims().await.unwrap()[0].request,
+            record.request_id
+        );
+        marking.commit().await.unwrap();
         let routed = router.route(space).await.unwrap();
         assert_eq!(
             routed

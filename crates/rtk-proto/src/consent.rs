@@ -329,6 +329,8 @@ pub enum BindingRole {
     /// (§4.11 "source authentication of signed inbound email", §17.6). It authorizes nothing else:
     /// no statement, no recovery, and nothing is encrypted to it.
     MailSigning,
+    /// A two-way identity statement only. Grants no authority (§4.11).
+    IdentityAttestation,
 }
 
 impl BindingRole {
@@ -339,6 +341,7 @@ impl BindingRole {
             Self::RecoverySigner => "recovery-signer",
             Self::MailEncryption => "mail-encryption",
             Self::MailSigning => "mail-signing",
+            Self::IdentityAttestation => "identity-attestation",
         }
     }
     /// The role a key-transparency attribute names, if it names one.
@@ -348,6 +351,7 @@ impl BindingRole {
             Self::RecoverySigner,
             Self::MailEncryption,
             Self::MailSigning,
+            Self::IdentityAttestation,
         ]
         .into_iter()
         .find(|role| role.kt_name() == name)
@@ -814,5 +818,42 @@ impl core::fmt::Debug for BrokerConsentFilter {
             .field("principal", &self.manifest.principal)
             .field("version", &self.manifest.version)
             .finish_non_exhaustive()
+    }
+}
+
+/// A device requests reissue of its current version (§25 F3). No manifest crosses the broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentRenewal {
+    /// Subject and requesting device.
+    pub principal: PrincipalId,
+    /// Active device of the agent.
+    pub device: DeviceId,
+    /// The local version the service signature must replace.
+    pub base_version: u64,
+    /// Date of the requested controller signature.
+    pub at: Timestamp,
+}
+
+impl Statement for ConsentRenewal {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.consent-renewal", KeyClass::Device)
+    }
+}
+
+/// Authority receipt for a routine approval (§25 F3). Both ends reconstruct the signed
+/// statement independently, from the reviewed rules and the rules still in force respectively.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentReissue {
+    /// Exact requested version, device and signing time.
+    pub request: ConsentRenewal,
+    /// Security owner's original review time, unchanged by reissue.
+    pub reviewed_at: Timestamp,
+    /// Approval service signature over the reconstructed replacement.
+    pub signatures: Vec<(ControllerKeyId, ControllerSignature)>,
+}
+
+impl Statement for ConsentReissue {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.consent-reissue", KeyClass::IdentityAuthority)
     }
 }

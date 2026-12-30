@@ -5,59 +5,210 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
-#[path = "support/witness.rs"]
-mod support;
 use common::*;
 use rtk_broker::wire::{AuthorityAck, KtPublication, KtPublish, KtPublished, RevokeSubmit};
 use rtk_proto::{AttemptAck, RevocationId, RevocationTarget};
 use rtk_types::{EffectClass, Generation, Outcome};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use support::witness;
+#[path = "support/object_journals.rs"]
+mod journals;
+use journals::{copy_directory, credentials, object_store, write_credentials};
+
+#[path = "../../rtk-store/tests/common/object_server.rs"]
+mod object_server;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_record_damaged_on_a_standalone_server() {
+    recovery_record(Record::Damaged).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_record_rolled_back_on_a_standalone_server() {
+    recovery_record(Record::Older).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_record_lost_with_the_journal_after_completion() {
+    recovery_record(Record::Lost).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_record_after_completion_needs_one_walk_of_each_journal() {
+    recovery_record(Record::Finished).await;
+}
+
+enum Record {
+    Damaged,
+    Older,
+    Lost,
+    Finished,
+}
+
+/// §19 steps 3–4. No partner, federation or recovery note. Only the stores
+/// can say whether there was a return and whether this primary finished it.
+async fn recovery_record(case: Record) {
+    use counting::Counting;
+    use rtk_proto::Scope;
+    use rtk_store::{
+        JournalKind, JournalStore, ObjectJournalStore, Recovery, RecoveryId, RecoveryTarget,
+    };
+    use std::sync::Arc;
+
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let primary = rtk_store::SqlitePrimaryStore::open(env.path("primary.db")).unwrap();
+    let (endpoint, store, task, transport) = object_server::fake_s3().await;
+    let open = async |kind: JournalKind| {
+        ObjectJournalStore::new_independent(
+            &format!("{endpoint}/{}", kind.name()),
+            transport.clone(),
+            object_server::key(),
+            object_server::deployment(),
+            Arc::new(rtk_env::SystemClock),
+        )
+        .await
+        .unwrap()
+        .with_index(kind, Arc::new(primary.clone()))
+    };
+    let authority = open(JournalKind::Authority).await;
+    let evidence = open(JournalKind::Evidence).await;
+    let counted_authority = Counting::new(authority.clone());
+    let counted_evidence = Counting::new(evidence.clone());
+    let start = async || {
+        Box::pin(env.run(
+            primary.clone(),
+            counted_authority.clone(),
+            counted_evidence.clone(),
+            Start::default(),
+            false,
+            env.seed,
+            "state",
+            None,
+        ))
+        .await
+        .unwrap()
+    };
+    let broker = start().await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let sent = send_text(&mut owner, space, 1, b"survived").await;
+    let claim = async |owner: &mut Client| {
+        let request = request_and_claim(owner, space, EffectClass::E3).await;
+        let event = attempt(&id, space, request, Generation(1), EffectClass::E3);
+        open_or_refusal::<AttemptAck>(&owner.call(&event).await).unwrap();
+        request
+    };
+    let request = claim(&mut owner).await;
+    member.close().await;
+    owner.close().await;
+    broker.stop().await;
+
+    let scope = Scope::Space(space);
+    let mut record = Recovery {
+        id: RecoveryId(random16()),
+        target: RecoveryTarget {
+            log: rtk_crypto::sha256(&random16()),
+            authority: vec![authority.head(scope).await.unwrap()],
+            evidence: vec![evidence.head(scope).await.unwrap()],
+        },
+        whole: false,
+    };
+    let path = "/evidence/recovery/head";
+    evidence.save_recovery(&record).await.unwrap();
+    let older = store.objects.lock().unwrap()[path].clone();
+    record.whole = true;
+    evidence.save_recovery(&record).await.unwrap();
+    match case {
+        Record::Damaged => store.objects.lock().unwrap().get_mut(path).unwrap().0[0] ^= 1,
+        Record::Older => {
+            store.objects.lock().unwrap().insert(path.into(), older);
+        }
+        Record::Lost | Record::Finished => {
+            let returned = start().await;
+            assert_eq!(returned.mode, rtk_broker::ServingMode::Serving);
+            returned.stop().await;
+            let first = start().await;
+            assert_eq!(first.mode, rtk_broker::ServingMode::Serving);
+            let mut owner = Client::connect(first.addr, &env.ca, &id).await;
+            for _ in 0..3 {
+                claim(&mut owner).await;
+            }
+            owner.close().await;
+            first.stop().await;
+            if matches!(case, Record::Lost) {
+                store
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .retain(|key, _| !key.starts_with("/evidence/"));
+            }
+        }
+    }
+    counted_authority.take_reads();
+    counted_evidence.take_reads();
+    let broker = start().await;
+    if matches!(case, Record::Finished) {
+        assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+        let walks = |reads: Vec<(Scope, u64)>| {
+            reads
+                .into_iter()
+                .filter(|entry| *entry == (scope, 1))
+                .count()
+        };
+        assert_eq!(
+            [
+                walks(counted_authority.take_reads()),
+                walks(counted_evidence.take_reads())
+            ],
+            [1, 1]
+        );
+    } else {
+        assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
+        let failures = &broker.report.failures;
+        assert!(
+            failures.iter().any(|(kind, scope, reason)| {
+                *kind == JournalKind::Evidence
+                    && *scope == Scope::Deployment
+                    && format!("{reason:?}").contains("recovery/head")
+            }),
+            "{failures:?}"
+        );
+        if matches!(case, Record::Lost) {
+            assert_eq!(broker.report.evidence_gaps.len(), 4);
+            assert!(format!("{failures:?}").contains("make a new verified copy into empty stores"));
+        }
+        assert!(
+            broker
+                .report
+                .evidence_gaps
+                .contains(&(space, rtk_store::EvidenceGap::new(request)))
+        );
+        let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+        let read = owner
+            .call(&rtk_proto::CursorRead {
+                space,
+                after: rtk_types::Seq(sent.annotation.statement.seq.0 - 1),
+                max: 1,
+            })
+            .await;
+        assert_eq!(
+            Item::from_frame(&read).unwrap().body(),
+            Some(b"survived".to_vec())
+        );
+        owner.close().await;
+    }
+    broker.stop().await;
+    task.abort();
+    let _ = task.await;
+}
 
 /// The broker's configuration over `store`, with `journal` as its journal section.
 fn configure(env: &Env, state: &Path, journal: &str) -> PathBuf {
     let path = write_config(env, state, "");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let (before, rest) = text.split_once("[journal.authority]").unwrap();
-    let (_, after) = rest.split_once("[trust]").unwrap();
-    std::fs::write(&path, format!("{before}{journal}\n[trust]{after}")).unwrap();
+    journals::configure(&path, journal);
     path
-}
-
-fn object_store(endpoint: &str) -> String {
-    format!(
-        r#"
-[journal.object_store]
-endpoint = "{endpoint}/bucket/journals"
-region = "eu-central-1"
-credentials = "object-store.credentials"
-ca = "ca.pem"
-addresses = ["127.0.0.1"]
-retention_days = 37
-synchronous_ack_domains = ["zone-a", "zone-b"]
-[journal.object_store.primary]
-storage = ["broker-disk"]
-credentials = ["broker-user"]
-backup_repositories = ["backup-bucket"]
-[journal.object_store.journal]
-storage = ["journal-bucket"]
-credentials = ["journal-role"]
-"#
-    )
-}
-
-fn copy_directory(from: &Path, to: &Path) {
-    broker_directory(to);
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_directory(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
 }
 
 fn revoke(identity: &Identity) -> RevokeSubmit {
@@ -144,40 +295,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         .unwrap()
         .try_into()
         .unwrap();
-    let registration = rtkd_core::roles::WitnessLogRegistration {
-        origin: "small.example/journals".into(),
-        key: rtk_broker::BrokerKeys::from_seed(&seed, "rtk.broker.kt")
-            .unwrap()
-            .transparency_key(),
-    };
-    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
-        .await
-        .unwrap();
-    let (_one, _s1, w1, a1) = witness(&binary, 81, registration.clone(), &env.ca).await;
-    let (_two, _s2, w2, a2) = witness(&binary, 82, registration.clone(), &env.ca).await;
-    let witnessing = rtk_broker::witnessing::JournalWitnessing {
-        policy: rtk_kt::WitnessPolicy::new(
-            2,
-            vec![w1, w2],
-            rtk_kt::IndependenceStatement {
-                controlling_entity: "broker".into(),
-                administrators: vec!["broker-admin".into()],
-                hosting_account: "broker-account".into(),
-                state_backend: "broker-state".into(),
-                infrastructure: vec!["broker-infra".into()],
-            },
-        )
-        .unwrap(),
-        origin: registration.origin.clone(),
-        retained_heads: heads.clone(),
-        network: rtk_broker::witnessing::WitnessNetwork {
-            ca: vec![env.ca.cert_der().as_ref().to_vec()],
-            internal_destinations: vec![
-                (format!("https://{a1}"), vec![a1.ip()]),
-                (format!("https://{a2}"), vec![a2.ip()]),
-            ],
-        },
-    };
+    let (witnessing, _witnesses) = journals::witnesses(&env, &seed, &heads).await;
     std::fs::write(
         independent.path().join("witnessing.json"),
         serde_json::to_vec(&witnessing).unwrap(),
@@ -588,19 +706,6 @@ async fn checkpoint(env: &Env, broker: std::net::SocketAddr) -> rtk_kt::Checkpoi
 }
 
 /// Write a private credentials file and return the store's transport secret.
-fn credentials(state: &Path) -> String {
-    let access = rtk_testkit::credential_api::S3_ACCESS_KEY;
-    let secret = data_encoding::HEXLOWER.encode(&[random16(), random16()].concat());
-    write_credentials(state, access, &secret);
-    secret
-}
-fn write_credentials(state: &Path, access: &str, secret: &str) {
-    private_file(
-        &state.join("object-store.credentials"),
-        format!("{access}\n{secret}\n").as_bytes(),
-    );
-}
-
 /// The journal's head object, spelled out independently of the store's own type.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Head {
@@ -1100,4 +1205,57 @@ async fn a_single_broker_grows_into_a_cluster_with_its_journals() {
     let (started, said) = run(&["--restore".as_ref(), single.as_ref()]).await;
     assert!(!started && said.contains("broker.seed"), "{said}");
     assert!(!state.join("broker.seed").exists(), "no new seed is made");
+}
+
+/// §19. The daemon regenerates broker.toml each time it starts a personal broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_personal_broker_keeps_external_observations_through_sdk_preparation() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let state = env.path("home/broker");
+    let external = env.path("external");
+    broker_directory(&state);
+    broker_directory(&external);
+    let settings = format!(
+        "progress_dir = {}\nencryption_layer = \"volume\"\nat_rest_encryption = \"LUKS2\"\nbackup_retention_days = 9\n",
+        toml::Value::String(external.to_str().unwrap().into())
+    );
+    std::fs::write(state.join("storage.toml"), settings).unwrap();
+    let mut last = 0;
+    for _ in 0..2 {
+        rtk_sdk::local_broker::prepare(&state, env.org.anchor.clone(), rtk_testkit::free_port())
+            .unwrap();
+        let path = state.join("broker.toml");
+        let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+        assert!(
+            rtk_broker::operator_statement(&config.operator)
+                .storage()
+                .qualified()
+        );
+        assert_eq!(config.state.progress_dir.as_ref(), Some(&external));
+        let broker = rtk_broker::launch(&config, false).await.unwrap();
+        broker.shutdown().await;
+        std::fs::remove_file(path).unwrap();
+        let dir = std::fs::read_dir(&external)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let current = ["primary", "authority", "evidence"]
+            .into_iter()
+            .map(|name| {
+                rusqlite::Connection::open_with_flags(
+                    dir.join(name),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap()
+                .query_row("SELECT version FROM rtk_local_progress", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            })
+            .sum::<i64>();
+        assert!(current > last);
+        last = current;
+    }
 }

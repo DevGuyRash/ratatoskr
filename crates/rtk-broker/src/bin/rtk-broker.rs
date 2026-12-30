@@ -13,8 +13,7 @@
 //! `--restore` marks a start after loading the primary store from a backup (§19): the broker
 //! then fails closed over any journal that cannot prove its completeness. `--export-journal-key`
 //! writes the key of a single broker's object-store journals to a private file, for the cluster it
-//! becomes. Logging follows
-//! `RUST_LOG` (default `info`); nothing secret is ever logged.
+//! becomes.
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
@@ -49,7 +48,10 @@ fn export_journal_key(mut args: impl Iterator<Item = std::ffi::OsString>) -> Exi
 }
 
 fn main() -> ExitCode {
-    rtk_env::on_main_stack(serve)
+    rtk_crypto::log::init(rtk_env::log::Program::Broker, None);
+    let code = rtk_env::on_main_stack(serve);
+    rtk_env::log::exit(code == std::process::ExitCode::SUCCESS);
+    code
 }
 
 fn serve() -> ExitCode {
@@ -94,12 +96,6 @@ fn serve() -> ExitCode {
     let Some(path) = path else {
         return usage();
     };
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(rtk_env::STACK)
         .enable_all()
@@ -176,6 +172,13 @@ fn serve() -> ExitCode {
             println!(
                 "journal-failure {} scope={scope:?} {failure:?}",
                 kind.name()
+            );
+        }
+        for (space, missing) in &broker.report.closed_spaces {
+            println!(
+                "space-closed space={space} missing={}: {}",
+                missing.0,
+                rtk_broker::SPACE_CLOSED
             );
         }
         for (kind, scope) in &broker.report.unwitnessed {

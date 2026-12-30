@@ -7,9 +7,7 @@
 #![cfg(any(unix, windows))]
 
 use crate::{Error, Result};
-use rtk_crypto::{
-    ComputePool, FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, OsRng, SigningKey, Unlock,
-};
+use rtk_crypto::{ComputePool, FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey};
 use rtk_env::Clock;
 use rtk_identity::{
     EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
@@ -91,6 +89,8 @@ pub struct EndpointRuntime {
     pub(crate) identity_authority: Arc<Mutex<AuthorityInUse>>,
     /// Held while a device is removed from this principal.
     pub(crate) removals: Arc<Mutex<()>>,
+    /// Serialize choosing and recording a direct proposal, never waiting for an answer.
+    pub(crate) direct_opens: Arc<Mutex<()>>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -315,6 +315,41 @@ impl BrokerSession {
             child,
             local,
             remote,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        use std::time::Duration;
+        // Release every session user before stopping the SDK driver.
+        end(&mut self.links).await;
+        end(&mut self.partners).await;
+        end(&mut self.publications).await;
+        let Some(child) = &mut self.child else {
+            // Remote and agent sessions, including socketless HTTPS.
+            let _ = self.client.stop().await;
+            return;
+        };
+        // Let the broker fence sessions and commit their ownership releases (§4.4).
+        // Sending session.close alone cannot tell us that the release finished.
+        // Keep Drop's kill and reap for cancellation or a stuck child, within the
+        // five seconds an owning CLI gives the whole daemon to stop.
+        let started =
+            rtk_env::log::Span::begin(rtk_env::log::Step::Broker, Some(Duration::from_secs(3)));
+        let graceful = async {
+            let _ = self.client.stop().await;
+            drop(child.stdin.take());
+            while child.try_wait()?.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::io::Result::Ok(())
+        };
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(3), graceful).await,
+            Ok(Ok(()))
+        ) {
+            started.finish(Some(&Outcome::Failed));
+        } else {
+            started.finish(None);
         }
     }
 }
@@ -757,6 +792,7 @@ impl EndpointRuntime {
                 .collect::<Result<Vec<_>>>()?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    enrollment_passkey: None,
                     home_nonce: Some(nonce),
                     principal_id: principal,
                     kind: who.kind(),
@@ -902,6 +938,7 @@ impl EndpointRuntime {
             kt_reader: Default::default(),
             identity_authority: Default::default(),
             removals: Default::default(),
+            direct_opens: Default::default(),
         })
     }
 
@@ -1191,24 +1228,12 @@ impl EndpointRuntime {
         }
     }
 
-    /// Stop background work and retire the remote session when the daemon exits.
+    /// Stop background work and retire the session when the daemon exits.
     pub async fn shutdown(&self) {
         self.stop_monitoring().await;
-        let mut session = self.broker.lock().await;
-        if let Some(session) = session.as_mut() {
-            end(&mut session.links).await;
-            end(&mut session.partners).await;
-            end(&mut session.publications).await;
-        }
-        // The remote broker survives a daemon restart. Retire the live session
-        // before dropping the driver, including on the socketless HTTPS binding.
-        let client = session
-            .as_ref()
-            .filter(|session| session.child.is_none())
-            .map(|session| session.client.clone());
-        drop(session);
-        if let Some(client) = client {
-            let _ = client.stop().await;
+        let session = self.broker.lock().await.take();
+        if let Some(session) = session {
+            session.shutdown().await;
         }
     }
 
@@ -1474,8 +1499,7 @@ impl EndpointRuntime {
         if slot.as_ref().is_some_and(|session| session.child.is_some())
             && let Some(session) = slot.take()
         {
-            let _ = session.client.stop().await;
-            drop(session);
+            session.shutdown().await;
         }
         Ok(())
     }
@@ -1573,15 +1597,13 @@ impl EndpointRuntime {
         command
             .arg("--parent-pid")
             .arg(std::process::id().to_string());
-        #[cfg(not(target_os = "linux"))]
         command
             .arg("--parent-stdin")
             .stdin(std::process::Stdio::piped());
-        #[cfg(target_os = "linux")]
-        command.stdin(std::process::Stdio::null());
         command
             .env_clear()
-            .envs(crate::process::child_environment());
+            .envs(crate::process::child_environment())
+            .envs(rtk_env::log::child_env());
         if rtk_env::JsonLinesSink::requested() {
             command.env(rtk_env::JsonLinesSink::DECISION_TRACE, "1");
         }
@@ -1732,12 +1754,29 @@ impl EndpointRuntime {
             (true, false) => rtk_net::tls::TrustRoots::PublicAnd(roots),
             (false, _) => rtk_net::tls::TrustRoots::Private(roots),
         };
+        // A private line uses the log key and independent witnesses pinned at
+        // attachment. The local template signer grants no update authority here.
+        let release = if connection.kt.witnesses.is_member_operated() {
+            None
+        } else {
+            Some((
+                rtk_kt::ReleaseTrust {
+                    signers: rtk_kt::ReleaseSignerSet::new(vec![self.release.verifying_key()], 1)
+                        .map_err(domain)?,
+                    origin: rtk_broker::OperatorRelease::private_origin(&connection.broker.broker),
+                    witnesses: connection.kt.witnesses.clone(),
+                    log_key: connection.kt.log_key.clone(),
+                    max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+                },
+                format!("{}/v1/operator-statement", connection.broker.origin()),
+            ))
+        };
         let started = crate::monitoring::Monitor::start_with(
             self.endpoint.clone(),
             crate::monitoring::MonitoringConfiguration {
                 broker: connection.broker.origin(),
                 kt: connection.kt,
-                release: None,
+                release,
                 ca: Vec::new(),
                 internal_destinations: Vec::new(),
             },
@@ -1783,7 +1822,7 @@ impl EndpointRuntime {
     /// its identity are gone it is `not-found`, and never enrolled as somebody new.
     pub async fn reopen_agent(state_dir: &Path, owner: &Self) -> Result<Self> {
         let gone = || Error::refused(Outcome::NotFound, "agent identity is missing");
-        for file in ["endpoint/machine.key", "endpoint/keys.rce", "endpoint.db"] {
+        for file in ["endpoint/keys.rce", "endpoint.db"] {
             if !state_dir.join(file).try_exists()? {
                 return Err(gone());
             }
@@ -2082,7 +2121,7 @@ impl EndpointRuntime {
         let required = if self.is_service().await? {
             None
         } else {
-            Some(self.ensure_solo().await?.0)
+            self.bootstrap_solo().await?.map(|pair| pair.0)
         };
         self.publish_broker_spaces(client, required).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
@@ -2274,21 +2313,24 @@ impl EndpointRuntime {
         load_display_name(&self.state_dir)
     }
 
-    /// Create the local solo space used by `rtk up`. This operation is idempotent after the
-    /// first successful bootstrap.
-    ///
-    /// Each computer of a person makes a solo space before it can be let into another one's, and a
-    /// paste is a solo space as well. The one that most of the person's devices share is their
-    /// note-to-self (§6.11), and every device that is in it comes to the same answer.
+    /// Get the person's note-to-self (§6.11). Wait for the initial invitation only
+    /// while the admitting computer can still send it.
     pub async fn ensure_solo(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
+        self.bootstrap_solo().await?.ok_or_else(|| Error::refused(
+            Outcome::NotAdmitted,
+            "This computer is linked and waiting to join your note-to-self. Keep both daemons running and check `rtk airlock list`. If the invitation ended, run `rtk invite SPACE PRINCIPAL` with the solo space and your own ID on the first computer.",
+        ))
+    }
+
+    async fn bootstrap_solo(&self) -> Result<Option<(rtk_types::SpaceId, SpaceInfo)>> {
         let mut solo = Vec::new();
         let mut unreadable = None;
-        for space in self
+        let (spaces, known) = self
             .endpoint
-            .solo_spaces()
+            .note_spaces()
             .await
-            .map_err(|error| assembly(error, "solo space listing"))?
-        {
+            .map_err(|error| assembly(error, "solo space listing"))?;
+        for space in spaces {
             match self.endpoint.space_info(space).await {
                 Ok(info) => solo.push((space, info)),
                 Err(error) => {
@@ -2297,16 +2339,33 @@ impl EndpointRuntime {
                 }
             }
         }
-        let shared = solo.into_iter().min_by_key(|(space, info)| {
-            let named = info.name != info.template.id();
-            (std::cmp::Reverse(info.devices.len()), named, *space)
-        });
-        if let Some(shared) = shared {
-            return Ok(shared);
+        if let Some(shared) = solo.into_iter().min_by_key(|(space, info)| {
+            (
+                std::cmp::Reverse(info.devices.len()),
+                info.name != info.template.id(),
+                *space,
+            )
+        }) {
+            return Ok(Some(shared));
         }
-        // A failed read is not evidence that we need a new solo.
         if let Some(error) = unreadable {
             return Err(assembly(error, "solo space read"));
+        }
+        // Look at the original admission. A rotated key names this device itself.
+        if !known {
+            let active = self
+                .endpoint
+                .identity_devices(self.principal())
+                .await
+                .map_err(domain)?;
+            if active.iter().any(|entry| {
+                let cert = &entry.statement;
+                cert.device == self.device()
+                    && matches!(cert.admitted_by, rtk_proto::Admitter::Device(id)
+                        if id != cert.device && active.iter().any(|other| other.statement.device == id))
+            }) {
+                return Ok(None);
+            }
         }
         let space = self
             .endpoint
@@ -2318,7 +2377,7 @@ impl EndpointRuntime {
             .space_info(space)
             .await
             .map_err(|error| assembly(error, "solo space read"))?;
-        Ok((space, info))
+        Ok(Some((space, info)))
     }
 }
 
@@ -2618,20 +2677,12 @@ const KEY_STORE: &str = "this installation's key store";
 const BROKER_KEYS: &str = "the keys of this installation's own broker";
 const RECORDS: &str = "this installation's records";
 
-fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
+pub(crate) fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
     let key_dir = state_dir.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&key_dir)?;
-    let machine = MachineId::detect().map_err(opening("this machine's identity"))?;
-    let machine_key = MachineKey::load_or_create(&key_dir.join("machine.key"))
-        .map_err(opening("this machine's key"))?;
-    let key_file = key_dir.join("keys.rce");
-    let unlock = Unlock::MachineKey(&machine_key);
-    let keystore = if key_file.exists() {
-        FileKeyStore::open(&key_file, unlock, &machine)
-    } else {
-        FileKeyStore::create(&key_file, unlock, Default::default(), &machine)
-    };
-    Ok(Arc::new(keystore.map_err(opening(KEY_STORE))?))
+    FileKeyStore::open_device(&key_dir.join("keys.rce"))
+        .map(Arc::new)
+        .map_err(opening(KEY_STORE))
 }
 
 async fn open_endpoint(

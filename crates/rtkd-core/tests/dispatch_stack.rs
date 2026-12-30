@@ -58,6 +58,7 @@ fn a_request_reaches_its_operation_on_a_quarter_of_a_worker_stack() {
             delegate: rtk_types::DelegateClass::D2,
             basis: rtk_api::dto::ClassBasis::Declared,
             s2_guidance: None,
+            x2_unavailable: None,
             unavailable: vec![],
         },
         running: vec![],

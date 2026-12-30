@@ -11,6 +11,9 @@ use std::sync::Arc;
 pub const KT_ADDRESS_LIMIT: &[u8] = b"kt-lookup-address-limit";
 pub const KT_RELAY_LIMIT: &[u8] = b"kt-lookup-relay-limit";
 
+/// Non-consuming guidance alongside a repeatable object (PRD §13.8).
+pub const LINK_GUIDE: &str = "ratatoskr-link";
+
 pub const DIRECT_FETCH_DISCLOSURE: &str = "The host sees the fetch IP.";
 
 pub struct DirectFetchNotice {

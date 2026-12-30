@@ -11,10 +11,9 @@
 //! (§8.1).
 //!
 //! A request's closure (`on-operational-close`, `on-dispute-close`) follows from the state changes
-//! that signed headers claim. A statement that shortens a message's life counts only from the
-//! requester, whom the sequencer knows. A dispute counts from anyone, because it only keeps
-//! evidence longer. An acceptance authority the requester named inside the sealed request is
-//! unknown here: for its statements the burn follows at the lapse, or at the ceiling.
+//! that signed headers claim. A requester can appoint a sealed authority by commitment.
+//! An acceptance or resolution opens it against the actual signer. A dispute can
+//! only extend retention. An operator force-close names its journal notice.
 use rtk_store::PrimaryStore;
 use rtk_types::{BurnTrigger, HeaderDigest, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -117,10 +116,22 @@ pub(crate) async fn prepare(
     })
 }
 
+/// The close statement in a journaled [`rtk_proto::AuthorityEvent::SpaceClosed`], as the log holds
+/// it.
+pub(crate) fn statement(
+    record: &[u8],
+) -> BrokerResult<(rtk_store::SequencedItem, crate::wire::LogRecord)> {
+    let record: Record = crate::wire::decode(record)?;
+    let item = record.send.item;
+    let said = crate::wire::LogRecord::decode(&item.ciphertext)?;
+    Ok((item, said))
+}
+
 pub(crate) async fn apply(
     tx: &mut impl rtk_store::ApplyTxn,
     space: SpaceId,
     bytes: &[u8],
+    slots: Option<&crate::journal::ReplaySlots>,
 ) -> rtk_store::StoreResult<()> {
     use crate::delivery_outcome::{audience_key, candidates_key};
     use crate::journal::{space_state_key, store_encode, store_invalid};
@@ -137,46 +148,33 @@ pub(crate) async fn apply(
         ));
     }
     let seq = send.item.seq;
-    let current = tx.get_sequenced(Registers, space_state_key()).await?;
-    // An older primary can lack ordinary messages that no authority entry
-    // can reconstruct. Refuse this suffix through the §19 restore path before
-    // publishing a close that no reader can ever reach.
-    let before = current
-        .as_deref()
-        .map(rtk_codec::from_slice::<crate::journal::SpaceState>)
-        .transpose()
-        .map_err(store_invalid)?
-        .unwrap_or_default();
-    if before.next_seq != seq {
-        return Err(rtk_store::StoreError::EvidenceGap);
-    }
-    // The staging transaction was rolled back. Advance the same sender chain
-    // here for commits that remain legal after closure. Pre-upgrade stores
-    // without heads will rebuild from the restored log as usual.
-    if tx
-        .get_sequenced(Registers, crate::wire::state_key("sender-heads-ready", &[]))
-        .await?
-        .is_some()
-    {
-        let crate::wire::LogRecord::Message(message) =
-            crate::wire::LogRecord::decode(&send.item.ciphertext).map_err(store_invalid)?
-        else {
+    let said = crate::wire::LogRecord::decode(&send.item.ciphertext).map_err(store_invalid)?;
+    let mut before = crate::journal::replay_state(tx, seq, slots).await?;
+    let digest = said.digest().map_err(store_invalid)?;
+    crate::journal::close_at_conflict(tx, &mut before, seq, digest).await?;
+    if before.gap.is_none() {
+        if before.next_seq != seq {
+            return Err(rtk_store::StoreError::EvidenceGap);
+        }
+        let crate::wire::LogRecord::Message(message) = said else {
             return Err(rtk_store::StoreError::Refused(
                 rtk_types::Outcome::Malformed,
             ));
         };
-        let head = crate::wire::state_key(
-            "sender-head",
-            message.header.statement.sender_device.as_bytes(),
-        );
-        let prior = tx.get_sequenced(Registers, head).await?;
-        let next = crate::space::next_sender(prior, &message.header).map_err(store_invalid)?;
-        tx.put_sequenced(Registers, head, next).await?;
+        crate::journal::replay_sender(tx, &message.header, &mut before, slots).await?;
+    }
+    if before.gap.is_some() {
+        // The close still stands. Its record would lie behind the gap, where no reader gets.
+        let state = crate::space::merge_replay_state(before, send.next, seq)?;
+        tx.put_sequenced(Registers, space_state_key(), state)
+            .await?;
+        return tx
+            .put_sequenced(Registers, key(), store_encode(&send.closed)?)
+            .await;
     }
     tx.apply_sequenced(send.item, send.recipients, send.acknowledgement)
         .await?;
-    let state =
-        crate::space::merge_e1_state(current, store_encode(&send.next)?).map_err(store_invalid)?;
+    let state = crate::space::merge_replay_state(before, send.next, seq)?;
     tx.put_sequenced(Registers, space_state_key(), state)
         .await?;
     tx.put_sequenced(Registers, key(), store_encode(&send.closed)?)

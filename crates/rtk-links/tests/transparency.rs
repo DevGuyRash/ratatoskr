@@ -153,6 +153,7 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
             created_at: NOW,
             source_label: ConfidentialityLabel::Sealed,
             level: LinkLevel::L1,
+            view_kind: None,
             content_digest: [0; 32],
         },
         b"unknown creator snapshot",

@@ -857,6 +857,7 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
+                enrollment_passkey: None,
                 home_nonce: home_bound.then_some(nonce),
                 principal_id: principal,
                 kind,

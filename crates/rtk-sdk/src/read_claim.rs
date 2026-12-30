@@ -105,6 +105,11 @@ impl Endpoint {
             {
                 return Err(Outcome::TargetBurned.into());
             }
+            let mut prior = checked_views(ctx, message, grant.prior.views())?;
+            prior.claim(ctx.inner.device)?;
+            if prior != grant.prior {
+                return Err(Outcome::PolicyDenied.into());
+            }
             // Verify that the granted state can produce exactly this endpoint's one permit.
             grant.prior.clone().record_attempt(
                 &grant.receipt,
@@ -157,41 +162,150 @@ impl crate::BrokerClient {
 
     async fn claim_once(&self, message: MessageRef) -> Result<()> {
         let request = self.endpoint.request_read_claim(message).await?;
+        let asked = request.receipt.clone();
         let answer = self
             .domain_request(
                 rtk_proto::caps::SIGNATURE_BINDING
                     .parse()
                     .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                rtk_broker::read_claim::READ_CLAIM.into(),
+                rtk_broker::read_claim::CLAIM_WITH_EVIDENCE.into(),
                 request,
             )
             .await;
         let error = match answer {
             Ok(frame) => {
-                return self
-                    .endpoint
-                    .apply_read_claim(rtk_codec::from_slice(&frame.body)?)
-                    .await;
-            }
-            Err(error) => error,
-        };
-        let burned = error.outcome() == Outcome::TargetBurned;
-        if burned || error.outcome() == Outcome::CasConflict {
-            self.endpoint
-                .run_changed(move |ctx| {
-                    ctx.tx
-                        .delete(INTENT, &seq_key(message.space, message.seq))?;
-                    if burned {
+                let grant: Signed<ReadClaimGrant> = rtk_codec::from_slice(&frame.body)?;
+                if grant.statement.prior.target() != message {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                if grant.statement.receipt == asked {
+                    return self.endpoint.apply_read_claim(grant).await;
+                }
+                // The final grant belongs to another attempt. It can only close a copy.
+                self.endpoint
+                    .run_changed(move |ctx| {
+                        let grant = grant.verify(&crate::sequencer::key(ctx, message.space)?)?;
+                        let mut views = grant.prior.views().to_vec();
+                        views.push(grant.receipt.clone());
+                        let claims = checked_views(ctx, message, &views)?;
+                        if !claims.consumed() {
+                            return Err(Outcome::PolicyDenied.into());
+                        }
+                        let key = seq_key(message.space, message.seq);
+                        ctx.tx.put(kind::CLAIM, &key, &claims)?;
+                        ctx.tx.delete(INTENT, &key)?;
                         crate::dispatch::retire_local(
                             ctx,
                             message,
                             crate::dispatch::LocalBurn::Consumed,
-                        )?;
-                    }
-                    Ok(())
-                })
+                        )
+                    })
+                    .await?;
+                return Err(Outcome::TargetBurned.into());
+            }
+            Err(error) => error,
+        };
+        // A bare refusal is not evidence of a consumed view. Global burns
+        // are authenticated separately through the burn feed.
+        if error.outcome() == Outcome::CasConflict {
+            self.endpoint
+                .run_changed(move |ctx| ctx.tx.delete(INTENT, &seq_key(message.space, message.seq)))
                 .await?;
         }
         Err(error)
+    }
+}
+
+/// Rebuild the count from the signed header and each historical device key. The
+/// grant's serialized owner, count and limit cannot authorize deletion by themselves.
+pub(crate) fn checked_views(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    views: &[Signed<Receipt>],
+) -> Result<ReadClaims> {
+    let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+        .filter(|held| held.reference() == message)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let principal = ctx.principal()?;
+    let mut claims = ReadClaims::new(message, principal, &held.header.statement.burn_class)?;
+    for view in views {
+        let rtk_proto::Issuer::Device(device) = view.statement.issuer() else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        if crate::facts::principal_of(ctx.tx, device)? != Some(principal) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let key = crate::evidence::historical_signer(ctx, device, view)?;
+        let authority = rtk_retention::integrity::DeviceAuthority { principal, key };
+        claims.claim(device)?;
+        claims.record_attempt(view, &[(device, authority)].into())?;
+        claims.recover_unconfirmed();
+    }
+    Ok(claims)
+}
+
+pub(crate) const DELETION: &str = "view-deletion";
+
+/// Recipient-local §8.6 evidence. The broker attests sequencing, the recipient
+/// attests deletion. Neither signature authorizes a global burn.
+#[derive(serde::Serialize)]
+pub struct ViewTombstone {
+    pub tombstone: rtk_proto::Tombstone,
+    pub annotation: rtk_proto::SignedAnnotation,
+    pub views: Vec<Signed<Receipt>>,
+    pub deletion: Signed<Receipt>,
+}
+
+impl Endpoint {
+    /// Resolve every signed view against this principal's historical devices.
+    pub async fn view_tombstone(&self, message: MessageRef) -> Result<Option<ViewTombstone>> {
+        self.run(move |ctx| {
+            let held = crate::diagnostics::readable_message(ctx, message)?;
+            let key = seq_key(message.space, message.seq);
+            let Some(deletion) = ctx.tx.get::<Signed<Receipt>>(DELETION, &key)? else {
+                return Ok(None);
+            };
+            let claims = ctx
+                .tx
+                .get::<ReadClaims>(kind::CLAIM, &key)?
+                .ok_or_else(|| crate::store::corrupt("missing view claims"))?;
+            let views = claims.views();
+            let time = deletion.statement.observed_at();
+            let annotation = held
+                .annotation
+                .verify(&crate::sequencer::key(ctx, message.space)?)?;
+            crate::evidence::historical_signer(
+                ctx,
+                held.header.statement.sender_device,
+                &held.header,
+            )?;
+            crate::evidence::historical_signer(ctx, ctx.inner.device, &deletion)?;
+            if annotation.message_ref() != message
+                || held.header.digest()? != message.header_digest
+                || deletion.statement.kind() != ReceiptKind::Burned
+                || deletion.statement.issuer() != rtk_proto::Issuer::Device(ctx.inner.device)
+                || deletion.statement.subject() != &ReceiptSubject::Message(message)
+                || !checked_views(ctx, message, views)?.consumed()
+                || views.iter().any(|v| v.statement.observed_at() > time)
+            {
+                return Err(crate::store::corrupt("view tombstone"));
+            }
+            let view_claims = views
+                .iter()
+                .map(rtk_retention::integrity::receipt_digest)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(Some(ViewTombstone {
+                tombstone: rtk_proto::Tombstone {
+                    seq: message.seq,
+                    signed_header: held.header,
+                    burn_authorization: rtk_proto::BurnAuthorization::PerPrincipal { view_claims },
+                    time,
+                },
+                annotation: held.annotation,
+                views: views.to_vec(),
+                deletion,
+            }))
+        })
+        .await
     }
 }

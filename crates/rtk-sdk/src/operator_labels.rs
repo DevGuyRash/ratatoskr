@@ -8,6 +8,8 @@ use rtk_labels::labels::OperatorStatementEffects;
 use rtk_proto::{BrokerId, DeviceCertificate};
 use rtk_types::{Outcome, SpaceId};
 use std::collections::BTreeSet;
+pub(crate) const HOME_ORIGIN: &str = "label-broker-origin";
+
 impl Endpoint {
     /// The service assembler records whether this endpoint's sequencer is its own broker
     /// process (PRD §3.5, §7.6). This deployment fact grants no witness independence.
@@ -15,6 +17,20 @@ impl Endpoint {
         self.run_changed(move |ctx| ctx.tx.put("label-member-embedded", b"current", &embedded))
             .await
     }
+    /// Remember the authenticated home route for space labels, even when the
+    /// statement itself is temporarily unavailable (§3.8).
+    pub async fn record_broker_origin(&self, origin: &str) -> Result<()> {
+        let origin = rtk_net::Origin::parse(origin)?.as_str().to_owned();
+        if !origin.starts_with("https://") {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run_changed(move |ctx| {
+            ctx.tx
+                .put(HOME_ORIGIN, &ctx.inner.trust.broker.to_bytes(), &origin)
+        })
+        .await
+    }
+
     /// Was the most recently authenticated sequencer this member's own process (§17.5)?
     pub async fn member_embedded_sequencer(&self) -> Result<bool> {
         self.run(|ctx| embedded(ctx.tx)).await
@@ -59,6 +75,7 @@ impl Endpoint {
 /// sequences the space or has a member in the current MLS roster.
 pub(crate) struct Route {
     home: VerifyingKey,
+    home_reference: String,
     sequencer: VerifyingKey,
     others: Vec<(VerifyingKey, String)>,
 }
@@ -111,8 +128,19 @@ impl Route {
                 }
             }
         }
+        let home_reference = match ctx.tx.get::<String>(HOME_ORIGIN, &home.to_bytes())? {
+            Some(origin) => format!("{origin}/v1/operator-statement"),
+            None => ctx
+                .tx
+                .get::<crate::OperatorObservation>(
+                    crate::transparency::OPERATORS,
+                    &home.to_bytes(),
+                )?
+                .map_or_else(|| "/v1/operator-statement".to_owned(), |o| o.reference),
+        };
         Ok(Self {
             home,
+            home_reference,
             sequencer,
             others,
         })
@@ -174,16 +202,22 @@ impl Route {
     }
 
     pub(crate) fn disclosure(&self) -> Vec<String> {
-        if self.home == self.sequencer && self.others.is_empty() {
-            return Vec::new();
+        let mut lines = Vec::new();
+        if self.home != self.sequencer || !self.others.is_empty() {
+            lines.push(exposure(
+                self.home != self.sequencer,
+                BrokerId::from_key(&self.sequencer),
+            ));
         }
-        let mut lines = vec![exposure(
-            self.home != self.sequencer,
-            BrokerId::from_key(&self.sequencer),
-        )];
+        let role = if self.home == self.sequencer {
+            "Your home broker and sequencer"
+        } else {
+            "Your home broker"
+        };
         lines.push(format!(
-            "Your home broker {:?} — operator statement /v1/operator-statement",
-            BrokerId::from_key(&self.home)
+            "{role} {:?} — operator statement {}",
+            BrokerId::from_key(&self.home),
+            self.home_reference
         ));
         for (key, origin) in &self.others {
             let role = if *key == self.sequencer {
@@ -315,7 +349,12 @@ fn save(
             )?;
             true
         }
-        (None, _) => false,
+        // A later signature-only read cannot erase a monitor's proof of
+        // this exact declaration. Nor can a different declaration inherit it.
+        (None, _) => ctx
+            .tx
+            .get::<crate::OperatorObservation>(crate::transparency::OPERATORS, &signer.to_bytes())?
+            .is_some_and(|observed| observed.statement == signed),
         _ => return Err(Outcome::PolicyInputStale.into()),
     };
     let statement = &signed.statement;
@@ -444,9 +483,13 @@ pub(crate) fn remember_storage(
     statement: &rtk_kt::OperatorStatement,
 ) -> Result<()> {
     ctx.tx.put(
-        "broker-storage",
+        "broker-storage-v2",
         &ctx.inner.trust.broker.to_bytes(),
-        &(&statement.at_rest_encryption, statement.backup_retention_ms),
+        &(
+            statement.encryption_layer,
+            &statement.at_rest_encryption,
+            statement.backup_retention_ms,
+        ),
     )
 }
 
@@ -456,7 +499,10 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
     let sequencer = crate::sequencer::key(ctx, space)?;
     let direct = ctx
         .tx
-        .get::<(String, Option<u64>)>("broker-storage", &home.to_bytes())?;
+        .get::<(Option<rtk_kt::EncryptionLayer>, String, Option<u64>)>(
+            "broker-storage-v2",
+            &home.to_bytes(),
+        )?;
     let mut facts = vec![rtk_broker::blob::FILE_DISCLOSURE.to_owned()];
     let brokers = if home == sequencer {
         vec![("home broker and sequencer", home)]
@@ -466,9 +512,9 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
     for (role, key) in brokers {
         let observed;
         let statement = if key == home
-            && let Some((method, retention)) = &direct
+            && let Some((layer, method, retention)) = &direct
         {
-            Some((method.as_str(), *retention))
+            Some((*layer, method.as_str(), *retention))
         } else {
             // No ordering is authenticated for relayed statements. A conflict is unknown.
             observed = observations(ctx, space)?;
@@ -476,39 +522,20 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
             let first = statements.next();
             first.filter(|_| statements.next().is_none()).map(|s| {
                 (
+                    s.statement.encryption_layer,
                     s.statement.at_rest_encryption.as_str(),
                     s.statement.backup_retention_ms,
                 )
             })
         };
-        let encryption = statement
-            .map(|(method, _)| method.trim())
-            .filter(|v| {
-                !matches!(
-                    *v,
-                    "" | "not declared by the operator" | "operating system storage"
-                )
-            })
-            .filter(|v| !v.chars().any(char::is_control))
-            .unwrap_or("unknown");
-        let backup = match statement.and_then(|(_, retention)| retention) {
-            Some(ms) if ms.is_multiple_of(86_400_000) => format!(
-                "broker backups may retain ciphertext and file associations for up to {} days after removal",
-                ms / 86_400_000
-            ),
-            Some(ms) => format!(
-                "broker backups may retain ciphertext and file associations for up to {ms} milliseconds after removal"
-            ),
-            None => "backup retention after deletion: unknown".into(),
-        };
+        let (layer, method, retention) = statement.unwrap_or_default();
+        let storage = rtk_kt::StorageDeclaration::new(layer, method, retention);
         let source = if statement.is_some() {
             "last known signed declaration, advisory"
         } else {
             "no unambiguous declaration held"
         };
-        facts.push(format!(
-            "{role} ({source}) — metadata encryption at rest: {encryption}. {backup}."
-        ));
+        facts.push(format!("{role} ({source}) — {storage}"));
     }
     Ok(facts)
 }

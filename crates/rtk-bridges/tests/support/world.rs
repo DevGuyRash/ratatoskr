@@ -192,6 +192,53 @@ pub async fn acknowledge_pending(member: &sdk::Member, space: SpaceId) {
         .unwrap();
 }
 
+/// Let the reader see the sequenced declaration before reviewing it (§4.3).
+pub async fn catch_up(member: &sdk::Member, space: SpaceId, publisher: &sdk::Member) {
+    let through = publisher
+        .endpoint
+        .space_position(space)
+        .await
+        .unwrap()
+        .cursor;
+    sdk::eventually(&member.endpoint, || async {
+        member.endpoint.space_position(space).await.unwrap().cursor >= through
+    })
+    .await;
+}
+
+/// Review exactly the destinations this member was shown, separately from any
+/// opt-in. Return the wording so the caller can check the offer.
+pub async fn review_destinations(member: &sdk::Member, space: SpaceId) -> String {
+    let proposal = member
+        .endpoint
+        .propose_egress_acknowledgment(space)
+        .await
+        .unwrap();
+    let shown = member.endpoint.proposal(proposal).await.unwrap();
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let decision = Signed::sign(
+        CeremonyConfirmation {
+            proposal,
+            class: shown.proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: shown.digest,
+            channel: CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    member
+        .endpoint
+        .approve_with_ceremony(proposal, decision)
+        .await
+        .unwrap();
+    shown.text
+}
+
 /// The world before anything is attached: the broker, four members, the space Alice owns and
 /// grants `bridge:attach` in, and the bridge as a member endpoint with its platform fake.
 pub struct Base {
@@ -938,6 +985,7 @@ impl Base {
                     policy: None,
                     confidentiality: rtk_types::Confidentiality::Sealed,
                     discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
                     retention: None,
                     group: rtk_mls::GroupPolicy {
                         required: required.into_iter().collect(),
@@ -1234,6 +1282,11 @@ impl Scenario {
         .await;
         let verdicts = verdicts.into_inner().unwrap();
         assert_eq!(verdicts, [Adoption::Adopted(self.id)]);
+        for human in [&self.alice, &self.bob, &self.carol] {
+            catch_up(human, self.space, &self.member).await;
+            let shown = review_destinations(human, self.space).await;
+            assert!(shown.contains("bridge-opt-in"), "{shown}");
+        }
         self.bridge.registration(self.id).await.unwrap()
     }
     pub fn candidate(&self) -> BridgeCandidate {
@@ -1431,10 +1484,21 @@ impl Base {
         ts: &str,
         text: &str,
     ) -> rtk_bridges::ingest::VerifiedEvent {
+        self.slack_delivery(
+            event_id,
+            serde_json::json!({"user": user, "channel": channel, "ts": ts, "text": text}),
+        )
+        .await
+    }
+    pub async fn slack_delivery(
+        &self,
+        event_id: &str,
+        event: serde_json::Value,
+    ) -> rtk_bridges::ingest::VerifiedEvent {
         let body = serde_json::to_vec(&serde_json::json!({
             "event_id": event_id,
             "team_id": "team",
-            "event": {"user": user, "channel": channel, "ts": ts, "text": text},
+            "event": event,
         }))
         .unwrap();
         let now = self.world.pki.now();

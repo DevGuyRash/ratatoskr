@@ -189,10 +189,11 @@ impl Creator {
 
     pub fn facts(&self, origin: IngestOrigin) -> AcceptFacts {
         AcceptFacts {
+            repair: None,
+            standing: None,
             creator_root: self.root,
             space: space(),
             sequencer: None,
-            twin_of: None,
             origin,
             relay_signers: vec![],
             activation: None,
@@ -490,6 +491,7 @@ pub fn policy(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     }
 }
@@ -1163,6 +1165,7 @@ pub fn reserve_message(
     let annotation = Signed::sign(
         rtk_proto::DeliveryAnnotation {
             readmitted: None,
+            claim_exhausted: false,
             space: space(),
             seq: rtk_types::Seq(seq),
             generation: Generation(1),

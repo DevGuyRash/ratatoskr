@@ -443,6 +443,69 @@ async fn stop_can_cancel_an_unfinished_dial() {
     }
 }
 
+#[tokio::test]
+async fn a_second_stop_waits_for_the_driver_to_finish_closing() {
+    use rtk_proto::{Frame, FrameTransport, SessionClose, TransportError};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Closing {
+        entered: Notify,
+        release: Notify,
+    }
+    struct Gated<T>(T, Arc<Closing>);
+    impl<C: Connector> Connector for Gated<C> {
+        type Transport = Gated<C::Transport>;
+        async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+            let (transport, exporter) = self.0.connect().await?;
+            Ok((Gated(transport, self.1.clone()), exporter))
+        }
+    }
+    impl<T: FrameTransport> FrameTransport for Gated<T> {
+        fn max_frame_len(&self) -> usize {
+            self.0.max_frame_len()
+        }
+        async fn recv(&mut self) -> Result<Frame, TransportError> {
+            self.0.recv().await
+        }
+        async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+            if rtk_sdk::SessionBatch::open(&frame)
+                .is_ok_and(|batch| batch.statement.frames.iter().any(Frame::is::<SessionClose>))
+            {
+                self.1.entered.notify_one();
+                self.1.release.notified().await;
+            }
+            self.0.send(frame).await
+        }
+    }
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9186, PrincipalKind::Human).await;
+    let gate = Arc::new(Closing::default());
+    let client = BrokerClient::start(
+        member.endpoint.clone(),
+        Gated(broker.connector(), gate.clone()),
+    );
+    client.connected(WAIT).await.unwrap();
+    // Cancel the first waiter after the driver has closed command admission.
+    tokio::select! {
+        _ = gate.entered.notified() => {}
+        _ = client.stop() => panic!("close is still on hold"),
+        _ = tokio::time::sleep(WAIT) => panic!("no session close"),
+    }
+    let second = client.stop();
+    tokio::pin!(second);
+    assert!(
+        futures::poll!(&mut second).is_pending(),
+        "stop left the driver running"
+    );
+    gate.release.notify_one();
+    let result = tokio::time::timeout(WAIT, second).await.unwrap();
+    assert_eq!(result.unwrap_err().outcome(), Outcome::TargetUnavailable);
+    assert!(client.status().has_changed().is_err());
+}
+
 /// A reconnect queued before the first dial completes must survive that dial.
 /// Hold the second dial to prove shutdown observes it, too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1040,6 +1103,7 @@ async fn copy_waits(
                 policy: None,
                 confidentiality,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: None,
                 group: rtk_mls::GroupPolicy::default(),
                 witness_k: None,
@@ -1449,6 +1513,7 @@ async fn silent_report_reads_release_the_window_for_another_space() {
     a.wait_accepted(id, WAIT).await.unwrap();
     let message = ep.sent_ref(id).await.unwrap();
     assert!(broker.kept_reads(space).is_empty());
+    broker.lose_reports(space, 7);
     broker.keep_denial(rtk_proto::Denial {
         message,
         outcome: Outcome::PolicyDenied,
@@ -1458,8 +1523,15 @@ async fn silent_report_reads_release_the_window_for_another_space() {
         ep.denial(message).await.unwrap() == Some(Outcome::PolicyDenied)
     })
     .await;
-    eventually(ep, || async { broker.kept_reads(space) == [0, 1] }).await;
+    eventually(ep, || async { broker.kept_reads(space) == [0, 8] }).await;
     assert_eq!(broker.readers(space), 1);
+    assert_eq!(
+        ep.message_trace(message)
+            .await
+            .unwrap()
+            .reports_missing_through,
+        Some(7)
+    );
     a.close().await;
 }
 

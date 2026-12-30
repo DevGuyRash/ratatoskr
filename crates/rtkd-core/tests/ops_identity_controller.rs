@@ -25,6 +25,18 @@ use support::{Fixture, WAIT, until};
 
 const REQUEST: Duration = Duration::from_secs(20);
 
+#[test]
+fn key_list_reports_an_invalid_contact_proof() {
+    let answer = rtkd_core::api::reported(
+        rtk_api::OperationId::KeyList,
+        Outcome::SignatureInvalid,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(answer["reply"]["outcome"], "signature-invalid");
+}
+
 /// A path-2 controller change: one key of the set signs, so an objection window opens.
 fn one_key_change(
     principal: PrincipalId,
@@ -2681,6 +2693,59 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
         Some(from.saturating_add(day))
     );
 
+    let kms = SigningKey::generate(&mut SeededRng::from_u64(89), KeyClass::Controller);
+    let kms_material: KeyMaterial = serde_json::from_value(serde_json::json!({
+        "cloud-kms": {"key": kms.verifying_key(), "operator": "example-provider"}
+    }))
+    .unwrap();
+    let kms_signs = |direction: &Attestation| {
+        rtk_identity::AttestationSignature::Ed25519(kms.sign(class, direction).unwrap())
+    };
+    bind(binding_request(
+        &kms_material,
+        &kms_signs,
+        from,
+        from.saturating_add(day),
+        None,
+        None,
+    ))
+    .await;
+    let cards = api::completed(
+        a.call::<ops::KeyList>(&PrincipalPageRequest {
+            principal,
+            cursor: None,
+            limit: 20,
+        })
+        .await,
+    );
+    let disclosure = |key: &KeyMaterial| {
+        let card = cards
+            .items
+            .iter()
+            .find(|item| item.material.decode().unwrap() == *key)
+            .unwrap();
+        serde_json::to_value(card).unwrap()["signer_disclosure"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(disclosure(&material).contains("device-bound passkey"));
+    assert!(disclosure(&kms_material).contains("example-provider"));
+    let listing = f.members[0]
+        .sequencer()
+        .await
+        .unwrap()
+        .list_principal(rtk_sdk::CardEdit {
+            name: Some("signers".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let description = listing.card.unwrap().description;
+    assert!(description.contains("example-provider"));
+    assert!(description.contains("the KMS operator can sign whenever its policy allows"));
+    assert!(description.contains("device-bound passkey"));
+
     // A second passkey, authorized by the first; its renewal authorized and attested by it.
     let second = identity::Passkey {
         credential_id: vec![0x5b; 32],
@@ -4018,7 +4083,7 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     // Two more devices of the principal: one that will be lost, and a linked device that learned
     // of it before it was removed.
-    let (lost_dir, lost_runtime) = new_device(&f).await;
+    let (lost_dir, lost_runtime, lost_key) = new_device_with_key(&f).await;
     let lost = api::Api::start(lost_dir.path(), lost_runtime.clone()).await;
     let lost_device = approve_link(&f, &a, &lost)
         .await
@@ -4028,7 +4093,7 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
         .statement
         .device;
     lost.close().await;
-    drop(lost_runtime);
+
     let (d_dir, d_runtime) = new_device(&f).await;
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = approve_link(&f, &a, &d).await;
@@ -4048,6 +4113,22 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
             .any(|certificate| certificate.device == lost_device)
     };
     assert!(listed().await);
+
+    // A pending link, confirmed by the device about to be removed, is still on the way.
+    let (_place, next) = new_device(&f).await;
+    let owner = d_runtime.endpoint();
+    let invitation = owner.link_invitation().await.unwrap();
+    let (offer, _) = next
+        .endpoint()
+        .link_offer(invitation.clone())
+        .await
+        .unwrap();
+    let proposed_link = owner.propose_link(invitation, offer).await.unwrap();
+    let rtk_sdk::LinkProposal::Pending(link) = proposed_link else {
+        panic!("a new link needs a ceremony");
+    };
+    let answer = confirmation(&d, lost_runtime.endpoint(), &lost_key, link).await;
+    drop(lost_runtime);
 
     // The first device removes the lost one (§4.6, first loss case) and publishes the shrunk set.
     let proposal = proposed(
@@ -4071,8 +4152,19 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
     );
     assert!(!listed().await);
 
-    // The linked device's maintenance learns the removal from the principal's journal before it
-    // publishes: the removed device never comes back.
+    // Before maintenance, the computer has not seen the removal. Confirmation itself
+    // must catch up, even though this is a signed separate-device answer.
+    assert!(owner.identity_certificate(lost_device).await.is_ok());
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            proposal: link,
+            confirmation: Some(answer),
+            secret_grants: vec![],
+        })
+        .await,
+        Outcome::NotAdmitted,
+    );
+    assert!(owner.identity_certificate(next.device()).await.is_err());
     rtkd_core::identity::maintain(&d_runtime).await.unwrap();
     assert!(!listed().await);
     assert!(
@@ -7201,6 +7293,8 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
             discoverability: rtk_types::Discoverability::Private,
             required_capabilities: vec![],
             required_proven: Vec::new(),
+            keep_little: false,
+            default_burn: None,
             retention: None,
             policy: None,
             profile: CryptoProfile::Standard,
@@ -7503,4 +7597,121 @@ async fn one_round_declares_a_device_and_publishes_its_custodian() {
     }
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_contact_can_check_a_two_way_ssh_attestation_without_granting_a_role() {
+    #[derive(Clone, serde::Serialize)]
+    struct Direction {
+        principal: PrincipalId,
+        key: KeyMaterial,
+        validity_start: rtk_types::Timestamp,
+        expiry: rtk_types::Timestamp,
+        direction: &'static str,
+    }
+    let f = Fixture::with_stranger(3).await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let principal = f.members[0].principal();
+    let ssh = identity::SshKey::from_seed(89);
+    let key = ssh.material();
+    let KeyMaterial::Ssh(line) = &key else {
+        unreachable!()
+    };
+    let fingerprint = ssh_key::PublicKey::from_openssh(line)
+        .unwrap()
+        .fingerprint(ssh_key::HashAlg::Sha256)
+        .to_string();
+    let now = f.members[0].endpoint().now();
+    let expiry = now.saturating_add(DurationMs::from_days(1));
+    let class = rtk_crypto::StatementClass::new(
+        "ratatoskr.identity.identity-attestation",
+        KeyClass::Controller,
+    );
+    let claim = Direction {
+        principal,
+        key: key.clone(),
+        validity_start: now,
+        expiry,
+        direction: "controller-to-external",
+    };
+    let evidence = rtk_identity::IdentityAttestation::from_signatures(
+        principal,
+        key.clone(),
+        now,
+        expiry,
+        rtk_identity::AttestationSignature::Ed25519(f.working.sign(class, &claim).unwrap()),
+        rtk_identity::AttestationSignature::Sshsig(ssh.sign(
+            class,
+            &Direction {
+                direction: "external-to-controller",
+                ..claim
+            },
+        )),
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: serde_json::from_value(serde_json::json!("identity-attestation")).unwrap(),
+                key: key.clone(),
+                validity_start: now,
+                expiry,
+                status_sources: vec![],
+            }),
+            signed_at: now,
+        },
+        &[&f.working, &f.recovery],
+    )
+    .unwrap();
+    let proposal = proposed(
+        a.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&statement).unwrap(),
+            evidence: Rce::new(&evidence).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let page = api::completed(
+        b.call::<ops::KeyList>(&PrincipalPageRequest {
+            principal,
+            cursor: None,
+            limit: 10,
+        })
+        .await,
+    );
+    let card = page
+        .items
+        .iter()
+        .find(|view| view.material.decode().unwrap() == key)
+        .unwrap();
+    let json = serde_json::to_value(card).unwrap();
+    assert_eq!(json["fingerprint"], fingerprint);
+    assert_eq!(json["attestations"][0]["purpose"], "identity-attestation");
+    assert!(
+        !f.members[0]
+            .endpoint()
+            .controller_set()
+            .await
+            .unwrap()
+            .keys()
+            .contains(&key)
+    );
+    b.close().await;
+    a.close().await;
+    f.close().await;
 }

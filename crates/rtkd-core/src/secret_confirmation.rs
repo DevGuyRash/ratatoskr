@@ -279,9 +279,20 @@ impl ConfirmingDevice {
 
     /// Refuse a proposal of another principal, or one that has lapsed.
     fn admits(&self, proposal: &rtk_proto::Proposal) -> Result<()> {
-        if proposal.principal != self.endpoint.principal()
-            || self.endpoint.endpoint().now() >= proposal.expiry
+        let now = self.endpoint.endpoint().now();
+        if (now < proposal.created_at || now >= proposal.expiry)
+            && matches!(
+                rtk_sdk::proposal_decision(proposal),
+                Ok(rtk_sdk::TypedDecision::Identity(
+                    rtk_sdk::identity_ops::IdentityDecision::LinkDevice { .. }
+                ))
+            )
         {
+            return Err(Error::denied(
+                "The link proposal has expired or has not begun. Check both clocks. If the 15 minutes expired, start a new invitation with rtk computer add.",
+            ));
+        }
+        if proposal.principal != self.endpoint.principal() || now >= proposal.expiry {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "confirming principal or expiry",

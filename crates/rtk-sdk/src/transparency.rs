@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 const STATUS: &[u8] = b"transparency-status";
 const EXPECTED: &[u8] = b"expected-own-kt-entry";
-const OPERATORS: &str = "monitored-operator";
+pub(crate) const OPERATORS: &str = "monitored-operator";
 
 /// The entry this endpoint's owner approved, or its own enrollment, with the custodian this
 /// device itself certified: §7.6 alerts on a custodian key the principal's endpoints did not add.
@@ -209,7 +209,19 @@ pub struct TransparencyStatus {
     pub state: MonitorState,
     pub at: Timestamp,
     pub alerts: Vec<MonitorAlert>,
-    pub operator_changes: Vec<[u8; 32]>,
+    pub operator_changes: Vec<OperatorChange>,
+}
+
+/// One verified transition seen by this monitor (§3.8). The checkpoint dates
+/// inclusion, not when the operator began applying the declared policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorChange {
+    pub origin: String,
+    pub log_index: u64,
+    pub witnessed_by: Timestamp,
+    pub observed_at: Timestamp,
+    pub digest: [u8; 32],
+    pub statement: rtk_kt::OperatorStatement,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -226,26 +238,43 @@ pub(crate) fn operator_effects(
     tx: &Tx<'_>,
 ) -> Result<rtk_labels::labels::OperatorStatementEffects> {
     let mut effects = rtk_labels::labels::OperatorStatementEffects::default();
-    for (_, observation) in tx.scan::<OperatorObservation>(OPERATORS, &[])? {
-        effects.statements.push(observation.reference);
-        merge_roles(&mut effects, &observation.statement);
-    }
     // A broker cannot raise assurance by deleting a previously declared adverse fact.
-    for (_, (_, statement)) in
-        tx.scan::<(Timestamp, SignedOperatorStatement)>("operator-statement-history", &[])?
-    {
-        merge_roles(&mut effects, &statement);
+    if let Some(status) = tx.get::<TransparencyStatus>(kind::SINGLETON, STATUS)? {
+        for event in status.operator_changes {
+            merge_roles(&mut effects, &event.statement);
+        }
     }
     effects.declares_plaintext_services.sort();
     effects.declares_plaintext_services.dedup();
     Ok(effects)
 }
 
+/// Keep the full advisory terms in the JSON status. In a space show only the
+/// fields that changed after the baseline, in observation order.
+pub(crate) fn operator_history(ctx: &crate::endpoint::Ctx<'_>) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut previous = serde_json::Value::Null;
+    for event in status(ctx)?.operator_changes {
+        let current = serde_json::to_value(event.statement).map_err(|_| Outcome::Malformed)?;
+        let mut changed = current.clone();
+        if let Some(fields) = changed.as_object_mut() {
+            fields.retain(|name, value| previous.get(name) != Some(value));
+        }
+        lines.push(format!(
+            "Verified operator statement in {} at index {}, witnessed by {} ms UTC, observed at {} ms UTC. Advisory terms{} {changed}",
+            event.origin, event.log_index, event.witnessed_by.as_millis(), event.observed_at.as_millis(),
+            if previous.is_null() { "" } else { " changed" },
+        ));
+        previous = current;
+    }
+    Ok(lines)
+}
+
 fn merge_roles(
     effects: &mut rtk_labels::labels::OperatorStatementEffects,
-    statement: &SignedOperatorStatement,
+    statement: &rtk_kt::OperatorStatement,
 ) {
-    for role in &statement.statement.roles {
+    for role in &statement.roles {
         use rtk_kt::OperatorRole;
         match role {
             OperatorRole::ReleaseSigner => effects.declares_release_signer = true,
@@ -253,7 +282,8 @@ fn merge_roles(
             OperatorRole::Proxy
             | OperatorRole::Custodian
             | OperatorRole::Gateway
-            | OperatorRole::Bridge => effects
+            | OperatorRole::Bridge
+            | OperatorRole::OpaqueServer => effects
                 .declares_plaintext_services
                 .push(format!("{role:?}")),
             _ => {}
@@ -416,7 +446,8 @@ impl Endpoint {
         )
         .await?;
         self.record_broker_operator_statement(rtk_codec::from_slice(&bytes)?, None, None)
-            .await
+            .await?;
+        self.record_broker_origin(broker).await
     }
 
     /// One bounded monitoring cycle. The driver owns scheduling; every witness connection
@@ -597,6 +628,7 @@ impl Endpoint {
                 channel,
             )
             .await?;
+            return self.transparency_status().await;
         }
         Ok(status)
     }
@@ -954,21 +986,14 @@ impl Endpoint {
             marks.kt_at = None;
             marks.kt_witnesses = 0;
             crate::facts::put_marks(ctx.tx, &marks)?;
-            let old: Option<TransparencyStatus> = ctx.tx.get(kind::SINGLETON, STATUS)?;
-            let status = match old {
-                Some(mut old)
-                    if matches!(old.state, MonitorState::Contradicted | MonitorState::Alert) =>
-                {
-                    old.at = ctx.now;
-                    old
-                }
-                _ => TransparencyStatus {
-                    state: MonitorState::Stale,
-                    at: ctx.now,
-                    alerts: Vec::new(),
-                    operator_changes: Vec::new(),
-                },
-            };
+            let mut status = status(ctx)?;
+            if !matches!(
+                status.state,
+                MonitorState::Contradicted | MonitorState::Alert
+            ) {
+                status.state = MonitorState::Stale;
+            }
+            status.at = ctx.now;
             ctx.tx.put(kind::SINGLETON, STATUS, &status)
         })
         .await
@@ -1144,28 +1169,41 @@ impl Endpoint {
                 &trust.origin,
                 ctx.now,
             )?;
+            let inclusion = &observation.inclusion;
+            // A newer head can still prove an obsolete leaf. A return to old
+            // terms requires a new entry, not another proof of the original.
+            if old.as_ref().is_some_and(|old| {
+                old.trust.origin == trust.origin && inclusion.log_index < old.inclusion.log_index
+            }) {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let statement = &observation.statement.statement;
             if old
                 .as_ref()
-                .is_none_or(|old| old.statement != observation.statement)
+                .is_none_or(|old| old.statement.statement != *statement)
             {
-                let digest = observation.statement.statement.digest()?;
-                ctx.tx.put(
-                    "operator-statement-history",
-                    &digest,
-                    &(ctx.now, &observation.statement),
-                )?;
-                let mut status: TransparencyStatus = ctx
-                    .tx
-                    .get(kind::SINGLETON, STATUS)?
-                    .unwrap_or(TransparencyStatus {
-                        state: MonitorState::Unchecked,
-                        at: ctx.now,
-                        alerts: Vec::new(),
-                        operator_changes: Vec::new(),
-                    });
-                if !status.operator_changes.contains(&digest) {
-                    status.operator_changes.push(digest);
-                }
+                let mut status = status(ctx)?;
+                // A conservative upper bound from the actual timely signatures on
+                // this checkpoint. Never use the time of the last KT poll.
+                let witnessed_by = trust
+                    .witnesses
+                    .witnesses
+                    .iter()
+                    .filter_map(|w| {
+                        w.timely_signature(&inclusion.checkpoint, ctx.now, trust.max_staleness)
+                    })
+                    .filter_map(|line| rtk_kt::Cosignature::from_note_signature(line).ok())
+                    .map(|sig| Timestamp::from_millis(sig.timestamp.saturating_mul(1000)))
+                    .max()
+                    .ok_or(Outcome::PolicyInputStale)?;
+                status.operator_changes.push(OperatorChange {
+                    origin: trust.origin.clone(),
+                    log_index: inclusion.log_index,
+                    witnessed_by,
+                    observed_at: ctx.now,
+                    digest: statement.digest()?,
+                    statement: statement.clone(),
+                });
                 ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             }
             crate::operator_labels::remember_storage(ctx, &observation.statement.statement)?;

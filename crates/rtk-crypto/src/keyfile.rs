@@ -1,4 +1,4 @@
-//! The §4.4 key file, for machines with neither an OS keystore nor a TPM.
+//! The §4.4 key file, including files wrapped with a platform-held key.
 //!
 //! - The key file is mode `0600` and is refused if group or others can read it.
 //! - Its contents are wrapped with ChaCha20-Poly1305 under a key stretched by Argon2id from a
@@ -243,6 +243,14 @@ struct KeyFile {
     ciphertext: Vec<u8>,
 }
 
+/// A dedicated monotonic counter outside the endpoint snapshot (§4.6).
+pub trait StateCounter: Send + Sync {
+    /// Read the current value without advancing it.
+    fn read(&self) -> std::io::Result<u64>;
+    /// Advance from the predecessor of `next`, or confirm a previous uncertain advance.
+    fn advance(&self, next: u64) -> std::io::Result<()>;
+}
+
 /// The §4.4 key file store. See the module documentation.
 pub struct FileKeyStore {
     path: PathBuf,
@@ -250,6 +258,7 @@ pub struct FileKeyStore {
     machine_binding: [u8; 32],
     wrap_key: AeadKey,
     state: Mutex<State>,
+    independent: Option<Box<dyn StateCounter>>,
     _lock: StoreLock,
 }
 
@@ -266,6 +275,21 @@ impl Drop for StoreLock {
 }
 
 impl FileKeyStore {
+    /// Attach an independent counter before the SDK compares generations. Never let
+    /// an older file lower the reading, or a reset counter silently replace a newer one.
+    pub fn with_counter(
+        mut self,
+        counter: impl StateCounter + 'static,
+    ) -> Result<Self, KeyStoreError> {
+        let reading = counter.read()?;
+        if reading < self.state_counter() {
+            return Err(KeyStoreError::MachineBindingMismatch);
+        }
+        lock(&self.state).counter = reading;
+        self.independent = Some(Box::new(counter));
+        Ok(self)
+    }
+
     /// Create an empty key file at `path` (and `<path>.params`), bound to `machine` and wrapped
     /// under `unlock` with `params`. Refuses parameters outside the §3.9 bound, an existing key
     /// file, and a key file another store holds.
@@ -294,6 +318,7 @@ impl FileKeyStore {
             machine_binding: machine.binding(),
             wrap_key,
             state: Mutex::new(State::default()),
+            independent: None,
             _lock: lock,
         };
         write_atomically(
@@ -315,6 +340,16 @@ impl FileKeyStore {
         machine: &MachineId,
     ) -> Result<Self, KeyStoreError> {
         Self::unlock(path, unlock, Some(machine))
+    }
+
+    /// Atomically replace the unlock secret of this open file (§4.4), preserving the
+    /// machine binding, parameters, entries and counter. Reopen after the change.
+    pub fn rewrap(mut self, unlock: Unlock<'_>) -> Result<(), KeyStoreError> {
+        self.wrap_key = self
+            .params
+            .argon2id
+            .derive_key(unlock.secret(), &self.params.salt)?;
+        self.persist(&lock(&self.state))
     }
 
     /// Bind the key file at `path`, wrapped under `unlock`, to `machine` in place of the machine it
@@ -364,6 +399,7 @@ impl FileKeyStore {
                 counter: file.state_counter,
                 entries,
             }),
+            independent: None,
             _lock: lock,
         })
     }
@@ -457,6 +493,11 @@ impl KeyStore for FileKeyStore {
                 .counter
                 .checked_add(1)
                 .ok_or(KeyStoreError::Malformed)?;
+            if let Some(counter) = &self.independent {
+                counter
+                    .advance(state.counter)
+                    .map_err(KeyStoreError::CounterUnconfirmed)?;
+            }
             Ok(state.counter)
         })
     }

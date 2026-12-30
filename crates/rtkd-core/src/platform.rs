@@ -221,10 +221,18 @@ impl ServiceSeparation {
     /// rows of Linux and macOS). No key values are opened, read, or serialized.
     #[cfg(unix)]
     pub fn observe(peer: &rtk_ipc::AuthenticatedStream, key_store: &Path) -> Result<Self> {
+        Self::observe_account(peer, key_store, "rtk-custodian")
+    }
+    #[cfg(unix)]
+    pub(crate) fn observe_account(
+        peer: &rtk_ipc::AuthenticatedStream,
+        key_store: &Path,
+        account: &str,
+    ) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let uid = peer.peer_credentials().uid;
         let own = nix::unistd::geteuid().as_raw();
-        let custodian = nix::unistd::User::from_name("rtk-custodian")
+        let custodian = nix::unistd::User::from_name(account)
             .map_err(|_| Error::absent("dedicated custodian account lookup"))?;
         let md = std::fs::symlink_metadata(key_store)?;
         if !key_store.is_absolute()
@@ -298,17 +306,23 @@ impl PlatformReport {
 }
 /// What a delegate of this class is separated from, and what it is not (§12.5).
 pub fn delegate_isolation(class: DelegateClass) -> &'static str {
+    macro_rules! local {
+        ($boundary:literal) => {
+            concat!(
+                $boundary,
+                " Parent compromise exposes all parent content and every D1 and D2 delegate's scoped content. With SC-3 it also exposes every secret value. A handle grants policy-approved uses through the parent's gate and custodian. A contained use lets the delegate extract the value."
+            )
+        };
+    }
     match class {
         DelegateClass::D1 => {
-            "scoped-plaintext delegate; parent compromise exposes parent and delegate content"
+            local!("Scoped plaintext only. Signatures prove attribution, not confidentiality.")
         }
         DelegateClass::D2 => {
-            "parent-state delegate; attribution only, no confidentiality separation"
+            local!("Unrestricted access to parent state. Signatures provide attribution only.")
         }
         DelegateClass::D3 => "own device and MLS leaf",
-        DelegateClass::Gd => {
-            "remote scoped gateway delegate; gateway compromise exposes all delegate content"
-        }
+        DelegateClass::Gd => rtk_labels::catalog::GATEWAY_ISOLATION,
     }
 }
 /// What a daemon publishes of itself (§12.6): its agents reach Ratatoskr through its gate and
@@ -356,6 +370,7 @@ pub fn class_report(
         delegate: report.delegate.class,
         basis: rtk_api::dto::ClassBasis::Declared,
         s2_guidance: report.s2_guidance.map(str::to_owned),
+        x2_unavailable: report.x2_unavailable.as_ref().map(|why| why.reason.clone()),
         unavailable: s2
             .iter()
             .chain(veiled)

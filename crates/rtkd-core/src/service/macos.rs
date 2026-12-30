@@ -10,7 +10,7 @@
 //! - launchd hands a service no secrets, so its seeds lie in files that it alone can read
 //!   ([`hand_over`]).
 use super::{
-    CUSTODIAN_USER, RUNTIME, Service, custody_root,
+    RUNTIME, Service,
     install::{mkdir, remove, replace},
     installation::{Stamp, check_path, credential_file, read_root_owned, stamp},
     launchd::{HANDED, LOGS, handed, log},
@@ -202,31 +202,32 @@ fn account(name: &str) -> Result<(u32, u32)> {
 /// made some of them, or part of an account.
 pub(super) fn prepare_accounts(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     let root = (0, 0);
-    let custodian = create_account(CUSTODIAN_USER, &custody_root())?;
     let runtime = Path::new(RUNTIME);
     directory(Path::new("/var/lib"), 0o755, root)?;
-    directory(&custody_root(), 0o700, custodian)?;
     directory(runtime, 0o755, root)?;
-    directory(&runtime.join(CUSTODIAN_USER), 0o711, custodian)?;
     directory(Path::new(LOGS), 0o755, root)?;
     for service in services {
+        let custodian = create_account(service.custody_account(), &service.custody_root())?;
+        directory(&service.custody_root(), 0o700, custodian)?;
+        directory(&runtime.join(service.custody_account()), 0o711, custodian)?;
         let user = create_account(&service.user(), &service.state())?;
         directory(&service.state(), 0o700, user)?;
         directory(&runtime.join(service.user()), 0o711, user)?;
         directory(&service.custodian_state(), 0o700, custodian)?;
         directory(
-            &runtime.join(CUSTODIAN_USER).join(service.name()),
+            &runtime.join(service.custody_account()).join(service.name()),
             0o711,
             custodian,
         )?;
         create_log(&service.launchd_label(), user)?;
         create_log(&service.custodian_launchd_label(), custodian)?;
     }
-    Grants::default().refuse(services.iter().map(|service| service.state()).chain([
-        custody_root(),
-        runtime.to_owned(),
-        DEFINITIONS.into(),
-    ]))
+    Grants::default().refuse(
+        services
+            .iter()
+            .flat_map(|service| [service.state(), service.custody_root()])
+            .chain([runtime.to_owned(), DEFINITIONS.into()]),
+    )
 }
 
 /// Create the user `name` and its group, which nobody can log in as.
@@ -348,10 +349,14 @@ fn create_log(label: &str, (uid, gid): (u32, u32)) -> Result<()> {
 /// The two launchd jobs and the credentials each receives.
 fn jobs(service: Service) -> [(String, String, &'static [&'static str]); 2] {
     [
-        (service.launchd_label(), service.user(), &["link", "api"]),
+        (
+            service.launchd_label(),
+            service.user(),
+            service.credentials(),
+        ),
         (
             service.custodian_launchd_label(),
-            CUSTODIAN_USER.to_owned(),
+            service.custody_account().to_owned(),
             &["link"],
         ),
     ]
@@ -522,7 +527,12 @@ pub(super) fn start(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
         )?;
     }
     for service in services {
-        begin(&service.launchd_label(), &service.api_socket())?;
+        let ready = if *service == Service::Gateway {
+            service.state().join("ready.sock")
+        } else {
+            service.api_socket()
+        };
+        begin(&service.launchd_label(), &ready)?;
     }
     Ok(())
 }

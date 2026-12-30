@@ -14,7 +14,9 @@ use crate::wire::{
 use crate::{BrokerError, BrokerResult};
 use rtk_proto::{DedupKey, Frame, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, IntroductionId, Outcome, PrincipalId, Timestamp};
+use rtk_types::{
+    DeviceId, DurationMs, HasOutcome, IntroductionId, Outcome, PrincipalId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
@@ -276,7 +278,7 @@ where
 }
 
 async fn submit<P, J>(
-    shared: &Shared<P, J>,
+    shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     request: crate::wire::IntroductionSubmit,
 ) -> BrokerResult<()>
@@ -285,7 +287,8 @@ where
     J: JournalStore + Clone + 'static,
 {
     let bytes = match &request.step {
-        IntroductionStep::Introduce(bytes)
+        IntroductionStep::FromMember { sealed: bytes, .. }
+        | IntroductionStep::Introduce(bytes)
         | IntroductionStep::Answer(bytes)
         | IntroductionStep::Refuse(bytes)
         | IntroductionStep::Welcome(bytes) => Some(bytes),
@@ -294,17 +297,45 @@ where
     if bytes.is_some_and(|b| b.is_empty() || b.len() > step_limit(shared.limits.max_frame_bytes)) {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
-    if matches!(request.step, IntroductionStep::Introduce(_)) {
+    let (step, common) = match request.step {
+        IntroductionStep::FromMember {
+            shared_space,
+            sealed,
+        } => (IntroductionStep::Introduce(sealed), Some(shared_space)),
+        step => (step, None),
+    };
+    if matches!(step, IntroductionStep::Introduce(_)) {
         // A probationary identity introduces itself to nobody (§13.3).
         if caller.probationary && request.recipient != caller.principal {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if shared
-            .consent_filter(request.recipient)
-            .await?
-            .is_some_and(|filter| filter.closed_to_introductions)
+        if request.recipient != caller.principal
+            && shared
+                .consent_filter(request.recipient)
+                .await?
+                .is_some_and(|filter| filter.closed_to_introductions)
         {
-            return Err(BrokerError::refused(Outcome::DeclinedByRecipientPolicy));
+            // Never trust a sender-supplied classification. Check both parties on a
+            // roster we sequence, before taking the recipient's mailbox lock.
+            let closed = || BrokerError::refused(Outcome::DeclinedByRecipientPolicy);
+            let uniform = |error: BrokerError| match error.outcome() {
+                Outcome::NotFound => closed(),
+                _ => error,
+            };
+            let space = common.ok_or_else(closed)?;
+            let (evidence, required) =
+                crate::identity::co_member(shared, caller, space, request.recipient)
+                    .await
+                    .map_err(uniform)?;
+            crate::identity::verify_local_membership(
+                shared,
+                request.recipient,
+                space,
+                evidence,
+                required,
+            )
+            .await
+            .map_err(uniform)?;
         }
     }
     let now = shared.now();
@@ -332,7 +363,7 @@ where
     } else {
         None
     };
-    let introduction = match (held, request.step) {
+    let introduction = match (held, step) {
         (Some(held), IntroductionStep::Introduce(bytes)) => {
             if held.sender != caller.principal {
                 return Err(BrokerError::not_found());

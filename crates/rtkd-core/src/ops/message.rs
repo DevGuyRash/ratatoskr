@@ -79,19 +79,29 @@ pub(super) async fn draft(
             .await
             .map_err(domain)?,
     };
-    if burn.as_ref().is_some_and(|burn| {
+    let needs_request = burn.as_ref().is_some_and(|burn| {
         burn.triggers.iter().any(|trigger| {
             matches!(
                 trigger,
                 rtk_types::BurnTrigger::OnOperationalClose | rtk_types::BurnTrigger::OnDisputeClose
             )
         })
-    }) {
+    });
+    let request = burn.as_ref().and_then(|burn| burn.request);
+    if needs_request != request.is_some() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "this message belongs to no request whose close could burn it",
+            "name a request exactly when choosing a request closure trigger",
         ));
     }
+    compose.request = request.map(|request_id| rtk_sdk::RequestHeader {
+        request_id,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
     compose.burn = burn.map(|burn| rtk_proto::HeaderBurnClass {
         triggers: rtk_types::BurnClass::new(burn.triggers),
         hide_until_floor: burn.hide_until_floor,
@@ -297,13 +307,13 @@ pub(super) async fn dispatch(
             Ok(reply)
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
-            let mut view = read(&endpoint, input.message).await?;
+            let mut view = read_for_view(&endpoint, input.message).await?;
             if view.kind == rtk_types::Kind::External
                 && let Ok(client) = endpoint.sequencer().await
             {
                 // An offline or incomplete read leaves the conservative member attribution.
                 let _ = client.confirm_bridge_messages(input.message.space).await;
-                view = read(&endpoint, input.message).await?;
+                view = read_for_view(&endpoint, input.message).await?;
             }
             // Only this operation takes a view. A listing, a search or a locator never does.
             match view.state {
@@ -331,10 +341,7 @@ pub(super) async fn dispatch(
                         .send_modify(|value| *value = value.wrapping_add(1));
                 }
                 rtk_api::dto::MessageStateView::ViewConsumedUnconfirmed => {
-                    return Err(Error::refused(
-                        Outcome::ViewConsumedUnconfirmed,
-                        "a view was taken and not acknowledged",
-                    ));
+                    return Err(unconfirmed_view());
                 }
                 _ => {}
             }
@@ -1017,14 +1024,22 @@ async fn cross_post_endpoint(
             None,
             Some("abandoned by reconciler"),
         ),
-        Ok(rtk_sdk::EffectOutcome::FailedDefinite { .. }) => {
-            crate::api::reported(operation, Outcome::Failed, None, None)
+        Ok(rtk_sdk::EffectOutcome::FailedDefinite { earlier_open, .. }) => {
+            let outcome = if earlier_open {
+                Outcome::OutcomeUnknown { reason: None }
+            } else {
+                Outcome::Failed
+            };
+            crate::api::reported(operation, outcome, None, None)
         }
-        Ok(rtk_sdk::EffectOutcome::Recovered { .. }) => crate::api::reported(
+        Ok(
+            rtk_sdk::EffectOutcome::DoneWithoutAnswer { .. }
+            | rtk_sdk::EffectOutcome::Recovered { .. },
+        ) => crate::api::reported(
             operation,
             Outcome::OutcomeUnknown { reason: None },
             None,
-            Some("effect recovered; response details unavailable"),
+            Some("it was sent; the message it became is not known here, so do not send it again"),
         ),
         Err(error) => Err(domain(error)),
     }
@@ -1157,6 +1172,38 @@ pub(super) async fn entry(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))
+}
+
+fn unconfirmed_view() -> Error {
+    Error::refused(
+        Outcome::ViewConsumedUnconfirmed,
+        "a view was taken and not acknowledged",
+    )
+}
+
+/// Listings omit burned content. An explicit read still tells the reader why
+/// the last attempt cannot be repeated after an interruption (§8.4).
+async fn read_for_view(
+    endpoint: &EndpointRuntime,
+    message: rtk_types::MessageRef,
+) -> Result<rtk_api::dto::MessageView> {
+    match read(endpoint, message).await {
+        Err(error) if error.outcome() == Outcome::TargetBurned => {
+            let entry = endpoint
+                .endpoint()
+                .inbox_entry(message)
+                .await
+                .map_err(domain)?;
+            if entry.is_some_and(|entry| {
+                entry.message == message
+                    && entry.state == rtk_sdk::InboxState::ViewConsumedUnconfirmed
+            }) {
+                return Err(unconfirmed_view());
+            }
+            Err(error)
+        }
+        result => result,
+    }
 }
 
 pub(super) async fn read(

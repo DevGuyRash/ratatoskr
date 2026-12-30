@@ -296,17 +296,15 @@ impl Endpoint {
                     held: local.generation,
                     broker: value.generation,
                 };
-                if !crate::contradiction::regressed(ctx, of)? {
+                if crate::contradiction::regressed(ctx, of)?.is_none() {
                     decision = rtk_identity::SafeRejoinDecision::Normal;
                 }
             } else if decision == rtk_identity::SafeRejoinDecision::Normal {
                 crate::contradiction::caught_up(ctx, None)?;
                 confirmed(ctx.tx, value.generation)?;
             }
-            ctx.inner.regressed.store(
-                crate::contradiction::held(ctx.tx)?,
-                std::sync::atomic::Ordering::Release,
-            );
+            ctx.regression_change
+                .set(Some(crate::contradiction::held(ctx.tx)?));
             let state = match decision {
                 rtk_identity::SafeRejoinDecision::Normal => {
                     if crate::rejoin::rejoin_state(ctx.tx)?.detected_at.is_some() {

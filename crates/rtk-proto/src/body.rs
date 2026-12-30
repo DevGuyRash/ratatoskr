@@ -416,6 +416,10 @@ pub struct ResultPayload {
     /// to preserve the original sealed result encoding.
     #[serde(skip_serializing_if = "crate::compat::is_zero")]
     pub possible_duplicates: u64,
+    /// It was done, and whoever closed the request does not hold what it returned, or may not pass
+    /// it on (§10.2). `output` is then empty and says nothing. Omitted where it does not apply.
+    #[serde(skip_serializing_if = "crate::compat::is_unset")]
+    pub output_unavailable: bool,
     /// The output, RCE-encoded per the operation.
     #[serde(with = "serde_bytes")]
     pub output: Vec<u8>,
@@ -430,14 +434,25 @@ impl<'de> Deserialize<'de> for ResultPayload {
             status: ResultStatus,
             #[serde(default)]
             possible_duplicates: crate::compat::Newer<u64>,
+            #[serde(default)]
+            output_unavailable: crate::compat::Newer<bool>,
             #[serde(with = "serde_bytes")]
             output: Vec<u8>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
+        let output_unavailable = fields.output_unavailable.0;
+        if output_unavailable
+            && (fields.status != ResultStatus::Completed || !fields.output.is_empty())
+        {
+            return Err(serde::de::Error::custom(
+                "only a completed result without output lacks its answer",
+            ));
+        }
         Ok(Self {
             request: fields.request,
             status: fields.status,
             possible_duplicates: fields.possible_duplicates.0,
+            output_unavailable,
             output: fields.output,
         })
     }
