@@ -4254,14 +4254,8 @@ where
         }
         wire::ops::IDENTITY_LOG => {
             let read: wire::IdentityLogRead = frame.open()?;
-            // A journal can need a partner even when its authorizing space is local.
-            let _place = read
-                .org
-                .filter(|_| read.authority.is_none())
-                .and_then(|org| shared.federation.as_ref()?.home_of(org))
-                .map(|peer| session.peer_slots.take(peer, &shared.limits))
-                .transpose()?;
-            let log = crate::identity::log(shared, &caller, read, visibility).await?;
+            let log = crate::identity::log(shared, &caller, read, visibility, &session.peer_slots)
+                .await?;
             Ok(vec![Frame::wrap(0, &log)?])
         }
         wire::ops::PEER_DIRECTORY => {

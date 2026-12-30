@@ -9118,6 +9118,65 @@ async fn bob_missed_that_alice_took_it_back(seed: u64) -> (Arc<ManualClock>, Tea
     (clock, t)
 }
 
+/// A real gap repair is held by both devices. A duplicate can arrive even after the
+/// reader has erased the original and no longer has a gap to fill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repairs_follow_local_deletion_on_both_devices_and_on_late_arrival() {
+    #[derive(serde::Deserialize)]
+    struct Repair {
+        seq: Seq,
+        body: serde_bytes::ByteBuf,
+    }
+    let (_clock, t) = bob_missed_that_alice_took_it_back(14_035).await;
+    t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
+    t.released(&t.bob).await;
+    let log = t.broker.log(t.space).await;
+    let name = "rtk-sdk.missed-copy/1";
+    let mut found = None;
+    for item in &log {
+        let message = item.annotation.statement.message_ref();
+        if let Ok(body) = t.bob.endpoint.body(message).await
+            && let Payload::Control(ControlPayload::Domain {
+                name: control,
+                body,
+            }) = body.payload
+            && control == name
+        {
+            let repair: Repair = rtk_codec::from_slice(&body).unwrap();
+            assert!(!repair.body.is_empty());
+            let original = log
+                .iter()
+                .find(|entry| entry.annotation.statement.seq == repair.seq)
+                .unwrap();
+            found = Some((original.annotation.statement.message_ref(), message, body));
+            break;
+        }
+    }
+    let (original, copy, bytes) = found.expect("the missing decision was repaired");
+    for member in [&t.alice, &t.bob] {
+        member.endpoint.body(original).await.unwrap();
+        member.endpoint.body(copy).await.unwrap();
+    }
+    t.bob.endpoint.burn_local(original).await.unwrap();
+    t.alice.endpoint.body(copy).await.unwrap();
+    let again = t.send_raw(&t.alice, name, bytes).await;
+    t.a.wait_accepted(again, WAIT).await.unwrap();
+    let late = t.alice.endpoint.sent_ref(again).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.alice.endpoint.burn_local(original).await.unwrap();
+    for member in [&t.alice, &t.bob] {
+        for message in [original, copy, late] {
+            assert_ne!(
+                member.endpoint.erasure(message).await.unwrap(),
+                rtk_sdk::Erasure::Held,
+                "{message:?}"
+            );
+            assert!(member.endpoint.body(message).await.is_err());
+        }
+    }
+    t.close(vec![]).await;
+}
+
 /// A copy of what he missed brings Bob to what Alice decided last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_of_a_withdrawn_consent_brings_the_last_one_with_it() {
