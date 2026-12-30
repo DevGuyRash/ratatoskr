@@ -397,6 +397,8 @@ impl RevocationReport {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceReport {
+    pub declared: Option<rtk_identity::DeviceClasses>,
+    pub enforcement_scope: Option<&'static str>,
     pub id: DeviceId,
     pub principal: PrincipalId,
     pub revoked_at: Option<Timestamp>,

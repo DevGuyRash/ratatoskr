@@ -355,3 +355,5 @@ At X1, `secret.use` refuses contained process input through an environment varia
 ## Checking enforcement
 
 Read `classes.enforcement` in `rtk --json up`. When X2 is unavailable for this endpoint, `classes.x2_unavailable` explains why. On Linux a separate tool launched under confinement can earn X2 for that run alone. A working custodian does not establish confinement.
+
+Use the device ID from `up` or the member list with `rtk explain --args '{"target":{"kind":"device","id":"DEVICE_ID"},"diagram":false}'`. Check `detail.device.declared.unmediated_paths`. X1 controls only the mediated paths and uses secrets only there. A hook can gate one tool while other tools still have direct access to the network, files, processes and credentials. A missing declaration means the class is unknown.
