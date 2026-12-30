@@ -70,3 +70,5 @@ To run the Linux check on a machine of your own, install PostgreSQL 18, QEMU, bu
 The release workflow needs six machines of its own, one per platform, prepared the same way and labeled `ratatoskr-release-<platform>`.
 
 [Make a release](../docs/RELEASING.md#what-the-owner-has-to-supply) lists what a first release still needs.
+
+For a §23.5 claim, review the exact register, including the operations, all human decisions (list `ceremony-required`), dependencies and explanation for that capability. The independent review scope is `claims.toml:sha256:` followed by the lowercase SHA-256 of the file bytes. Each claimed capability needs passing `canonical scenario` rehearsal and runtime fault/trace records and implementation records for `explain/SUBJECT` and every `parity/OPERATION`. Only collect parity from the same input and matching typed outcomes through the actual CLI, local API and library. Collect `ceremony` only after testing machine refusal and human completion. All declared pairs and named groups need passing runs. The collector must authenticate these observations. A case name alone cannot establish what a test did.
