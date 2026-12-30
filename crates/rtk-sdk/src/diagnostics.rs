@@ -423,7 +423,10 @@ impl Endpoint {
     /// still applies, including to observations retained after a burn or removal.
     pub async fn message_trace(&self, reference: MessageRef) -> Result<MessageTrace> {
         self.run(move |ctx| {
-            let held = readable_message(ctx, reference)?;
+            let held = readable_message(ctx, reference).map_err(|error| match error {
+                SdkError::Outcome(Outcome::NotVisible) => SdkError::Outcome(Outcome::NotFound),
+                other => other,
+            })?;
             let own = held.header.statement.sender_device == ctx.inner.device;
             let roles = held
                 .roles

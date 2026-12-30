@@ -1397,14 +1397,27 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         .unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
     team.settle().await;
-    refused(
-        b.call::<ops::Explain>(&ExplainRequest {
-            target: ExplainTarget::Message(message),
-            diagram: false,
-        })
-        .await,
-        Outcome::NotVisible,
-    );
+    for reference in [
+        message,
+        rtk_types::MessageRef {
+            space: rtk_types::SpaceId::from_bytes([239; 16]),
+            ..message
+        },
+    ] {
+        for target in [
+            ExplainTarget::Message(reference),
+            ExplainTarget::Wake(reference),
+        ] {
+            refused(
+                b.call::<ops::Explain>(&ExplainRequest {
+                    target,
+                    diagram: true,
+                })
+                .await,
+                Outcome::NotFound,
+            );
+        }
+    }
     a.close().await;
     b.close().await;
     close_broker_client(team.a).await;

@@ -34,9 +34,14 @@ pub(super) async fn dispatch(
                 .await?;
             crate::api::completed(operation, evidence)
         }
-        (OperationId::Explain, Request::Explain(input)) => {
-            explain(operation, input, &context).await
-        }
+        (OperationId::Explain, Request::Explain(input)) => explain(operation, input, &context)
+            .await
+            .map_err(|error| match error.outcome() {
+                Outcome::NotVisible | Outcome::NotFound => {
+                    Error::refused(Outcome::NotFound, "explain target")
+                }
+                _ => error,
+            }),
         (OperationId::Preflight, Request::Preflight(input)) => {
             preflight(operation, input, &context).await
         }
