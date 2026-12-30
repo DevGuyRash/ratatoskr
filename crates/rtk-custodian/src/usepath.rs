@@ -400,12 +400,12 @@ impl Custodian {
             }
             let mut entry = record.refusal(
                 cell.principal,
+                request.on_behalf_of,
                 &request.use_name,
                 outcome.clone(),
                 self.now(),
             );
             entry.attempt = bound(request).map(|b| b.attempt);
-            entry.on_behalf_of = request.on_behalf_of;
             let signed = txn.record(&self.inner.keys, entry)?;
             if gate_refused {
                 txn.put_unposted(signed.statement.seq, cell.principal);
@@ -2832,6 +2832,7 @@ impl HandleRecord {
     pub(crate) fn refusal(
         &self,
         principal: rtk_types::PrincipalId,
+        on_behalf_of: Option<rtk_types::PrincipalId>,
         name: &str,
         outcome: Outcome,
         now: Timestamp,
@@ -2855,7 +2856,7 @@ impl HandleRecord {
                 .is_some_and(|c| c.class == UseClass::Mediated(MraClass::Mra4)),
             echo_detected: false,
             attempt: None,
-            on_behalf_of: None,
+            on_behalf_of,
         }
     }
     /// The spend register as this custodian verified it so far, or an unread one.

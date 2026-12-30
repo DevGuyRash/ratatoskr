@@ -780,6 +780,7 @@ async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
         header.name.clone(),
         cell.key.verifying_key(),
         contained.expires,
+        None,
         authorize,
     )
     .await
@@ -1290,6 +1291,7 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
         clause.name.clone(),
         cell.key.verifying_key(),
         p.expires,
+        None,
         authorize,
     )
     .await
@@ -1467,6 +1469,7 @@ async fn output_session(
         use_name.into(),
         cell_key,
         expires,
+        None,
         rtk_custodian::sidecar::authorization_channel().0,
     )
     .await
@@ -1508,6 +1511,7 @@ impl LiveSession {
             clause.name.clone(),
             cell.key.verifying_key(),
             p.expires,
+            None,
             authorize,
         )
         .await

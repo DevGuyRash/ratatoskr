@@ -87,7 +87,7 @@ impl Endpoint {
             reason: Some(SecretUseDeniedReason::OutsideAdapter),
         };
         let denied = async || {
-            bound::record_denial(
+            if let Err(failure) = bound::record_denial(
                 self,
                 gate,
                 gift,
@@ -95,7 +95,9 @@ impl Endpoint {
                 input.request,
                 Some(delegate),
             )
-            .await
+            .await {
+                tracing::warn!(outcome = %failure.outcome(), "could not record gateway use refusal");
+            }
         };
         let Some(clause) = delivery
             .policy
@@ -103,7 +105,7 @@ impl Endpoint {
             .iter()
             .find(|c| c.name == input.use_name)
         else {
-            denied().await?;
+            denied().await;
             return Err(outside().into());
         };
         let UseForm::Bound {
@@ -126,7 +128,7 @@ impl Endpoint {
         }
         let mut params = match rtk_custodian::adapter::typed_parameters(args.parameters) {
             Err(error) if matches!(error.outcome, Outcome::SecretUseDenied { .. }) => {
-                denied().await?;
+                denied().await;
                 return Err(domain(error));
             }
             result => result.map_err(domain)?,
@@ -140,7 +142,7 @@ impl Endpoint {
         if manifest.content_max.is_some() != content.is_some()
             || clause.validate_before_reservation(&params).is_err()
         {
-            denied().await?;
+            denied().await;
             return Err(outside().into());
         }
         let arguments = rtk_codec::to_vec(&(handle, &input.use_name, &params))?;

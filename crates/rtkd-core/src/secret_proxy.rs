@@ -20,6 +20,7 @@ const WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ProxyRequest {
+    pub on_behalf_of: Option<rtk_types::PrincipalId>,
     pub handle: SecretHandleId,
     pub use_name: String,
     pub cell_key: VerifyingKey,
@@ -231,6 +232,7 @@ impl ProxyServer {
                 self.request.use_name,
                 self.request.cell_key,
                 self.request.expires,
+                self.request.on_behalf_of,
                 send,
             )
             .await;
