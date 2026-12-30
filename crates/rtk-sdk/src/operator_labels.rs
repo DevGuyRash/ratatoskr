@@ -349,7 +349,12 @@ fn save(
             )?;
             true
         }
-        (None, _) => false,
+        // A later signature-only read cannot erase a monitor's proof of
+        // this exact declaration. Nor can a different declaration inherit it.
+        (None, _) => ctx
+            .tx
+            .get::<crate::OperatorObservation>(crate::transparency::OPERATORS, &signer.to_bytes())?
+            .is_some_and(|observed| observed.statement == signed),
         _ => return Err(Outcome::PolicyInputStale.into()),
     };
     let statement = &signed.statement;

@@ -14,6 +14,16 @@ pub struct OperatorRelease {
     pub consistency: std::collections::BTreeMap<u64, Vec<u8>>,
 }
 
+impl OperatorRelease {
+    /// The private release line of a broker with this pinned signing key.
+    pub fn private_origin(key: &rtk_crypto::VerifyingKey) -> String {
+        format!(
+            "rtk.broker/releases/{}",
+            data_encoding::HEXLOWER.encode(&key.to_bytes())
+        )
+    }
+}
+
 pub(crate) struct Publication {
     pub(crate) consistency: std::collections::BTreeMap<u64, Vec<u8>>,
     pub(crate) local: Option<Local>,
@@ -81,10 +91,7 @@ impl Publication {
         }
         // A private deployment runs its own line. Reuse only the last declaration:
         // returning to an earlier policy must append a new event.
-        let origin = format!(
-            "rtk.broker/releases/{}",
-            data_encoding::HEXLOWER.encode(&keys.verifying_key().to_bytes())
-        );
+        let origin = OperatorRelease::private_origin(&keys.verifying_key());
         let store = SqliteStore::open(state.join("operator-log.db"))?;
         let mut log = RecordLog::open(origin.clone(), store)?;
         let head = log.head();

@@ -1692,6 +1692,12 @@ fn independent_witnesses_watch_a_server() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "watched by two");
     hears(&bob, "watched by two");
+    let args = json!({"space": space}).to_string();
+    bob.wait_for(&["space", "inventory", "--args", &args], |inventory| {
+        let statements = inventory["operator_statements"].to_string();
+        (statements.contains("Verified operator statement") && statements.contains("(logged)"))
+            .then_some(())
+    });
     // The journals' heads go to the witnesses once a minute.
     let deadline = Instant::now() + Duration::from_secs(130);
     while !server.directory.join("witnessed/heads.rce").exists() {

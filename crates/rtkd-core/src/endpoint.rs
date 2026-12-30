@@ -1737,12 +1737,29 @@ impl EndpointRuntime {
             (true, false) => rtk_net::tls::TrustRoots::PublicAnd(roots),
             (false, _) => rtk_net::tls::TrustRoots::Private(roots),
         };
+        // A private line uses the log key and independent witnesses pinned at
+        // attachment. The local template signer grants no update authority here.
+        let release = if connection.kt.witnesses.is_member_operated() {
+            None
+        } else {
+            Some((
+                rtk_kt::ReleaseTrust {
+                    signers: rtk_kt::ReleaseSignerSet::new(vec![self.release.verifying_key()], 1)
+                        .map_err(domain)?,
+                    origin: rtk_broker::OperatorRelease::private_origin(&connection.broker.broker),
+                    witnesses: connection.kt.witnesses.clone(),
+                    log_key: connection.kt.log_key.clone(),
+                    max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+                },
+                format!("{}/v1/operator-statement", connection.broker.origin()),
+            ))
+        };
         let started = crate::monitoring::Monitor::start_with(
             self.endpoint.clone(),
             crate::monitoring::MonitoringConfiguration {
                 broker: connection.broker.origin(),
                 kt: connection.kt,
-                release: None,
+                release,
                 ca: Vec::new(),
                 internal_destinations: Vec::new(),
             },
