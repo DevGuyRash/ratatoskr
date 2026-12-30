@@ -426,7 +426,9 @@ pub(crate) async fn use_secret(
         && rtk_sdk::secret_driver::bound::begun(&runner, input.space, request).await;
     let asked = Asked::read(&input, named, &context).await;
     if begun && !matches!(&asked, Ok(asked) if asked.journaled.is_some()) {
-        return Err(recorded(&runner, input.space, request).await);
+        let (outcome, reason) =
+            rtk_sdk::secret_driver::bound::recorded(&runner, input.space, request).await;
+        return Err(Error::refused(outcome, reason));
     }
     let Asked {
         record,
@@ -684,24 +686,6 @@ async fn may_release(
 
 fn unknown(context: &'static str) -> Error {
     Error::refused(Outcome::OutcomeUnknown { reason: None }, context)
-}
-
-/// How a use that began ended, by its record alone: the secret's policy no longer covers it, so
-/// nothing is asked of the custodian again and nothing the use returned is released.
-async fn recorded(
-    runner: &EffectRunner,
-    space: rtk_types::SpaceId,
-    request: rtk_types::RequestId,
-) -> Error {
-    match runner.standing(space, request).await {
-        Ok(rtk_sdk::EffectStanding::Ended) => {
-            Error::refused(Outcome::Failed, "the use failed or was abandoned")
-        }
-        Ok(rtk_sdk::EffectStanding::Done) => {
-            unknown("the use was performed, and the secret's policy no longer releases its output")
-        }
-        _ => unknown("the use began, and the secret's policy no longer covers it"),
-    }
 }
 
 /// Perform the claimed use, or read how its attempt ended. Once an attempt has `begun`, here or in

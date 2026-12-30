@@ -434,7 +434,10 @@ impl Team {
     }
 
     async fn native_with_network(network: Option<rtk_net::Network>) -> Self {
-        let mut pki = common::system_pki();
+        Self::native_pki(network, common::system_pki()).await
+    }
+
+    async fn native_pki(network: Option<rtk_net::Network>, mut pki: Pki) -> Self {
         let seed = [188; 32];
         let keys = rtk_broker::BrokerKeys::from_seed(&seed, "diagnostics-test").unwrap();
         let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
@@ -1729,17 +1732,34 @@ async fn approve(
 /// cannot do it at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_good() {
-    transparent_copy(false).await;
+    transparent_copy(false, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moderator_of_the_destination_carries_a_verified_burn_without_the_projector() {
-    transparent_copy(true).await;
+    transparent_copy(true, false, false).await;
 }
 
-async fn transparent_copy(moderator: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_destination_reader_can_finish_only_the_precommitted_source_burn() {
+    transparent_copy(true, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs fix/timed-attachments"]
+async fn a_held_projection_file_survives_an_owner_delete() {
+    transparent_copy(true, true, true).await;
+}
+
+async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
     // A burn takes the real broker: the one in memory knows none.
-    let team = Team::native().await;
+    use rtk_env::Clock;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
+    let team = if reader {
+        Team::native_pki(None, Pki::new(clock.clone())).await
+    } else {
+        Team::native().await
+    };
     let sealed = team
         .alice
         .endpoint
@@ -1785,6 +1805,22 @@ async fn transparent_copy(moderator: bool) {
             }),
         );
         compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+        if reader && source == sealed {
+            compose.attachments.push(
+                team.alice
+                    .endpoint
+                    .prepare_attachment(
+                        source,
+                        std::io::Cursor::new(b"projected file".to_vec()),
+                        "copy.txt".into(),
+                        "text/plain".into(),
+                        1024,
+                        team.a.as_ref(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
         let id = team.alice.endpoint.send(compose).await.unwrap();
         let seq = team.a.wait_accepted(id, WAIT).await.unwrap();
         let message = team.alice.endpoint.sent_ref(id).await.unwrap();
@@ -1925,6 +1961,11 @@ async fn transparent_copy(moderator: bool) {
     let Payload::External(public) = &body.payload else {
         panic!("a copy: {body:?}");
     };
+    let file = body.attachments.first().map(|a| a.ciphertext_hash);
+    if reader {
+        use rtk_sdk::BlobTransport;
+        assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+    }
     let shown = rtk_codec::to_vec(public).unwrap();
     let names = |id: &str| shown.windows(id.len()).any(|part| part == id.as_bytes());
     assert!(!names(&source.to_string()));
@@ -1960,7 +2001,7 @@ async fn transparent_copy(moderator: bool) {
     let told = notes().await;
     assert_eq!(told.len(), 1);
     assert!(told[0].seq > copy.seq, "there is no note before the copy");
-    if moderator {
+    if moderator && !reader {
         for destination in [source, forum] {
             let mut rights = team
                 .alice
@@ -2032,9 +2073,94 @@ async fn transparent_copy(moderator: bool) {
             .await
             .unwrap();
     };
-    if moderator {
+    if reader {
+        use rtk_types::HasOutcome;
+        assert_eq!(
+            team.bob
+                .endpoint
+                .request_burn(copy)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        floor(DurationMs::from_mins(30)).await;
+        if direct {
+            use rtk_sdk::BlobTransport;
+            assert_eq!(
+                team.a
+                    .delete(forum, file.unwrap(), copy)
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::BurnConflictsRetentionFloor
+            );
+            assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+        }
+        // The destination reader has no subscription at the source when it burns.
+        let owner = &team.alice.endpoint;
+        // Only one commit is on its way at a time, and the daemon may still have one of its own.
+        let removal = tokio::time::timeout(WAIT, async {
+            loop {
+                match owner.queue_native_removal(source, team.bob.device).await {
+                    Err(error) if error.outcome() == Outcome::CasConflict => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    removal => break removal.unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        team.a.flush();
+        owner.commit_native_change(&team.a, removal).await.unwrap();
+        eventually(owner, || async {
+            !owner
+                .space_info(source)
+                .await
+                .unwrap()
+                .devices
+                .contains(&team.bob.device)
+        })
+        .await;
+        owner.burn_own_copy(input.sources[0]).await.unwrap();
+        clock.advance(DurationMs::from_secs(65));
+        assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        assert!(team.bob.endpoint.body(copy).await.is_ok());
+        team.bob.endpoint.message_facts(copy).await.unwrap();
+        // A stale source must stop a bridge or notify disclosure even if the
+        // destination is current. Only another signed source check reopens it.
+        clock.advance(DurationMs::from_secs(901));
+        assert_eq!(
+            team.bob
+                .endpoint
+                .message_facts(copy)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyInputStale
+        );
+        assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        team.bob.endpoint.message_facts(copy).await.unwrap();
+        clock.advance(DurationMs::from_secs(3));
+        team.a
+            .burn(owner.request_burn(input.sources[0]).await.unwrap())
+            .await
+            .unwrap();
         team.a.stop().await.unwrap();
         assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        clock.advance(DurationMs::from_secs(298));
+    } else if moderator {
+        team.a.stop().await.unwrap();
+        assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        assert!(
+            team.bob
+                .endpoint
+                .message_tombstones(copy)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let request = team
             .bob
             .endpoint
@@ -2055,28 +2181,79 @@ async fn transparent_copy(moderator: bool) {
     // The copy's broker is asked as well: it would go on showing the words, and members who are
     // not in the source's space would keep them.
     let relay = if moderator { &team.b } else { &team.a };
-    eventually(&team.bob.endpoint, || async {
-        !team
-            .bob
-            .endpoint
-            .message_tombstones(input.sources[0])
-            .await
-            .unwrap()
-            .is_empty()
-    })
-    .await;
-    if !moderator {
-        assert_eq!(relay.burn_copies().await.unwrap(), 0);
-        for endpoint in [&team.alice.endpoint, &team.bob.endpoint] {
-            assert!(endpoint.body(copy).await.is_err());
-            assert_eq!(
-                endpoint.erasure(copy).await.unwrap(),
-                rtk_sdk::Erasure::Held
-            );
+    if reader {
+        use rtk_sdk::BlobTransport;
+        for _ in 0..4 {
+            assert_eq!(relay.burn_copies().await.unwrap(), 0);
+            clock.advance(DurationMs::from_secs(2));
         }
-        floor(DurationMs::ZERO).await;
+        assert!(
+            team.bob
+                .endpoint
+                .message_tombstones(copy)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            team.bob.endpoint.erasure(copy).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+        assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+        clock.advance(DurationMs::from_secs(620));
+        eventually(&team.bob.endpoint, || async {
+            relay.burn_copies().await.unwrap() == 1
+        })
+        .await;
+        assert!(
+            team.bob
+                .endpoint
+                .message_tombstones(input.sources[0])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    } else {
+        eventually(&team.bob.endpoint, || async {
+            !team
+                .bob
+                .endpoint
+                .message_tombstones(input.sources[0])
+                .await
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+        if !moderator {
+            assert_eq!(relay.burn_copies().await.unwrap(), 0);
+            assert!(
+                team.alice
+                    .endpoint
+                    .message_disclosures(input.sources[0])
+                    .await
+                    .unwrap()
+                    .limits
+                    .iter()
+                    .any(|line| line.contains("Projection deletion is pending"))
+            );
+            for endpoint in [&team.alice.endpoint, &team.bob.endpoint] {
+                assert!(endpoint.body(copy).await.is_err());
+                assert_eq!(
+                    endpoint.erasure(copy).await.unwrap(),
+                    rtk_sdk::Erasure::Held
+                );
+            }
+            floor(DurationMs::ZERO).await;
+            // The policy notification schedules a spread across devices.
+            assert_eq!(relay.burn_copies().await.unwrap(), 0);
+            eventually(&team.alice.endpoint, || async {
+                relay.burn_copies().await.unwrap() == 1
+            })
+            .await;
+        } else {
+            assert_eq!(relay.burn_copies().await.unwrap(), 1);
+        }
     }
-    assert_eq!(relay.burn_copies().await.unwrap(), 1);
     assert_eq!(relay.burn_copies().await.unwrap(), 0);
     let signer = if moderator {
         team.bob.device
@@ -2093,12 +2270,55 @@ async fn transparent_copy(moderator: bool) {
     })
     .await;
     let proofs = endpoint.message_tombstones(copy).await.unwrap();
-    assert!(
-        proofs
-            .iter()
-            .any(|proof| matches!(&proof.statement.burn_authorization,
-        rtk_proto::BurnAuthorization::Explicit(request) if request.statement.requester == signer))
-    );
+    if reader {
+        use rtk_sdk::BlobTransport;
+        use rtk_types::HasOutcome;
+        team.b.burn_copies().await.unwrap();
+        assert_eq!(
+            team.b
+                .get(forum, file.unwrap(), 0)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotFound
+        );
+        let proof = &proofs[0].statement;
+        let rtk_proto::BurnAuthorization::Projection(end) = &proof.burn_authorization else {
+            panic!("expected a scoped projection burn")
+        };
+        assert_eq!(proof.signed_header.digest().unwrap(), copy.header_digest);
+        assert!(end.authorizes(&proof.signed_header).is_ok());
+        // A new sequencer's signature alone does not prove an appointment
+        // to a reader with no access to the source quorum.
+        let replacement = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_seed([19; 32]),
+            rtk_crypto::KeyClass::Broker,
+        );
+        let changed = rtk_proto::Signed::sign(
+            rtk_proto::ProjectionEnd {
+                sequencer: replacement.verifying_key(),
+                ..end.answer.statement.clone()
+            },
+            &replacement,
+        )
+        .unwrap();
+        assert!(changed.verify(&replacement.verifying_key()).is_ok());
+        let changed = rtk_proto::ProjectionProof {
+            answer: changed,
+            opening: end.opening,
+        };
+        assert!(changed.authorizes(&proof.signed_header).is_err());
+        let mut other = proof.signed_header.clone();
+        other.statement.request_id = RequestId::from_bytes([211; 16]);
+        assert!(end.authorizes(&other).is_err());
+    } else {
+        assert!(
+            proofs
+                .iter()
+                .any(|proof| matches!(&proof.statement.burn_authorization,
+            rtk_proto::BurnAuthorization::Explicit(request) if request.statement.requester == signer))
+        );
+    }
     eventually(&team.bob.endpoint, || async {
         team.bob.endpoint.projection_manifest(copy).await.is_err()
     })

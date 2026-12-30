@@ -8189,27 +8189,6 @@
             }
           ]
         },
-        "BurnChoice": {
-          "additionalProperties": false,
-          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
-          "properties": {
-            "hide_until_floor": {
-              "default": false,
-              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
-              "type": "boolean"
-            },
-            "triggers": {
-              "items": {
-                "$ref": "#/$defs/BurnTrigger"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "triggers"
-          ],
-          "type": "object"
-        },
         "BurnTrigger": {
           "oneOf": [
             {
@@ -8436,6 +8415,38 @@
             }
           ]
         },
+        "MessageBurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "request": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Same-space request for a message's operational or dispute close trigger."
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
         "MessageRef": {
           "properties": {
             "header_digest": {
@@ -8477,7 +8488,7 @@
             "burn": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/BurnChoice"
+                  "$ref": "#/$defs/MessageBurnChoice"
                 },
                 {
                   "type": "null"
@@ -8704,7 +8715,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.send/11:request",
+      "$id": "urn:ratatoskr:cli.json.message.send/12:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
@@ -8727,7 +8738,7 @@
         "burn": {
           "anyOf": [
             {
-              "$ref": "#/$defs/BurnChoice"
+              "$ref": "#/$defs/MessageBurnChoice"
             },
             {
               "type": "null"
@@ -15480,27 +15491,6 @@
             "relay-sealed"
           ]
         },
-        "BurnChoice": {
-          "additionalProperties": false,
-          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
-          "properties": {
-            "hide_until_floor": {
-              "default": false,
-              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
-              "type": "boolean"
-            },
-            "triggers": {
-              "items": {
-                "$ref": "#/$defs/BurnTrigger"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "triggers"
-          ],
-          "type": "object"
-        },
         "BurnTrigger": {
           "oneOf": [
             {
@@ -16258,6 +16248,38 @@
             }
           ]
         },
+        "MessageBurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "request": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Same-space request for a message's operational or dispute close trigger."
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
         "MessageRef": {
           "properties": {
             "header_digest": {
@@ -16299,7 +16321,7 @@
             "burn": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/BurnChoice"
+                  "$ref": "#/$defs/MessageBurnChoice"
                 },
                 {
                   "type": "null"
@@ -18289,7 +18311,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/18:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/19:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -26399,7 +26421,7 @@
   },
   {
     "name": "secret_forward",
-    "description": "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing.",
+    "description": "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing, and the recipient can use it once the giver's device has confirmed that it stands.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {
@@ -26468,7 +26490,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.forward/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.forward/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Forward a `secret` message unchanged (§7.11 S1 carry): its envelopes, sealed to the final\nrecipients' custodian keys, and the creator-signed policy go into another space as they are.\nThe carrier opens nothing; it needs `secret:share` where the message is.",

@@ -1056,7 +1056,7 @@ pub(crate) mod implementation {
         let used = Arc::new(AtomicBool::new(false));
         let result = async {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
-            crate::secret_reception::carry_feed(&endpoint,&peer,mount.handle).await?;
+            crate::secret_reception::carry_feed(&endpoint,&peer,mount.handle, record.policy.carry_key.as_ref().map(|_| record.gift)).await?;
             crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
             let binding = Binding { approvals: context.lifecycle.approvals.clone(), caller: context.caller.map(|caller| caller.token), invocation, endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone(), used: used.clone() };
             // Recheck D4 in this cell. Only the creator publishes the grant.

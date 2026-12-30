@@ -241,6 +241,13 @@ fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
         Some(frame.open::<FloorChange>()?.space)
     } else if frame.is::<ForceClose>() {
         Some(frame.open::<ForceClose>()?.space)
+    } else if frame.is::<rtk_broker::wire::ProjectionBurn>() {
+        Some(
+            frame
+                .open::<rtk_broker::wire::ProjectionBurn>()?
+                .target
+                .space,
+        )
     } else if frame.is::<BurnSubmit>() {
         Some(frame.open::<BurnSubmit>()?.request.statement.target.space)
     } else {

@@ -395,6 +395,11 @@ impl Custodian {
             if !proof.at.is_fresh(self.now(), defaults::CONSENT_FRESHNESS) {
                 return Err(missing());
             }
+            let expected = if policy.carry_key.is_some() {
+                rtk_proto::secret_scope(policy.handle, policy.generation)?
+            } else {
+                space
+            };
             if proof.sender != sender
                 || proof.custodian_key != Some(recipient.custodian_key)
                 || proof.recipient != recipient.principal
@@ -402,7 +407,7 @@ impl Custodian {
                 || proof.creator != policy.creator
                 || proof.handle != policy.handle
                 || proof.generation != policy.generation
-                || proof.space != space
+                || proof.space != expected
                 || !proof
                     .uses
                     .iter()

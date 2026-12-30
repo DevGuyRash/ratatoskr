@@ -238,6 +238,7 @@ pub(crate) async fn observe(endpoint: &Endpoint, observer: &rtk_sdk::KtSource) -
 pub(crate) async fn identities(endpoint: &Endpoint, client: &BrokerClient) -> Result<()> {
     endpoint.submit_device_set_changes(client).await?;
     endpoint.sync_identity(client).await?;
+    rtk_sdk::services::env::failpoints::rendezvous("gateway.member_journals").await;
     endpoint.sync_member_identities(client).await?;
     Ok(())
 }

@@ -14,6 +14,15 @@
 //! build's conformance record. Without that record an installation reports SC-3 and says that the
 //! keys do not count as separated.
 #[cfg(windows)]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[cfg(windows)]
+#[path = "../../rtk-gateway/tests/support/group.rs"]
+mod group;
+#[cfg(windows)]
+#[path = "support/installed_gateway.rs"]
+mod installed_gateway;
+#[cfg(windows)]
 #[path = "support/installed_service.rs"]
 mod installed_service;
 #[cfg(windows)]
@@ -23,6 +32,9 @@ mod proof;
 #[path = "../examples/release-records.rs"]
 #[allow(dead_code)]
 mod release_records;
+#[cfg(windows)]
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
 
 #[cfg(windows)]
 fn main() {

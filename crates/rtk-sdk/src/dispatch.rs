@@ -334,7 +334,7 @@ pub(crate) fn enqueue(
             if live && consented {
                 ctx.tx.put(
                     kind::REPLIED_TO,
-                    &seq_key(target.space, target.seq),
+                    &crate::burn::reply_key(target, message),
                     &message,
                 )?;
             }
@@ -512,12 +512,41 @@ fn mention_flag(
     Ok(notified)
 }
 
+pub(crate) fn replied_to(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    Ok(!tx
+        .scan_after::<MessageRef>(
+            kind::REPLIED_TO,
+            &seq_key(message.space, message.seq),
+            None,
+            1,
+        )?
+        .is_empty())
+}
+
 /// A burn removed this message: its entry and flags go with it.
 pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
     ctx.tx.delete(PENDING_LOCAL, &key)?;
     ctx.tx.delete(VIEW_PARTS, &key)?;
-    ctx.tx.delete(kind::REPLIED_TO, &key)?;
+    // More than one outstanding notification can point to this target.
+    // Keep each independent reply and clear only its notification flag.
+    loop {
+        let rows = ctx
+            .tx
+            .scan_after::<MessageRef>(kind::REPLIED_TO, &key, None, 64)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (index, reply) in rows {
+            if let Some(mut entry) = inbox_entry(ctx.tx, reply)?
+                && entry.replied_to
+            {
+                entry.replied_to = false;
+                store_entry(ctx.tx, &entry)?;
+            }
+            ctx.tx.delete(kind::REPLIED_TO, &index)?;
+        }
+    }
     ctx.tx.delete(kind::ANSWERED, &key)?;
     crate::activation::clear_unread(ctx.tx, space, seq)?;
     crate::handling::activation_settled_at(ctx.tx, space, seq)?;
@@ -608,15 +637,6 @@ pub(crate) fn revalidate_execution(
     if crate::safety::may_be_constrained(ctx, message)? {
         return Ok(Err(Outcome::PolicyInputStale));
     }
-    revalidate_work(ctx, record, message)
-}
-/// The same of work that may be another device's. What this device itself may have missed holds only
-/// what it begins itself, so it says nothing here: every member judges what stands in the log alike.
-pub(crate) fn revalidate_work(
-    ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
-    message: MessageRef,
-) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
     if let Err(outcome) = receive::verdict(crate::withdrawal::require_mandatory(ctx.tx))? {
         return Ok(Err(outcome));
     }
@@ -921,29 +941,43 @@ pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -
     let me = ctx.principal()?;
     let header = &held.header.statement;
     let record = space::load(ctx.tx, message.space)?;
-    let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
     let mut copy: RecipientCopy = ctx
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
-    let facts = match cause {
-        LocalBurn::Own => TriggerFacts::own_copy(message, me, ctx.now, envelope.generation),
-        LocalBurn::Source => TriggerFacts::source_burn(message, me),
-        LocalBurn::Consumed => TriggerFacts::consumed(message, me, &header.burn_class)?,
+    let decision =
+        crate::space_management::message_envelope(ctx.tx, &record, header).and_then(|envelope| {
+            let facts = match cause {
+                LocalBurn::Own => TriggerFacts::own_copy(message, me, ctx.now, envelope.generation),
+                LocalBurn::Source => TriggerFacts::source_burn(message, me),
+                LocalBurn::Consumed => TriggerFacts::consumed(message, me, &header.burn_class)?,
+            };
+            Ok(copy
+                .evaluate(&envelope, &header.burn_class, ctx.now, facts)?
+                .burn)
+        });
+    // A destination policy conflict must not roll back the original burn
+    // and every other destination in the same authenticated feed.
+    let burn = match decision {
+        Ok(burn) => Some(burn),
+        Err(error) if matches!(cause, LocalBurn::Source) && receive::item_error(&error) => {
+            copy.defer_source_burn();
+            None
+        }
+        Err(error) => return Err(error),
     };
-    let decision = copy.evaluate(&envelope, &header.burn_class, ctx.now, facts)?;
     ctx.tx.put(kind::COPY, &key, &copy)?;
-    match decision.burn {
-        BurnDecision::Delete(_) => {
+    match burn {
+        Some(BurnDecision::Delete(_)) => {
             receive::burn_copy_only(ctx, message.space, message.seq)?;
             Ok(true)
         }
-        BurnDecision::Hide { .. } => {
+        Some(BurnDecision::Hide { .. }) | None => {
             let first = !ctx.tx.exists(PENDING_LOCAL, &key)?;
             ctx.tx.put(PENDING_LOCAL, &key, &message)?;
             Ok(first)
         }
-        BurnDecision::Keep => Ok(false),
+        Some(BurnDecision::Keep) => Ok(false),
     }
 }
 
@@ -966,7 +1000,12 @@ pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
             return Ok(());
         }
         for (key, message) in page {
-            let _ = retention_gate(ctx, message)?;
+            if let Err(error) = retention_gate(ctx, message) {
+                if !receive::item_error(&error) {
+                    return Err(error);
+                }
+                tracing::debug!(outcome=%error.outcome(),"local deletion deferred");
+            }
             after = Some(key);
         }
     }

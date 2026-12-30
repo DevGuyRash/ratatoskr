@@ -19,11 +19,20 @@
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[cfg(target_os = "linux")]
+#[path = "../../rtk-gateway/tests/support/group.rs"]
+mod group;
+#[cfg(target_os = "linux")]
 #[path = "support/guest.rs"]
 mod guest;
 #[cfg(target_os = "linux")]
+#[path = "support/installed_gateway.rs"]
+mod installed_gateway;
+#[cfg(target_os = "linux")]
 #[path = "../examples/release-records.rs"]
 mod release_records;
+#[cfg(target_os = "linux")]
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
 #[cfg(target_os = "linux")]
 #[path = "support/mod.rs"]
 mod support;
@@ -76,6 +85,7 @@ fn host(arguments: &[&str]) {
     for (package, name) in [
         ("rtkd", "rtkd"),
         ("rtk-cli", "rtk"),
+        ("rtk-gateway", "rtk-gateway"),
         ("rtk-broker", "rtk-broker"),
     ] {
         let (built, to) = (rtk_testkit::bin_path(package, name), bin.join(name));
@@ -96,7 +106,7 @@ fn host(arguments: &[&str]) {
 
     let base = target.join("system-install-base.tar");
     let builds = target.join("system-install-base.builds");
-    let digests: String = ["rtkd", "rtk-broker", "rtk-cell-init"]
+    let digests: String = ["rtkd", "rtk-gateway", "rtk-broker", "rtk-cell-init"]
         .iter()
         .map(|name| {
             data_encoding::HEXLOWER

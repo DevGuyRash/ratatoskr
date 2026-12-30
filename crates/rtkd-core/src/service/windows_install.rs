@@ -66,6 +66,7 @@ pub struct SystemInstaller {
     /// names change it, by a rotation or a change of trust that a release record carries. One named
     /// then has to be what those changes lead to.
     pub release_trust: Option<PathBuf>,
+    pub gateway: Option<super::GatewayRelease>,
     /// Bridges to run, each with its operator's configuration.
     pub bridges: BTreeMap<BridgePlatform, PathBuf>,
     pub networks: BTreeMap<Service, PathBuf>,
@@ -109,10 +110,13 @@ struct Unit {
 fn units(service: Service) -> [Unit; 2] {
     let name = service.name();
     let mut arguments: Vec<OsString> = match service {
+        Service::Gateway => vec!["gateway-service".into()],
         Service::Endpoint => vec!["run".into()],
         Service::Bridge(platform) => vec!["bridge".into(), platform.as_str().into()],
     };
-    arguments.push("--service".into());
+    if service != Service::Gateway {
+        arguments.push("--service".into());
+    }
     [
         Unit {
             name: service.custodian_user(),
@@ -501,6 +505,9 @@ fn provision(services: &BTreeSet<Service>, operator: &str) -> Result<()> {
         // The custodian and its client share the first; the client alone has the second.
         let accounts: Vec<&str> = accounts.iter().map(String::as_str).collect();
         seed(*service, "link", &accounts)?;
+        if !service.credentials().contains(&"api") {
+            continue;
+        }
         let api = seed(*service, "api", &accounts[1..])?;
         let (_, token) = crate::api::bootstrap_token(api)?;
         replace(
@@ -718,6 +725,40 @@ impl SystemInstaller {
             }
         }
         files.insert(executable(), binary);
+        let gateway = prefix().join("rtk-gateway.exe");
+        let record = Service::Gateway.configured("release", "rce");
+        let first = old.is_none_or(|r| !r.services.contains("gateway"));
+        if let Some(given) = &self.gateway {
+            let binary = source(&given.executable, MAX_EXECUTABLE)?;
+            let proof = source(&given.release, MAX_FILE)?;
+            let (mut releases, trust) = Self::channel(first, given.trust.as_deref(), "gateway-")?;
+            crate::release::accept_file(
+                &mut releases,
+                &trust,
+                &decoded(&proof)?,
+                &binary,
+                rtk_env::SystemClock.now(),
+            )?;
+            let pin = installer().join("gateway-release-trust.rce");
+            let bytes = rtk_codec::to_vec(releases.trust())
+                .map_err(|_| Error::malformed("gateway trust"))?;
+            if acl::read_administered(&pin, MAX_FILE)? != bytes {
+                replace(&pin, &bytes, &[])?;
+            }
+            files.insert(gateway, binary);
+            files.insert(record, proof);
+        } else if !first {
+            for path in [gateway, record] {
+                if !path.try_exists()? {
+                    return Err(Error::denied("supply the missing gateway release again"));
+                }
+                let bytes = acl::read_administered(&path, MAX_EXECUTABLE)?;
+                if old.and_then(|r| r.files.get(&path)) != Some(&hex(rtk_crypto::sha256(&bytes))) {
+                    return Err(Error::denied("the installed gateway release changed"));
+                }
+                files.insert(path, bytes);
+            }
+        }
         files.insert(
             Service::Endpoint.configured("release-history", "rce"),
             super::release_history(channel)?,
@@ -848,7 +889,7 @@ impl SystemInstaller {
             settle(&manager)?;
             old = read_receipt()?;
         }
-        let (mut channel, trust) = self.channel(old.as_ref())?;
+        let (mut channel, trust) = Self::channel(old.is_none(), self.release_trust.as_deref(), "")?;
         let operator = self.operator(old.as_ref())?;
         let known = match &old {
             Some(old) => old.services()?,
@@ -856,6 +897,9 @@ impl SystemInstaller {
         };
         let mut services = known.clone();
         services.insert(Service::Endpoint);
+        if self.gateway.is_some() {
+            services.insert(Service::Gateway);
+        }
         services.extend(
             self.bridges
                 .keys()
@@ -965,16 +1009,16 @@ impl SystemInstaller {
     /// The release channel this installation pinned, or the one this first run pins (§7.8), and the
     /// trust that the release has to lead to: the one given, or else the pinned one.
     fn channel(
-        &self,
-        old: Option<&Receipt>,
+        first: bool,
+        source_trust: Option<&Path>,
+        prefix: &str,
     ) -> Result<(rtk_kt::ReleaseChannel, rtk_kt::ReleaseTrust)> {
-        let given = self
-            .release_trust
-            .as_ref()
+        let given = source_trust
             .map(|path| source(path, MAX_FILE))
             .transpose()?;
-        let database = installer().join("release.db");
-        let pinned = if old.is_none() {
+        let database = installer().join(format!("{prefix}release.db"));
+        let pin = installer().join(format!("{prefix}release-trust.rce"));
+        let pinned = if first {
             // Nothing is installed: what an earlier refused run named pins nothing.
             let given = given
                 .as_ref()
@@ -985,10 +1029,10 @@ impl SystemInstaller {
                 path.push(suffix);
                 remove(Path::new(&path))?;
             }
-            replace(&pinned_trust(), given, &[])?;
+            replace(&pin, given, &[])?;
             pinned
         } else {
-            decoded(&acl::read_administered(&pinned_trust(), MAX_FILE)?)?
+            decoded(&acl::read_administered(&pin, MAX_FILE)?)?
         };
         let trust = match given {
             Some(given) => decoded(&given)?,

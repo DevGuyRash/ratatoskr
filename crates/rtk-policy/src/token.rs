@@ -454,15 +454,28 @@ pub fn capability_constraints(
     token: &CapabilityToken,
     root: CapabilityRoot,
 ) -> Result<BTreeSet<Constraint>, PolicyError> {
+    Ok(passive_claims(token, root)?.constraints)
+}
+
+/// Effective signed lifetime including attenuation. This grants no rights.
+pub fn capability_expiry(
+    token: &CapabilityToken,
+    root: CapabilityRoot,
+) -> Result<Timestamp, PolicyError> {
+    Ok(passive_claims(token, root)?.expires)
+}
+
+fn passive_claims(
+    token: &CapabilityToken,
+    root: CapabilityRoot,
+) -> Result<CapabilityClaims, PolicyError> {
     let biscuit = token.parse(root)?;
     let mut authorizer = AuthorizerBuilder::new()
         .set_limits(limits())
         .build(&biscuit)
         .map_err(|_| PolicyError::InvalidToken)?;
     let holders = token_holders(&mut authorizer, biscuit.block_count())?;
-    Ok(token_claims_with_holders(&mut authorizer, &holders)?
-        .claims
-        .constraints)
+    Ok(token_claims_with_holders(&mut authorizer, &holders)?.claims)
 }
 
 /// Verify a token at one action boundary. Time facts are injected into the authorizer; no wall

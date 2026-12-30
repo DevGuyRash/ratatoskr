@@ -148,6 +148,7 @@ pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
     frame: &Frame,
+    visibility: &crate::session::Visibility,
 ) -> BrokerResult<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -161,6 +162,7 @@ where
     let signed: Signed<SyncRequest> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?;
     sync_rights(shared, caller.clone(), query.space).await?;
+    visibility.established().await;
     // Taken first: what is appended from here on may be missing below, and the proof must not cover it.
     let at = shared.now();
     let mut head = shared

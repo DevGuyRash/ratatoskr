@@ -1,8 +1,8 @@
 //! Both ends of a system install's custodian (PRD §17.5 "Linux, system install" and "macOS, system
 //! install" and "Windows, system install", §7.11, §25 F2).
 //!
-//! The custodian runs as a service of its own under the dedicated `rtk-custodian` user, on Windows
-//! under a virtual account of its own, and admits exactly one client, the endpoint or bridge it was
+//! The custodian runs as a service of its own under a dedicated custody account, on Windows
+//! under a virtual account of its own, and admits exactly one client, the endpoint, bridge or gateway it was
 //! installed for, by what the system says of the caller (`SO_PEERCRED`, a pipe that only that
 //! account can open) and a seed only the two of them are given. The class it states is SC-2; it is in force only
 //! while both sides find the construction whole: the installation unchanged and root's alone,
@@ -243,14 +243,21 @@ async fn serve_call(
     let Some((published, command)) = bytes.split_first_chunk::<DIGEST>() else {
         return Err(Error::malformed("custodian call"));
     };
+    // Description is public evidence, not an instruction to change the class
+    // of a use already in flight. The gateway verifies it before each request.
+    if service == Service::Gateway && command == encode(&Command::Describe)?.as_slice() {
+        stream.send(&encode(&calls.answer(command).await?)?).await?;
+        return Ok(());
+    }
     // What is published of a key this custodian has rotated since earns nothing.
-    let mut established = *published
+    let evidence = *published
         == calls
             .info()
             .conformance
             .statement
             .digest()
             .map_err(domain)?;
+    let mut established = evidence;
     if established {
         let installation = installation.clone();
         established = tokio::task::spawn_blocking(move || match whole(&installation, service) {
@@ -263,7 +270,22 @@ async fn serve_call(
         .await
         .unwrap_or(false);
     }
-    calls.custodian.establish_conformance(established);
+    // A gateway maintenance call may arrive without publication evidence. It cannot change
+    // the class of a concurrent use with its own. An installation found changed counts for all.
+    if evidence || service != Service::Gateway {
+        calls.custodian.establish_conformance(established);
+    }
+    // A simultaneous call with fresh evidence must never lend its class to
+    // this request if our own check failed.
+    if service == Service::Gateway
+        && !established
+        && matches!(decode::<Command>(command), Ok(Command::Gate(call)) if call.needs_class())
+    {
+        stream
+            .send(&encode(&Answer::Refused(Outcome::UnsupportedForRecipient))?)
+            .await?;
+        return Ok(());
+    }
     let answer = calls.answer(command).await?;
     stream.send(&encode(&answer)?).await?;
     Ok(())
@@ -371,7 +393,18 @@ impl ServicePeer {
             ))
         } else {
             whole.and_then(|()| {
-                ServiceSeparation::observe(&stream, &self.service.custody_root()).map_err(|_| {
+                if self.service == Service::Gateway {
+                    self.installation.verify_gateway_account()?;
+                }
+                #[cfg(unix)]
+                let observed = ServiceSeparation::observe_account(
+                    &stream,
+                    &self.service.custody_root(),
+                    self.service.custody_account(),
+                );
+                #[cfg(windows)]
+                let observed = ServiceSeparation::observe(&stream, &self.service.custody_root());
+                observed.map_err(|_| {
                     Error::absent(
                         "the custodian does not run as its own user with its keys private to it",
                     )
@@ -384,9 +417,17 @@ impl ServicePeer {
     /// One command. A lost answer after the custodian took the call is `outcome-unknown`; the
     /// call is never sent twice.
     pub(super) async fn call(&self, command: &[u8]) -> Result<Vec<u8>> {
+        self.call_with_digest(command, self.established()).await
+    }
+
+    async fn call_with_digest(
+        &self,
+        command: &[u8],
+        published: Option<[u8; 32]>,
+    ) -> Result<Vec<u8>> {
         let (mut stream, separation) = self.connect().await?;
         let digest = match separation {
-            Ok(_) => self.established(),
+            Ok(_) => published,
             Err(_) => None,
         };
         let mut frame = Zeroizing::new(Vec::with_capacity(DIGEST + command.len()));
@@ -444,15 +485,20 @@ impl ServicePeer {
         statement.digest().map_err(domain)
     }
 
+    async fn inspect(&self) -> Result<(CustodianInfo, Option<[u8; 32]>)> {
+        let info = self.describe().await?;
+        let (_, separation) = self.connect().await?;
+        let accepted = separation.and_then(|_| self.accept(&info)).ok();
+        Ok((info, accepted))
+    }
+
     /// Certify the custodian, at the class its construction earns now, for the next publication
     /// of the principal's KT entry (§4.1, §7.11).
     pub(crate) async fn certify(&self, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
-        let info = self.describe().await?;
-        let (_, separation) = self.connect().await?;
-        let accepted = self.accept(&info);
-        *lock(&self.accepted) = accepted.as_ref().ok().copied();
+        let (info, accepted) = self.inspect().await?;
+        *lock(&self.accepted) = accepted;
         *lock(&self.certified) = Some((info.identity.custodian_key, false));
-        let class = if separation.is_ok() && accepted.is_ok() {
+        let class = if accepted.is_some() {
             CustodianClass::Sc2
         } else {
             CustodianClass::Sc3
@@ -543,3 +589,8 @@ impl ServicePeer {
         Ok(separation)
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod gateway;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use gateway::gateway_service;

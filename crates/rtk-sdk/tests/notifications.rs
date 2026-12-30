@@ -398,7 +398,8 @@ async fn a_mention_into_an_unfollowed_thread_is_valid_but_not_delivered_until_su
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_author_holds_the_replied_to_flag_until_its_message_burns() {
-    let t = Team::new(Arc::new(SystemClock), 441).await;
+    let clock = ManualClock::new(SystemClock.now());
+    let t = Team::new(Arc::new(clock.clone()), 441).await;
     let original = t.alice_sends(text(t.space, t.thread, "ship it?")).await;
     let id = t
         .bob
@@ -408,11 +409,37 @@ async fn the_author_holds_the_replied_to_flag_until_its_message_burns() {
         .unwrap();
     let reply = t.delivered(&t.bob, &t.b, id, &t.alice).await;
     assert!(t.alice.endpoint.replied_to(original).await.unwrap());
-    let entry = t.alice.endpoint.inbox_entry(reply).await.unwrap().unwrap();
-    assert!(entry.replied_to);
-    // The flag goes with the message it marks.
+    clock.advance(DurationMs::from_secs(61));
+    let id = t
+        .bob
+        .endpoint
+        .reply(original, t.thread, "delivered".into(), None)
+        .await
+        .unwrap();
+    let later = t.delivered(&t.bob, &t.b, id, &t.alice).await;
+    for item in [reply, later] {
+        assert!(
+            t.alice
+                .endpoint
+                .inbox_entry(item)
+                .await
+                .unwrap()
+                .unwrap()
+                .replied_to
+        );
+    }
     t.alice.endpoint.burn_local(original).await.unwrap();
     assert!(!t.alice.endpoint.replied_to(original).await.unwrap());
+    for (item, expected) in [(reply, "shipped"), (later, "delivered")] {
+        let after = t.alice.endpoint.inbox_entry(item).await.unwrap().unwrap();
+        assert!(
+            !after.replied_to,
+            "the inbox must not advertise a deleted target"
+        );
+        assert!(
+            matches!(t.alice.endpoint.body(item).await.unwrap().payload,Payload::Text(text) if text.text == expected)
+        );
+    }
 
     // Under consent that refuses Bob's reply notifications, a reply sets nothing.
     t.alice

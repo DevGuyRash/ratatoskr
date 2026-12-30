@@ -103,6 +103,9 @@ pub mod ops {
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
     pub const BURN: &str = "authority.burn";
+    pub const CHECK_PROJECTION: &str = "authority.check-projection";
+    pub const REMOVE_PROJECTION_FILES: &str = "authority.remove-projection-files";
+    pub const PROJECTION_BURN: &str = "authority.projection-burn";
     /// [`RevokeSubmit`](super::RevokeSubmit).
     pub const REVOKE: &str = "authority.revoke";
     /// [`PrincipalStatusSubmit`](super::PrincipalStatusSubmit).
@@ -855,6 +858,34 @@ pub struct Accepted {
     /// Optional bounded join handoff returned by a poll.
     #[serde(default, with = "serde_bytes")]
     pub data: Option<Vec<u8>>,
+}
+
+/// Possession of the exact original references permits only this one-bit
+/// question. No destination name or source header crosses the boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckProjection {
+    pub sources: Vec<MessageRef>,
+    pub salt: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionStatus {
+    pub end: Signed<rtk_proto::ProjectionEnd>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionBurn {
+    pub target: MessageRef,
+    pub end: rtk_proto::ProjectionProof,
+}
+
+/// The actual burned header and the opening of its signed file selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveProjectionFiles {
+    pub opening: [u8; 16],
+    pub header: SignedHeader,
+    pub seq: Seq,
+    pub hashes: Vec<[u8; 32]>,
 }
 
 /// An explicit burn by a holder of `burn` (§8.4): the signed request names the message.
@@ -1687,6 +1718,18 @@ frame_body!(
     ops::APPROVAL_CONSUMPTION_STATUS
 );
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
+frame_body!(CheckProjection, AUTHORITY_CAP, ops::CHECK_PROJECTION);
+frame_body!(
+    ProjectionStatus,
+    AUTHORITY_CAP,
+    "authority.projection-status"
+);
+frame_body!(ProjectionBurn, AUTHORITY_CAP, ops::PROJECTION_BURN);
+frame_body!(
+    RemoveProjectionFiles,
+    AUTHORITY_CAP,
+    ops::REMOVE_PROJECTION_FILES
+);
 frame_body!(IdentitySubmit, AUTHORITY_CAP, ops::IDENTITY_SUBMIT);
 frame_body!(IdentityReceipt, AUTHORITY_CAP, ops::IDENTITY_RECEIPT);
 frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);
@@ -2226,6 +2269,9 @@ pub enum LogRecord {
 /// A sequenced application message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageRecord {
+    /// The coordinator's decision on this decline, retained for catch-up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claim_exhausted: bool,
     /// The sender-signed header.
     pub header: SignedHeader,
     /// The MLS ciphertext, or the clear message, as it was sent.
@@ -2488,6 +2534,7 @@ impl Signer<'_> {
         };
         let annotation = DeliveryAnnotation {
             readmitted,
+            claim_exhausted: matches!(record,LogRecord::Message(message) if message.claim_exhausted),
             space,
             seq,
             generation,

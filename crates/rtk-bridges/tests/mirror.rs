@@ -372,7 +372,7 @@ async fn the_bridges_carried_copy_of_a_mirrored_message_burns_with_it() {
     // bridge, including during a second pass over the same flight.
     s.world.held.send_replace(deployment::Held {
         spaces: vec![s.carrier],
-        from_commit: false,
+        ..Default::default()
     });
     let cut = "outbound.queued";
     rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);

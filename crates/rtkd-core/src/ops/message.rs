@@ -79,19 +79,29 @@ pub(super) async fn draft(
             .await
             .map_err(domain)?,
     };
-    if burn.as_ref().is_some_and(|burn| {
+    let needs_request = burn.as_ref().is_some_and(|burn| {
         burn.triggers.iter().any(|trigger| {
             matches!(
                 trigger,
                 rtk_types::BurnTrigger::OnOperationalClose | rtk_types::BurnTrigger::OnDisputeClose
             )
         })
-    }) {
+    });
+    let request = burn.as_ref().and_then(|burn| burn.request);
+    if needs_request != request.is_some() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "this message belongs to no request whose close could burn it",
+            "name a request exactly when choosing a request closure trigger",
         ));
     }
+    compose.request = request.map(|request_id| rtk_sdk::RequestHeader {
+        request_id,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
     compose.burn = burn.map(|burn| rtk_proto::HeaderBurnClass {
         triggers: rtk_types::BurnClass::new(burn.triggers),
         hide_until_floor: burn.hide_until_floor,

@@ -1978,6 +1978,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             AuthorityEvent::RequestForceClose {
                 space,
                 request,
+                operator,
                 report,
                 ..
             } => {
@@ -1986,8 +1987,15 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 if record.request != *request {
                     return Err(StoreError::Refused(Outcome::HeaderMismatch));
                 }
+                let notice = crate::wire::Notice::RequestForceClosed {
+                    operator: *operator,
+                    report: record.clone(),
+                }
+                .digest()
+                .map_err(store_invalid)?;
                 crate::space::apply_force_close(
                     tx,
+                    notice,
                     &crate::request_control::ForceClosed {
                         space: *space,
                         record,

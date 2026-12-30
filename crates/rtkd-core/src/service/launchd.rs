@@ -4,7 +4,7 @@
 //! each service its seeds in a directory of its own below [`HANDED`], and makes its other
 //! directories (`macos`). What a definition holds is static text and the checked path of the
 //! executable, so nothing in it needs escaping.
-use super::{CUSTODIAN_USER, InstallFile, Service};
+use super::{InstallFile, Service};
 use std::{collections::BTreeSet, path::PathBuf};
 
 /// The seeds each service reads, in a directory for each reader.
@@ -72,14 +72,17 @@ pub(super) fn definitions(executable: &str, services: &BTreeSet<Service>) -> Vec
         let (name, user) = (service.name(), service.user());
         let mut own = vec![executable];
         match service {
+            Service::Gateway => own.push("gateway-service"),
             Service::Endpoint => own.push("run"),
             Service::Bridge(platform) => own.extend(["bridge", platform.as_str()]),
         }
-        own.push("--service");
+        if service.name() != "gateway" {
+            own.push("--service");
+        }
         for daemon in [
             Daemon {
                 label: service.custodian_launchd_label(),
-                user: CUSTODIAN_USER,
+                user: service.custody_account(),
                 home: service.custodian_state(),
                 arguments: vec![executable, "custodian", "--service", &name],
             },

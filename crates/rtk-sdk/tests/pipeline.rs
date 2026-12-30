@@ -548,12 +548,17 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     }
     // A malicious member bypasses the sender's projection checks. The receiver must
     // bound even a validly signed manifest before writing its per-source indexes.
-    for variant in 0..5u8 {
+    for variant in 0..7u8 {
         let payloads = vec![Payload::Text(TextPayload {
             text: "projection bound probe".into(),
             supersedes: None,
         })];
         let mut manifest = rtk_sdk::ProjectionManifest {
+            binding: Some(rtk_proto::ProjectionBinding {
+                salt: [3; 16],
+                opening: [6; 16],
+                sequencer: pki.broker.verifying_key(),
+            }),
             selection: rtk_sdk::ExportSelection {
                 sources: vec![message],
                 destination: space,
@@ -584,6 +589,8 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                     .map(|id| rtk_types::PrincipalId::from_bytes(id.to_be_bytes()))
                     .collect()
             }
+            // Well-formed content without a grant, or with an unrelated one.
+            5 | 6 => {}
             _ => {
                 manifest.attachments = vec![
                     rtk_sdk::AttachmentInfo {
@@ -614,6 +621,10 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         let request = RequestId::from_bytes([20 + variant; 16]);
         let header = PublicHeader {
             kind: Kind::External,
+            claimed_state_change: (variant == 6).then_some(rtk_proto::StateChange::FollowBurn {
+                grant: [4; 32],
+                files: [5; 32],
+            }),
             request_id: request,
             ancestry_digest: AncestryDigest::root(&space, &request),
             idempotency_key: IdempotencyKey([20 + variant; 16]),

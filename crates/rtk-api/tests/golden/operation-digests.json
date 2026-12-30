@@ -1003,9 +1003,9 @@
   },
   "message.send": {
     "outcomes": "1685de7f6d4d7b9f39a84498852ac478f61247b3c109da36af1a75430750b787",
-    "request": "25104f1639107eae3536f0cb4f695c054cf0ccd0e77bfe540adb9f56e3c48225",
-    "response": "033202470fc7581a12e88525f19c981c938807f687a2539cb4f0257f704ebdc8",
-    "schema": "cli.json.message.send/11"
+    "request": "e2a17004bbcdb83008b33ce25fb69e4618fc5b2f3072233410ce2c05c0698e95",
+    "response": "12db1686bab98cd531fdcb84f6b1882f265457692fca7c2a1a8334ed76452dd3",
+    "schema": "cli.json.message.send/12"
   },
   "notice.cancel": {
     "outcomes": "261c9583f22845ccc432d4ef9e3c407104c84a74cff93f6f18b234a55f305fcf",
@@ -1075,9 +1075,9 @@
   },
   "preflight": {
     "outcomes": "90175845e908f95aa67a7e38f5c75479329a225532c6106ae2e1c582af5e6dc3",
-    "request": "64af090a72b39e8ef566604112d83f2aa56a69f459e4ce93ad9d7672c5b9edff",
-    "response": "79c7df1f6f881d16add97f9d003bfa993fa93e5851d08e7fac0ce7b25559b049",
-    "schema": "cli.json.preflight/18"
+    "request": "91713622d493d4fcfc19fc754ba4289ea5fd072a332a37a685d859cc4552287c",
+    "response": "079623f4fd1ba4c9623c6b84845ac6d74559e144fec496849aaec322d48fdf5d",
+    "schema": "cli.json.preflight/19"
   },
   "progress.send": {
     "outcomes": "261c9583f22845ccc432d4ef9e3c407104c84a74cff93f6f18b234a55f305fcf",
@@ -1314,10 +1314,10 @@
     "schema": "cli.json.secret.backup/2"
   },
   "secret.forward": {
-    "outcomes": "00561db8a21baf59e608612f8d8395fc36b3012c8ad30dc65113107c8da6a8f2",
-    "request": "d5ff2084cfcfedb4efe0e6479fce7058361e860aef158a01fcae6cfad44ba1ad",
-    "response": "818ccb673da22a6c3562d786d5a182fd8a4267523ea1ea44061aa593a9c85330",
-    "schema": "cli.json.secret.forward/2"
+    "outcomes": "0ecc88c4dfa4651897aebcd18f48df0cc0b1a51577326d0e072dad4cedfc419a",
+    "request": "21e14fb6db947eec79590328146079d0c2b5035d9e65e8bf6af1f62dfd4dc04b",
+    "response": "c7e72c7885b601c9bc1d951c0e91ecabc1a3b39cd47cc7256370e533d1d83aa5",
+    "schema": "cli.json.secret.forward/3"
   },
   "secret.get": {
     "outcomes": "e9d6ea1e16acf2dab37831ef7949c5690864004c59df3eeb8b68b0e40bc43e3c",

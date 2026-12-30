@@ -653,6 +653,7 @@ pub(crate) async fn search<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     search: SpaceSearch,
+    visibility: &crate::session::Visibility,
 ) -> BrokerResult<SpaceSearchResults>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -677,6 +678,7 @@ where
         });
     }
     let reading = reading(shared, search.space, Some(caller.clone())).await?;
+    visibility.established().await;
     let wanted = |text: &str| {
         query.is_empty() || {
             let mut missing = query.clone();

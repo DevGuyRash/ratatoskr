@@ -2141,7 +2141,8 @@ async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let mut source = proposed_send(f.space, None);
-    source.burn = Some(BurnChoice {
+    source.burn = Some(MessageBurnChoice {
+        request: None,
         triggers: vec![rtk_types::BurnTrigger::ViewOnce],
         hide_until_floor: false,
     });

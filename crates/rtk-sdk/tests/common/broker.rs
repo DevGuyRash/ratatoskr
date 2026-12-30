@@ -53,6 +53,8 @@ struct SpaceLog {
     senders: BTreeMap<Seq, DeviceId>,
     effects: BTreeMap<RequestId, EffectClass>,
     claims: BTreeMap<RequestId, ClaimCoordinator>,
+    /// The connected devices of those a request names that have not declined it (§6.6).
+    willing: BTreeMap<RequestId, BTreeSet<DeviceId>>,
     last_at: rtk_types::Timestamp,
 }
 
@@ -262,6 +264,8 @@ struct Inner<P, J> {
 /// as a broker on the way that does not hold the journal could change it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalPage {
+    /// One delayed signed answer from the home, then normal service.
+    SlowOnce,
     /// The page, its progress signed.
     Genuine,
     EmptyProgress,
@@ -1263,6 +1267,7 @@ where
         Signed::sign(
             DeliveryAnnotation {
                 readmitted: None,
+                claim_exhausted: false,
                 space,
                 seq,
                 generation: Generation(1),
@@ -1589,6 +1594,7 @@ where
                 senders: BTreeMap::new(),
                 effects: BTreeMap::new(),
                 claims: BTreeMap::new(),
+                willing: BTreeMap::new(),
                 last_at: rtk_types::Timestamp::from_millis(0),
             },
         );
@@ -1752,6 +1758,11 @@ where
                         rtk_codec::from_slice(&body).ok()?;
                     Frame::wrap(frame.corr, &reply).ok()?
                 }
+                Ok(body) if frame.is::<rtk_broker::wire::CheckProjection>() => Frame::wrap(
+                    frame.corr,
+                    &rtk_codec::from_slice::<rtk_broker::wire::ProjectionStatus>(&body).ok()?,
+                )
+                .ok()?,
                 Ok(body) => Frame { body, ..frame },
                 Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
             }]);
@@ -2195,6 +2206,10 @@ where
             if pages == JournalPage::StallAfterFirst && read.after != 0 {
                 return Some(Vec::new());
             }
+            if pages == JournalPage::SlowOnce {
+                self.serve_journal_pages(JournalPage::Genuine);
+                tokio::time::sleep(std::time::Duration::from_secs(21)).await;
+            }
             let position = read.after + 1;
             let at = rtk_types::Timestamp::from_millis(position);
             let event = rtk_proto::AuthorityEvent::ControllerSetChange(
@@ -2254,6 +2269,7 @@ where
                 // Answered above.
                 JournalPage::Kept | JournalPage::Withheld => return None,
                 JournalPage::Genuine
+                | JournalPage::SlowOnce
                 | JournalPage::EmptyProgress
                 | JournalPage::StallAfterFirst => rtk_broker::wire::IdentityLog {
                     progress: Some(progress(position, &signer)?),
@@ -2730,6 +2746,15 @@ where
         if self.ensure_space(&mut state, header.space).await.is_err() {
             return refuse(Outcome::TargetUnavailable);
         }
+        let named: BTreeSet<_> = match &header.audience {
+            rtk_proto::Audience::Principals(named) if header.kind == rtk_types::Kind::Request => {
+                let of = state.sessions.values();
+                of.filter(|session| named.contains(&session.principal))
+                    .map(|session| session.device)
+                    .collect()
+            }
+            _ => BTreeSet::new(),
+        };
         let log = state.spaces.get_mut(&header.space).unwrap();
         let request = SendRequest {
             sender_device: header.sender_device,
@@ -2825,6 +2850,15 @@ where
         {
             log.effects.insert(header.request_id, class);
         }
+        if !named.is_empty() {
+            log.willing.insert(header.request_id, named);
+        }
+        // As the broker does: it alone says that whoever was asked has declined.
+        let claim_exhausted = header.claimed_state_change == Some(StateChange::Decline)
+            && log
+                .willing
+                .get_mut(&header.request_id)
+                .is_some_and(|willing| willing.remove(&device) && willing.is_empty());
         // As the broker does: no item is dated before the one it follows.
         let now = now.max(log.last_at);
         log.last_at = now;
@@ -2843,6 +2877,7 @@ where
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 readmitted,
+                claim_exhausted,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,

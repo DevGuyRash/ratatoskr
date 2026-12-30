@@ -540,6 +540,10 @@ fn end_membership(ctx: &mut Ctx<'_>, space: SpaceId, preserve: bool) -> Result<(
             entry.state,
             EntryState::Queued | EntryState::Prepared { .. }
         ) {
+            if let Some(bytes) = body(ctx.tx, &entry)? {
+                let body = crate::store::stored_body(&bytes)?;
+                crate::derivation::given_up(ctx, space, &body.payload)?;
+            }
             entry.state = EntryState::Failed(Outcome::NotAdmitted);
             store(ctx.tx, &entry)?;
             forget_body(ctx.tx, rtk_proto::IdempotencyKey(entry.id.0))?;
@@ -1006,6 +1010,17 @@ pub(crate) fn inherited_burn(
     compose: &Compose,
 ) -> Result<(HeaderBurnClass, rtk_proto::MessageLineage)> {
     let mut burn_class = chosen_burn(ctx, record, compose)?;
+    if matches!(compose.payload, Payload::Text(_))
+        && let Some(request) = &compose.request
+        && crate::request_close::waits(&burn_class.triggers)
+        && !crate::request_close::known(
+            ctx.tx,
+            compose.space,
+            request.parent.map_or(request.request_id, |p| p.0),
+        )?
+    {
+        return Err(Outcome::DependencyMissing.into());
+    }
     let lineage = crate::lineage::compose(ctx, record, compose, &mut burn_class)?;
     burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
     Ok((burn_class, lineage))
@@ -1326,6 +1341,16 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         }
     };
     let (claimed_state_change, claim_generation) = match compose.state_change {
+        Some((StateChange::FollowBurn { grant, files }, generation)) => {
+            let grant = rtk_proto::ProjectionEnd::for_copy(
+                grant,
+                compose.space,
+                ctx.inner.device,
+                request_id,
+                id.key(),
+            )?;
+            (Some(StateChange::FollowBurn { grant, files }), generation)
+        }
         Some((change, generation)) => (Some(change), generation),
         None => (None, Generation(0)),
     };
@@ -1453,7 +1478,7 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 
 /// Whether `payload` only stops content from leaving the space, or a secret from being used: the end of
 /// a bridge's attachment, an author's withdrawal of a consent, a creator's word on which of its
-/// secrets stand, or a person's to their own devices on what they accept, which name no content. Nothing holds it up.
+/// secrets stand, a batch of carried ends, or a person's to their own devices on what they accept, which name no content. Nothing holds it up.
 fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
@@ -1463,6 +1488,11 @@ fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> 
                 || name == crate::openings::CONTROL =>
         {
             Ok(true)
+        }
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == crate::secret_proof::CONTROL =>
+        {
+            Ok(crate::secret_proof::only_ends(body))
         }
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == crate::derivation::CONSENT_CONTROL =>

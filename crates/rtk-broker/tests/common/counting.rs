@@ -95,10 +95,11 @@ pub struct Counting<S> {
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
     appended_stall: Arc<Mutex<Option<ScopeStall>>>,
+    read_stall: Arc<Mutex<Option<ScopeStall>>>,
     generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
     generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
-    register_stall: Arc<Mutex<Option<RegisterStall>>>,
+    register_stall: Arc<Mutex<Vec<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     begin_stall: Arc<Mutex<Option<ScopeStall>>>,
     state_stall: Arc<Mutex<Option<(DedupKey, ScopeStall)>>>,
@@ -125,6 +126,7 @@ impl<S> Counting<S> {
             standing_stall: Arc::default(),
             head_stall: Arc::default(),
             appended_stall: Arc::default(),
+            read_stall: Arc::default(),
             generation_task: Arc::default(),
             generation_stall: Arc::default(),
             page_stall: Arc::default(),
@@ -225,6 +227,16 @@ impl<S> Counting<S> {
         std::mem::take(&mut *self.lookups.lock().unwrap())
     }
 
+    pub fn hold_journal_read(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.read_stall, scope)
+    }
+
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
         std::mem::take(&mut *self.reads.lock().unwrap())
     }
@@ -291,7 +303,7 @@ impl<S> Counting<S> {
     ) {
         let (observed, seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
-        *self.register_stall.lock().unwrap() = Some(RegisterStall {
+        self.register_stall.lock().unwrap().push(RegisterStall {
             space,
             observed,
             released,
@@ -637,12 +649,11 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             }
         }
         let stall = {
-            let mut stall = self.register_stall.lock().unwrap();
-            if stall.as_ref().is_some_and(|stall| stall.space == space) {
-                stall.take()
-            } else {
-                None
-            }
+            let mut stalls = self.register_stall.lock().unwrap();
+            stalls
+                .iter()
+                .position(|s| s.space == space)
+                .map(|i| stalls.remove(i))
         };
         let value = self.inner.read_register(space, key).await;
         if let Some(stall) = stall {
@@ -837,14 +848,24 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.head(scope).await
     }
 
-    fn read_from(
+    async fn read_from(
         &self,
         scope: Scope,
         position: u64,
         max: usize,
-    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send {
+    ) -> StoreResult<Vec<JournalEntry>> {
         self.reads.lock().unwrap().push((scope, position));
-        self.inner.read_from(scope, position, max)
+        let entries = self.inner.read_from(scope, position, max).await?;
+        let stall = self
+            .read_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(entries)
     }
 
     fn find_dedup(
