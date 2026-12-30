@@ -2617,6 +2617,38 @@ pub(crate) fn for_release(
         }
         None => secret_refusal(ctx, &entry)?,
     };
+    // Both online release and offline bundles must wait for the source ledger
+    // and the signed destination list. A refused control cannot leave a permanent hold.
+    if refusal.is_none() {
+        let declaration = ctx.tx.get::<crate::derivation::Declaration>(
+            crate::derivation::PROJECTION_DECLARATION,
+            &entry.id.0,
+        )?;
+        let disclosure = ctx
+            .tx
+            .get::<OutboxId>("fork-disclosure-carrier", &entry.id.0)?;
+        for carrier in [disclosure, declaration.and_then(|(_, _, id)| id)]
+            .into_iter()
+            .flatten()
+        {
+            let control = load(ctx.tx, carrier)?
+                .ok_or_else(|| crate::store::missing("projection disclosure"))?;
+            match control.state {
+                EntryState::Accepted { seq, .. }
+                    if space::load(ctx.tx, control.space)?.cursor >= seq => {}
+                EntryState::Failed(outcome) => {
+                    refusal = Some(outcome);
+                    break;
+                }
+                _ => return Ok(None),
+            }
+        }
+        if refusal.is_none()
+            && let Some((source, target, _)) = declaration
+        {
+            refusal = verdict(crate::egress::authorize(ctx, source, target))?.err();
+        }
+    }
     if refusal.is_none() && source_hidden(ctx, &entry)? {
         return Ok(None);
     }
@@ -3016,15 +3048,6 @@ fn sendable<T>(
         working.entry(next.as_ref().map(|entry| entry.id));
         if let Some(entry) = &next
             && crate::derivation::copied_from(ctx, entry, &unread)?
-        {
-            continue;
-        }
-        if let Some(entry) = &next
-            && let Some(carrier) = ctx
-                .tx
-                .get::<OutboxId>("fork-disclosure-carrier", &entry.id.0)?
-            && !load(ctx.tx, carrier)?
-                .is_some_and(|entry| matches!(entry.state, EntryState::Accepted { .. }))
         {
             continue;
         }

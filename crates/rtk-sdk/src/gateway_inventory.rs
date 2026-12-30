@@ -312,7 +312,15 @@ pub(crate) fn edit_delegate(
     class: rtk_types::DelegateClass,
     present: bool,
 ) -> Result<Option<OutboxId>> {
-    let destination = delegate_destination(principal, class)?;
+    edit_destination(ctx, space, delegate_destination(principal, class)?, present)
+}
+
+pub(crate) fn edit_destination(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    destination: Destination,
+    present: bool,
+) -> Result<Option<OutboxId>> {
     let mut draft = Draft::for_edit(ctx, space)?;
     if draft
         .declaration

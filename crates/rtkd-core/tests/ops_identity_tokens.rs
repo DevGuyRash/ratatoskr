@@ -1096,6 +1096,26 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
     let manifest = a.projection_manifest(copied).await.unwrap();
     assert_eq!(manifest.statement.selection.sources, vec![reference]);
     assert!(!manifest.statement.declassified);
+    let recorded = a.disclosures(source, None, 10).await.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].intent.statement.path,
+        rtk_proto::DisclosurePath::Projection
+    );
+    assert_eq!(
+        recorded[0].intent.statement.object,
+        rtk_proto::DisclosedObject::Message(reference)
+    );
+    let inventory = complete(
+        alice
+            .call::<ops::SpaceInventory>(&SpaceRequest { space: source })
+            .await,
+    );
+    assert!(
+        inventory
+            .declared_destinations
+            .contains(&format!("projection to {}", fork.space))
+    );
     let rtk_proto::Payload::External(value) = a.body(copied).await.unwrap().payload else {
         panic!("derived copy");
     };
@@ -1290,7 +1310,7 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             .statement
             .declassified
     );
-    assert_eq!(a.disclosures(source, None, 10).await.unwrap().len(), 1);
+    assert_eq!(a.disclosures(source, None, 10).await.unwrap().len(), 2);
     alice.close().await;
     bob.close().await;
 }

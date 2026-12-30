@@ -1952,6 +1952,47 @@ pub(crate) fn disclose_object_locally<A: serde::Serialize, T: serde::Serialize>(
     )
 }
 
+/// A projection is a destination even when it does not weaken the source label (§7.9).
+fn declare_projection(
+    ctx: &mut Ctx<'_>,
+    source: SpaceId,
+    destination: SpaceId,
+    id: OutboxId,
+) -> Result<()> {
+    use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+    let mut target = Destination {
+        id: DestinationId([0; 16]),
+        name: format!("projection to {destination}"),
+        kind: DestinationKind::Projection { space: destination },
+        // The projecting device re-encrypts locally. The manifest and the ledger
+        // separately account for the host's access to the destination group.
+        placement: Placement::EndpointLocal,
+    };
+    target.id = target
+        .expected_id()
+        .map_err(|error| SdkError::from(error.outcome()))?;
+    let key = target.id;
+    let publication = crate::gateway_inventory::edit_destination(ctx, source, target, true)?;
+    ctx.tx
+        .put(PROJECTION_DECLARATION, &id.0, &(source, key, publication))?;
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Disclosure,
+        "projection awaiting source declaration",
+        from = false,
+        to = true,
+        publication_queued = publication.is_some()
+    );
+    Ok(())
+}
+
+pub(crate) const PROJECTION_DECLARATION: &str = "projection-declaration";
+pub(crate) type Declaration = (
+    SpaceId,
+    rtk_labels::inventory::DestinationId,
+    Option<OutboxId>,
+);
+
 pub(crate) fn seed_fork(
     ctx: &mut Ctx<'_>,
     sources: Vec<MessageRef>,
@@ -1974,7 +2015,7 @@ pub(crate) fn seed_fork(
         };
         let (payloads, manifest) = prepare(ctx, &plan, true, true)?;
         let has_attachments = !manifest.attachments.is_empty();
-        let carrier = if manifest.declassified {
+        let carrier = {
             // This E1 projection queues local state atomically. Its actual signed attempt
             // and intent commit before any queued ciphertext can leave for the other group.
             let expiry = if manifest.host_operated {
@@ -1985,7 +2026,7 @@ pub(crate) fn seed_fork(
                     .ceiling()
                     .map(|ceiling| ctx.now.saturating_add(ceiling))
             };
-            Some(disclose_locally(
+            disclose_object_locally(
                 ctx,
                 LocalDisclosure {
                     space: source,
@@ -1995,11 +2036,13 @@ pub(crate) fn seed_fork(
                     expiry,
                     operation: "projection",
                 },
+                match plan.sources.as_slice() {
+                    [one] => DisclosedObject::Message(*one),
+                    _ => DisclosedObject::Space,
+                },
                 &plan,
                 &destination,
-            )?)
-        } else {
-            None
+            )?
         };
         ctx.tx.put(
             "fork-source-selection",
@@ -2020,9 +2063,8 @@ pub(crate) fn seed_fork(
             ctx.tx
                 .put(FORK_ATTACHMENTS, &fork_attachment_key(destination, id), &id)?;
         }
-        if let Some(carrier) = carrier {
-            ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
-        }
+        ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
+        declare_projection(ctx, source, destination, id)?;
         for source in &plan.sources {
             track_draft(ctx, id, *source)?;
         }
@@ -2642,6 +2684,9 @@ impl ExternalSystem for ExportSystem {
                 }
                 compose.inherit(burn);
                 let id = crate::outbox::queue(ctx, compose)?;
+                if plan.projection {
+                    declare_projection(ctx, permit.space, plan.destination, id)?;
+                }
                 ctx.tx.put(EXPORTED, &permit.ext_key.0, &id)?;
                 for source in &plan.sources {
                     track_draft(ctx, id, *source)?;
