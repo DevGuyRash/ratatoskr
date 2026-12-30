@@ -449,3 +449,43 @@ impl FrameTransport for MemoryTransport {
         Ok(Frame::decode(&bytes, self.max_frame_len)?)
     }
 }
+
+use crate::Statement;
+use rtk_crypto::{KeyClass, StatementClass};
+use rtk_types::DeviceId;
+
+/// A peer's independently authenticated observation of this device's registered generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerGeneration {
+    /// Common space in which the observation was made.
+    pub space: SpaceId,
+    /// Observing member device.
+    pub observer: DeviceId,
+    /// Device whose generation was observed.
+    pub device: DeviceId,
+    /// Highest signed generation the observer holds.
+    pub generation: u64,
+}
+impl Statement for PeerGeneration {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.peer-generation", KeyClass::Device)
+    }
+}
+
+/// A device publishes its own confirmed generation for one other reader of a space (§4.6).
+/// An observation carries the original signature too, so no reader can invent a higher count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationExchange {
+    /// The other device.
+    pub recipient: DeviceId,
+    /// The sender's own generation (observer and device are the sender).
+    pub current: Signed<PeerGeneration>,
+    /// Recipient's signed count and sender's signed observation of it.
+    pub witnessed: Option<(Signed<PeerGeneration>, Signed<PeerGeneration>)>,
+}
+
+impl Statement for GenerationExchange {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.generation-exchange", KeyClass::Device)
+    }
+}

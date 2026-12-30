@@ -536,6 +536,14 @@ impl BrokerClient {
     /// Compare the freshly reopened endpoint against the authenticated broker before allowing
     /// MLS state to advance. This read never overwrites the broker's high-water mark.
     pub async fn synchronize_endpoint(&self) -> Result<crate::StartupState> {
+        // The relay answers from its cache. Bound the entire optional round, including
+        // unreachable sequencers. Maintenance continues the exchange after attachment.
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.exchange_counts()).await;
+        self.compare_counts().await
+    }
+
+    pub(crate) async fn compare_counts(&self) -> Result<crate::StartupState> {
+        let peers = self.member_counts().await?;
         let challenge = self.endpoint.startup_challenge().await?;
         let frame = self
             .domain_request(
@@ -547,7 +555,7 @@ impl BrokerClient {
             )
             .await?;
         self.endpoint
-            .synchronize_startup(rtk_codec::from_slice(&frame.body)?, Vec::new())
+            .synchronize_startup(rtk_codec::from_slice(&frame.body)?, peers)
             .await
     }
 

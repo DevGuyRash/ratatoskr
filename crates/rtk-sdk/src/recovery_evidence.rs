@@ -48,23 +48,7 @@ pub struct EpochObservation {
     /// Pending handshake messages accounting for the gap.
     pub queued_handshakes: u64,
 }
-/// A peer's independently authenticated observation of this device's registered generation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerGeneration {
-    /// Common space in which the observation was made.
-    pub space: SpaceId,
-    /// Observing member device.
-    pub observer: DeviceId,
-    /// Device whose generation was observed.
-    pub device: DeviceId,
-    /// Highest signed generation the observer holds.
-    pub generation: u64,
-}
-impl Statement for PeerGeneration {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.peer-generation", KeyClass::Device)
-    }
-}
+pub use rtk_proto::PeerGeneration;
 /// Broker-authenticated startup response. Transport assembly supplies this before MLS resumes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartupEvidence {
@@ -207,25 +191,9 @@ impl Endpoint {
             require_current(ctx, value.at)?;
             let mut peer_generation = None;
             for peer in peers {
-                let p = &peer.statement;
-                let principal = crate::facts::principal_of(ctx.tx, p.observer)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let space = crate::space::load(ctx.tx, p.space)?;
-                if p.device != ctx.inner.device
-                    || p.observer == p.device
-                    || !space.policy.holds_at(principal, "read", ctx.now)
-                {
-                    return Err(SdkError::Outcome(Outcome::NotAdmitted));
-                }
-                peer.verify(&crate::facts::device_key(
-                    ctx.tx,
-                    ctx.now,
-                    &ctx.inner.trust,
-                    principal,
-                    p.observer,
-                )?)?;
-                peer_generation = Some(peer_generation.unwrap_or(0).max(p.generation));
+                peer_generation = Some(peer_generation.unwrap_or(0).max(verify_peer(ctx, &peer)?));
             }
+            ctx.tx.put(kind::SINGLETON, BROKER, &value.generation)?;
             let identity = ctx.identity()?;
             // A device the recorded chain does not certify is revoked. Facts that cannot be read
             // are no such answer: they would send a restored endpoint to readmission.
@@ -293,7 +261,7 @@ impl Endpoint {
             if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed {
                 let of = crate::Regression {
                     space: None,
-                    held: local.generation,
+                    held: local.generation.max(peer_generation.unwrap_or(0)),
                     broker: value.generation,
                 };
                 if crate::contradiction::regressed(ctx, of)?.is_none() {
@@ -387,5 +355,210 @@ impl Endpoint {
             Ok(())
         })
         .await
+    }
+}
+
+const SEEN: &str = "generation-seen";
+const RETURNED: &str = "generation-returned";
+const BROKER: &[u8] = b"startup-broker-generation";
+
+fn reader(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<rtk_crypto::VerifyingKey> {
+    let principal = crate::facts::principal_of(ctx.tx, device)?.ok_or(Outcome::NotAdmitted)?;
+    if device == ctx.inner.device
+        || !crate::space::load(ctx.tx, space)?
+            .policy
+            .holds_at(principal, "read", ctx.now)
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, device)
+}
+
+fn verify_peer(ctx: &Ctx<'_>, peer: &Signed<PeerGeneration>) -> Result<u64> {
+    let p = &peer.statement;
+    if p.device != ctx.inner.device {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    peer.verify(&reader(ctx, p.space, p.observer)?)?;
+    Ok(p.generation)
+}
+
+fn keep(ctx: &Ctx<'_>, kind: &str, key: &[u8], value: &Signed<PeerGeneration>) -> Result<()> {
+    let prior: Option<Signed<PeerGeneration>> = ctx.tx.get(kind, key)?;
+    if prior.is_none_or(|prior| {
+        prior.statement.generation < value.statement.generation
+            || prior.statement.generation == value.statement.generation && prior != *value
+    }) {
+        ctx.tx.put(kind, key, value)?;
+    }
+    Ok(())
+}
+
+/// Only the highest valid observation matters. Recheck the observer's admission on reuse.
+fn highest(ctx: &Ctx<'_>) -> Result<Option<Signed<PeerGeneration>>> {
+    Ok(ctx
+        .tx
+        .scan::<Signed<PeerGeneration>>(RETURNED, &[])?
+        .into_iter()
+        .map(|(_, peer)| peer)
+        .filter(|peer| verify_peer(ctx, peer).is_ok())
+        .max_by_key(|peer| peer.statement.generation))
+}
+
+impl Endpoint {
+    /// Current local generation, the broker's compared count, highest member checkpoint
+    /// and whether a device-wide regression awaits acknowledgment (§4.6).
+    pub async fn device_checkpoint(&self) -> Result<(u64, Option<u64>, Option<u64>, bool)> {
+        self.run(|ctx| {
+            Ok((
+                ctx.local()?.generation,
+                ctx.tx.get(kind::SINGLETON, BROKER)?,
+                highest(ctx)?.map(|peer| peer.statement.generation),
+                crate::contradiction::device_lost(ctx.tx)?,
+            ))
+        })
+        .await
+    }
+
+    async fn exchange_for(
+        &self,
+        space: SpaceId,
+        recipient: DeviceId,
+    ) -> Result<rtk_proto::GenerationExchange> {
+        self.run(move |ctx| {
+            let key = reader(ctx, space, recipient)?;
+            let keys = ctx.inner.keys();
+            let device = ctx.inner.device;
+            let current = Signed::sign(
+                PeerGeneration {
+                    space,
+                    observer: device,
+                    device,
+                    generation: ctx.tx.get(kind::SINGLETON, CONFIRMED)?.unwrap_or(0),
+                },
+                keys.signing(),
+            )?;
+            let seen: Option<Signed<PeerGeneration>> =
+                ctx.tx.get(SEEN, &rtk_codec::to_vec(&(space, recipient))?)?;
+            let witnessed = if let Some(proof) = seen.filter(|p| p.verify(&key).is_ok()) {
+                let statement = PeerGeneration {
+                    observer: device,
+                    ..proof.statement.clone()
+                };
+                Some((proof, Signed::sign(statement, keys.signing())?))
+            } else {
+                None
+            };
+            Ok(rtk_proto::GenerationExchange {
+                recipient,
+                current,
+                witnessed,
+            })
+        })
+        .await
+    }
+
+    async fn receive_exchange(
+        &self,
+        space: SpaceId,
+        other: DeviceId,
+        answer: Signed<rtk_proto::GenerationExchange>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let key = reader(ctx, space, other)?;
+            let exchange = answer.verify(&key)?;
+            let current = exchange.current.verify(&key)?;
+            if exchange.recipient != ctx.inner.device
+                || current.device != other
+                || current.observer != other
+                || current.space != space
+            {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            let slot = rtk_codec::to_vec(&(space, other))?;
+            keep(ctx, SEEN, &slot, &exchange.current)?;
+            if let Some((proof, peer)) = &exchange.witnessed
+                && proof.verify(&ctx.inner.keys().verifying_key()).is_ok()
+                && proof.statement.device == ctx.inner.device
+                && proof.statement.observer == ctx.inner.device
+                && proof.statement.space == space
+                && peer.statement.observer == other
+                && peer.statement.space == space
+                && verify_peer(ctx, peer)? == proof.statement.generation
+            {
+                keep(ctx, RETURNED, &slot, peer)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl crate::BrokerClient {
+    async fn exchange_with(&self, space: SpaceId, other: DeviceId) -> Result<()> {
+        let request = self.endpoint.exchange_for(space, other).await?;
+        let frame = self
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("capability"))?,
+                "endpoint.checkpoint".into(),
+                request,
+            )
+            .await?;
+        if !frame.body.is_empty() {
+            self.endpoint
+                .receive_exchange(space, other, rtk_codec::from_slice(&frame.body)?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn exchange_counts(&self) -> Result<()> {
+        let pairs = self
+            .endpoint
+            .run(|ctx| {
+                let mut pairs = Vec::new();
+                for space in crate::space::all(ctx.tx)? {
+                    if space.state == crate::SpaceState::Active {
+                        for member in crate::space::shown_roster(ctx, space.space)? {
+                            if member.device != ctx.inner.device {
+                                pairs.push((space.space, member.device));
+                            }
+                        }
+                    }
+                }
+                Ok(pairs)
+            })
+            .await?;
+        for (space, other) in pairs {
+            // A missing or invalid response from one reader cannot veto another's evidence.
+            let _ = self.exchange_with(space, other).await;
+        }
+        Ok(())
+    }
+
+    /// Return durable observations even after the server lost its cache. A higher count
+    /// arriving after startup triggers a fresh nonce-bound comparison before acting.
+    pub async fn refresh_device_checkpoints(&self) -> Result<()> {
+        self.exchange_counts().await?;
+        let ahead = self
+            .endpoint
+            .run(|ctx| {
+                let confirmed: u64 = ctx.tx.get(kind::SINGLETON, CONFIRMED)?.unwrap_or(0);
+                Ok(!crate::contradiction::device_lost(ctx.tx)?
+                    && highest(ctx)?.is_some_and(|peer| peer.statement.generation > confirmed))
+            })
+            .await?;
+        if ahead && self.endpoint.startup_state() == StartupState::Normal {
+            self.compare_counts().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn member_counts(&self) -> Result<Vec<Signed<PeerGeneration>>> {
+        self.endpoint
+            .run(|ctx| Ok(highest(ctx)?.into_iter().collect()))
+            .await
     }
 }

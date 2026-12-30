@@ -974,3 +974,73 @@ async fn signed_destination_list_is_installed_on_start_and_cannot_roll_back() {
         .unwrap_err();
     assert_eq!(error.outcome(), Outcome::PolicyInputStale);
 }
+
+/// PRD §4.1. The operator takes the root away and later uses it to replace the online key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_founder_keeps_serving_and_changes_authority() {
+    let mut operator = Daemon::start_person().await;
+    attach_own(&operator).await;
+    let first = operator.public_bootstrap();
+    let rtkd = operator.executable().to_owned();
+    let state = operator.state.path().to_owned();
+    let media = tempfile::tempdir().unwrap();
+    let keys = media.path().join("keys");
+    let away = media.path().join("away");
+    let renew = [
+        "renew",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--key-dir",
+        keys.to_str().unwrap(),
+    ];
+    drop(operator.process.take());
+    step(&rtkd, &renew, None, true, None).unwrap();
+    std::fs::rename(&keys, &away).unwrap();
+    operator.restart().await;
+    attach_own(&operator).await;
+    let second = operator.public_bootstrap();
+    assert_eq!(first.anchor.root, second.anchor.root);
+    assert_ne!(first.identity.authority.key, second.identity.authority.key);
+    let mut member = Member::enroll(&operator).await;
+    drop(member.daemon.process.take());
+    drop(operator.process.take());
+    assert!(step(&rtkd, &renew, None, true, None).is_err());
+    std::fs::rename(&away, &keys).unwrap();
+    step(&rtkd, &renew, None, true, None).unwrap();
+    std::fs::rename(&keys, &away).unwrap();
+    operator.restart().await;
+    attach_own(&operator).await;
+    let third = operator.public_bootstrap();
+    assert_eq!(first.anchor.root, third.anchor.root);
+    assert_ne!(second.identity.authority.key, third.identity.authority.key);
+    assert_eq!(
+        first.identity.credential.statement.principal_id,
+        third.identity.credential.statement.principal_id
+    );
+
+    member.daemon.restart().await;
+    let up = member.up().await;
+    assert_eq!(up["status"], "completed", "{up}");
+    drop(operator.process.take());
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
+        third.identity.credential.statement.expiry,
+    ));
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open_at(
+        &state,
+        &rtkd_core::endpoint::EnrollAs::Person,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let renewed = runtime.endpoint().identity().await.unwrap();
+    assert!(renewed.credential.statement.expiry > third.identity.credential.statement.expiry);
+    assert_eq!(renewed.authority, third.identity.authority);
+    clock.advance(rtk_types::DurationMs::from_days(329));
+    assert!(rtkd_core::renewal::renew_own(&runtime).await.unwrap());
+    assert!(
+        rtkd_core::renewal::overdue(&runtime)
+            .await
+            .iter()
+            .any(|notice| !notice.lapsed && notice.remedy.contains("rtkd org-root renew"))
+    );
+}

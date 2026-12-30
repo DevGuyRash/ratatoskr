@@ -135,7 +135,7 @@ crates/rtkd-core/src/custody/service.rs 5
 crates/rtkd-core/src/custody/service/gateway.rs 1
 crates/rtkd-core/src/delegates.rs 2
 crates/rtkd-core/src/delegates/cell.rs 1
-crates/rtkd-core/src/endpoint.rs 28
+crates/rtkd-core/src/endpoint.rs 29
 crates/rtkd-core/src/extension/broker.rs 2
 crates/rtkd-core/src/extension/effect.rs 1
 crates/rtkd-core/src/identity.rs 25

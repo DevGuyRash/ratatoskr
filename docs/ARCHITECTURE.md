@@ -166,6 +166,8 @@ Principal revocations (§18.6) enter an ordered index of journal positions in th
 
 ### Rotating a founder's root (§18.6)
 
+These root operations use the locally held root. To move it to removable storage and replace only the online authority key, follow [the offline founder procedure](operations.md#keep-a-founders-root-offline).
+
 After founding with `rtk up` or `rtkd server init`, stop the founder. Use its state directory as STATE (the server's `operator` directory). Each signer makes a key with `rtkd org-root create --signer --key-dir KEYS` and supplies the public fingerprint. Run `rtkd org-root certify --state-dir STATE --signer KEY1 --signer KEY2 --threshold 2` once, before distributing the connection if possible. Existing members must verify the first signer pin by a separate channel and use `org-root repin`. Start the server again to refresh the connection file.
 
 Run `rtkd org-root rotate --state-dir STATE` on the stopped founder. The same signer and threshold flags can select the next set. Pass the rotation line through `rtkd org-root sign --key-dir KEYS` on each required signer's machine. Feed the completed rotation line to `rtkd org-root install --state-dir STATE` and restart the founder. The current threshold governs this change. An independently operated broker can take the install output through `rtkd org-root install --anchor FILE`. At attachment and during maintenance the founder supplies missing rotations to the broker. A returning member verifies every step from its own pin, including the threshold in force before that step. A compromised root always requires replacement and independent fingerprint comparison.

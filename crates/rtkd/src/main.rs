@@ -271,7 +271,10 @@ enum OrgRootStep {
     /// Certify the identity authority for another year. The root stays, and nobody pins anything
     /// again. Give what it prints to `install`.
     Renew {
-        /// The present root's directory.
+        /// For a stopped founder, move the root offline and replace the online signing key.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// The present root's directory, on removable storage for a founder.
         #[arg(long)]
         key_dir: PathBuf,
     },
@@ -1246,7 +1249,10 @@ fn execute(cli: Cli) -> Result<()> {
                     }
                     _ => Err(which("--key-dir with JSON or --state-dir with signers")),
                 },
-                OrgRootStep::Renew { key_dir } => org_root::renew(&key_dir).await,
+                OrgRootStep::Renew { key_dir, state_dir } => match state_dir {
+                    Some(state) => rtkd_core::founded_root::renew(&state, &key_dir).await,
+                    None => org_root::renew(&key_dir).await,
+                },
                 OrgRootStep::Rotate {
                     key_dir,
                     new_key_dir,

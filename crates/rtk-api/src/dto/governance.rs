@@ -106,9 +106,20 @@ pub struct MirrorWait {
     pub outcome: Outcome,
 }
 
+/// Device generation comparison (§4.6). An absent count means no such evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceCheckpoint {
+    pub local: u64,
+    pub broker: Option<u64>,
+    pub member: Option<u64>,
+    pub regressed: bool,
+}
+
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_checkpoint: Option<DeviceCheckpoint>,
     /// Why the custodian cannot serve secrets while messaging continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_unavailable: Option<String>,

@@ -200,6 +200,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Organization, authority and root keys
 
+- **A founder with an offline root** (§4.1) needs that machine and its [removable key directory](operations.md#keep-a-founders-root-offline) for the annual online key change. Commands for replacing the root itself or signing partner lists still require a locally held root. Earlier backups can still contain the original private key. A server keeps the last 32 authority certificates, including the current one, to recognize returning devices.
+
 - **A founded broker cannot replace its own signing and log keys.** Giving the organization another root does not replace the broker keys kept on the same machine.
 - **A device code approved before a root rotation** is refused for good if the agent asks for it only afterwards (PRD §4.2; `rtk-broker/src/kt.rs`), because the record holds the old certificate. *By hand:* begin a new code.
 - **A retired root can still declare itself compromised** (PRD §18.6; `rtk-identity/src/org.rs`). A member who has not heard of the rotation believes it, then refuses the rotation, and needs `rtkd org-root repin`. *By hand:* destroy the retired key directory once every member has followed. To do: let the signers' agreement outrank a later declaration by the root they replaced.

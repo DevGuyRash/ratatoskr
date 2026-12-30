@@ -89,7 +89,7 @@ sudo systemctl enable --now ratatoskr
 |---|---|
 | `connection.toml` | What you hand out. Everything in it is public. |
 | `broker/` | The broker's configuration `broker.toml`, its keys, certificate and databases |
-| `operator/` | Your own daemon: your identity and the organization's root and identity authority. Use it with `rtk --state-dir /srv/ratatoskr/server/operator` |
+| `operator/` | Your daemon holds your identity and the online authority key. Move the organization's root offline after setup. Use it with `rtk --state-dir /srv/ratatoskr/server/operator` |
 
 **Whoever can read this directory, or a copy of it, is your organization.** `broker.toml` holds no secret. Edit it to declare how long you keep logs, how you encrypt disks and how you answer legal demands. Until you do, members read "not declared by the operator".
 
@@ -349,9 +349,24 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 
 Credentials (30 days) are renewed when 10 days are left.
 
+### Keep a founder's root offline
+
+1. After founding with `rtk up` or `rtkd server init`, finish any initial signer and partner setup. Stop the founder and its server. Use the founder's state directory for STATE (the server's `operator` directory for a server). Connect encrypted removable storage on the founder's machine. Choose a private directory KEYS on it, outside STATE and the server backup tree.
+2. Run `rtkd org-root renew --state-dir STATE --key-dir KEYS` as the founder. Check the organization and fingerprints before confirming. The first run saves the original root in KEYS and removes it from the daemon key store. Protect earlier backups that still contain the root. Keep the whole KEYS directory together, including its machine key. The store is bound to this machine.
+3. Record the renewal deadline. Disconnect the storage and keep it locked away. Restart the server and founder. The online key signs routine credentials without the root. Give new members the updated connection file. A separately operated broker needs the updated authority certificates too.
+4. Repeat steps 1 through 3 with the same KEYS before the one-year deadline. Each renewal replaces the online key under the same root. Run `rtk daemon status` for the expiry warning and command during the last eight days. If the certificate lapses, use the same command before reconnecting. If the command was interrupted, leave the founder stopped and repeat it with the same storage.
+
+This procedure needs a trusted founder machine while the drive is connected. For a root that never connects to that machine, use a separately hosted identity authority. The founder commands that require a locally held root, including root rotation and signing partner changes, are unavailable once it has been taken offline.
+
 **Keep every computer's clock within a minute of the server's.** With a smaller difference, joining the organization takes up to a minute longer, and [a few steps](FOLLOWUPS.md#clocks-and-long-absence) have to be done again a little later. More than a minute behind the server, or more than five minutes ahead of it, whatever needs the server's latest news is refused with `policy-input-stale`. A fresh reply can identify a clock error. On a stale read, check `rtk daemon status` for the last measured difference of more than a minute, including when this computer is one to five minutes ahead. The daemon measures it on connection and on dated replies to its own challenges. Before a secure connection succeeds, a certificate failure can also mean that this computer has the wrong date. Set the clock right and repeat the command.
 
 **Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
+
+### Check a device after restoring a backup
+
+Run `rtk daemon status` and read `device_checkpoint`. Compare `local` with `broker` (the last startup comparison) and `member` (the highest signed count returned by another reader). A missing count means no evidence. Each reader saves a signed count for its peers and returns it through the server. The daemon checks cached replies at startup and keeps asking while connected. If nobody saw the newer count or the server withholds replies, two matching backups can still conceal a loss.
+
+When `regressed` is true, the server has lost device history. Work with outside effects stops. Check with the server operator before accepting the loss. Read `rtk space recovery --args '{"space":"SPACE"}'`, then use `rtk space recover --args '{"step":"acknowledge-regression"}'` and review the proposal with `rtk confirm`. Reconnect with `rtk up`.
 
 ### Back up
 

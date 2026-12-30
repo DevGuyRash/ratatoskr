@@ -403,6 +403,7 @@ pub fn follow_root(layout: &Layout) -> Result<Option<Connection>> {
         other.root == anchor.root
             && other.generation == anchor.generation
             && other.signers == anchor.signers
+            && other.authorities == anchor.authorities
     };
     if same(&connection.broker.anchor) && same(&pinned) {
         return Ok(None);

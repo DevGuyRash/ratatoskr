@@ -1,7 +1,7 @@
 //! The root of an org a daemon founded (PRD §18.6, §4.1, §4.6), for when its keys were stolen.
 //!
-//! Such an org keeps its root and its identity-authority key in one key store, on the operator's
-//! machine: whoever copied one has the other. So [`replace`] makes both anew, signs again the
+//! A founder starts with both keys. [`renew`] moves the root offline and changes the online key.
+//! After theft of both, [`replace`] makes both anew, signs again the
 //! credentials this daemon itself issued, and writes them as one text that every member pins by
 //! hand ([`crate::org_root::repin`]). The old authority key is certified by nobody afterwards: what
 //! the thief signed with it, or signs with it later, admits nobody.
@@ -77,8 +77,17 @@ fn replacement(state: &Path) -> Result<Option<Reissue>> {
         .map_err(Error::unreadable("replaced org root"))
 }
 
+pub(crate) fn rotations(state: &Path) -> Result<Vec<rtk_identity::OrgRootStatement>> {
+    Ok(replacement(state)?
+        .map(|held| held.rotations)
+        .unwrap_or_default())
+}
+
 /// The org's anchor after a replacement, also before the daemon in `state` took it on.
 pub(crate) fn replaced_anchor(state: &Path) -> Result<Option<TrustAnchor>> {
+    if let Some(online) = online(state)? {
+        return online.anchor(state).map(Some);
+    }
     Ok(replacement(state)?.map(|held| held.anchor))
 }
 
@@ -89,6 +98,11 @@ async fn founder(state: &Path) -> Result<(EndpointRuntime, SigningKey, TrustAnch
     }
     // The key store admits one process: a daemon still running here keeps this from opening it.
     let runtime = EndpointRuntime::open(state).await?;
+    if online(state)?.is_some() {
+        return Err(Error::denied(
+            "this action needs the founder's root, which is offline. For online key replacement use `rtkd org-root renew --state-dir STATE --key-dir KEYS`",
+        ));
+    }
     let mut anchor = runtime.broker_anchor().await?;
     if let Some(connection) = crate::connection::pinned(state)?
         && connection.broker.anchor.root == anchor.root
@@ -644,7 +658,10 @@ pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> 
             .await
             .map_err(domain)?;
     }
-    if reissue.credentials.is_empty() && reissue.rotations.is_empty() {
+    if reissue.credentials.is_empty()
+        && (reissue.rotations.is_empty()
+            || endpoint.identity().await.map_err(domain)?.authority.key != reissue.authority()?.key)
+    {
         return Ok(());
     }
     endpoint
@@ -662,6 +679,189 @@ pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> 
 pub async fn destinations(state: &Path, generation: u64, ids: &[String], out: &Path) -> Result<()> {
     let (_runtime, root, anchor) = founder(state).await?;
     org_root::sign_destinations(anchor.org, &root, generation, ids, out).await
+}
+
+/// Once the founder takes the root offline this file is the commit point. It
+/// contains only public, signed data. The root pin stays in the existing bootstrap.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Online {
+    pub namespace: Signed<rtk_identity::OrgNamespace>,
+    pub configuration: Signed<rtk_authority::OrgConfiguration>,
+}
+
+const ONLINE: &str = "online-authority.rce";
+const STAGED: &str = "daemon-identity-authority.staged";
+pub(crate) const NEED_ROOT: &str = "the organization's offline root is needed. Stop the founder, connect its root storage and run `rtkd org-root renew --state-dir STATE --key-dir KEYS`";
+
+pub(crate) fn online(state: &Path) -> Result<Option<Online>> {
+    match std::fs::read(state.join(ONLINE)) {
+        Ok(bytes) => rtk_codec::from_slice(&bytes)
+            .map(Some)
+            .map_err(Error::unreadable("online authority")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl Online {
+    fn anchor(&self, state: &Path) -> Result<TrustAnchor> {
+        let bootstrap: crate::endpoint::PublicBootstrap =
+            rtk_codec::from_slice(&std::fs::read(state.join("endpoint-bootstrap.rce"))?)
+                .map_err(Error::unreadable("founder's public pin"))?;
+        let mut anchor = bootstrap.anchor;
+        let config = self.configuration.verify(&anchor.root).map_err(domain)?;
+        self.namespace.verify(&anchor.root).map_err(domain)?;
+        if config.org != anchor.org || config.authority.org != anchor.org {
+            return Err(Error::denied(
+                "online authority belongs to another organization",
+            ));
+        }
+        if let Some(connection) = crate::connection::pinned(state)?
+            && connection.broker.anchor.root == anchor.root
+        {
+            anchor.namespace = connection.broker.anchor.namespace;
+        }
+        // The broker still needs the retiring certificates to recognize members
+        // reconnecting with credentials it hasn't renewed yet.
+        anchor
+            .authorities
+            .retain(|old| old.key != config.authority.key);
+        anchor.authorities.insert(0, config.authority.clone());
+        anchor.authorities.truncate(32);
+        let root = anchor.org_root().map_err(domain)?;
+        config
+            .authority
+            .verify(&root, config.authority.issued_at)
+            .map_err(domain)?;
+        Ok(anchor)
+    }
+
+    /// Finish an interrupted switch before using the online key.
+    pub(crate) fn settle(&self, state: &Path, keys: &FileKeyStore) -> Result<TrustAnchor> {
+        let anchor = self.anchor(state)?;
+        let wanted = self.configuration.statement.authority.key;
+        if keys
+            .signing_key(AUTHORITY_KEY)
+            .map_err(domain)?
+            .is_none_or(|key| key.verifying_key() != wanted)
+        {
+            let next = keys
+                .signing_key(STAGED)
+                .map_err(domain)?
+                .filter(|key| key.verifying_key() == wanted)
+                .ok_or_else(|| Error::denied("missing online authority key"))?;
+            keys.put_signing_key(AUTHORITY_KEY, &next).map_err(domain)?;
+        }
+        keys.remove(STAGED).map_err(domain)?;
+        org_root::pin_remote(state, &anchor)?;
+        Ok(anchor)
+    }
+}
+
+/// On a stopped founder, take the root offline on first use and replace the
+/// online signing key. Only this command opens the removable key directory.
+pub async fn renew(state: &Path, directory: &Path) -> Result<()> {
+    if !state.join("endpoint-bootstrap.rce").is_file() {
+        return Err(Error::refused(Outcome::NotFound, "a founder's state here"));
+    }
+    let runtime = EndpointRuntime::open(state).await?;
+    let anchor = runtime.broker_anchor().await?;
+    let endpoint = runtime.endpoint();
+    let live = endpoint.org_root(anchor.org).await.map_err(domain)?;
+    if live.key() != anchor.root || live.is_compromised() {
+        return Err(Error::denied("renewal needs the current healthy root"));
+    }
+    let keys = runtime.identity_keys()?;
+    let local = keys.signing_key(ROOT_KEY).map_err(domain)?;
+    if local.is_none() && !directory.join("keys.rce").is_file() {
+        return Err(Error::refused(Outcome::TargetUnavailable, NEED_ROOT));
+    }
+    rtk_ipc::ensure_secure_socket_dir(directory)?;
+    if directory.canonicalize()?.starts_with(state.canonicalize()?) {
+        return Err(Error::denied(
+            "keep the offline root outside the daemon state directory",
+        ));
+    }
+    let media = crate::custody::key_store(directory)?;
+    let stored = media.signing_key(org_root::ROOT).map_err(domain)?;
+    let root = stored
+        .as_ref()
+        .or(local.as_ref())
+        .filter(|key| key.verifying_key() == anchor.root)
+        .ok_or_else(|| Error::denied(NEED_ROOT))?;
+    let old = crate::identity::org_authority(&runtime).await?;
+    let now = endpoint.now();
+    let authority = SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority);
+    let certificate = IdentityAuthorityKeyCertificate::sign(
+        anchor.org,
+        authority.verifying_key(),
+        endpoint
+            .identity()
+            .await
+            .map_err(domain)?
+            .authority
+            .issued_at
+            .min(now),
+        now.saturating_add(org_root::AUTHORITY_LIFETIME),
+        root,
+    )
+    .map_err(domain)?;
+    org_root::confirmed(&mut DeviceInput::stdin(), format!(
+        "Keep root {} of organization {} on removable storage. Remove its copy from this daemon. Replace online key {} with {} until {}. Disconnect the storage before restarting.",
+        org_root::fingerprint(&anchor.root), anchor.org, org_root::fingerprint(&old.verifying_key()),
+        org_root::fingerprint(&certificate.key), certificate.expiry.rfc3339()
+    )).await?;
+    if stored.is_none() {
+        media
+            .put_signing_key(org_root::ROOT, root)
+            .map_err(domain)?;
+    }
+    let held = match online(state)? {
+        Some(online) => online.configuration,
+        None => crate::identity_authority::configuration(&runtime, root).await?,
+    };
+    held.verify(&anchor.root).map_err(domain)?;
+    let next = Online {
+        namespace: sign_domain(anchor.org, anchor.generation, "local.invalid", root)?,
+        configuration: Signed::sign(
+            rtk_authority::OrgConfiguration {
+                version: held
+                    .statement
+                    .version
+                    .checked_add(1)
+                    .ok_or_else(|| Error::malformed("authority version"))?,
+                authority: certificate.clone(),
+                ..held.statement
+            },
+            root,
+        )
+        .map_err(domain)?,
+    };
+    keys.put_signing_key(STAGED, &authority).map_err(domain)?;
+    org_root::write(
+        &state.join(ONLINE),
+        &rtk_codec::to_vec(&next).map_err(domain)?,
+    )?;
+    let installed = next.settle(state, &keys)?;
+    keys.remove(ROOT_KEY).map_err(domain)?;
+    endpoint
+        .renew_online(authority, certificate.clone())
+        .await
+        .map_err(domain)?;
+    let identity = endpoint.identity().await.map_err(domain)?;
+    runtime.save_public(
+        "endpoint-bootstrap.rce",
+        &rtk_codec::to_vec(&crate::endpoint::PublicBootstrap {
+            identity,
+            anchor: installed,
+        })
+        .map_err(domain)?,
+    )?;
+    org_root::print(&serde_json::json!({
+        "root": org_root::fingerprint(&anchor.root),
+        "authority": org_root::fingerprint(&certificate.key),
+        "renew_before": certificate.expiry.rfc3339(),
+    }))
 }
 
 #[cfg(test)]

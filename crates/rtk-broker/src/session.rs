@@ -60,6 +60,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::SEND
                 | "endpoint.register"
                 | "endpoint.startup"
+                | "endpoint.checkpoint"
                 | "endpoint.feeds"
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
@@ -3011,7 +3012,10 @@ where
         ) => Ok(vec![
             crate::read_claim::handle(shared, &caller, &frame).await?,
         ]),
-        (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
+        (
+            caps::SIGNATURE_BINDING,
+            "endpoint.register" | "endpoint.startup" | "endpoint.checkpoint",
+        ) => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, wire::ops::BUDGET_SETTLE) => {
@@ -4792,6 +4796,10 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
         ) => crate::read_claim::target(frame)?.space,
         // What an endpoint asks about its spaces it asks each sequencer about its own (§18.1).
+        (caps::SIGNATURE_BINDING, "endpoint.checkpoint") => {
+            let query: Signed<rtk_proto::GenerationExchange> = wire::decode(&frame.body).ok()?;
+            query.statement.current.statement.space
+        }
         (caps::SIGNATURE_BINDING, "endpoint.startup") => {
             let query: Signed<crate::endpoint_state::StartupQuery> =
                 wire::decode(&frame.body).ok()?;
