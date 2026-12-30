@@ -380,7 +380,14 @@ async fn cluster(env: Env) {
     brokers[0].exit().await;
     // It returns over a slow link. Catching up one log entry per round trip would take longer than
     // WAIT, and the third broker is gone before it has: until then nothing can be committed.
-    brokers[0] = Process::spawn(&configs[0], Some("raft.rpc=sleep(350)"), false).await;
+    // A full catch-up batch never gets through. The leader must be able
+    // to retry smaller ranges without changing the cluster's lease TTL.
+    brokers[0] = Process::spawn(
+        &configs[0],
+        Some("raft.rpc=sleep(350),raft.large_append=error"),
+        false,
+    )
+    .await;
     let mut restarted = Client::connect(brokers[0].addr, &env.ca, &owner).await;
     // The restarted holder never sequences at the generation it lost. On a loaded machine the
     // majority's lease may have lapsed meanwhile; then it may hold the space again, at a new one.

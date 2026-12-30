@@ -663,7 +663,7 @@ where
             recovery
                 .check_start(&shared.journals.primary, &shared.journals.evidence, false)
                 .await?;
-            let begun = crate::tenure::begin(&shared, self.restored).await?;
+            let (begun, fenced_head) = crate::tenure::begin(&shared, self.restored).await?;
             if let Some(pending_gaps) = returned {
                 if !begun && !pending_gaps.is_empty() {
                     let requests = pending_gaps
@@ -705,9 +705,9 @@ where
                         "cannot retire partner-recovery.rce: {e}. Repair the state directory and retry ordinary startup"
                     )))?;
             }
-            Ok(begun)
+            Ok((begun, fenced_head))
         };
-        let begun = match begin.await {
+        let (begun, fenced_head) = match begin.await {
             Ok(begun) => begun,
             Err(error) => {
                 shared.cancel.cancel();
@@ -718,7 +718,21 @@ where
         };
         crate::tenure::watch(&shared, &sessions, self.restored, begun);
         report.kt_complete = rtk_env::failpoint!("broker.initial_kt_recovery").is_ok()
-            && crate::kt::recover(&shared).await;
+            && crate::kt::recover(&shared, fenced_head).await;
+        // A missing suffix needs another read even if the audit sweep is
+        // blocked. Finish each recovery under the scope lock before stopping.
+        if shared.kt.incomplete() {
+            let owner = shared.clone();
+            shared.tracker.spawn(async move {
+                while owner.kt.incomplete() {
+                    tokio::select! {
+                        () = owner.cancel.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    }
+                    crate::kt::recover(&owner, None).await;
+                }
+            });
+        }
         crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         shared.tracker.spawn(crate::device_sessions::run(

@@ -1078,6 +1078,7 @@ async fn a_cluster_over_an_object_store_shares_one_key() {
     laptop.close().await;
     process.stop().await;
 
+    let first_config = config;
     // The second node: a disk and a seed of its own.
     let second = env.dir.path().join("second");
     broker_directory(&second);
@@ -1112,16 +1113,22 @@ async fn a_cluster_over_an_object_store_shares_one_key() {
     process.stop().await;
     std::fs::remove_file(second.join("journal.key")).unwrap();
     private_file(&second.join("journal.key"), key.as_bytes());
-    let process = Process::spawn(&config, None, false).await;
-    assert_eq!(process.mode, "Serving");
-    assert_eq!(
-        Client::establish(process.addr, &env.ca, &phone_id, Binding::Exporter)
-            .await
-            .err(),
-        Some(Outcome::PolicyDenied),
-        "the second node enforces what the first journaled"
+    // Both nodes probe the same prefixes. Each must independently enforce
+    // the removal, including on the node with a fresh primary.
+    let (first, second) = tokio::join!(
+        Process::spawn(&first_config, None, false),
+        Process::spawn(&config, None, false)
     );
-    process.stop().await;
+    for process in [first, second] {
+        assert_eq!(process.mode, "Serving");
+        assert_eq!(
+            Client::establish(process.addr, &env.ca, &phone_id, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::PolicyDenied),
+        );
+        process.stop().await;
+    }
 }
 
 /// Run `rtk-broker` with `args` to its end: whether it succeeded, and its standard error.

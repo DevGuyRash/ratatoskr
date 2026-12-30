@@ -378,6 +378,19 @@ pub trait JournalStore: Send + Sync {
         generation: Generation,
         holder: BrokerId,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// When the fence write itself observes the exact head it installs, return
+    /// that evidence for startup without depending on another remote read.
+    fn advance_with_head(
+        &self,
+        scope: Scope,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> impl Future<Output = StoreResult<Option<JournalHead>>> + Send {
+        async move {
+            self.advance_generation(scope, generation, holder).await?;
+            Ok(None)
+        }
+    }
     /// Appends one entry if the expected position, generation and previous hash still name the
     /// current head. A retry with the same deduplication key returns the original entry.
     fn append_cas(

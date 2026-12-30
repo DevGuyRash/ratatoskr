@@ -36,6 +36,12 @@ If a journal store cannot be reached at startup, a broker with a readable primar
 - **Choose before the first start.** Journals are not moved from one store to another.
 - **Cost:** a journaled event takes about twelve requests, each over its own TLS connection. A start reads both journals from the beginning, one entry at a time.
 
+Cluster members can start together. Each start leaves two small probe objects per journal under names beginning with `_rtk_`. Allow conditional writes and reads there. When brokers add different scopes together, each checks that the retained registry contains its scope before writing the head. Witnessing checks up to 16 heads at once and shares the authority heads with audit collection. A failed check leaves the previous checkpoint in place.
+
+If the store stops answering after startup has checked the journals and taken the key log’s generation, members can still read with a verified local log. The broker matches the latest applied publication to the exact journal hash and checks its authentication and the log it continues. A change that needs the unavailable journal can return `journal-unavailable`. Retry the same request when the store answers. If the log needs more history to establish who may connect, the broker retries one second after each failed rebuild. It cannot safely admit devices from an older list. A failed initial journal inspection still follows the restore rules below.
+
+When a Raft member falls behind, a batch of up to 64 entries may exceed the time available before the next heartbeat. The leader retries smaller batches without extending the lease.
+
 For the embedded broker, put the same `[journal…]` tables in `broker/journal.toml` under the daemon's state directory before the first `rtk up`. Set `backup_retention_days` in `broker/storage.toml` to the actual upper bound after deletion. An object store requires it. Set `encryption_layer` to "volume", "storage-layer" or "none" and give the actual method in `at_rest_encryption`. All three are top-level TOML settings. Omitted facts are unknown. The journal lock alone says nothing about how long copies survive.
 
 ## Restoring from a backup

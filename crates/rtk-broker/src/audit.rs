@@ -481,29 +481,33 @@ where
 /// supplies the retained header if the ciphertext disappeared before the next collection.
 pub(crate) async fn collect<P, J>(
     shared: &std::sync::Arc<crate::context::Shared<P, J>>,
-) -> BrokerResult<()>
+) -> BrokerResult<Vec<JournalHead>>
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
     J: rtk_store::JournalStore + Clone + 'static,
 {
     use rtk_retention::audit::{AuditKind as K, AuditSubject as S};
     // Shutdown can discard a page in preparation, but waits for a submitted commit.
-    for scope in shared.journals.authority.scopes().await? {
+    let heads = crate::witnessing::heads(shared, &shared.journals.authority).await?;
+    for head in &heads {
+        let scope = head.scope;
         shared.check_running()?;
         let audit = shared.audit.clone();
         let mut from = crate::space::run_compute(shared, move || {
             audit.collection_cursor(scope, Stream::Authority)
         })
         .await?;
-        loop {
+        // Stop at the captured head. An idle scope needs no second remote
+        // lookup, and an active one cannot keep extending the cycle.
+        while from <= head.position {
             shared.check_running()?;
             let entries = shared
                 .journals
                 .authority
-                .read_from(scope, from, 128)
+                .read_from(scope, from, (head.position - from + 1).min(128) as usize)
                 .await?;
             if entries.is_empty() {
-                break;
+                return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
             }
             let mut events = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -803,5 +807,5 @@ where
             }
         }
     }
-    Ok(())
+    Ok(heads)
 }

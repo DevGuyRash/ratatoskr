@@ -2552,9 +2552,10 @@ fn apply_with_slots<'a, T: ApplyTxn>(
             let key = crate::authority::principal_status_key(record.status.statement.org);
             return tx.put(key, store_encode(&record.status)?).await;
         }
-        // The log itself is the projection of its publications (`crate::kt`).
+        // Keep only the last publication. Its hash binds it to the head the
+        // broker fences, and its MAC covers the log root before that update.
         if decode::<crate::kt::KtRecord>(entry.body()).is_ok() {
-            return Ok(());
+            return tx.put(crate::kt::last_key(), store_encode(entry)?).await;
         }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
         if let Some(retention) = data.retention {
