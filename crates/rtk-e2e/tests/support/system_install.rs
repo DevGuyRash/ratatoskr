@@ -633,6 +633,8 @@ pub fn guest() {
         for unit in [
             "rtkd-custodian",
             "rtkd-run",
+            "rtkd-custodian-gateway",
+            "rtkd-gateway",
             "rtkd-custodian-bridge-slack",
             "rtkd-bridge-slack",
             "rtkd-custodian-bridge-discord",
@@ -1372,11 +1374,24 @@ async fn upgrades(world: &World, report: &mut Report) {
         api,
         ..
     } = world;
+    let progress = |stage: &str| {
+        let memory = fs::read_to_string("/proc/meminfo").unwrap();
+        println!(
+            "upgrades {stage}, {} bytes per daemon, {}",
+            fs::metadata(rtkd).unwrap().len(),
+            memory
+                .lines()
+                .find(|line| line.starts_with("MemAvailable:"))
+                .unwrap_or_default()
+        );
+    };
+    progress("restored");
     let handle = world.credential("endpoint");
     let use_once = || use_once("endpoint", api, &handle);
     use_once();
 
     // ---- Upgrades ----
+    progress("copying");
     let next = env.path("rtkd-next");
     fs::copy(rtkd, &next).unwrap();
     fs::OpenOptions::new()
@@ -1399,6 +1414,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     // served nobody: the previous one comes back, with the stores it left.
     let minted = must(as_user(OPERATOR, program("rtkd")).args(["token", "--service", "endpoint"]));
     let before = fs::read("/opt/ratatoskr/rtkd").unwrap();
+    progress("testing rollback");
     let only_new = Path::new("/etc/systemd/system/rtkd-run.service.d");
     fs::create_dir_all(only_new).unwrap();
     fs::write(
@@ -1423,6 +1439,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     result(as_agent(&minted, &["up".into()]));
     fs::remove_dir_all(only_new).unwrap();
     systemctl(&["daemon-reload"]);
+    progress("installing next");
     installed(&release.options(&next, true));
     assert_eq!(
         fs::read("/opt/ratatoskr/rtkd").unwrap(),
