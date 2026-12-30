@@ -211,6 +211,9 @@ pub enum PhoneCommand {
     Speak {
         call: String,
         text: String,
+        /// Twilio starts a new bidirectional stream after speaking.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<String>,
     },
     /// Turn an incoming call away before it is answered.
     Reject {
@@ -351,7 +354,10 @@ impl Request {
                         return Err(outside());
                     }
                 }
-                PhoneCommand::Speak { call, text } => {
+                PhoneCommand::Speak { call, text, resume } => {
+                    if resume.as_ref().is_some_and(|url| url.len() > 2048) {
+                        return Err(outside());
+                    }
                     atom(call, 256)?;
                     if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
                         return Err(outside());
@@ -459,13 +465,15 @@ impl BoundAdapter for Adapter {
         }
         let allowed = match request {
             Request::PostMedia { .. } => matches!(platform.as_str(), "sms" | "twilio"),
-            // A telephone has no notice: SMS carries them.
-            Request::Notify { .. } => platform != "voice",
+            Request::Notify { .. } => true,
             Request::Mail { .. } | Request::Mailbox { .. } => platform == "email",
             Request::Socket { .. } => matches!(platform.as_str(), "slack" | "discord"),
             Request::Messages { .. } => platform == "matrix",
             Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
-            Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
+            Request::VerifyTwilio { .. } => {
+                platform == "twilio" || (platform == "voice" && account.starts_with("AC"))
+            }
+            Request::TwilioMessage { .. } => platform == "twilio",
             Request::TelegramFile { .. } => platform == "telegram",
             Request::VerifyGithub { .. } => platform == "github",
             Request::Phone(_) => platform == "voice",
@@ -710,7 +718,18 @@ impl Custodian {
                 signature,
             } => {
                 use hmac::{Hmac, KeyInit, Mac};
-                if url != &plan.gateway {
+                let permitted = if plan.platform == "voice" {
+                    let prefix = format!("{}/media/", plan.gateway.trim_end_matches('/'));
+                    let token = url.strip_prefix(&prefix);
+                    (!form.is_empty() && url == &plan.gateway)
+                        || (form.is_empty()
+                            && token.is_some_and(|s| {
+                                s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                            }))
+                } else {
+                    url == &plan.gateway
+                };
+                if !permitted {
                     return Err(outside());
                 }
                 let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();

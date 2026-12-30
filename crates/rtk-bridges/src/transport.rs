@@ -195,7 +195,7 @@ fn valid(body: &[u8]) -> Option<bool> {
 }
 impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     /// Whether the custodian finds the signature in `request`, a verification use, valid.
-    pub(crate) async fn verdict(&self, handle: SecretHandleId, request: Request) -> Result<bool> {
+    pub async fn verdict(&self, handle: SecretHandleId, request: Request) -> Result<bool> {
         let (status, bytes) = self.use_bound(handle, request, None).await?;
         match valid(&bytes) {
             Some(valid) if status == 200 => Ok(valid),

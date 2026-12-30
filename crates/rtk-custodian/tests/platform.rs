@@ -3556,6 +3556,7 @@ async fn a_telephone_call_streams_only_to_the_origin_the_creator_fixed() {
     for request in [
         good,
         Request::Phone(PhoneCommand::Speak {
+            resume: None,
             call: leg(),
             text: "This call is being recorded.".into(),
         }),
@@ -3582,6 +3583,7 @@ async fn a_telephone_call_streams_only_to_the_origin_the_creator_fixed() {
             stream_url: "wss://bridge.example.test/voice/media/one".into(),
         }),
         Request::Phone(PhoneCommand::Speak {
+            resume: None,
             call: leg(),
             text: "two\nlines".into(),
         }),
@@ -4013,4 +4015,143 @@ async fn slack_names_a_host_directly_below_its_own_name() {
         opened("wss://wss-primary.slack.com/link/?ticket=1").await,
         Outcome::TargetUnavailable
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spoken_notices_use_the_bound_voice_provider() {
+    for (twilio, call_leg) in [(true, false), (false, false), (true, true)] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let secret = data_encoding::HEXLOWER.encode(&random32());
+        let sid = format!("AC{}", data_encoding::HEXLOWER.encode(&random16()));
+        let account = if twilio {
+            sid.clone()
+        } else {
+            "1494404757140276705".to_owned()
+        };
+        let profile = Profile {
+            platform: "voice".into(),
+            account: format!("{account}/+15550000001"),
+            gateway: "https://bridge.example.test/voice".into(),
+            gateway_pin: [0; 32],
+        };
+        let auth = if twilio {
+            format!(
+                "Basic {}",
+                data_encoding::BASE64.encode(format!("{sid}:{secret}").as_bytes())
+            )
+        } else {
+            format!("Bearer {secret}")
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fake = Fake::start(&ca, {
+            let seen = seen.clone();
+            move |request| {
+                assert_eq!(request.authorization.as_ref(), Some(&auth));
+                let speech = if twilio {
+                    let fields: std::collections::BTreeMap<_, _> =
+                        url::form_urlencoded::parse(&request.body).collect();
+                    fields.get("Twiml").unwrap().to_string()
+                } else {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    body["Texml"].as_str().unwrap().to_owned()
+                };
+                seen.lock().unwrap().push((request.path.clone(), speech));
+                Reply::Json(200, json!({"sid":"leg"}))
+            }
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let c = Custodian::open(config).await.unwrap();
+        let stream_url = format!("wss://bridge.example.test/voice/media/{}", "b".repeat(64));
+        let request = if call_leg {
+            Request::Phone(PhoneCommand::Dial {
+                to: "+15550000002".into(),
+                stream_url: stream_url.clone(),
+            })
+        } else {
+            let key = rtk_links::locator::LocatorKey::generate(&mut rtk_crypto::OsRng);
+            let target = rtk_proto::LocatorTarget {
+                space: rtk_types::SpaceId::from_bytes(random16()),
+                kind: rtk_proto::LocatorKind::Message,
+                seq: rtk_types::Seq(7),
+                header_digest: rtk_types::HeaderDigest::from_bytes(random32()),
+            };
+            let reference =
+                rtk_links::locator::native(&key.seal(&target, &mut rtk_crypto::OsRng).unwrap());
+            use rtk_links::notify::{Event, LocalAliases, Locator, Notice, OptIns};
+            let mut aliases = LocalAliases::default();
+            let space = target.space;
+            aliases.set_space(space, "My room".into()).unwrap();
+            let locator = Locator::parse(reference.clone()).unwrap();
+            let notice = Notice::build(
+                &aliases,
+                space,
+                Event::Digest,
+                17,
+                locator,
+                None,
+                OptIns::default(),
+            )
+            .unwrap();
+            Request::Notify {
+                target: "+15550000002".into(),
+                notice: notice.bytes().unwrap(),
+            }
+        };
+        let (creator, cell, p) = install(
+            &c,
+            &env,
+            &profile,
+            fake.destination(),
+            &request,
+            secret.as_bytes(),
+        )
+        .await;
+        let run = |request: &Request| {
+            c.use_secret(call(&creator, &cell, &p, &profile, request, effect(), &env))
+        };
+        assert_eq!(output(&run(&request).await, secret.as_bytes()).0, 200);
+        if call_leg {
+            let speak = |resume| {
+                Request::Phone(PhoneCommand::Speak {
+                    call: "leg".into(),
+                    text: "Mute <Say>".into(),
+                    resume: Some(resume),
+                })
+            };
+            assert_eq!(
+                output(&run(&speak(stream_url.clone())).await, secret.as_bytes()).0,
+                200
+            );
+            assert!(matches!(
+                run(&speak(stream_url.replace("bridge.", "other.")))
+                    .await
+                    .result,
+                UseResult::Refused(_)
+            ));
+        }
+        let seen = seen.lock().unwrap();
+        if twilio {
+            assert_eq!(
+                seen[0].0,
+                format!("/2010-04-01/Accounts/{account}/Calls.json")
+            );
+        } else {
+            assert_eq!(seen[0].0, format!("/v2/texml/calls/{account}"));
+        }
+        if call_leg {
+            assert!(seen[0].1.contains(&stream_url));
+            assert!(seen[1].1.contains("<Say>Mute &lt;Say&gt;</Say><Connect>"));
+        } else {
+            assert!(
+                seen[0]
+                    .1
+                    .contains("<Say>Ratatoskr. digest in My room. Count six to twenty.")
+            );
+            assert!(seen[0].1.contains("</Say><Hangup/>"));
+        }
+    }
 }

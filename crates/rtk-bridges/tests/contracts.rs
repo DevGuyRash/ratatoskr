@@ -231,8 +231,15 @@ fn milestone_streams_follow_e3_order_without_notify_waiting_for_ingest() {
             .record(record(p, Stage::IngestMirror))
             .unwrap();
     }
-    // A telephone call carries no notice, so voice ships its calls alone.
     let mut calls = without_voice.clone();
+    assert!(
+        calls
+            .record(record(Platform::Voice, Stage::IngestMirror))
+            .is_err()
+    );
+    calls
+        .record(record(Platform::Voice, Stage::NotifyEgress))
+        .unwrap();
     calls
         .record(record(Platform::Voice, Stage::IngestMirror))
         .unwrap();

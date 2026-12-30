@@ -102,6 +102,38 @@ pub async fn event(
     Ok((verified.payload().event_id.clone(), event))
 }
 
+/// After signature verification, accept only this account’s voice callback.
+/// Before returning a call, custody independently checks the leg is still live.
+pub fn twilio_event(form: &str, account: &str) -> Result<(String, Event)> {
+    let mut fields = std::collections::BTreeMap::new();
+    for (key, value) in url::form_urlencoded::parse(form.as_bytes()) {
+        if fields.insert(key, value).is_some() || fields.len() > 128 {
+            return Err(Outcome::Malformed.into());
+        }
+    }
+    let get = |field: &str| -> Result<String> {
+        let value = fields.get(field).ok_or(Error(Outcome::Malformed))?;
+        crate::store::check_id(value)?;
+        Ok(value.to_string())
+    };
+    if get("AccountSid")? != account {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    let leg = get("CallSid")?;
+    let status = get("CallStatus")?;
+    let id = format!("{leg}/{status}");
+    let event = match status.as_str() {
+        "ringing" if get("Direction")? == "inbound" => Event::Incoming(Incoming {
+            leg,
+            from: get("From")?,
+            to: get("To")?,
+        }),
+        "completed" | "failed" | "busy" | "canceled" | "no-answer" => Event::Ended { leg },
+        _ => Event::Other,
+    };
+    Ok((id, event))
+}
+
 /// Whether the provider itself opened the connection to `url`: it signs the exact address it was
 /// given, with the time.
 pub fn authentic_stream(
@@ -155,6 +187,49 @@ pub enum Frame {
     Other,
 }
 impl Frame {
+    /// Twilio sends one start per socket. Bind every frame to it before
+    /// accepting audio, key presses or a stop.
+    pub fn twilio(text: &str, sid: &mut Option<String>) -> Result<Self> {
+        if text.len() > MAX_FRAME {
+            return Err(Outcome::Malformed.into());
+        }
+        let body: serde_json::Value =
+            serde_json::from_str(text).map_err(crate::error::malformed)?;
+        if body["event"] == "connected" {
+            return Ok(Self::Other);
+        }
+        let stream = body["streamSid"]
+            .as_str()
+            .ok_or(Error(Outcome::Malformed))?;
+        crate::store::check_id(stream)?;
+        if body["event"] == "start" {
+            let start = &body["start"];
+            let format = &start["mediaFormat"];
+            if sid.is_some()
+                || start["streamSid"] != stream
+                || format["encoding"] != "audio/x-mulaw"
+                || format["sampleRate"] != audio::PHONE_RATE
+                || format["channels"] != 1
+            {
+                return Err(Outcome::Malformed.into());
+            }
+            let leg = start["callSid"].as_str().ok_or(Error(Outcome::Malformed))?;
+            crate::store::check_id(leg)?;
+            *sid = Some(stream.to_owned());
+            return Ok(Self::Started {
+                leg: leg.to_owned(),
+            });
+        }
+        if sid.as_deref() != Some(stream) {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        Self::parse(text)
+    }
+
+    pub fn twilio_play(sid: &str, payload: &[u8]) -> String {
+        serde_json::json!({"event":"media","streamSid":sid,"media":{"payload":data_encoding::BASE64.encode(payload)}}).to_string()
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         if text.len() > MAX_FRAME {
             return Err(Outcome::Malformed.into());
@@ -302,6 +377,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     .ok()
                     .and_then(|body| {
                         body.pointer("/data/call_control_id")
+                            .or_else(|| body.get("sid"))
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_owned)
                     }),

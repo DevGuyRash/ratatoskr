@@ -111,15 +111,20 @@ type Socket = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>
 type Line<G> = Bridge<Arc<Transport<G>>>;
 
 /// What the listener needs to judge what the provider sends, once the endpoint is up.
+type Verify =
+    Box<dyn Fn(String, String, String) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
 struct Judge {
-    registration: IngestRegistration,
+    registration: Option<IngestRegistration>,
+    twilio: Option<Verify>,
     pool: rtk_crypto::ComputePool,
     store: rtk_bridges::store::BridgeStore,
 }
 /// What the listener and the worker share.
 struct Desk {
     judge: RwLock<Option<Arc<Judge>>>,
-    key: [u8; 32],
+    key: Option<[u8; 32]>,
+    callback: String,
+    account: String,
     /// Where the provider opens a call's stream: the callback's own address, over `wss`.
     media: String,
     events: mpsc::Sender<Event>,
@@ -132,6 +137,17 @@ struct Desk {
 impl Desk {
     fn expect(&self, stream: Option<(String, mpsc::Sender<Socket>)>) {
         *self.expected.lock().unwrap_or_else(PoisonError::into_inner) = stream;
+    }
+    fn resume(&self) -> Option<String> {
+        if self.key.is_some() {
+            return None;
+        }
+        let mut token = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut token);
+        let mut expected = self.expected.lock().unwrap_or_else(PoisonError::into_inner);
+        let (path, _) = expected.as_mut()?;
+        *path = data_encoding::HEXLOWER.encode(&token);
+        Some(format!("{}/{path}", self.media))
     }
     fn repeated(&self, id: &str) -> bool {
         let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -151,6 +167,31 @@ async fn report(
     State(desk): State<Arc<Desk>>,
     headers: HeaderMap,
     body: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    let status = checked_report(&desk, headers, body).await;
+    if status == StatusCode::OK && desk.key.is_none() {
+        // Hold the inbound leg while the bridge checks and dismisses it by SID.
+        return (
+            [(header::CONTENT_TYPE, "application/xml")],
+            "<Response><Pause length=\"10\"/><Hangup/></Response>",
+        )
+            .into_response();
+    }
+    status.into_response()
+}
+
+fn twilio_signature(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-twilio-signature")?
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+async fn checked_report(
+    desk: &Desk,
+    headers: HeaderMap,
+    body: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> StatusCode {
     let Ok(body) = body else {
         return StatusCode::PAYLOAD_TOO_LARGE;
@@ -164,14 +205,26 @@ async fn report(
         return StatusCode::SERVICE_UNAVAILABLE;
     };
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let judged = voice::event(
-        &judge.registration,
-        &headers,
-        zeroize::Zeroizing::new(body.to_vec()),
-        now,
-        &judge.pool,
-    )
-    .await;
+    let judged = if let Some(registration) = &judge.registration {
+        voice::event(
+            registration,
+            &headers,
+            zeroize::Zeroizing::new(body.to_vec()),
+            now,
+            &judge.pool,
+        )
+        .await
+    } else if let (Some(check), Some(signature)) = (&judge.twilio, twilio_signature(&headers)) {
+        let Ok(form) = std::str::from_utf8(&body) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        if !check(desk.callback.clone(), form.to_owned(), signature).await {
+            return StatusCode::UNAUTHORIZED;
+        }
+        voice::twilio_event(form, &desk.account)
+    } else {
+        return StatusCode::UNAUTHORIZED;
+    };
     match judged {
         Ok((id, event)) => {
             if event == Event::Other || desk.repeated(&id) {
@@ -227,18 +280,33 @@ async fn stream(
     };
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
     let url = format!("{}/{token}", desk.media);
-    let key = desk.key;
     let signed_headers = request.headers().clone();
-    let Ok(check) = judge
-        .pool
-        .submit(move || voice::authentic_stream(&key, &signed_headers, &url, now))
-    else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match check.await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return StatusCode::UNAUTHORIZED.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    if let Some(key) = desk.key {
+        let Ok(check) = judge
+            .pool
+            .submit(move || voice::authentic_stream(&key, &signed_headers, &url, now))
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        match check.await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return StatusCode::UNAUTHORIZED.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else if let (Some(check), Some(signature)) =
+        (&judge.twilio, twilio_signature(&signed_headers))
+    {
+        if !check(
+            url.replacen("wss://", "https://", 1),
+            String::new(),
+            signature,
+        )
+        .await
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    } else {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let headers = request.headers();
     let taker = desk
@@ -274,6 +342,18 @@ async fn stream(
     let Ok(slot) = taker.try_reserve_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Each TwiML Connect carries its own random path. A captured signed
+    // handshake cannot displace the socket or acknowledge another prompt.
+    if desk.key.is_none() {
+        let mut expected = desk.expected.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((current, _)) = expected.as_mut() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if current != &token {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        current.clear();
+    }
     let upgrade = hyper::upgrade::on(&mut request);
     desk.upgrades.spawn(async move {
         let Ok(Ok(upgraded)) = timeout(WRITE, upgrade).await else {
@@ -475,8 +555,8 @@ fn desk(role: &Role, events: mpsc::Sender<Event>) -> Result<Desk> {
     let key = inbound
         .public_key
         .as_deref()
-        .ok_or_else(|| Error::malformed("Telnyx public key"))
-        .and_then(crate::bridge_role::telnyx_key)?;
+        .map(crate::bridge_role::telnyx_key)
+        .transpose()?;
     let address = inbound
         .url
         .strip_prefix("https://")
@@ -484,6 +564,8 @@ fn desk(role: &Role, events: mpsc::Sender<Event>) -> Result<Desk> {
     Ok(Desk {
         judge: RwLock::new(None),
         key,
+        callback: inbound.url.clone(),
+        account: role.config.workspace.clone(),
         media: format!("wss://{address}/media"),
         events,
         seen: Mutex::default(),
@@ -553,16 +635,41 @@ async fn attend<G: Gate + 'static>(
             .as_ref()
             .ok_or_else(|| Error::malformed("bridge inbound provisioning"))?;
         outside_broker(&assembled.runtime, inbound).await?;
+        let (registration, twilio): (_, Option<Verify>) = if let Some(key) = desk.key {
+            (
+                Some(registration(
+                    &assembled.runtime,
+                    role,
+                    inbound,
+                    VerifiedProfile::telnyx(format!("voice/{}", role.config.workspace)),
+                    TrustedKey::Ed25519(
+                        rtk_webhooks::Ed25519VerifyingKey::from_bytes(&key).map_err(refused)?,
+                    ),
+                )?),
+                None,
+            )
+        } else {
+            let handle = role.credential(context)?;
+            let verify =
+                Arc::new(crate::bridge_role::through(context, uses, handle, "verify").await?);
+            (
+                None,
+                Some(Box::new(move |url, form, signature| {
+                    let verify = verify.clone();
+                    Box::pin(async move {
+                        let request = rtk_custodian::adapter::platform::Request::VerifyTwilio {
+                            url,
+                            form,
+                            signature,
+                        };
+                        verify.verdict(handle, request).await.unwrap_or(false)
+                    })
+                })),
+            )
+        };
         let judge = Judge {
-            registration: registration(
-                &assembled.runtime,
-                role,
-                inbound,
-                VerifiedProfile::telnyx(format!("voice/{}", role.config.workspace)),
-                TrustedKey::Ed25519(
-                    rtk_webhooks::Ed25519VerifyingKey::from_bytes(&desk.key).map_err(refused)?,
-                ),
-            )?,
+            registration,
+            twilio,
             pool: rtk_crypto::ComputePool::new(
                 std::num::NonZeroUsize::MIN,
                 std::num::NonZeroUsize::MIN.saturating_add(31),
@@ -963,7 +1070,7 @@ impl<G: Gate + 'static> Telephone<G> {
             Done::Unknown => {}
         }
         self.came = Came::InVain;
-        let mut stream = Stream::new(sockets);
+        let mut stream = Stream::new(sockets, self.desk.key.is_none());
         let result = self.connected(&mut placed, &mut stream).await;
         // Nothing crosses from here on, whatever the provider and the space still have to be told.
         stream.close().await;
@@ -1024,7 +1131,15 @@ impl<G: Gate + 'static> Telephone<G> {
         };
         matches!(
             self.bridge
-                .phone(&self.registration, placed.about, Phone::Say { leg, text })
+                .phone(
+                    &self.registration,
+                    placed.about,
+                    Phone::Say {
+                        leg,
+                        text,
+                        resume: self.desk.resume()
+                    }
+                )
                 .await,
             Ok(Done::Taken { .. })
         )
@@ -1072,6 +1187,7 @@ impl<G: Gate + 'static> Telephone<G> {
                         }
                         placed.leg = Some(leg);
                         started = true;
+                        answered |= stream.twilio;
                     }
                     Ok(_) => {}
                     Err(end) => return Err(end),
@@ -1082,8 +1198,9 @@ impl<G: Gate + 'static> Telephone<G> {
         self.place(placed).await?;
         // They are told what this telephone lets others hear, and choose.
         let greeting = format!(
-            "This is a call in a Ratatoskr space, through a bridge operated by {}. The bridge, Telnyx and the telephone carriers hear everything said in it. To join, press 1.",
-            self.operator
+            "This is a call in a Ratatoskr space, through a bridge operated by {}. The bridge, {} and the telephone carriers hear everything said in it. To join, press 1.",
+            self.operator,
+            if stream.twilio { "Twilio" } else { "Telnyx" }
         );
         self.speaking += 1;
         if !self.say(placed, greeting).await {
@@ -1096,7 +1213,11 @@ impl<G: Gate + 'static> Telephone<G> {
                 _ = tokio::time::sleep_until(deadline) => return Err(End::Gone),
                 event = self.events.recv() => self.ended(placed, event)?,
                 frame = stream.next() => match frame {
-                    Ok(Frame::Key(JOIN_KEY)) => break,
+                    Ok(Frame::Started {leg}) if stream.twilio => {
+                        if placed.leg.as_ref() != Some(&leg) { return Err(End::Over(Outcome::TargetMismatch)); }
+                        self.speaking = 0;
+                    }
+                    Ok(Frame::Key(JOIN_KEY)) if !stream.twilio || self.speaking == 0 => break,
                     Ok(_) => {}
                     Err(end) => return Err(end),
                 },
@@ -1249,10 +1370,11 @@ impl<G: Gate + 'static> Telephone<G> {
                         let (bridge, registration) = (self.bridge.clone(), self.registration.clone());
                         let leg = placed.leg.clone().unwrap_or_default();
                         let text = notice.text();
+                        let resume = self.desk.resume();
                         saying = Some((notice, Beside::start(async move {
                             rtk_env::failpoint!("phone.say")
                                 .map_err(|_| rtk_bridges::Error(Outcome::TargetUnavailable))?;
-                            bridge.phone(&registration, announcement, Phone::Say { leg, text }).await
+                            bridge.phone(&registration, announcement, Phone::Say { leg, text, resume }).await
                         })));
                     }
                 }
@@ -1303,8 +1425,13 @@ impl<G: Gate + 'static> Telephone<G> {
                 frame = stream.next() => match frame? {
                     // The provider numbers on across a new connection of the same leg.
                     Frame::Audio { chunk, payload } => from.push(chunk, payload),
-                    Frame::Started { leg } if placed.leg.as_ref() != Some(&leg) => {
-                        return Err(End::Over(Outcome::TargetMismatch));
+                    Frame::Started { leg } => {
+                        if placed.leg.as_ref() != Some(&leg) { return Err(End::Over(Outcome::TargetMismatch)); }
+                        if stream.twilio {
+                            // Only the signed, single-use stream after Say acknowledges it.
+                            self.speaking = 0;
+                            from = audio::FromPhone::default();
+                        }
                     }
                     _ => {}
                 },
@@ -1501,6 +1628,8 @@ impl Watch {
 
 /// The provider's audio stream of one leg, across the connections that carry it.
 struct Stream {
+    twilio: bool,
+    sid: Option<String>,
     sockets: mpsc::Receiver<Socket>,
     socket: Option<Socket>,
     /// When the provider last said anything.
@@ -1510,8 +1639,10 @@ struct Stream {
     answered: bool,
 }
 impl Stream {
-    fn new(sockets: mpsc::Receiver<Socket>) -> Self {
+    fn new(sockets: mpsc::Receiver<Socket>, twilio: bool) -> Self {
         Self {
+            twilio,
+            sid: None,
             sockets,
             socket: None,
             alive: Instant::now(),
@@ -1537,6 +1668,7 @@ impl Stream {
                 biased;
                 socket = self.sockets.recv() => match socket {
                     Some(socket) => {
+                        self.sid = None;
                         self.socket = Some(socket);
                         self.alive = Instant::now();
                     }
@@ -1550,7 +1682,14 @@ impl Stream {
                 } => match message {
                     Some(Ok(Message::Text(text))) => {
                         self.alive = Instant::now();
-                        match Frame::parse(text.as_str()) {
+                        let frame = if self.twilio {
+                            Frame::twilio(text.as_str(), &mut self.sid)
+                        } else { Frame::parse(text.as_str()) };
+                        match frame {
+                            Ok(Frame::Stopped) if self.twilio => {
+                                self.socket = None;
+                                self.sid = None;
+                            }
                             Ok(Frame::Stopped) => return Err(End::Gone),
                             Ok(frame) => return Ok(frame),
                             Err(error) => {
@@ -1579,7 +1718,12 @@ impl Stream {
         let Some(socket) = &mut self.socket else {
             return;
         };
-        let sent = timeout(WRITE, socket.send(Message::text(Frame::play(&payload)))).await;
+        let message = match (&self.sid, self.twilio) {
+            (Some(sid), true) => Frame::twilio_play(sid, &payload),
+            (None, true) => return,
+            _ => Frame::play(&payload),
+        };
+        let sent = timeout(WRITE, socket.send(Message::text(message))).await;
         if !matches!(sent, Ok(Ok(()))) {
             self.socket = None;
         }

@@ -764,7 +764,16 @@ fn apply(
                     {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    let heard_by = carrier(ctx, space, device)?;
+                    let provider = if caller.starts_with("voice:AC") {
+                        "Twilio"
+                    } else {
+                        "Telnyx"
+                    };
+                    let heard_by = format!(
+                        "{} for this call. {}",
+                        provider,
+                        carrier(ctx, space, device)?
+                    );
                     state.phones.insert(device, CallPhone { caller, heard_by });
                 }
                 CallCommand::Mute {

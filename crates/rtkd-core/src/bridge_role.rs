@@ -166,7 +166,7 @@ impl Role {
         ))
     }
     /// The credential's handle: the provisioned one, or the one configured since.
-    fn credential(&self, context: &DispatchContext) -> Result<SecretHandleId> {
+    pub(crate) fn credential(&self, context: &DispatchContext) -> Result<SecretHandleId> {
         if let Some(handle) = self.config.credential {
             return Ok(handle);
         }
@@ -219,7 +219,14 @@ impl Role {
                 let missing = match platform {
                     rtk_bridges::Platform::Github => inbound.signing_secret.is_none(),
                     rtk_bridges::Platform::Teams => inbound.app_id.is_none(),
-                    rtk_bridges::Platform::Voice => inbound.public_key.is_none(),
+                    rtk_bridges::Platform::Voice => {
+                        inbound.public_key.is_none()
+                            && !(self.config.workspace.starts_with("AC")
+                                && self.config.workspace.len() == 34
+                                && self.config.workspace[2..]
+                                    .bytes()
+                                    .all(|b| b.is_ascii_hexdigit()))
+                    }
                     _ => false,
                 };
                 if missing {
@@ -695,7 +702,7 @@ pub(crate) fn store(context: &DispatchContext) -> Result<BridgeStore> {
 }
 
 /// The platform as the credential `handle` reaches it for `use_name`.
-async fn through<G: Gate + 'static>(
+pub(crate) async fn through<G: Gate + 'static>(
     context: &DispatchContext,
     uses: &Arc<SecretUse<G>>,
     handle: SecretHandleId,

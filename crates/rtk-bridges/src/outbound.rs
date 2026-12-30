@@ -195,6 +195,7 @@ pub enum Phone {
     },
     /// The bridge's own words to the person on the telephone.
     Say {
+        resume: Option<String>,
         leg: String,
         text: String,
     },
@@ -553,7 +554,11 @@ impl Delivery {
                         to: target,
                         stream_url,
                     },
-                    Phone::Say { leg, text } => PhoneCommand::Speak { call: leg, text },
+                    Phone::Say { leg, text, resume } => PhoneCommand::Speak {
+                        call: leg,
+                        text,
+                        resume,
+                    },
                     Phone::Reject { leg } => PhoneCommand::Reject { call: leg },
                     Phone::Hangup { leg } => PhoneCommand::Hangup { call: leg },
                 })

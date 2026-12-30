@@ -83,6 +83,18 @@ async fn a_human_registers_email_for_their_own_solo_space_without_an_operator_li
         completed(api.call::<ops::NotifyList>(&page).await).items,
         vec![added]
     );
+    #[cfg(feature = "voice")]
+    {
+        let mut spoken = email_notice(space);
+        spoken.platform = Platform::Voice;
+        spoken.target = "+15550100039".to_owned();
+        let recorded = completed(api.call::<ops::NotifyAdd>(&spoken).await);
+        assert!(
+            completed(api.call::<ops::NotifyList>(&page).await)
+                .items
+                .contains(&recorded)
+        );
+    }
     api.close().await;
     f.close().await;
 }

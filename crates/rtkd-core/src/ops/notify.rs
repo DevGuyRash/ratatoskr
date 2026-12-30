@@ -37,6 +37,9 @@ pub(super) fn notify_platform(platform: rtk_api::dto::Platform) -> Option<&'stat
     #[cfg(feature = "notify")]
     {
         let platform = enabled::platform(platform);
+        if !platform.compiled() {
+            return None;
+        }
         milestones()
             .ok()?
             .has(platform, rtk_bridges::platform::Stage::NotifyEgress)
@@ -482,7 +485,9 @@ pub(crate) mod enabled {
         runtime: &EndpointRuntime,
     ) -> Result<Value> {
         let platform = platform(input.platform);
-        if !milestones()?.has(platform, rtk_bridges::platform::Stage::NotifyEgress) {
+        if !platform.compiled()
+            || !milestones()?.has(platform, rtk_bridges::platform::Stage::NotifyEgress)
+        {
             return crate::api::reported(
                 operation,
                 Outcome::CapabilityAbsent,
