@@ -18,7 +18,7 @@ pub(super) async fn run(cli: &Cli, args: &SecretPutArgs, id: RequestId) -> Value
     }
     match submit(state, args, id).await {
         Ok(value) => value,
-        Err(LocalRefusal(outcome, reason)) => reported(op, outcome, reason),
+        Err(LocalRefusal(outcome, reason)) => reported(op, outcome, reason.as_deref()),
     }
 }
 
@@ -31,7 +31,8 @@ async fn open_entry(
         LocalRefusal(
             Outcome::TargetUnavailable,
             Some(
-                "run this on the custodian's machine as the account running remote-custodian serve",
+                "run this on the custodian's machine as the account running remote-custodian serve"
+                    .into(),
             ),
         )
     };
@@ -57,7 +58,7 @@ async fn open_entry(
         return Err(LocalRefusal(
             outcome,
             Some(
-                "check the entry ID. If it expired, was used or the custodian restarted, ask for a new plan",
+                "check the entry ID. If it expired, was used or the custodian restarted, ask for a new plan".into(),
             ),
         ));
     }
@@ -87,25 +88,30 @@ async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Val
             rtk_custodian::serve::ENTRY_CONNECTION_MINUTES
         );
     }
-    let value = read_secret_value_with_capacity(args.value_file.as_deref(), Some(length))
-        .map_err(|e| LocalRefusal(e.outcome(), Some("read the exact byte count in the plan")))?;
+    let value =
+        read_secret_value_with_capacity(args.value_file.as_deref(), Some(length)).map_err(|e| {
+            LocalRefusal(
+                e.outcome(),
+                Some("read the exact byte count in the plan".into()),
+            )
+        })?;
     if value.len() != length {
         return Err(LocalRefusal(
             Outcome::Malformed,
-            Some("the value length differs from the plan"),
+            Some("the value length differs from the plan".into()),
         ));
     }
     let (mut stream, current) = open_entry(state, id, source).await?;
     if current != preview {
         return Err(LocalRefusal(
             Outcome::PolicyDenied,
-            Some("the entry plan changed. No value was sent"),
+            Some("the entry plan changed. No value was sent".into()),
         ));
     }
     let unknown = || {
         LocalRefusal(
             Outcome::OutcomeUnknown { reason: None },
-            Some("the local upload lost its answer. Check activation before trying again"),
+            Some("the local upload lost its answer. Check activation before trying again".into()),
         )
     };
     let answer = tokio::time::timeout(Duration::from_secs(60), async {
@@ -135,7 +141,7 @@ async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Val
         IngestAnswer::Refused(outcome) => {
             return Err(LocalRefusal(
                 outcome,
-                Some("custodian refused the import. Prepare a new entry to retry"),
+                Some("custodian refused the import. Prepare a new entry to retry".into()),
             ));
         }
         _ => return Err(unknown()),
