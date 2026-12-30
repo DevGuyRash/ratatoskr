@@ -229,14 +229,37 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
             env.now(),
         )
     };
+    // A live guest cannot be used on a connection without a second decision.
+    assert_eq!(
+        refusal(&custodian.use_secret(run("veiled:API_TOKEN")).await),
+        rtk_types::Outcome::CapabilityAbsent
+    );
+    let authorize = async |name: &str| {
+        let call = run(name);
+        let facts = call.facts.clone();
+        let (gate, ready) = tokio::sync::oneshot::channel::<rtk_custodian::cells::GateReply>();
+        let (answer, ()) = tokio::join!(custodian.use_with_gate(call, gate), async {
+            if let Ok(reply) = ready.await {
+                reply.send(Ok(facts)).unwrap();
+            }
+        });
+        answer
+    };
+    assert_eq!(
+        refusal(&authorize("veiled:IMPOSTOR").await),
+        rtk_types::Outcome::CapabilityAbsent
+    );
+    assert_eq!(
+        custodian.explain(policy.handle).await.unwrap().spent_bits,
+        0.0
+    );
     for (name, expected) in [
         ("veiled:API_TOKEN", 2),
         ("veiled:-run-secret-token", 2),
         ("veiled:", 3),
         ("veiled:OUT_OF_ALPHABET", 1),
-        ("veiled:IMPOSTOR", 1),
     ] {
-        let answer = custodian.use_secret(run(name)).await;
+        let answer = authorize(name).await;
         let output = done(&answer);
         assert_eq!(output.len(), 16, "a fixed-length observable");
         assert_eq!(symbol(&output), expected, "{name}");
@@ -262,11 +285,10 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    // The run ends at its budget although the program never does; the symbol then waits for
-    // its slot (on this test's manual clock, a second budget).
+    // The program never ends. Its one slot includes the run timeout.
     let started = Instant::now();
     let (answer, threads) = tokio::join!(
-        custodian.use_secret(run("veiled:FOREVER")),
+        authorize("veiled:FOREVER"),
         tokio::time::timeout(Duration::from_secs(10), watch)
     );
     let threads = threads.expect("the cell's machine ran");
@@ -283,8 +305,8 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
     );
     let explanation = custodian.explain(policy.handle).await.unwrap();
     assert_eq!(
-        explanation.spent_bits, 12.0,
-        "two bits for each of six runs"
+        explanation.spent_bits, 10.0,
+        "two bits for each of five runs"
     );
     assert!(matches!(explanation.t_cell, TCellStatus::Hypervisor { .. }));
     // No cell outlives its run.

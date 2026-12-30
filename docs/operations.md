@@ -212,7 +212,15 @@ If a step says that a proposal has expired or is not valid yet, compare the cloc
 
 On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. So does a custodian on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
 
-A system update that removes the image of the running kernel, as Arch Linux does, stops veiled uses there: they answer only the error symbol `1`, or `capability-absent` once the custodian was restarted. Restarting the computer ends that.
+Allow up to 55 seconds for a veiled cell, plus the time to submit the request, record the result and carry it back. The custodian runs one machine at a time and lets two requests wait. Further requests return `overloaded`. The 40 seconds for startup include waiting for the core, preparing the image and starting the machine. If the machine cannot start in time, the use returns `capability-absent`. Neither refusal spends a use, a place in the rate limit or observation bits.
+
+Once the guest is ready, the daemon checks permission again before the custodian sends the value. A stop applied during startup prevents the run and costs no observation bits. If the daemon disconnects or fails to answer in time, the custodian discards the unused guest without a charge.
+
+Every program that runs releases one charged symbol 15 seconds after readiness. A program that fails or runs out of time gives the error symbol `1` at that same time. The next machine waits until then even if the program exits early. A tool launched with `rtk run --secret` on a veiled mount has a 60-second deadline for the whole tool run. The daemon allows 90 seconds for the request, including authorization and recording the result. The CLI and MCP wait at least 95 seconds for the daemon.
+
+For `secret use` and `run`, the daemon allows 90 seconds including authorization and recording the result. The command line and MCP wait at least 95 seconds for the reply.
+
+A system update that removes the running kernel’s image can leave veiled uses answering `capability-absent`. Restart the computer to run the newly installed kernel.
 
 ### Forward calls for others
 

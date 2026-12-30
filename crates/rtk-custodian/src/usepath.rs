@@ -38,6 +38,7 @@ use rtk_secrets::release::ObservationClass;
 use rtk_secrets::{CellId, CustodianId, SliceId};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
 use std::sync::Arc;
+use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 /// Parameters of one use decode under these limits (rtk-secrets applies the same).
@@ -50,6 +51,7 @@ const PARAM_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 /// The adapter work a use was admitted for.
 pub(crate) struct Prepared {
     scope: crate::LedgerScope,
+    ready: Option<crate::cells::ReadyCell>,
     #[cfg(feature = "egress-proxy")]
     contained: Option<crate::sidecar::ContainedPlan>,
     model_reservation: Option<crate::model::ModelReservation>,
@@ -76,6 +78,8 @@ pub(crate) struct Prepared {
 
 /// What admission decided.
 enum Admitted {
+    /// Eligible for a fresh guest. Only the passport nonce was consumed.
+    Start,
     /// A reserve-only preflight found this use's winner or its bound attempt already held here.
     Ready,
     Reserved,
@@ -312,7 +316,25 @@ impl Custodian {
 
     /// `secret.use`. Every refusal is a typed answer; nothing here returns the value.
     pub async fn use_secret(&self, call: UseCall) -> UseAnswer {
-        let (send, receive) = tokio::sync::oneshot::channel();
+        self.submit_use(call, None).await
+    }
+
+    /// A local gate stays on this use's connection for the readiness check.
+    /// The original passport, cell and admission locks never leave this task.
+    pub async fn use_with_gate(
+        &self,
+        call: UseCall,
+        gate: oneshot::Sender<crate::cells::GateReply>,
+    ) -> UseAnswer {
+        self.submit_use(call, Some(gate)).await
+    }
+
+    async fn submit_use(
+        &self,
+        call: UseCall,
+        gate: Option<oneshot::Sender<crate::cells::GateReply>>,
+    ) -> UseAnswer {
+        let (send, receive) = oneshot::channel();
         {
             let mut tasks = self
                 .inner
@@ -325,7 +347,7 @@ impl Custodian {
             }
             let custodian = self.clone();
             tasks.spawn(async move {
-                let answer = custodian.use_owned(call).await;
+                let answer = custodian.use_owned(call, gate).await;
                 let _ = send.send(answer);
             });
         }
@@ -334,8 +356,12 @@ impl Custodian {
             .unwrap_or_else(|_| refused(Outcome::OutcomeUnknown { reason: None }, None))
     }
 
-    async fn use_owned(&self, call: UseCall) -> UseAnswer {
-        match Box::pin(self.use_inner(&call, false)).await {
+    async fn use_owned(
+        &self,
+        mut call: UseCall,
+        gate: Option<oneshot::Sender<crate::cells::GateReply>>,
+    ) -> UseAnswer {
+        match Box::pin(self.use_inner(&mut call, false, gate)).await {
             Ok(Some(answer)) => answer,
             Ok(None) => refused(Outcome::Malformed, None),
             Err(e) if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) => {
@@ -400,12 +426,20 @@ impl Custodian {
         .await
     }
 
+    async fn before_start(&self, call: &UseCall, outcome: Outcome) -> Result<Option<UseAnswer>> {
+        let ledger = self.record_refusal(call, outcome.clone()).await?;
+        Ok(Some(UseAnswer {
+            before_call: true,
+            ..refused(outcome, ledger)
+        }))
+    }
+
     /// A sequenced use's every check without the use (§7.11 `sequenced`): `None` when this
     /// use's winner or its bound attempt is already held here, otherwise the use's answer — a
     /// refusal, or `reserve` once the passport waits for its spend-register winner. Nothing is
     /// performed; the use that follows rechecks everything.
-    pub async fn preflight_reserve(&self, call: UseCall) -> Result<Option<UseAnswer>> {
-        match Box::pin(self.use_inner(&call, true)).await {
+    pub async fn preflight_reserve(&self, mut call: UseCall) -> Result<Option<UseAnswer>> {
+        match Box::pin(self.use_inner(&mut call, true, None)).await {
             Ok(answer) => Ok(answer),
             Err(e) if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) => {
                 Ok(Some(refused(e.outcome, None)))
@@ -422,7 +456,12 @@ impl Custodian {
     }
 
     /// The use's answer; `None` only for a reserve-only preflight that needs no reservation.
-    async fn use_inner(&self, call: &UseCall, reserve_only: bool) -> Result<Option<UseAnswer>> {
+    async fn use_inner(
+        &self,
+        call: &mut UseCall,
+        reserve_only: bool,
+        mut gate: Option<oneshot::Sender<crate::cells::GateReply>>,
+    ) -> Result<Option<UseAnswer>> {
         let request = call.passport.statement.clone();
         // A sequenced count's authority is this custodian's own verified replay of the space;
         // no signed winner from anyone else is accepted (§6.13: the broker takes no part).
@@ -456,9 +495,18 @@ impl Custodian {
                 Ok((record, cell_id, principal))
             })
             .await?;
-        let prepared = self
+        let mut prepared = self
             .prepare_use(&record, principal, &request, content, &call.facts, now)
             .await?;
+        let deadline = tokio::time::Instant::now() + crate::cells::START_BUDGET;
+        let _place = if prepared.clause.form.is_veiled() {
+            let Ok(place) = self.inner.veiled.places.try_acquire() else {
+                return self.before_start(call, Outcome::Overloaded).await;
+            };
+            Some(place)
+        } else {
+            None
+        };
         // One cell has one ordered release channel. Queue its charged uses before
         // admission so a live release barrier is never reported as a policy refusal.
         let needs_release = record.bundle.policy.high_value
@@ -490,28 +538,77 @@ impl Custodian {
             None
         };
         let _cell_use = match &cell_lock {
+            Some(lock) if prepared.clause.form.is_veiled() => {
+                let Ok(guard) = tokio::time::timeout_at(deadline, lock.lock()).await else {
+                    return self.before_start(call, Outcome::CapabilityAbsent).await;
+                };
+                Some(guard)
+            }
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        let now = self.now();
-        let admit = async || {
-            self.admit_use(
-                call,
-                &request,
-                content,
-                &prepared,
-                cell_id,
-                now,
-                reserve_only,
-            )
-            .await
-        };
-        let admitted = match admit().await? {
-            Admitted::Reserved => admit().await?,
-            decision => decision,
+        let mut now = self.now();
+        let mut reserved = false;
+        // The use task owns the permit through the scheduled release, even
+        // when the program exits early or the caller stops waiting.
+        let mut _core = None;
+        let admitted = loop {
+            let admission = self
+                .admit_use(
+                    call,
+                    &request,
+                    content,
+                    &prepared,
+                    record.version,
+                    cell_id,
+                    now,
+                    reserve_only,
+                )
+                .await?;
+            if matches!(admission, Admitted::Reserved) && !reserved {
+                reserved = true;
+                continue;
+            }
+            if !matches!(admission, Admitted::Start) {
+                break admission;
+            }
+            let Destination::Executable { digest, .. } = &prepared.clause.destination else {
+                return Err(Error::denied("veiled use needs an executable destination"));
+            };
+            // A one-message transport cannot authorize a real guest. Only
+            // the in-process test stand-in can run without a live gate.
+            if gate.is_none()
+                && !matches!(self.inner.cells.status(), crate::TCellStatus::TestBackend)
+            {
+                return self.before_start(call, Outcome::CapabilityAbsent).await;
+            }
+            let Some((ready, permit)) = self
+                .inner
+                .cells
+                .start(digest, &self.inner.veiled, deadline)
+                .await
+            else {
+                return self.before_start(call, Outcome::CapabilityAbsent).await;
+            };
+            if let Some(gate) = gate.take() {
+                match ready.refresh(gate).await {
+                    Ok(facts) => {
+                        prepared.revocation_as_of = facts.revocation_as_of;
+                        call.facts = facts;
+                    }
+                    Err(outcome) => {
+                        drop((ready, permit));
+                        return self.before_start(call, outcome).await;
+                    }
+                }
+            }
+            _core = Some(permit);
+            prepared.ready = Some(ready);
+            now = self.now();
         };
         match admitted {
             Admitted::Reserved => Err(Error::unknown("internal admission changed")),
+            Admitted::Start => Err(Error::denied("cell not started")),
             Admitted::Ready => Ok(None),
             Admitted::Answer(answer, charged) => {
                 if matches!(answer.result, UseResult::Done { .. }) {
@@ -606,6 +703,7 @@ impl Custodian {
                 .map_err(|_| outside())?;
         let mut prepared = Prepared {
             scope: record.scope(principal),
+            ready: None,
             #[cfg(feature = "egress-proxy")]
             contained: None,
             model_reservation: facts.model_reservation.clone(),
@@ -853,6 +951,7 @@ impl Custodian {
         request: &UseRequest,
         content: Option<&[u8]>,
         prepared: &Prepared,
+        version: rtk_secrets::VersionId,
         cell_id: CellId,
         now: Timestamp,
         reserve_only: bool,
@@ -870,6 +969,9 @@ impl Custodian {
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
             self.check_feed(&record, self.now())?;
+            if prepared.ready.is_some() && record.version != version {
+                return Err(Error::denied("secret changed during cell startup"));
+            }
             let count_epoch = txn.meta().count_epoch;
             let command = epoch_count_command(request, count_epoch)?;
             // The winner this custodian proved for exactly this use's command, if any.
@@ -925,30 +1027,23 @@ impl Custodian {
             };
             let mut scratch = PassportBook::default();
             let mut real = txn.passports().clone();
-            let passport = match &preflighted {
-                // The sequenced preflight already consumed this exact passport's nonce.
-                Some(p)
-                    if p.handle == request.handle
+            // A sequenced preflight or this same call before boot already consumed
+            // the nonce. Recheck the signed passport and current attestation either way.
+            let redeemed = prepared.ready.is_some()
+                || preflighted.as_ref().is_some_and(|p| {
+                    p.handle == request.handle
                         && p.command == command
                         && p.passport == passport_digest
-                        && p.internal.is_none_or(|digest| Some(digest) == internal) =>
-                {
-                    scratch.redeem(
-                        &call.passport,
-                        &attestation,
-                        cell.principal,
-                        request.request_id,
-                        now,
-                    )?
-                }
-                _ => real.redeem(
-                    &call.passport,
-                    &attestation,
-                    cell.principal,
-                    request.request_id,
-                    now,
-                )?,
-            };
+                        && p.internal.is_none_or(|digest| Some(digest) == internal)
+                });
+            let book = if redeemed { &mut scratch } else { &mut real };
+            let passport = book.redeem(
+                &call.passport,
+                &attestation,
+                cell.principal,
+                request.request_id,
+                now,
+            )?;
             *txn.passports_mut() = real;
             let signers = record.signers();
             let verification = PolicyVerification {
@@ -1313,6 +1408,11 @@ impl Custodian {
             match decision {
                 // Unreachable: without its winner a sequenced use stops at its spend.
                 Ok(_) if reserve_only => Err(Error::denied("reserve preflight admitted a use")),
+                // Keep the tentative count and release reservation local until the
+                // guest is ready. Never boot for a refusal, retry or register preflight.
+                Ok(_) if prepared.clause.form.is_veiled() && prepared.ready.is_none() => {
+                    Ok(Admitted::Start)
+                }
                 Ok(admitted) => {
                     if let Some(preflight) = &preflighted
                         && preflight.handle == request.handle
@@ -1470,24 +1570,28 @@ impl Custodian {
         // Veiled local execution: provision the value into a fresh L cell and release one
         // charged C1 symbol (T-CELL).
         if prepared.clause.form.is_veiled() {
-            let Destination::Executable { digest, arguments } = &prepared.clause.destination else {
+            let Destination::Executable { arguments, .. } = &prepared.clause.destination else {
                 return Err(Error::denied("veiled use needs an executable destination"));
             };
+            let ready = prepared
+                .ready
+                .take()
+                .ok_or_else(|| Error::denied("cell not started"))?;
             let symbols = admitted.response_alphabet().factor();
-            let backend = self.inner.cells.clone();
             let channel = channel(
                 ObservationClass::C1Declassified,
                 symbols,
                 now,
-                backend.run_budget_ms(),
+                ready.budget_ms,
             )?;
             let placement = crate::cells::Placement::of(&prepared.clause.form);
             let observable = self
-                .veiled_run(record, &admitted, channel, async move {
-                    backend
-                        .run(digest, &value, placement, arguments, symbols)
-                        .await
-                })
+                .veiled_run(
+                    record,
+                    &admitted,
+                    channel,
+                    ready.run(&value, placement, arguments, symbols),
+                )
                 .await?;
             return self
                 .finish_use(

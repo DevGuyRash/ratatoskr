@@ -24,14 +24,12 @@
 //! A host without a usable `/dev/kvm`, QEMU, its kernel image or the cell init reports T-CELL
 //! unavailable, and veiled uses stay `capability-absent`.
 use crate::cell_guest::{
-    DELIVERY, Delivery, ERROR_SYMBOL, MAX_HEADER_BYTES, MAX_VALUE_BYTES, PROGRAM, READY, ROOT,
-    SYMBOL,
+    DELIVERY, Delivery, MAX_HEADER_BYTES, MAX_VALUE_BYTES, PROGRAM, READY, ROOT, SYMBOL,
 };
 use crate::cells::Placement;
 use crate::value::SecretValue;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// QEMU, the hypervisor's user-space half.
@@ -40,8 +38,6 @@ const QEMU: &str = "/usr/bin/qemu-system-x86_64";
 const LDD: &str = "/usr/bin/ldd";
 /// A cell's fixed memory.
 const MEMORY: &str = "256";
-/// How long a cell may run, from admission to its symbol (boot included).
-pub(crate) const RUN_BUDGET_MS: u64 = 15_000;
 /// The largest veiled program directory packed into a cell.
 const MAX_PROGRAM_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -57,6 +53,13 @@ pub struct Hypervisor {
     core: Vec<usize>,
     /// Those of them this process may use: where each cell's machine runs.
     threads: nix::sched::CpuSet,
+}
+
+/// The verified guest and its boot image. Dropping the child kills it, including on
+/// cancellation during admission, delivery or execution.
+pub(crate) struct Guest {
+    cell: tokio::process::Child,
+    _image: tempfile::NamedTempFile,
 }
 
 impl Hypervisor {
@@ -165,42 +168,22 @@ impl Hypervisor {
         &self.core
     }
 
-    /// Run the program named by `digest` once in a fresh cell. Every failure, and every answer
-    /// outside the declared alphabet, is the error symbol. The cell is destroyed by the end of
-    /// the run budget.
-    pub(crate) async fn run(
-        &self,
-        digest: &[u8; 32],
-        value: &SecretValue,
-        placement: Placement,
-        args: &[String],
-        symbols: u64,
-    ) -> u64 {
-        let budget = Duration::from_millis(RUN_BUDGET_MS);
-        match tokio::time::timeout(
-            budget,
-            self.run_cell(digest, value, placement, args, symbols),
-        )
+    /// Start without a delivery. Only the trusted init runs before admission.
+    pub(crate) async fn start(
+        self: std::sync::Arc<Self>,
+        digest: [u8; 32],
+        permit: &crate::cells::CorePermit,
+    ) -> Result<Guest, &'static str> {
+        let owner = self.clone();
+        // A timed-out caller cannot cancel a blocking image read or process
+        // creation. Keep the core reserved until that work actually stops.
+        let building = permit.clone();
+        let initramfs = tokio::task::spawn_blocking(move || {
+            let _permit = building;
+            owner.initramfs(&digest)
+        })
         .await
-        {
-            Ok(Ok(symbol)) if (2..symbols).contains(&symbol) => symbol,
-            Ok(Err(reason)) => {
-                tracing::warn!(reason, "veiled cell answered the error symbol");
-                ERROR_SYMBOL
-            }
-            _ => ERROR_SYMBOL,
-        }
-    }
-
-    async fn run_cell(
-        &self,
-        digest: &[u8; 32],
-        value: &SecretValue,
-        placement: Placement,
-        args: &[String],
-        symbols: u64,
-    ) -> Result<u64, &'static str> {
-        let initramfs = self.initramfs(digest)?;
+        .map_err(|_| "the cell image")??;
         let mut command = tokio::process::Command::new(QEMU);
         command
             .args([
@@ -249,9 +232,11 @@ impl Hypervisor {
         let threads = self.threads;
         let runtime = tokio::runtime::Handle::current();
         let (spawned, started) = tokio::sync::oneshot::channel();
+        let spawning = permit.clone();
         std::thread::Builder::new()
             .name("rtk-cell-start".into())
             .spawn(move || {
+                let _permit = spawning;
                 let _runtime = runtime.enter();
                 let cell = nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &threads)
                     .map_err(|_| "the cells' core")
@@ -260,12 +245,65 @@ impl Hypervisor {
             })
             .map_err(|_| "the cell did not start")?;
         let mut cell = started.await.map_err(|_| "the cell did not start")??;
+        expect(cell.stdout.as_mut().ok_or("the cell channel")?, READY).await?;
+        // No value enters a machine any of whose threads may run off the cells' core.
+        confined(cell.id().ok_or("the cell ended")?, &self.core)?;
+        Ok(Guest {
+            cell,
+            _image: initramfs,
+        })
+    }
+
+    /// The cell's initramfs: its init, and below the program's own root the veiled program's
+    /// directory with `program` placed at `/cell/program`. The program's SHA-256 must be the
+    /// digest the policy names.
+    fn initramfs(&self, digest: &[u8; 32]) -> Result<tempfile::NamedTempFile, &'static str> {
+        let directory = self.programs.join(data_encoding::HEXLOWER.encode(digest));
+        let program = std::fs::read(directory.join("program"))
+            .map_err(|_| "the veiled program is not provisioned")?;
+        if rtk_crypto::sha256(&program) != *digest {
+            return Err("the provisioned program is not the policy's");
+        }
+        let mut cpio = Cpio {
+            bytes: self.base.clone(),
+            directories: self.directories.clone(),
+            inode: 1 << 20,
+        };
+        let mut total = program.len() as u64;
+        for entry in walk(&directory)? {
+            let relative = entry
+                .strip_prefix(&directory)
+                .map_err(|_| "a veiled program path")?;
+            if relative == Path::new("program") {
+                continue;
+            }
+            let bytes = std::fs::read(&entry).map_err(|_| "a veiled program file")?;
+            total = total.saturating_add(bytes.len() as u64);
+            if total > MAX_PROGRAM_BYTES {
+                return Err("the veiled program is too large");
+            }
+            let relative = relative.to_str().ok_or("a veiled program path")?;
+            cpio.file(&format!("{ROOT}/{relative}"), 0o100755, &bytes);
+        }
+        cpio.file(&format!("{ROOT}{PROGRAM}"), 0o100755, &program);
+        let bytes = cpio.finish();
+        let mut file = tempfile::NamedTempFile::new().map_err(|_| "the cell initramfs")?;
+        std::io::Write::write_all(&mut file, &bytes).map_err(|_| "the cell initramfs")?;
+        Ok(file)
+    }
+}
+
+impl Guest {
+    pub(crate) async fn run(
+        mut self,
+        value: &SecretValue,
+        placement: Placement,
+        args: &[String],
+        symbols: u64,
+    ) -> Result<u64, &'static str> {
         let result = async {
-            let mut input = cell.stdin.take().ok_or("the cell channel")?;
-            let mut output = cell.stdout.take().ok_or("the cell channel")?;
-            expect(&mut output, READY).await?;
-            // No value enters a machine any of whose threads may run off the cells' core.
-            confined(cell.id().ok_or("the cell ended")?, &self.core)?;
+            let mut input = self.cell.stdin.take().ok_or("the cell channel")?;
+            let mut output = self.cell.stdout.take().ok_or("the cell channel")?;
             let header = rtk_codec::to_vec(&Delivery {
                 placement,
                 args: args.to_vec(),
@@ -307,48 +345,8 @@ impl Hypervisor {
             Ok(u64::from_be_bytes(symbol))
         }
         .await;
-        // Destroyed at the end of its run, whatever it answered (CI-2).
-        let _ = cell.kill().await;
-        drop(initramfs);
+        let _ = self.cell.kill().await;
         result
-    }
-
-    /// The cell's initramfs: its init, and below the program's own root the veiled program's
-    /// directory with `program` placed at `/cell/program`. The program's SHA-256 must be the
-    /// digest the policy names.
-    fn initramfs(&self, digest: &[u8; 32]) -> Result<tempfile::NamedTempFile, &'static str> {
-        let directory = self.programs.join(data_encoding::HEXLOWER.encode(digest));
-        let program = std::fs::read(directory.join("program"))
-            .map_err(|_| "the veiled program is not provisioned")?;
-        if rtk_crypto::sha256(&program) != *digest {
-            return Err("the provisioned program is not the policy's");
-        }
-        let mut cpio = Cpio {
-            bytes: self.base.clone(),
-            directories: self.directories.clone(),
-            inode: 1 << 20,
-        };
-        let mut total = program.len() as u64;
-        for entry in walk(&directory)? {
-            let relative = entry
-                .strip_prefix(&directory)
-                .map_err(|_| "a veiled program path")?;
-            if relative == Path::new("program") {
-                continue;
-            }
-            let bytes = std::fs::read(&entry).map_err(|_| "a veiled program file")?;
-            total = total.saturating_add(bytes.len() as u64);
-            if total > MAX_PROGRAM_BYTES {
-                return Err("the veiled program is too large");
-            }
-            let relative = relative.to_str().ok_or("a veiled program path")?;
-            cpio.file(&format!("{ROOT}/{relative}"), 0o100755, &bytes);
-        }
-        cpio.file(&format!("{ROOT}{PROGRAM}"), 0o100755, &program);
-        let bytes = cpio.finish();
-        let mut file = tempfile::NamedTempFile::new().map_err(|_| "the cell initramfs")?;
-        std::io::Write::write_all(&mut file, &bytes).map_err(|_| "the cell initramfs")?;
-        Ok(file)
     }
 }
 

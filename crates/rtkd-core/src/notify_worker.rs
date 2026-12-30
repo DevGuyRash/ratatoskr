@@ -743,12 +743,12 @@ impl<G: Gate> SecretUse<G> {
         permit: Option<&rtk_sdk::EffectPermit>,
     ) -> Performed {
         let verdict = verifies(&wanted.name);
-        let (call, sequenced) = match self.authorized(handle, &wanted, permit).await {
+        let (call, record) = match self.authorized(handle, &wanted, permit).await {
             Ok(authorized) => authorized,
             Err(error) => return Performed::refused(error.outcome()),
         };
         // A budget shared through the sequencer is spent before the use (§7.11 `sequenced`).
-        let refused = if sequenced {
+        let refused = if record.policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
             match self.win_slot(&call).await {
                 Ok(refused) => refused,
                 Err(error) => return Performed::refused(error.outcome()),
@@ -760,11 +760,31 @@ impl<G: Gate> SecretUse<G> {
         let answer = match refused {
             Some(answer) => answer,
             None => {
-                let answer = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    self.gate.call(GateCall::Use(Box::new(call))),
-                )
-                .await;
+                let wait = match wanted.answers {
+                    Answers::Symbol => rtk_custodian::cells::VEILED_USE_WAIT,
+                    _ => Duration::from_secs(30),
+                };
+                let work = async {
+                    // Only direct, on-host veiled uses have a guest to authorize.
+                    #[cfg(target_os = "linux")]
+                    if matches!(wanted.answers, Answers::Symbol)
+                        && let Some(peer) = self.context.custodian.as_ref()
+                        && peer.ingests_locally().is_ok()
+                    {
+                        let gate = crate::custody::control::Gate {
+                            context: &self.context,
+                            record: &record,
+                            name: &wanted.name,
+                            enforcement: self.context.classes.enforcement,
+                            behalf: self.behalf.as_deref(),
+                        };
+                        return peer.veiled(call, gate).await;
+                    }
+                    BridgeGate(self.gate.as_ref())
+                        .ask(GateCall::Use(Box::new(call)))
+                        .await
+                };
+                let answer = tokio::time::timeout(wait, work).await;
                 match answer {
                     Ok(Ok(GateAnswer::Use(answer))) => answer,
                     Ok(Ok(GateAnswer::Refused(outcome))) => return Performed::refused(outcome),
@@ -836,13 +856,13 @@ impl<G: Gate> SecretUse<G> {
             .await
             .map(|(call, _)| call)
     }
-    /// The signed call for one use, and whether its budget is spent through the sequencer.
+    /// The signed call and the record whose policy and standing govern this use.
     async fn authorized(
         &self,
         handle: SecretHandleId,
         wanted: &BoundUse,
         permit: Option<&rtk_sdk::EffectPermit>,
-    ) -> Result<(UseCall, bool)> {
+    ) -> Result<(UseCall, secret_state::Usable)> {
         self.grant(handle, wanted).await?;
         let effect = permit.map_or(UseEffect::Internal, rtk_sdk::EffectPermit::custodian_effect);
         self.call(
@@ -852,10 +872,6 @@ impl<G: Gate> SecretUse<G> {
             permit.map(|permit| (permit.space, permit.request)),
         )
         .await
-        .map(|(call, record)| {
-            let mode = record.policy.budget.mode;
-            (call, mode == rtk_secrets::budget::BudgetMode::Sequenced)
-        })
     }
 }
 impl<G: Gate> BoundUseAuthorizer for SecretUse<G> {

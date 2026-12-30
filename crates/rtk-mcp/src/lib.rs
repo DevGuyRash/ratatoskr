@@ -330,7 +330,13 @@ impl McpServer {
                 }
                 Some(client) => match self
                     .reach(client, |client| async move {
-                        client.call(spec, bytes, Duration::from_secs(60)).await
+                        client
+                            .call(
+                                spec,
+                                bytes,
+                                rtk_cli::call_deadline(spec.id, Duration::from_secs(60)),
+                            )
+                            .await
                     })
                     .await
                 {

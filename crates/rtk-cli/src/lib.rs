@@ -32,6 +32,13 @@ use zeroize::Zeroizing;
 const MAX_SECRET_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STDIN_TOKEN_BYTES: usize = 4096;
 
+/// Both CLI and MCP must allow the daemon to finish a secret use and send its reply.
+pub fn call_deadline(operation: OperationId, requested: Duration) -> Duration {
+    rtkd_core::api::secret_deadline(operation).map_or(requested, |limit| {
+        requested.max(limit + Duration::from_secs(5))
+    })
+}
+
 #[cfg(unix)]
 struct TerminalEchoGuard {
     stdin: io::Stdin,

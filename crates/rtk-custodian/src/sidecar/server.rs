@@ -48,6 +48,8 @@ pub struct PendingUse {
     pub parameters: Option<crate::adapter::ParamMap>,
     pub credential_required: bool,
     pub authorize: oneshot::Sender<Result<ProxyPermit>>,
+    /// Only a veiled use asks for fresh authority once its guest is ready.
+    pub ready: Option<oneshot::Receiver<crate::cells::GateReply>>,
     /// Receive the signed use-ledger result so the gate can finish EffectRunner's outcome.
     pub completed: oneshot::Receiver<UseAnswer>,
 }
@@ -68,6 +70,23 @@ pub struct ProxyInfo {
     pub address: SocketAddr,
     pub ca_der: Vec<u8>,
     pub placeholder: String,
+    veiled: bool,
+}
+
+impl ProxyInfo {
+    /// Keep the tool and both ends of the control channel open for the cell's
+    /// startup and run budgets, with five seconds for the surrounding work.
+    pub fn request_deadline(&self) -> std::time::Duration {
+        request_deadline(self.veiled)
+    }
+}
+
+fn request_deadline(veiled: bool) -> std::time::Duration {
+    if veiled {
+        crate::cells::VEILED_USE_WAIT
+    } else {
+        REQUEST_DEADLINE
+    }
 }
 
 /// How a session's credential requests reach the destination.
@@ -601,6 +620,7 @@ impl EgressProxy {
         let placeholder = placeholder(&custodian);
         let placeholder_scrubber = crate::scrub::Scrubber::new(placeholder.as_bytes());
         let info = ProxyInfo {
+            veiled,
             address: listener
                 .local_addr()
                 .map_err(|_| Error::failed("proxy listener"))?,
@@ -670,6 +690,7 @@ impl EgressProxy {
 async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result<()> {
     let (upgrade_tx, upgrade_rx) = oneshot::channel();
     let upgrade_tx = Arc::new(Mutex::new(Some(upgrade_tx)));
+    let deadline = request_deadline(session.veiled);
     let connection_session = session.clone();
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
         let tx = upgrade_tx.clone();
@@ -679,8 +700,7 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
                 && request.uri().authority().is_none()
                 && request.uri().path() == TYPED_USE_PATH
             {
-                let result =
-                    tokio::time::timeout(REQUEST_DEADLINE, typed_use(request, session)).await;
+                let result = tokio::time::timeout(deadline, typed_use(request, session)).await;
                 return Ok::<_, Infallible>(match result {
                     Ok(Ok(response)) => response,
                     Ok(Err(error)) => refusal(error.outcome),
@@ -726,7 +746,7 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
         .max_buf_size(MAX_HEADER_BYTES)
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
-    tokio::time::timeout(REQUEST_DEADLINE, connection)
+    tokio::time::timeout(deadline, connection)
         .await
         .map_err(|_| Error::from(Outcome::TimedOut))?
         .map_err(|_| Error::malformed("proxy CONNECT"))?;
@@ -893,6 +913,7 @@ async fn request_use(
         parameters: None,
         credential_required,
         authorize,
+        ready: None,
         completed,
     })?;
     let permit = permit
@@ -1112,6 +1133,7 @@ async fn typed_use(
     }
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();
+    let (gate, ready) = session.veiled.then(oneshot::channel).unzip();
     session.hand_to_gate(PendingUse {
         handle: session.handle,
         use_name: typed.use_name.clone(),
@@ -1123,6 +1145,7 @@ async fn typed_use(
         parameters: Some(parameters),
         credential_required: true,
         authorize,
+        ready,
         completed,
     })?;
     let ProxyPermit::Credential(mut call) = permit
@@ -1150,7 +1173,10 @@ async fn typed_use(
         return Err(Outcome::HeaderMismatch.into());
     }
     call.content = content.map(Into::into);
-    let answer = session.custodian.use_secret(*call).await;
+    let answer = match gate {
+        Some(gate) => session.custodian.use_with_gate(*call, gate).await,
+        None => session.custodian.use_secret(*call).await,
+    };
     admitted(&session, &answer);
     let _ = completion.send(answer.clone());
     match answer.result {
