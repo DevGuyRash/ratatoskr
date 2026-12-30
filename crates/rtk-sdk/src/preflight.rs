@@ -497,7 +497,8 @@ impl Endpoint {
                     claim.as_ref(),
                 )?;
                 delivery.audience = audience;
-                delivery.acceptance = Some(crate::acceptance::contract(deadline, reproducible));
+                delivery.acceptance =
+                    Some(crate::acceptance::contract(ctx, deadline, reproducible)?);
             }
             evaluate_in(ctx, space, operation, kind, capability, delivery)
         })

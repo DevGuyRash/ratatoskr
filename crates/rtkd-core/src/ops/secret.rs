@@ -1278,7 +1278,16 @@ async fn plan_record(
         )
         .await
         .map_err(domain)?;
-    let bundle = crate::secret_state::policy_bundle(&policy, &issuer, endpoint.endpoint().now())?;
+    let bundle = crate::secret_state::policy_bundle(
+        &policy,
+        &issuer,
+        endpoint.endpoint().now(),
+        endpoint
+            .endpoint()
+            .security_bounds()
+            .await
+            .map_err(domain)?,
+    )?;
     let request = IngestRequest {
         space: metadata.space,
         display_name: metadata.display_name.clone(),
@@ -1413,6 +1422,11 @@ pub(crate) async fn plan_deposit(
                 &held.policy,
                 &crate::secret_state::issuer(keys.as_ref(), &held)?,
                 endpoint.endpoint().now(),
+                endpoint
+                    .endpoint()
+                    .security_bounds()
+                    .await
+                    .map_err(domain)?,
             )?;
             record = held;
         }

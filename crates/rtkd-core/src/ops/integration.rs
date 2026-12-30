@@ -73,7 +73,14 @@ async fn directory(
         context.state_dir.clone(),
         Arc::new(rtk_env::SystemClock),
     )
-    .map_err(domain)?;
+    .map_err(domain)?
+    .held_to(
+        endpoint
+            .endpoint()
+            .security_bounds()
+            .await
+            .map_err(domain)?,
+    );
     let disclosed = input.direct_fetch_disclosed;
     let body = match public_read(
         &fetcher,

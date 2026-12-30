@@ -5,7 +5,8 @@
 //! the request's own lifecycle to decide what it still shows.
 use rtk_proto::{BurnAuthorization, StateChange};
 use rtk_types::{
-    BurnTrigger, DeviceId, Generation, HeaderDigest, PrincipalId, RequestId, Timestamp, defaults,
+    BurnTrigger, ClosingWindows, DeviceId, Generation, HeaderDigest, PrincipalId, RequestId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -242,6 +243,7 @@ impl RequestParties {
             StateChange::FollowBurn { .. }
             | StateChange::Appoint(_)
             | StateChange::RoleChange
+            | StateChange::Submit(_)
             | StateChange::CloseSpace
             | StateChange::RaiseRetentionFloor(_) => false,
         }
@@ -294,9 +296,24 @@ pub struct RequestTimeline {
     accepted: Option<Transition>,
     disputed: Option<Transition>,
     resolved: Option<Transition>,
+    /// Kept only where the request states windows of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows: Option<ClosingWindows>,
 }
 
 impl RequestTimeline {
+    /// The timeline of a request that was just sequenced, if its header states anything about its
+    /// closure (§6.5).
+    pub fn submitted(change: Option<StateChange>) -> Option<Self> {
+        match change {
+            Some(StateChange::Submit(windows)) => Some(Self {
+                windows: Some(windows),
+                ..Self::default()
+            }),
+            _ => None,
+        }
+    }
+
     /// A checked ancestor cancellation or force notice. Never restart a running dispute window.
     pub fn linked(&mut self, notice: HeaderDigest, at: Timestamp) {
         if self.operational.is_none() {
@@ -330,6 +347,7 @@ impl RequestTimeline {
             StateChange::Complete | StateChange::Cancel | StateChange::DeadLetter => {
                 *self = Self {
                     operational: transition,
+                    windows: self.windows,
                     ..Self::default()
                 };
             }
@@ -358,13 +376,16 @@ impl RequestTimeline {
         match (trigger, self.disputed, self.resolved) {
             (BurnTrigger::OnOperationalClose, ..) => Ok(Some(closed_at)),
             (BurnTrigger::OnDisputeClose, _, Some((_, resolved_at))) => Ok(Some(resolved_at)),
-            (BurnTrigger::OnDisputeClose, None, None) => dispute_window_end(
-                closed_at,
-                self.accepted.map(|(_, at)| at),
-                defaults::ACCEPTANCE_DEADLINE,
-                defaults::DISPUTE_WINDOW,
-            )
-            .map(Some),
+            (BurnTrigger::OnDisputeClose, None, None) => {
+                let windows = self.windows.unwrap_or_default();
+                dispute_window_end(
+                    closed_at,
+                    self.accepted.map(|(_, at)| at),
+                    windows.acceptance,
+                    windows.dispute,
+                )
+                .map(Some)
+            }
             _ => Ok(None),
         }
     }

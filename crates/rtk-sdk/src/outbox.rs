@@ -1301,11 +1301,11 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
                 .filter_map(|a| a.attachment.expires_at)
                 .min(),
         );
-        rtk_retention::policy::AcceptanceContract::c1(request.deadline).check(
-            &evidence,
-            &burn_class,
-            ctx.now,
-        )?;
+        rtk_retention::policy::AcceptanceContract::evidence(
+            request.deadline,
+            ctx.operational()?.closing_windows(),
+        )
+        .check(&evidence, &burn_class, ctx.now)?;
     }
     // Protocol replies may be queued while a confirmation is pending; their content is
     // still held by the same preparation/transmission gate as an ordinary message.
@@ -1468,6 +1468,15 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             (Some(StateChange::FollowBurn { grant, files }), generation)
         }
         Some((change, generation)) => (Some(change), generation),
+        // Everybody counts the windows this deployment chose, so the request says so (§6.5).
+        None if kind == Kind::Request => {
+            let windows = ctx.operational()?.closing_windows();
+            (
+                (windows != rtk_types::ClosingWindows::default())
+                    .then_some(StateChange::Submit(windows)),
+                Generation(0),
+            )
+        }
         None => (None, Generation(0)),
     };
     let meta = SendMeta {

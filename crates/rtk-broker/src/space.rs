@@ -3171,6 +3171,7 @@ where
                 StateChange::RoleChange
                     | StateChange::RaiseRetentionFloor(_)
                     | StateChange::FollowBurn { .. }
+                    | StateChange::Submit(_)
             ) {
             self.apply_claim(&mut txn, &caller, &header, change, now, &enrollment)
                 .await?
@@ -3913,6 +3914,16 @@ where
             encode(&record)?,
         )
         .await?;
+        if let Some(timeline) =
+            rtk_retention::request::RequestTimeline::submitted(header.claimed_state_change)
+        {
+            txn.put(
+                StateTable::Registers,
+                crate::closure::request_key(header.request_id),
+                encode(&timeline)?,
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -4287,6 +4298,7 @@ where
             | StateChange::Dispute
             | StateChange::ResolveDispute
             | StateChange::RoleChange
+            | StateChange::Submit(_)
             | StateChange::RaiseRetentionFloor(_)
             | StateChange::CloseSpace => {
                 return Ok(ClaimChange::default());

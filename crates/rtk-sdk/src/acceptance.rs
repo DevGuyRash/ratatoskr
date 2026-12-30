@@ -14,12 +14,15 @@ pub(crate) const CONTROL: &str = "rtk-sdk.acceptance";
 const ACCEPTED: &str = "request-acceptance";
 
 pub(crate) fn contract(
+    ctx: &Ctx<'_>,
     request_deadline: Timestamp,
     independently_reproducible: bool,
-) -> rtk_retention::policy::AcceptanceContract {
-    let mut contract = rtk_retention::policy::AcceptanceContract::c1(request_deadline);
-    contract.independently_reproducible = independently_reproducible;
-    contract
+) -> Result<rtk_retention::policy::AcceptanceContract> {
+    Ok(rtk_retention::policy::AcceptanceContract {
+        independently_reproducible,
+        request_deadline,
+        windows: ctx.operational()?.closing_windows(),
+    })
 }
 
 pub(crate) fn check_creation(
@@ -31,7 +34,7 @@ pub(crate) fn check_creation(
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
     let envelope = crate::space_management::thread_envelope(ctx.tx, &record, thread)?;
-    let contract = contract(request_deadline, independently_reproducible);
+    let contract = contract(ctx, request_deadline, independently_reproducible)?;
     contract.check(
         &envelope,
         &crate::space_management::default_burn(ctx.tx, &record, thread)?,
@@ -95,8 +98,10 @@ pub(crate) fn check_evidence(
     let contract = rtk_retention::policy::AcceptanceContract {
         independently_reproducible: true,
         request_deadline: at,
-        acceptance_deadline: rtk_types::DurationMs::ZERO,
-        dispute_window: rtk_types::defaults::DISPUTE_WINDOW,
+        windows: rtk_types::ClosingWindows {
+            acceptance: rtk_types::DurationMs::ZERO,
+            dispute: request.header.statement.closing_windows().dispute,
+        },
     };
     for item in evidence {
         let Some(target) = cited_message(ctx, item)? else {
@@ -159,11 +164,14 @@ struct LifecycleInputs {
     submitted: Timestamp,
     deadline: Timestamp,
     closed: Option<Timestamp>,
+    #[serde(default)]
+    windows: rtk_types::ClosingWindows,
 }
 impl LifecycleInputs {
     fn build(&self, request: RequestId, generation: Generation) -> Result<RequestLifecycle> {
         let mut lifecycle =
-            RequestLifecycle::submit(request, generation, self.submitted, self.deadline)?;
+            RequestLifecycle::submit(request, generation, self.submitted, self.deadline)?
+                .closing_within(self.windows);
         if let Some(at) = self.closed {
             lifecycle.apply(
                 LifecycleEvent::OperationalClose {
@@ -199,6 +207,7 @@ fn lifecycle_inputs(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result
         submitted: held.annotation.statement.delivered_at,
         deadline: held.deadline,
         closed,
+        windows: held.header.statement.closing_windows(),
     })
 }
 

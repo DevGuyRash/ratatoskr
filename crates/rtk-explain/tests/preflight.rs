@@ -196,7 +196,10 @@ fn burn_floor_acceptance_and_quote_conflicts_are_shared() {
     a.burn = Some(BurnInput {
         envelope: envelope.clone(),
         class: class.clone(),
-        acceptance: Some(AcceptanceContract::c1(s.now)),
+        acceptance: Some(AcceptanceContract::evidence(
+            s.now,
+            rtk_types::ClosingWindows::default(),
+        )),
         quote: None,
         secret_expiry: Some(s.now),
     });

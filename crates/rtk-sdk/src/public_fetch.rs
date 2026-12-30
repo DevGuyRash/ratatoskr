@@ -24,6 +24,8 @@ pub struct PublicFetcher {
     state: PathBuf,
     clock: Arc<dyn Clock>,
     pool: Arc<rtk_crypto::ComputePool>,
+    #[cfg_attr(not(feature = "ohttp"), allow(dead_code))]
+    max_staleness: rtk_types::DurationMs,
 }
 impl PublicFetcher {
     pub fn new(network: Network, state: PathBuf, clock: Arc<dyn Clock>) -> crate::Result<Self> {
@@ -34,7 +36,13 @@ impl PublicFetcher {
             state,
             clock,
             pool: Arc::new(pool),
+            max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
         })
+    }
+    /// Hold the relay's proofs to the deployment's `kt-max-staleness` (§3.9).
+    pub fn held_to(mut self, bounds: rtk_types::SecurityBounds) -> Self {
+        self.max_staleness = bounds.kt_max_staleness();
+        self
     }
     /// Reload and verify public proof artifacts before each request, committing any
     /// same-day suspension before using a route. A failed relay never retries directly.
@@ -52,9 +60,10 @@ impl PublicFetcher {
         let client = UnauthenticatedClient::new(self.network.clone(), self.clock.clone());
         #[cfg(feature = "ohttp")]
         let client = {
+            let max_staleness = self.max_staleness;
             let route = self
                 .pool
-                .submit(move || prepare(&state, &broker, now))?
+                .submit(move || prepare(&state, &broker, now, max_staleness))?
                 .await??;
             match route {
                 Some(route) => {
@@ -220,7 +229,12 @@ fn read<T: serde::de::DeserializeOwned + serde::Serialize>(path: &Path) -> crate
     Ok(rtk_codec::from_slice(&bytes)?)
 }
 #[cfg(feature = "ohttp")]
-fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Option<Route>> {
+fn prepare(
+    state: &Path,
+    broker: &Origin,
+    now: Timestamp,
+    max_staleness: rtk_types::DurationMs,
+) -> crate::Result<Option<Route>> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     use std::io::{Read, Write};
     let config_file = state.join(FILE);
@@ -259,7 +273,7 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
         &proof.current,
         &proof.consistency,
         now,
-        defaults::KT_MAX_STALENESS,
+        max_staleness,
     );
     // The KT owner verifies signatures, actual prepublication co-signatures, inclusion,
     // consistency, revocation, and freshness; net owns the persisted daily suspension.
@@ -331,7 +345,7 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
             &[],
             &config.witnesses,
             now,
-            defaults::KT_MAX_STALENESS,
+            max_staleness,
             &config.release_origin,
             &config.release_log_key,
         )?)
@@ -341,7 +355,7 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
             .require_fresh(now)?
             .expires_at()
             .as_millis()
-            .saturating_sub(defaults::KT_MAX_STALENESS.as_millis()),
+            .saturating_sub(max_staleness.as_millis()),
         None => now.as_millis(),
     };
     let day = o::UtcDay::at(now);
@@ -376,7 +390,7 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
             revoked: gateway.is_suspended(now),
         },
         now,
-        defaults::KT_MAX_STALENESS,
+        max_staleness,
     );
     let mut file = tempfile::NamedTempFile::new_in(state).map_err(file_error)?;
     file.write_all(&key_state.checkpoint()?)

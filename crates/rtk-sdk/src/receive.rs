@@ -789,11 +789,11 @@ fn check_request(
         // Admission uses the actual parent envelope and original sequencing time, before
         // validation receipts or request records can attest the contract (PRD §8.4).
         let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
-        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check(
-            &envelope,
-            &header.burn_class,
-            sequenced_at,
-        )?;
+        rtk_retention::policy::AcceptanceContract::evidence(
+            payload.deadline,
+            header.closing_windows(),
+        )
+        .check(&envelope, &header.burn_class, sequenced_at)?;
     }
     Ok(())
 }

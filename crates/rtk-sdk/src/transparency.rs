@@ -754,7 +754,8 @@ impl Endpoint {
                 source.network.clone(),
                 state.to_owned(),
                 self.inner.clock.clone(),
-            )?;
+            )?
+            .held_to(self.security_bounds().await?);
             Reader::Public(&fetcher)
         } else {
             Reader::Monitor(&source.network)

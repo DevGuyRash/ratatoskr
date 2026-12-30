@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 
 use rtk_crypto::ContentCommitment;
 use rtk_types::{
-    BurnClass, DeviceId, DurationMs, EffectClass, Generation, HeaderDigest, Kind, OpClass,
-    PrincipalId, RequestId, RetentionClass, SpaceId, ThreadId, WakeLevel,
+    BurnClass, ClosingWindows, DeviceId, DurationMs, EffectClass, Generation, HeaderDigest, Kind,
+    OpClass, PrincipalId, RequestId, RetentionClass, SpaceId, ThreadId, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +106,11 @@ impl PublicHeader {
             (Some(_), 0) => return Err(ProtoError::Invalid("header: child request at hop 0")),
             (Some(_), _) => {}
         }
+        if let Some(StateChange::Submit(windows)) = self.claimed_state_change
+            && (self.kind != Kind::Request || windows.check().is_err())
+        {
+            return Err(ProtoError::Invalid("header: closing windows"));
+        }
         if self.kind == Kind::Request && self.effect_class.is_none() {
             return Err(ProtoError::Invalid(
                 "header: request without an effect class",
@@ -121,6 +126,14 @@ impl PublicHeader {
         match (&self.kind, self.parent_request) {
             (Kind::Request, _) | (_, None) => self.request_id,
             (_, Some(parent)) => parent,
+        }
+    }
+
+    /// How long the request this header submits can be accepted and disputed (§6.5).
+    pub fn closing_windows(&self) -> ClosingWindows {
+        match self.claimed_state_change {
+            Some(StateChange::Submit(windows)) => windows,
+            _ => ClosingWindows::default(),
         }
     }
 
@@ -240,6 +253,9 @@ pub enum StateChange {
     RaiseRetentionFloor(DurationMs),
     /// A sealed role creation, edit or authority replacement (§9.3, §12.2).
     RoleChange,
+    /// A request states how long it can be accepted and disputed (§6.5). One without it has the
+    /// shipped windows.
+    Submit(ClosingWindows),
 }
 
 /// The duration agreed by the broker and endpoints for an unqualified claim or renewal.

@@ -392,7 +392,10 @@ pub(crate) fn answer(
         Outcome::Overloaded => true,
         // A claim transition is fenced for good. Other sends wait for a leader.
         Outcome::Fenced => matches!(&entry.state, EntryState::Prepared { header, .. }
-                if header.statement.claimed_state_change.is_none()),
+        if matches!(
+            header.statement.claimed_state_change,
+            None | Some(rtk_proto::StateChange::Submit(_))
+        )),
         Outcome::Failed
         | Outcome::TimedOut
         | Outcome::JournalUnavailable

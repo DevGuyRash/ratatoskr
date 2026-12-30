@@ -43,7 +43,7 @@ pub mod capabilities;
 mod classes;
 pub mod defaults;
 pub mod operational;
-pub use operational::{OperationalDefaults, RateLimit};
+pub use operational::{ClosingWindows, OperationalDefaults, RateLimit};
 pub mod security_bounds;
 pub use security_bounds::SecurityBounds;
 mod error;

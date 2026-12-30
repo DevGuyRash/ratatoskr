@@ -435,7 +435,9 @@ impl Endpoint {
                     authority_generation,
                 )?);
             }
-            // PC-09. Report a violated security bound from ScopedGrant first.
+            // PC-09. Report a violated security bound first: the registry's from ScopedGrant,
+            // then the one this deployment chose.
+            crate::capability::require_lifetime(ctx, &rights, ctx.now, expiry)?;
             // The local issuer still declines grants beyond its one-hour policy.
             if expiry.saturating_since(ctx.now) > ctx.bounds()?.capability_token_lifetime() {
                 return Err(Outcome::PolicyDenied.into());

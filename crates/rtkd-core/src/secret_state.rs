@@ -907,6 +907,7 @@ pub(crate) fn policy_bundle(
     policy: &UsePolicy,
     issuer: &rtk_policy::CapabilityIssuer,
     now: Timestamp,
+    bounds: rtk_types::SecurityBounds,
 ) -> Result<Vec<u8>> {
     let mut holder = [0u8; 32];
     rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
@@ -915,13 +916,7 @@ pub(crate) fn policy_bundle(
         policy: policy.clone(),
         root: None,
         relays: Vec::new(),
-        token: token(
-            policy,
-            issuer,
-            holder,
-            now,
-            rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME,
-        )?,
+        token: token(policy, issuer, holder, now, bounds.longest_token(true))?,
         grant: None,
         activation: None,
         grants: Vec::new(),
