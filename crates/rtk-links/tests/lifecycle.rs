@@ -59,12 +59,26 @@ fn c1_defaults_maxima_caps_and_modes() {
             DurationMs::from_days(7),
         ),
     ] {
-        let plan = prepare(spec(1, level, verb), &authority(), NOW, &registry()).unwrap();
+        let plan = resolve(
+            spec(1, level, verb),
+            &authority(),
+            NOW,
+            &registry(),
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(plan.declaration().expiry, NOW.saturating_add(default));
         let mut capped = authority();
         let cap = NOW.saturating_add(DurationMs::from_mins(10));
         capped.ceiling_at = Some(cap);
-        let capped_plan = prepare(spec(1, level, verb), &capped, NOW, &registry()).unwrap();
+        let capped_plan = resolve(
+            spec(1, level, verb),
+            &capped,
+            NOW,
+            &registry(),
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(capped_plan.declaration().expiry, cap);
         capped.ceiling_at = Some(NOW);
         assert_eq!(
@@ -246,13 +260,12 @@ fn creation_uses_registry_rights_and_binds_approval_to_immutable_scope() {
     let s = spec(70, LinkLevel::L3, LinkVerb::View);
     let mut auth = authority();
     auth.confirmed_scope = Some(
-        prepare(s.clone(), &auth, NOW, &registry())
+        resolve(s.clone(), &auth, NOW, &registry(), &Default::default())
             .unwrap()
             .declaration()
             .confirmation_scope()
             .unwrap(),
     );
-    auth.approval_required = true;
     auth.approved_scope = Some([55; 32]);
     assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
     auth.approved_scope = Some(rtk_proto::ApprovalScope::Resolved(vec![]).digest().unwrap());
@@ -269,7 +282,7 @@ fn gateway_and_shortener_origins_only_accept_https() {
         if level == LinkLevel::L1 {
             input.shortener = Some("https://short.example".into());
         }
-        prepare(input.clone(), &authority(), NOW, &registry()).unwrap();
+        prepare(input.clone(), &authority_for(&input), NOW, &registry()).unwrap();
         for scheme in ["wss", "smtp", "imap"] {
             let origin = format!("{scheme}://example.org");
             if let Some(gateway) = &mut input.gateway {
@@ -286,7 +299,7 @@ fn gateway_and_shortener_origins_only_accept_https() {
 }
 
 #[test]
-fn only_policy_required_l3_creation_needs_approval_and_ceremony() {
+fn every_l3_creation_needs_approval_and_ceremony() {
     for verb in [
         LinkVerb::View,
         LinkVerb::Post,
@@ -295,7 +308,6 @@ fn only_policy_required_l3_creation_needs_approval_and_ceremony() {
     ] {
         for level in [LinkLevel::L1, LinkLevel::L2] {
             let mut auth = authority();
-            auth.approval_required = true;
             auth.approved_scope = None;
             auth.confirmed_scope = None;
             let plan = prepare(spec(75, level, verb), &auth, NOW, &registry()).unwrap();
@@ -312,10 +324,7 @@ fn only_policy_required_l3_creation_needs_approval_and_ceremony() {
     let mut auth = authority_for(&s);
     auth.approved_scope = None;
     auth.confirmed_scope = None;
-    let plan = prepare(s.clone(), &auth, NOW, &registry()).unwrap();
-    assert!(!plan.operation().approval_required);
-    assert!(!plan.operation().ceremony_required);
-    auth.approval_required = true;
+    let plan = resolve(s.clone(), &auth, NOW, &registry(), &Default::default()).unwrap();
     let missing = prepare(s.clone(), &auth, NOW, &registry()).err().unwrap();
     assert_eq!(missing.outcome(), Outcome::CeremonyRequired);
     let proposal = missing.proposal.unwrap();
@@ -360,7 +369,6 @@ fn forbidden_links_are_refused_before_requesting_a_ceremony() {
     for forbidden in 0..3 {
         let mut s = spec(80, LinkLevel::L3, LinkVerb::View);
         let mut auth = authority();
-        auth.approval_required = true;
         auth.approved_scope = None;
         auth.confirmed_scope = None;
         if forbidden == 2 {
@@ -387,7 +395,6 @@ fn creation_proposals_bind_the_gateway_and_absolute_expiry() {
     let mut s = spec(81, LinkLevel::L3, LinkVerb::View);
     s.expiry = Some(NOW.saturating_add(DurationMs::from_mins(30)));
     let mut auth = authority();
-    auth.approval_required = true;
     auth.confirmed_scope = None;
     let missing = prepare(s.clone(), &auth, NOW, &registry()).err().unwrap();
     assert_eq!(missing.outcome(), Outcome::CeremonyRequired);

@@ -90,8 +90,6 @@ pub struct CreationAuthority {
     pub ceiling_at: Option<Timestamp>,
     pub locked: bool,
     pub gateway_accepted: bool,
-    /// Space-policy approval requirement for L3 creation (§13.8).
-    pub approval_required: bool,
     /// Verified approval over the exact immutable scope. The runner consumes it atomically
     /// at the creation commit; prepare/preflight never consumes an approval.
     pub approved_scope: Option<[u8; 32]>,
@@ -409,10 +407,9 @@ pub fn resolve(
         return Err(Error::denied());
     }
     let mut operation = registry.resolve(&name);
-    // The core descriptors describe approval-capable operations. §13.8 makes this
-    // gate conditional on the space's L3 policy, not on every L1/L2 disclosure.
-    operation.approval_required = spec.level == LinkLevel::L3 && authority.approval_required;
-    operation.ceremony_required &= operation.approval_required;
+    // §6.9 requires a human for every gateway. Space policy chooses who and how many.
+    operation.approval_required = spec.level == LinkLevel::L3;
+    operation.ceremony_required = operation.approval_required;
     let disclosure = spec.level != LinkLevel::L0 && spec.verb == LinkVerb::View;
     // Effective, scope-filtered rights must name the actual operation. A right for an
     // unrelated narrower namespace cannot satisfy the unqualified required right.

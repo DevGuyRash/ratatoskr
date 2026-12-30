@@ -506,7 +506,6 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
         ceiling_at: None,
         locked: false,
         gateway_accepted: false,
-        approval_required: false,
         approved_scope: None,
         confirmed_scope: None,
     };

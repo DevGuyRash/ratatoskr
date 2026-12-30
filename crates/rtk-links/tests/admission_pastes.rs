@@ -736,7 +736,6 @@ async fn paste_stores_attributed_note_and_ledgers_before_exposing_url() {
     let fragment =
         urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap());
     let mut auth = authority();
-    auth.approval_required = true;
     auth.approved_scope = None;
     auth.confirmed_scope = None;
     assert!(

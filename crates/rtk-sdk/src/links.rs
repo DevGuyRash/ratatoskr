@@ -740,7 +740,7 @@ pub(crate) fn request_descriptor(
         && op == format!("link:create:{:?}", declaration.level)
     {
         descriptor.approval_required = declaration.level == LinkLevel::L3;
-        descriptor.ceremony_required &= descriptor.approval_required;
+        descriptor.ceremony_required = descriptor.approval_required;
         if admits(&declaration) {
             descriptor = descriptor.admitting();
         }
@@ -1100,7 +1100,6 @@ fn plan(
         locked: info.kind != crate::SpaceKind::Group,
         // Naming a gateway is the creator accepting its operator as a plaintext recipient.
         gateway_accepted,
-        approval_required: input.level == LinkLevel::L3,
         approved_scope: None,
         confirmed_scope: None,
     };
