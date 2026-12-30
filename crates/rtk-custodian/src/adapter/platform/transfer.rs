@@ -697,8 +697,9 @@ impl Custodian {
                 )
                 .await
             }
-            // https://docs.github.com/en/rest/repos/repos#get-a-repository (read 30 Dec 2026). An
-            // installation's token can always read a repository's metadata.
+            // https://docs.github.com/en/rest/repos/repos#get-a-repository (read 30 Dec 2026). A
+            // token needs the permission "metadata" for it; one without it is refused, and then
+            // nothing is posted.
             Request::Repository => {
                 let path = format!("/repos/{}", repo(&plan.account)?);
                 let (status, body) = self

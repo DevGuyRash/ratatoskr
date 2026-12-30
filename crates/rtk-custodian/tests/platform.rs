@@ -604,7 +604,13 @@ async fn a_tier_h_or_m_rejection_records_the_echo_it_discards() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody() {
-    for (smtp, notify) in [(true, false), (true, true), (false, false)] {
+    // The last server has no IDLE (RFC 2177), and is never asked for it.
+    for (smtp, notify, idles) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
         let env = Env::new();
         let ca = rtk_testkit::TestCa::new();
         let cert = ca.issue_localhost();
@@ -771,9 +777,13 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                 tls.write_all(b"250 queued\r\n").await.unwrap();
             } else {
                 assert_eq!(line(&mut tls).await, b"cap CAPABILITY\r\n");
-                tls.write_all(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN IDLE\r\ncap OK ready\r\n")
-                    .await
-                    .unwrap();
+                let able = if idles { " IDLE" } else { "" };
+                tls.write_all(
+                    format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN{able}\r\ncap OK ready\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(line(&mut tls).await, b"auth AUTHENTICATE PLAIN\r\n");
                 tls.write_all(b"+\r\n").await.unwrap();
                 let auth = line(&mut tls).await;
@@ -793,6 +803,9 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                     tls.write_all(b"* SEARCH\r\nsearch OK empty\r\n")
                         .await
                         .unwrap();
+                    if !idles {
+                        continue;
+                    }
                     assert_eq!(line(&mut tls).await, b"idle IDLE\r\n");
                     tls.write_all(b"+ waiting\r\n* 1 EX").await.unwrap();
                     assert_eq!(line(&mut tls).await, b"DONE\r\n");
@@ -838,6 +851,29 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                     assert_eq!(quiet["uid"], 0);
                     assert_eq!(quiet["uid_validity"], 123);
                 }
+                // A position from before the server numbered the mailbox anew: the answer names the
+                // new number, and the server is asked nothing.
+                let before = Request::Mailbox {
+                    mailbox: "INBOX".into(),
+                    after_uid: 6,
+                    uid_validity: Some(122),
+                    idle: true,
+                };
+                let anew = gate
+                    .call(call(
+                        &creator,
+                        &cell,
+                        &p,
+                        &profile,
+                        &before,
+                        UseEffect::Internal,
+                        &env,
+                    ))
+                    .await;
+                let anew: serde_json::Value =
+                    serde_json::from_slice(&output(&anew, password.as_bytes()).1).unwrap();
+                assert!(anew["mail"].is_null());
+                assert_eq!(anew["uid_validity"], 123);
             }
             let answer = gate
                 .call(call(
@@ -3012,12 +3048,17 @@ impl App {
             ("GET", "/repos/owner/repo/installation") => Reply::Json(404, json!({})),
             ("POST", "/app/installations/42/access_tokens") => {
                 let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
-                // Never more than the bridge needs, whatever else the App may do.
+                // Never more than the bridge needs, whatever else the App may do. "metadata" is for
+                // reading whether the repository is still private.
+                let mut permissions = json!({"contents": "write", "issues": "write"});
+                if let Some(metadata) = self.permissions.get("metadata") {
+                    permissions["metadata"] = metadata.clone();
+                }
                 assert_eq!(
                     body,
                     json!({
                         "repositories": ["repo"],
-                        "permissions": {"contents": "write", "issues": "write"},
+                        "permissions": permissions,
                     })
                 );
                 let n = self

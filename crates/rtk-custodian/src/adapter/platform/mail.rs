@@ -210,7 +210,12 @@ impl Custodian {
             }
         };
         if uid_validity.is_some_and(|v| v != session.validity) {
-            return Err(Outcome::PolicyInputStale.into());
+            // The answer names the new number, and no mail: `after_uid` belongs to the old one.
+            let body = serde_json::to_vec(
+                &serde_json::json!({"uid_validity":session.validity,"uid":after_uid,"mail":null}),
+            )
+            .map_err(|_| fixed_error())?;
+            return Ok((super::Session::Mailbox(session), body));
         }
         let c = &mut session.connection;
         c.begin_operation(limits(), SendProgress::default())?;

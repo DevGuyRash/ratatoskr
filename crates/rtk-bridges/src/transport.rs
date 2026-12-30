@@ -404,6 +404,14 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::ingest::AttachmentSource
         Ok(bytes)
     }
 }
+/// What a mailbox holds after a position in it.
+#[cfg(feature = "email")]
+pub enum MailboxRead {
+    Mail(MailboxEvent),
+    Quiet,
+    /// The server numbered the mailbox anew (UIDVALIDITY), so the position names nothing in it.
+    Renumbered,
+}
 
 #[cfg(feature = "email")]
 pub struct MailboxEvent {
@@ -423,7 +431,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         after_uid: u32,
         uid_validity: Option<u32>,
         idle: bool,
-    ) -> Result<Option<MailboxEvent>> {
+    ) -> Result<MailboxRead> {
         if self.profile.platform != "email" {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -445,7 +453,11 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         let json: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
         let Some(mail) = json.get("mail").and_then(|v| v.as_str()) else {
-            return Ok(None);
+            let now = json.get("uid_validity").and_then(|v| v.as_u64());
+            return Ok(match (uid_validity, now) {
+                (Some(before), Some(now)) if now != u64::from(before) => MailboxRead::Renumbered,
+                _ => MailboxRead::Quiet,
+            });
         };
         let uid = u32::try_from(
             json.get("uid")
@@ -462,7 +474,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         if uid <= after_uid || validity == 0 {
             return Err(Outcome::Malformed.into());
         }
-        Ok(Some(MailboxEvent {
+        Ok(MailboxRead::Mail(MailboxEvent {
             source: format!("email/{}", self.profile.account),
             namespace: self.profile.account.clone(),
             id: format!("{validity}/{uid}"),
@@ -771,21 +783,23 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
         let read = self
             .transport
             .receive_mail(self.credential, "INBOX".into(), after, validity, true)
-            .await;
-        // RFC 9051 §2.3.1.1: the server numbered the mailbox anew, so the position names nothing.
-        // It is read from its start; what was taken before is known by its Message-ID.
-        if validity.is_some()
-            && matches!(&read, Err(crate::Error(Outcome::PolicyInputStale)))
-        {
-            note!(
-                Info,
-                Step::Bridge,
-                "the mailbox was numbered anew and is read from its start"
-            );
-            self.commit_position(registration, vec![Progress::Mail(0, 0)])
-                .await?;
+            .await?;
+        match read {
+            MailboxRead::Mail(mail) => Ok(Some(mail)),
+            MailboxRead::Quiet => Ok(None),
+            // RFC 9051 §2.3.1.1. It is read from its start; what was taken before is known by its
+            // content.
+            MailboxRead::Renumbered => {
+                note!(
+                    Info,
+                    Step::Bridge,
+                    "the mailbox was numbered anew and is read from its start"
+                );
+                self.commit_position(registration, vec![Progress::Mail(0, 0)])
+                    .await?;
+                Ok(None)
+            }
         }
-        read
     }
 }
 impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {

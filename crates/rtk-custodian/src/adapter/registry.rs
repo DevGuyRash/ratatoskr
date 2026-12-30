@@ -99,9 +99,7 @@ pub fn protocols(
     match (adapter, operation, platform) {
         ("ssh", ..) => &[Protocol::Ssh],
         ("postgres", ..) => &[Protocol::Postgres],
-        ("bridge-platform", "send" | "notify", Some("email")) => {
-            &[Protocol::Smtps, Protocol::Smtp]
-        }
+        ("bridge-platform", "send" | "notify", Some("email")) => &[Protocol::Smtps, Protocol::Smtp],
         ("bridge-platform", "receive", Some("email")) => &[Protocol::Imaps, Protocol::Imap],
         _ => &[Protocol::Https],
     }

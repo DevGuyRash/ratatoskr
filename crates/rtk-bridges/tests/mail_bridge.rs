@@ -41,6 +41,10 @@ use world::{NoFiles, SERIAL, Scenario};
 struct Mailbox {
     mails: Mutex<Vec<(u32, String)>>,
     reads: Mutex<Vec<u32>>,
+    /// The number the server gives the mailbox itself; 0 stands for the first, 42.
+    renumbered: std::sync::atomic::AtomicU32,
+    /// The custodian refuses, because what it knows of its own standing is out of date.
+    behind: std::sync::atomic::AtomicBool,
 }
 impl Gate for Mailbox {
     async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
@@ -48,27 +52,42 @@ impl Gate for Mailbox {
             panic!("a mailbox read is a bound use");
         };
         let Request::Mailbox {
-            mailbox, after_uid, ..
+            mailbox,
+            after_uid,
+            uid_validity,
+            idle,
         } = Request::decode(call.content.as_ref().unwrap()).unwrap()
         else {
             panic!("a mailbox read");
         };
         assert_eq!(mailbox, "INBOX");
+        assert!(idle, "the server is asked to say when mail arrives");
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.behind.load(SeqCst) {
+            return Ok(GateAnswer::Refused(Outcome::PolicyInputStale));
+        }
+        let number = match self.renumbered.load(SeqCst) {
+            0 => 42,
+            number => number,
+        };
+        let anew = uid_validity.is_some_and(|known| known != number);
         self.reads.lock().unwrap().push(after_uid);
         let next = self
             .mails
             .lock()
             .unwrap()
             .iter()
-            .find(|(uid, _)| *uid > after_uid)
+            .find(|(uid, _)| !anew && *uid > after_uid)
             .cloned();
         let body = match next {
             Some((uid, mime)) => serde_json::json!({
                 "uid": uid,
-                "uid_validity": 42,
+                "uid_validity": number,
                 "mail": data_encoding::BASE64.encode(mime.as_bytes()),
             }),
-            None => serde_json::json!({}),
+            None => {
+                serde_json::json!({"uid": after_uid, "uid_validity": number, "mail": null})
+            }
         };
         let output = serde_json::to_vec(&serde_json::json!({
             "status": 200,
@@ -256,6 +275,8 @@ async fn scenario() {
             ),
         ]),
         reads: Mutex::default(),
+        renumbered: Default::default(),
+        behind: Default::default(),
     });
     struct Shared(Arc<Mailbox>);
     impl Gate for Shared {
@@ -314,6 +335,61 @@ async fn scenario() {
     // The first pass read from the start; the second resumed after the last committed UID.
     assert_eq!(*mailbox.reads.lock().unwrap(), [0, 1, 2, 2]);
     assert_eq!(s.bridged_messages().await.len(), 1);
+
+    // A custodian that is behind says nothing about the mailbox: its position stays.
+    use std::sync::atomic::Ordering::SeqCst;
+    let pass = || {
+        s.bridge
+            .inbound_pass(&registration, &source, &NoFiles, &*s.m)
+    };
+    mailbox.behind.store(true, SeqCst);
+    let behind = pass().await;
+    assert!(
+        !matches!(&behind, Ok(report) if report.deferred.is_none()),
+        "{behind:?}"
+    );
+    mailbox.behind.store(false, SeqCst);
+    mailbox.reads.lock().unwrap().clear();
+    assert_eq!(pass().await.unwrap(), InboundReport::default());
+    assert_eq!(*mailbox.reads.lock().unwrap(), [2]);
+
+    // The server numbers the mailbox anew. It is read from its start, and what the space has
+    // already is not sealed again. Mail the mailbox's own server took a day before the bridge was
+    // attached was not sent to this space; the date the sender wrote says nothing about that.
+    let taken = |ago: u64, id: &str, text: &str| {
+        let at = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() / 1000 - ago;
+        let at = time::OffsetDateTime::from_unix_timestamp(i64::try_from(at).unwrap()).unwrap();
+        format!(
+            "Received: from out.example.test by mail.example.test; {}\r\n{}",
+            at.format(&time::format_description::well_known::Rfc2822)
+                .unwrap(),
+            mail("stranger@example.test", id, text)
+        )
+    };
+    mailbox.renumbered.store(43, SeqCst);
+    {
+        let mut mails = mailbox.mails.lock().unwrap();
+        let first = mails[0].1.clone();
+        *mails = vec![
+            (1, first),
+            (2, taken(86_400, "old@mail.example.test", "from yesterday")),
+            (3, taken(0, "new@mail.example.test", "from today")),
+        ];
+    }
+    let mut dropped = Vec::new();
+    for _ in 0..4 {
+        let report = pass().await.unwrap();
+        assert_eq!(report.deferred, None, "{report:?}");
+        dropped.extend(report.dropped);
+    }
+    assert_eq!(dropped, [Outcome::PolicyDenied], "yesterday's mail alone");
+    let texts: Vec<_> = s
+        .bridged_messages_count(2)
+        .await
+        .iter()
+        .map(|message| message["text"].as_str().unwrap().trim_end().to_owned())
+        .collect();
+    assert_eq!(texts, ["hello from the mailbox", "from today"]);
 }
 
 /// Relay-sealed mail (PRD §17.6, §4.11): the attacher's certificate reaches the bridge in the
@@ -624,6 +700,8 @@ async fn signed_mail() {
     let mailbox = Arc::new(Mailbox {
         mails: Mutex::new((1..).zip(mails.drain(..)).collect()),
         reads: Mutex::default(),
+        renumbered: Default::default(),
+        behind: Default::default(),
     });
     let source = CustodianInbound {
         transport: Arc::new(CustodianPlatform::with_gate(
