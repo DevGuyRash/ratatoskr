@@ -246,20 +246,20 @@ async fn show_code(
     } else {
         crate::roles::enrollment::require_registration(runtime).await?;
     }
-    if let Some(agent) = agent {
-        if let Err(error) = agent.enroll(runtime, input).await {
-            eprintln!(
-                "Enrollment has completed but the external binding was not confirmed. Check key list before retrying with device sign. Continue to save your recovery code."
-            );
-            rtk_env::log::note!(
-                Warn,
-                rtk_env::log::Step::Admission,
-                "enrolled device could not confirm its external identity statement",
-                outcome = error.outcome()
-            );
-            show_recovery_sheet(runtime, recipient, state, input).await?;
-            return Err(error);
-        }
+    if let Some(agent) = agent
+        && let Err(error) = agent.enroll(runtime, input).await
+    {
+        eprintln!(
+            "Enrollment has completed but the external binding was not confirmed. Check key list before retrying with device sign. Continue to save your recovery code."
+        );
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Admission,
+            "enrolled device could not confirm its external identity statement",
+            outcome = error.outcome()
+        );
+        show_recovery_sheet(runtime, recipient, state, input).await?;
+        return Err(error);
     }
     show_recovery_sheet(runtime, recipient, state, input).await
 }

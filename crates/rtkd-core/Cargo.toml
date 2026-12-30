@@ -15,7 +15,7 @@ test-support = []
 calls = ["dep:rtk-calls", "rtk-sdk/calls"]
 # Telephones in calls: the voice bridge, which needs both a bridge and call media (§6.14, §17.6).
 voice = ["notify", "calls", "rtk-bridges/voice", "dep:tokio-tungstenite"]
-openpgp = ["rtk-authority/openpgp"]
+openpgp = ["rtk-authority/openpgp", "rtk-sdk/openpgp"]
 smime = ["rtk-authority/smime", "rtk-sdk/smime"]
 opaque = ["rtk-authority/opaque"]
 wasmtime = ["rtk-wasm/wasmtime"]
