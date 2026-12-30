@@ -35,9 +35,14 @@
 //!   link comes up after a partition. Each carries the principal's credential, so a peer checks
 //!   under the org's pinned root that the principal belongs to an org the sender speaks for; it
 //!   then commits the revocation journal-first to its own authority journal, enforces it like
-//!   its own (§18.6), and relays it to its other peers along the same route rules, so a
+//!   its own (§18.6), and sends it from that journal to its other peers, so a
 //!   sequencer behind a forwarding broker gets it too. A link coming up carries every revocation
-//!   the broker holds for the orgs the peer does not speak for.
+//!   the broker holds for the orgs the peer does not speak for. One that no authority key held here
+//!   proves takes no effect and holds up none behind it: it is kept until those keys change
+//!   (`crate::unproven`).
+//!   Space-scoped secret ends use signed member notices on their own
+//!   bounded lane behind revocations. They replay by member cursor before ordinary
+//!   items, without giving a nonmember peer a copy of the journal.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
 //! - **Introductions.** A sender's requests about an introduction to a principal of a peer's org go
@@ -61,9 +66,10 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
+use crate::DeviceAddress;
 use futures::{SinkExt, StreamExt};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_kt::LookupIdentifier;
@@ -72,17 +78,19 @@ use rtk_proto::{
     Statement,
 };
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, OrgId, Outcome, SpaceId, Timestamp};
+use rtk_types::{DurationMs, OrgId, Outcome, SpaceId, Timestamp};
 use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
+use crate::authority::Foreign;
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::router::Router;
 use crate::session::{Session, Sessions};
+use crate::unproven::ForeignRevocation;
 
 /// The hop limit a forwarded message starts with: a home broker, at most three forwarding
 /// brokers, and the sequencer.
@@ -91,10 +99,14 @@ pub const MAX_HOPS: u8 = 4;
 const MAX_PATH: usize = 8;
 /// How long a forwarded request or query waits for its answer.
 pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(30);
-/// How long a locate query waits for each peer.
-pub(crate) const LOCATE_WAIT: Duration = Duration::from_secs(5);
+/// How long a locate query on behalf of another broker waits for each peer, before halving.
+const LOCATE_WAIT: Duration = Duration::from_secs(5);
+/// Each level of a nested locate query waits half as long as the one that asked it.
+fn nested_wait(path: &[BrokerId]) -> Duration {
+    LOCATE_WAIT / 2u32.saturating_pow(path.len().min(8) as u32)
+}
 /// A link with nothing to say sends a ping this often; one silent for four times as long ends.
-const HEARTBEAT: Duration = Duration::from_secs(10);
+pub(crate) const HEARTBEAT: Duration = Duration::from_secs(10);
 /// Messages queued on each of a link's lanes before senders wait.
 const LANE: usize = 256;
 /// Message IDs remembered for deduplication.
@@ -318,7 +330,7 @@ pub enum PeerMessage {
         /// Its route.
         route: Route,
         /// The device.
-        device: DeviceId,
+        device: DeviceAddress,
         /// The frame.
         frame: Frame,
     },
@@ -327,7 +339,7 @@ pub enum PeerMessage {
     /// cursors.
     Ended {
         /// The device.
-        device: DeviceId,
+        device: DeviceAddress,
         /// The device's session at its home broker.
         session: SessionId,
     },
@@ -403,6 +415,37 @@ pub enum PeerMessage {
     },
     /// A heartbeat.
     Ping,
+    /// The hosting log cannot answer an exact lookup (§13.9, §18.1).
+    LookupUnavailable {
+        id: u64,
+    },
+    /// The retained checkpoint is durable. This does not acknowledge any entries.
+    JournalStored([u8; 32]),
+    /// Passive feedback from the holder. Never used as recovery evidence.
+    MirrorStatus {
+        stored: u64,
+        target: u64,
+        problem: Option<crate::mirror::Problem>,
+    },
+    /// Authenticated owner fetching its own sealed journal on a recovery-only connection.
+    FetchJournals(Signed<PeerHello>),
+    JournalCoverage(crate::mirror::Coverage),
+    FetchEntries,
+    /// Ask for one committed successor, never beyond the advertised head.
+    JournalNext {
+        request_id: u64,
+        evidence: bool,
+        after: rtk_proto::JournalHead,
+    },
+    /// Part of a checkpoint bundle or sealed page. A page with just the request ID
+    /// means the requested successor is unavailable. A first part replaces a partial retry.
+    JournalPart {
+        checkpoint: bool,
+        first: bool,
+        last: bool,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
 }
 
 impl PeerMessage {
@@ -430,13 +473,12 @@ fn message_id(label: &str, parts: &[&[u8]]) -> [u8; 32] {
     rtk_crypto::sha256(&input)
 }
 
-/// A connected link's two lanes.
+/// Authority replay, scoped secret ends and ordinary traffic have separate bounded queues.
 #[derive(Clone)]
 struct Link {
     ready: Arc<LinkReady>,
-    priority: mpsc::Sender<PeerMessage>,
+    ends: mpsc::Sender<PeerMessage>,
     normal: mpsc::Sender<PeerMessage>,
-    epoch: u64,
     /// Ends the link. A revocation that cannot be handed over, or that the peer's side could
     /// not apply for a passing reason, resets the link: when it comes up again, every
     /// revocation of a homed principal is sent again in full (§18.6), so none is lost while
@@ -444,10 +486,30 @@ struct Link {
     reset: tokio_util::sync::CancellationToken,
 }
 
+impl Link {
+    // Only sequencer notices go ahead. A request is still subject to
+    // session ordering and the space actor's authorization and rate limit.
+    fn lane(&self, message: &PeerMessage) -> &mpsc::Sender<PeerMessage> {
+        if let PeerMessage::Deliver { frame, .. } = message
+            && frame.is::<crate::wire::NoticeDeliver>()
+            && let Ok(notice) = frame.open::<crate::wire::NoticeDeliver>()
+            && matches!(notice.notice, crate::wire::Notice::SecretRevoked(_))
+        {
+            return &self.ends;
+        }
+        &self.normal
+    }
+}
+
 #[derive(Default)]
 struct LinkReady {
+    // One outstanding offer. The durable retained file owns the latest snapshot.
+    offer: tokio::sync::Notify,
     incoming: std::sync::atomic::AtomicBool,
     outgoing: std::sync::atomic::AtomicBool,
+    /// One of the peer's revocations could neither be applied nor kept as things stood here. For the
+    /// rest of this link no checkpoint moves, so the next one brings it again.
+    turned_away: OnceLock<crate::unproven::Look>,
 }
 
 impl LinkReady {
@@ -483,18 +545,33 @@ impl Homes {
 }
 
 /// Whether one more device can be remembered. At [`RELAYS`] those whose last session ended are forgotten.
-fn has_room(homes: &mut HashMap<DeviceId, Homes>) -> bool {
+fn has_room(homes: &mut HashMap<DeviceAddress, Homes>) -> bool {
     if homes.len() >= RELAYS {
         homes.retain(|_, known| !known.over.is_cancelled());
     }
     homes.len() < RELAYS
 }
 
-/// A proxied session here and the device's home session it serves.
-#[derive(Clone)]
+type Urgent = (crate::wire::Recipient, Arc<crate::hub::LiveItem>);
+
+/// One subscription per device, even when its home session reaches us over several links.
 struct Proxied {
+    ends: mpsc::Sender<Urgent>,
+    peers: BTreeSet<BrokerId>,
     home: SessionId,
     session: Arc<Session>,
+}
+
+impl Proxied {
+    /// Keep serving while another route to the same home session remains.
+    fn disconnect(&mut self, peer: BrokerId) -> bool {
+        self.peers.remove(&peer);
+        if self.peers.is_empty() {
+            self.session.closer.close(Outcome::TargetUnavailable);
+            return false;
+        }
+        true
+    }
 }
 
 /// A device whose requests this broker relays toward a sequencer: the broker they came from
@@ -549,7 +626,6 @@ pub(crate) struct Federation {
     pub(crate) sessions: Arc<Sessions>,
     pub(crate) router: Arc<Router>,
     links: Mutex<BTreeMap<BrokerId, Link>>,
-    link_epoch: AtomicU64,
     next_id: AtomicU64,
     /// The questions waiting for an answer, with the peer asked. An entry leaves when its
     /// answer arrives, when its asker stops waiting (whatever the reason), or when the link to
@@ -560,15 +636,19 @@ pub(crate) struct Federation {
     /// beyond it.
     routes: Mutex<HashMap<SpaceId, (BrokerId, u8)>>,
     /// The devices whose requests this broker relays, by the next broker toward the sequencer.
-    relayed: Mutex<HashMap<(BrokerId, DeviceId), Relay>>,
-    /// Proxied sessions of peer-homed devices, by peer and device.
-    proxied: Mutex<HashMap<(BrokerId, DeviceId), Proxied>>,
+    relayed: Mutex<HashMap<(BrokerId, DeviceAddress), Relay>>,
+    /// Proxied sessions of peer-homed devices.
+    proxied: Mutex<HashMap<DeviceAddress, Proxied>>,
     /// The home sessions of peers' devices, for as long as the link is up. At most [`RELAYS`] devices of each peer.
-    homes: Mutex<HashMap<BrokerId, HashMap<DeviceId, Homes>>>,
-    /// Serializes proxied-session creation.
-    creating: tokio::sync::Mutex<()>,
+    homes: Mutex<HashMap<BrokerId, HashMap<DeviceAddress, Homes>>>,
+    /// Only requests for the same device wait for its proxy's standing checks.
+    creating: Mutex<HashMap<DeviceAddress, Weak<tokio::sync::Mutex<()>>>>,
+    /// How many revocations were confirmed. A change wakes links following the applied revocation index.
+    pub(crate) revocations: watch::Sender<u64>,
+    /// Asks for the kept ones to be judged again.
+    pub(crate) keys_changed: tokio::sync::Notify,
     /// The peers each homed device's session forwarded to, with that session.
-    forwarded: Mutex<HashMap<DeviceId, BTreeMap<BrokerId, SessionId>>>,
+    forwarded: Mutex<HashMap<DeviceAddress, BTreeMap<BrokerId, SessionId>>>,
     seen: Mutex<Seen>,
     /// The other members of this broker's cluster. They share its store, so none has a space that it
     /// does not know.
@@ -593,24 +673,15 @@ impl rtk_net::Dns for PeerDns {
 }
 
 impl Federation {
-    pub(crate) fn mirror_heads(&self, heads: &crate::WitnessedHeads) {
-        let links: Vec<_> = self
+    pub(crate) fn mirror_heads(&self) {
+        for link in self
             .links
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(_, link)| link.ready.outgoing.load(Ordering::Acquire))
-            .map(|(peer, link)| (*peer, link.clone()))
-            .collect();
-        for (peer, link) in links {
-            if self.require_trust(peer).is_ok()
-                && link
-                    .normal
-                    .try_send(PeerMessage::JournalHeads(Box::new(heads.clone())))
-                    .is_err()
-            {
-                // Informational snapshots use the ordinary best-effort lane (§19).
-                tracing::warn!(?peer, "journal head mirror lane unavailable");
+            .values()
+        {
+            if link.ready.outgoing.load(Ordering::Acquire) {
+                link.ready.offer.notify_one();
             }
         }
     }
@@ -714,15 +785,7 @@ impl Federation {
             clock.clone(),
         )
         .map_err(|_| config("unusable TLS identity or peer CA"))?;
-        let room = |peer: &BrokerId| {
-            let room = Room {
-                all: Semaphore::new(IN_FLIGHT),
-                others: Semaphore::new(OTHERS),
-                additions: Semaphore::new(ADDITIONS),
-            };
-            (*peer, room)
-        };
-        let rooms = peers.keys().map(room).collect();
+        let rooms = peers.keys().map(|peer| (*peer, Room::new())).collect();
         Ok(Self {
             id,
             clock,
@@ -735,7 +798,6 @@ impl Federation {
             sessions,
             router,
             links: Mutex::new(BTreeMap::new()),
-            link_epoch: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             rooms,
@@ -743,7 +805,9 @@ impl Federation {
             relayed: Mutex::new(HashMap::new()),
             proxied: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
-            creating: tokio::sync::Mutex::new(()),
+            creating: Mutex::default(),
+            revocations: watch::Sender::new(0),
+            keys_changed: tokio::sync::Notify::new(),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
             cluster: OnceLock::new(),
@@ -766,14 +830,32 @@ impl Federation {
             .map(|(id, _)| *id)
     }
 
-    /// The peer hosting the KT of a handle's domain, if any.
-    pub(crate) fn kt_home(&self, handle: &str) -> Option<BrokerId> {
-        let (_, domain) = handle.rsplit_once('@')?;
-        let domain = domain.to_ascii_lowercase();
+    /// A routed question needs one destination. Overlapping pins neither select
+    /// the first broker nor show that a name is absent from both logs.
+    fn unique_route(&self, hosts: impl Fn(&Peer) -> bool) -> BrokerResult<Option<BrokerId>> {
+        let mut routes = self.peers.iter().filter(|(_, peer)| hosts(peer));
+        let first = routes.next().map(|(id, _)| *id);
+        if routes.next().is_some() {
+            return Err(BrokerError::refused(Outcome::TargetUnavailable));
+        }
+        Ok(first)
+    }
+
+    /// Pins for an organization are routes, not a choice of one authoritative log.
+    pub(crate) fn homes(&self, org: OrgId) -> impl Iterator<Item = BrokerId> + '_ {
         self.peers
             .iter()
-            .find(|(_, peer)| peer.handle_domains.contains(&domain))
+            .filter(move |(_, peer)| peer.orgs.contains(&org))
             .map(|(id, _)| *id)
+    }
+
+    /// The peer hosting the KT of a handle's domain, if any.
+    pub(crate) fn kt_home(&self, handle: &str) -> BrokerResult<Option<BrokerId>> {
+        let Some((_, domain)) = handle.rsplit_once('@') else {
+            return Ok(None);
+        };
+        let domain = domain.to_ascii_lowercase();
+        self.unique_route(|peer| peer.handle_domains.contains(&domain))
     }
 
     pub(crate) fn peer_key(&self, peer: BrokerId) -> Option<VerifyingKey> {
@@ -855,16 +937,40 @@ impl Federation {
         Ok(())
     }
 
+    /// A revocation is about to be confirmed. From here on no link sends anything of its lower lanes
+    /// before it (§18.6).
+    pub(crate) fn confirmed_revocation(&self) {
+        self.revocations.send_modify(|count| *count += 1);
+    }
+
     /// Whether a link to `peer` is up.
     pub(crate) fn is_linked(&self, peer: BrokerId) -> bool {
         self.link(peer).is_some()
     }
 
-    /// Queue `message` for `peer` on its ordinary lane, waiting for room; false when there is
+    /// A busy delivery pump may already be waiting for room on the ordinary
+    /// lane. Offer the signed notice separately, with the same route ID.
+    /// The regular subscription retains it for cursor replay in all cases.
+    pub(crate) fn hurry_end(
+        &self,
+        recipient: crate::wire::Recipient,
+        session: SessionId,
+        item: &Arc<crate::hub::LiveItem>,
+    ) {
+        let proxied = self.proxied.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = proxied
+            .get(&(recipient.principal, recipient.device))
+            .filter(|p| p.session.id == session)
+        {
+            let _ = p.ends.try_send((recipient, item.clone()));
+        }
+    }
+
+    /// Queue `message` for `peer`, waiting for room; false when there is
     /// no link.
     async fn send(&self, peer: BrokerId, message: PeerMessage) -> bool {
         match self.link(peer) {
-            Some(link) => link.normal.send(message).await.is_ok(),
+            Some(link) => link.lane(&message).send(message).await.is_ok(),
             None => false,
         }
     }
@@ -885,6 +991,7 @@ impl Federation {
         build: impl FnOnce(u64) -> PeerMessage,
     ) -> Result<PeerMessage, Silence> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let link = self.link(peer).ok_or(Silence::NotAsked)?;
         let question = build(id);
         let until = tokio::time::Instant::now() + ANSWER_WAIT;
         let room = self.rooms.get(&peer).ok_or(Silence::NotAsked)?;
@@ -913,13 +1020,16 @@ impl Federation {
             federation: self,
             id,
         };
-        match tokio::time::timeout_at(until, self.send(peer, question)).await {
-            Ok(true) => {}
+        match tokio::time::timeout_at(until, link.normal.send(question)).await {
+            Ok(Ok(())) => {}
             _ => return Err(Silence::NotAsked),
         }
-        match tokio::time::timeout_at(until, answer).await {
-            Ok(Ok(answer)) => Ok(answer),
-            _ => Err(Silence::NoAnswer),
+        tokio::select! {
+            result = tokio::time::timeout_at(until, answer) => match result {
+                Ok(Ok(answer)) => Ok(answer),
+                _ => Err(Silence::NoAnswer),
+            },
+            () = link.reset.cancelled() => Err(Silence::NoAnswer),
         }
     }
 
@@ -936,8 +1046,12 @@ impl Federation {
 
     /// The peer through which this broker reaches `space`'s sequencer, asking every peer when it
     /// is not known. `target-unavailable` when none has it and one could not be asked: that one may.
-    pub(crate) async fn locate(&self, space: SpaceId) -> BrokerResult<Option<BrokerId>> {
-        match self.locate_from(space, &[]).await {
+    pub(crate) async fn locate(
+        &self,
+        space: SpaceId,
+        wait: Duration,
+    ) -> BrokerResult<Option<BrokerId>> {
+        match self.locate_from(space, &[], wait).await {
             (Some((peer, _)), _) => Ok(Some(peer)),
             (None, true) => Ok(None),
             (None, false) => Err(BrokerError::refused(Outcome::TargetUnavailable)),
@@ -946,13 +1060,13 @@ impl Federation {
 
     /// The next broker toward `space`'s sequencer and the forwarding brokers beyond it, for a
     /// question that already passed through `path`: never one of those brokers, and the answer
-    /// with the fewest forwarding brokers. Each level of a nested question waits half as long
-    /// as the one that asked it. With it, whether every peer asked has answered; one of the own
-    /// cluster need not.
+    /// with the fewest forwarding brokers. With it, whether every peer asked has answered within
+    /// `wait`; one of the own cluster need not.
     async fn locate_from(
         &self,
         space: SpaceId,
         path: &[BrokerId],
+        wait: Duration,
     ) -> (Option<(BrokerId, u8)>, bool) {
         let known = self
             .routes
@@ -968,7 +1082,6 @@ impl Federation {
         }
         let mut asked = path.to_vec();
         asked.push(self.id);
-        let wait = LOCATE_WAIT / 2u32.saturating_pow(path.len().min(8) as u32);
         let queries = self
             .peers
             .keys()
@@ -1042,13 +1155,14 @@ impl Federation {
         // This says nothing about an earlier try of the same request, which the peer may have taken.
         self.require_trust(peer)
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
-        let device = session.caller.device;
+        let device = session.caller.address();
         let route = Route::new(
             self.id,
             message_id(
                 "ratatoskr.federation.request",
                 &[
-                    device.as_bytes(),
+                    device.0.as_bytes(),
+                    device.1.as_bytes(),
                     session.id.as_bytes(),
                     &frame.corr.to_be_bytes(),
                     &frame.encode()?,
@@ -1103,7 +1217,7 @@ impl Federation {
     fn arrived(
         &self,
         peer: BrokerId,
-        device: DeviceId,
+        device: DeviceAddress,
         home: SessionId,
     ) -> Option<(CancellationToken, Option<SessionId>)> {
         let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1132,7 +1246,7 @@ impl Federation {
 
     /// `peer` says that `device`'s home session `home` ended. That stays known, for a request of it may
     /// still be on its way.
-    fn left(&self, peer: BrokerId, device: DeviceId, home: SessionId) {
+    fn left(&self, peer: BrokerId, device: DeviceAddress, home: SessionId) {
         let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
         let homes = homes.entry(peer).or_default();
         if let Some(known) = homes.get_mut(&device) {
@@ -1148,7 +1262,7 @@ impl Federation {
     }
 
     /// The relay of `device`'s requests toward `next`, if this broker relays them.
-    fn relay_of(&self, next: BrokerId, device: DeviceId) -> Option<Relay> {
+    fn relay_of(&self, next: BrokerId, device: DeviceAddress) -> Option<Relay> {
         self.relayed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1158,7 +1272,7 @@ impl Federation {
 
     /// End the relays of `device`'s home session `home` that pass through `peer`, on either
     /// side; the brokers on their other side, to hear of it.
-    fn end_relays(&self, peer: BrokerId, device: DeviceId, home: SessionId) -> Vec<BrokerId> {
+    fn end_relays(&self, peer: BrokerId, device: DeviceAddress, home: SessionId) -> Vec<BrokerId> {
         let mut relayed = self.relayed.lock().unwrap_or_else(|e| e.into_inner());
         let mut others = Vec::new();
         relayed.retain(|(next, relayed_device), relay| {
@@ -1178,40 +1292,40 @@ impl Federation {
         others
     }
 
-    /// Relay a peer's authority event to every other connected peer not on its route, on the
-    /// priority lane; a lane with no room resets its link, which replays every revocation when
-    /// it comes back up.
-    fn relay_authority(&self, route: &Route, message: impl Fn(Route) -> PeerMessage) {
-        if route.hops_left <= 1 {
-            return;
+    pub(crate) fn pinned(&self) -> impl Iterator<Item = BrokerId> + '_ {
+        self.peers.keys().copied()
+    }
+
+    /// Judge the peers' revocations that wait for a proof again, soon: an org's authority keys may
+    /// have changed here.
+    pub(crate) fn judge_unproven(&self) {
+        self.keys_changed.notify_waiters();
+    }
+
+    /// Only a fully synchronized link may restart to recover from overflow.
+    /// Capture its cancellation token so a later look cannot reset a replacement link.
+    pub(crate) fn turned_away(
+        &self,
+        peer: BrokerId,
+    ) -> Option<(crate::unproven::Look, tokio_util::sync::CancellationToken)> {
+        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        let link = links.get(&peer)?;
+        if !link.ready.complete() {
+            return None;
         }
-        let mut path = route.path.clone();
-        path.push(self.id);
-        let onward = Route {
-            message: route.message,
-            path,
-            hops_left: route.hops_left - 1,
-        };
-        let links: Vec<(BrokerId, Link)> = self
-            .links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(peer, _)| !route.path.contains(peer))
-            .map(|(peer, link)| (*peer, link.clone()))
-            .collect();
-        for (_, link) in links {
-            if let Err(mpsc::error::TrySendError::Full(_)) =
-                link.priority.try_send(message(onward.clone()))
-            {
-                tracing::warn!("federation priority lane full; link reset to replay revocations");
-                link.reset.cancel();
-            }
-        }
+        Some((*link.ready.turned_away.get()?, link.reset.clone()))
+    }
+
+    /// The orgs that `peer` speaks for.
+    pub(crate) fn orgs_of(&self, peer: BrokerId) -> impl Iterator<Item = OrgId> + '_ {
+        let pinned = self.peers.get(&peer);
+        pinned
+            .into_iter()
+            .flat_map(|peer| peer.orgs.iter().copied())
     }
 
     /// A homed device's session ended: its proxied sessions at peers end too.
-    pub(crate) fn session_ended(&self, device: DeviceId, session: SessionId) {
+    pub(crate) fn session_ended(&self, device: DeviceAddress, session: SessionId) {
         let peers: Vec<BrokerId> = {
             let mut forwarded = self.forwarded.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = forwarded.get_mut(&device) else {
@@ -1234,7 +1348,7 @@ impl Federation {
     }
 
     /// The home session of `device` that forwarded to `peer`, if any.
-    fn forwarded_session(&self, device: DeviceId, peer: BrokerId) -> Option<SessionId> {
+    fn forwarded_session(&self, device: DeviceAddress, peer: BrokerId) -> Option<SessionId> {
         self.forwarded
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1300,7 +1414,28 @@ impl Federation {
         certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
         permission: rtk_proto::Signed<crate::identity_admission::JournalPermission>,
     ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
-        let peer = self.home_of(org).ok_or_else(BrokerError::not_found)?;
+        let mut answers: futures::stream::FuturesUnordered<_> = self
+            .homes(org)
+            .map(|peer| self.ask_admission(peer, org, &certificate, &permission))
+            .collect();
+        let mut refusal = BrokerError::not_found();
+        while let Some(answer) = answers.next().await {
+            match answer {
+                Ok(proof) => return Ok(proof),
+                Err(BrokerError::Refused(Outcome::NotFound)) => {}
+                Err(error) => refusal = error,
+            }
+        }
+        Err(refusal)
+    }
+
+    async fn ask_admission(
+        &self,
+        peer: BrokerId,
+        org: OrgId,
+        certificate: &rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+        permission: &rtk_proto::Signed<crate::identity_admission::JournalPermission>,
+    ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
         let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
         self.require_trust(peer).map_err(|_| unavailable())?;
         match self
@@ -1314,10 +1449,10 @@ impl Federation {
             Ok(PeerMessage::AdmissionValidated {
                 validation: Some(validation),
                 ..
-            }) if validation.statement.certificate == certificate
-                && validation.statement.permission == permission =>
+            }) if &validation.statement.certificate == certificate
+                && &validation.statement.permission == permission =>
             {
-                validation.verify(&self.peers[&peer].key)?;
+                validation.verify(&self.peers[&peer].key)?.check_home(org)?;
                 Ok(*validation)
             }
             Ok(_) => Err(BrokerError::not_found()),
@@ -1331,43 +1466,13 @@ impl Federation {
         &self,
         peer: BrokerId,
         identifier: LookupIdentifier,
-    ) -> Option<Vec<u8>> {
+    ) -> BrokerResult<Option<Vec<u8>>> {
         match self
             .ask(peer, |id| PeerMessage::Lookup { id, identifier })
             .await
         {
-            Ok(PeerMessage::Found { response, .. }) => response,
-            _ => None,
-        }
-    }
-
-    /// Send a homed principal's authority event to every connected peer, on the priority lane.
-    pub(crate) fn broadcast(
-        &self,
-        credential: &Signed<PrincipalCredential>,
-        event: &AuthorityEvent,
-    ) {
-        let Ok(key) = event.dedup_key() else { return };
-        let message = PeerMessage::Authority {
-            route: Route::new(self.id, key.0),
-            credential: Box::new(credential.clone()),
-            event: Box::new(event.clone()),
-        };
-        let links: Vec<Link> = self
-            .links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for link in links {
-            if let Err(mpsc::error::TrySendError::Full(_)) = link.priority.try_send(message.clone())
-            {
-                // A full priority lane: reset the link, which replays every revocation when it
-                // comes back up.
-                tracing::warn!("federation priority lane full; link reset to replay revocations");
-                link.reset.cancel();
-            }
+            Ok(PeerMessage::Found { response, .. }) => Ok(response),
+            _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
         }
     }
 }
@@ -1375,11 +1480,34 @@ impl Federation {
 /// What this broker may have open at one peer: as much as the peer works on at once, for past that it
 /// answers nothing. Further questions wait for room, so a silent peer holds up only its own.
 struct Room {
+    fetch: Semaphore,
+    page: Arc<Semaphore>,
+    checkpoint: Arc<Semaphore>,
+    reply: Arc<Semaphore>,
+    /// Only one link may use the peer's session tables, through the end of cleanup.
+    serving: tokio::sync::Mutex<()>,
+    latest: Mutex<CancellationToken>,
     all: Semaphore,
     /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
     others: Semaphore,
     /// Of those, [`PeerMessage::ValidateAdmission`] ([`ADDITIONS`]).
     additions: Semaphore,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            serving: tokio::sync::Mutex::new(()),
+            latest: Mutex::new(CancellationToken::new()),
+            fetch: Semaphore::new(1),
+            page: Arc::new(Semaphore::new(1)),
+            checkpoint: Arc::new(Semaphore::new(1)),
+            reply: Arc::new(Semaphore::new(1)),
+            all: Semaphore::new(IN_FLIGHT),
+            others: Semaphore::new(OTHERS),
+            additions: Semaphore::new(ADDITIONS),
+        }
+    }
 }
 
 /// Why a peer's answer to a question is missing.
@@ -1444,6 +1572,20 @@ async fn send_or_reset(
     }
 }
 
+/// Wait until as many revocations are `caught` as were `confirmed`.
+async fn level(caught: &mut watch::Receiver<u64>, confirmed: &watch::Sender<u64>) {
+    loop {
+        let queued = *caught.borrow_and_update();
+        if queued >= *confirmed.borrow() {
+            return;
+        }
+        if caught.changed().await.is_err() {
+            // The worker ended, and the link with it.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Check a route header of a message `from` a peer: it names the peer last, has hops left,
 /// never already passed through this broker, and is not over-long.
 fn route_ok(route: &Route, from: BrokerId, here: BrokerId) -> bool {
@@ -1483,14 +1625,16 @@ impl Wire {
     }
 
     /// The next message; `None` when the link ended.
-    async fn recv(&mut self) -> Option<PeerMessage> {
+    async fn recv(&mut self) -> Option<(PeerMessage, usize)> {
         loop {
             let message = match self {
                 Wire::Out(ws) => ws.receive().await.ok().flatten(),
                 Wire::In(ws) => ws.next().await.and_then(Result::ok),
             }?;
             match message {
-                Message::Binary(bytes) => return PeerMessage::decode(&bytes).ok(),
+                Message::Binary(bytes) => {
+                    return Some((PeerMessage::decode(&bytes).ok()?, bytes.len()));
+                }
                 Message::Close(_) => return None,
                 _ => {}
             }
@@ -1532,6 +1676,13 @@ where
         return;
     };
     shared.tracker.spawn(accept(shared.clone(), listener));
+    for peer in federation.pinned() {
+        shared.tracker.spawn(crate::unproven::run(
+            shared.clone(),
+            federation.clone(),
+            peer,
+        ));
+    }
     for (peer, org, source, network) in &federation.logs {
         shared.tracker.spawn(crate::peer_trust::watch(
             shared.clone(),
@@ -1685,13 +1836,37 @@ where
     .await;
     let mut wire = Wire::In(Box::new(ws));
     let hello = within(cancel, deadline, "peer hello deadline", wire.recv()).await?;
-    let Some(PeerMessage::Hello(hello)) = hello else {
-        return Err(BrokerError::refused(Outcome::SignatureInvalid));
+    let (hello, fetch) = match hello {
+        Some((PeerMessage::Hello(hello), _)) => (hello, false),
+        Some((PeerMessage::FetchJournals(hello), _)) => (hello, true),
+        _ => return Err(BrokerError::refused(Outcome::SignatureInvalid)),
     };
     let peer = hello.statement.from;
     check_hello(&shared, &federation, &hello, exporter)?;
-    wire.send(&PeerMessage::Hello(sign_hello(&shared, peer, exporter)?))
-        .await?;
+    let reply = PeerMessage::Hello(sign_hello(&shared, peer, exporter)?);
+    if fetch {
+        let room = federation
+            .rooms
+            .get(&peer)
+            .ok_or_else(BrokerError::not_found)?;
+        let _slot = room
+            .fetch
+            .try_acquire()
+            .map_err(|_| BrokerError::Failed("partner fetch in progress"))?;
+        within(
+            cancel,
+            HEARTBEAT,
+            "partner reply deadline",
+            wire.send(&reply),
+        )
+        .await??;
+        let file = crate::mirror::path(&shared.mirror_directory, peer);
+        return tokio::select! {
+            result=serve_copy(&shared,&federation,peer,file,wire)=>result,
+            ()=cancel.cancelled()=>Ok(()),
+        };
+    }
+    wire.send(&reply).await?;
     run_link(shared, peer, wire).await;
     Ok(())
 }
@@ -1741,22 +1916,35 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    verify_hello(
+        federation,
+        hello,
+        exporter,
+        shared.broker_id(),
+        shared.now(),
+        shared.limits.replay_window_ms,
+    )
+}
+fn verify_hello(
+    federation: &Federation,
+    hello: &Signed<PeerHello>,
+    exporter: [u8; 32],
+    local: BrokerId,
+    now: rtk_types::Timestamp,
+    window: u64,
+) -> BrokerResult<()> {
     let refused = || BrokerError::refused(Outcome::SignatureInvalid);
     let peer = federation
         .peers
         .get(&hello.statement.from)
         .ok_or_else(refused)?;
     let statement = hello.verify(&peer.key).map_err(|_| refused())?;
-    let now = shared.now();
     let skew = if statement.at > now {
         statement.at.saturating_since(now)
     } else {
         now.saturating_since(statement.at)
     };
-    if statement.to != shared.broker_id()
-        || statement.exporter != exporter
-        || skew.as_millis() > shared.limits.replay_window_ms
-    {
+    if statement.to != local || statement.exporter != exporter || skew.as_millis() > window {
         return Err(refused());
     }
     federation.require_trust(hello.statement.from)
@@ -1792,7 +1980,7 @@ where
             ))
             .await
             .ok()?;
-            let Some(PeerMessage::Hello(hello)) = wire.recv().await else {
+            let Some((PeerMessage::Hello(hello), _)) = wire.recv().await else {
                 return None;
             };
             (hello.statement.from == peer).then_some(())?;
@@ -1818,14 +2006,71 @@ where
     }
 }
 
-/// A peer's authority event and its route, waiting for this broker to apply it.
+/// Authority events and barriers, in order on one link.
 enum ForeignEvent {
-    Change(Box<Signed<PrincipalCredential>>, Box<AuthorityEvent>, Route),
+    Change(ForeignRevocation),
     Synced,
     Position(BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>),
 }
 
-/// Serve an authenticated link until it ends: the priority lane always first, then ordinary
+/// Charge the complete received frame, including checkpoints. The permit
+/// travels with the queued event and is released on dequeue or link reset.
+struct AuthorityQueue {
+    events: mpsc::Sender<(ForeignEvent, tokio::sync::OwnedSemaphorePermit)>,
+    bytes: Arc<Semaphore>,
+}
+
+impl AuthorityQueue {
+    async fn enqueue(&self, event: ForeignEvent, size: usize) -> bool {
+        // Wire::recv has already enforced MAX_MESSAGE.
+        let Ok(permit) = self.bytes.clone().acquire_many_owned(size as u32).await else {
+            return false;
+        };
+        self.events.send((event, permit)).await.is_ok()
+    }
+}
+
+/// Judge a peer's revocation, without applying it. An error is a passing one.
+pub(crate) async fn judge<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    federation: &Arc<Federation>,
+    peer: BrokerId,
+    entry: &ForeignRevocation,
+) -> BrokerResult<Foreign>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let claimed = &entry.credential.statement;
+    // One that was kept outlasts a change of the peer's pinned orgs. The peer may get this org back,
+    // and with it a checkpoint that lies behind the entry.
+    if !federation.speaks_for(peer, claimed.org) {
+        return Ok(Foreign::Unproven);
+    }
+    if crate::identity::of_another_org(shared, claimed.principal_id, claimed.org).await? {
+        // Neither kept nor passed on. The link stands: the peer may only relay what another
+        // org made up.
+        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation names somebody of another org; ignored");
+        return Ok(Foreign::Ignored);
+    }
+    match claimed.require_home() {
+        Ok(()) => {}
+        Err(Outcome::SignatureInvalid) => {
+            tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "forged home on a peer revocation");
+            return Ok(Foreign::Ignored);
+        }
+        Err(_) => {
+            // Replay returns the same immutable credential. Both proxy sessions and
+            // foreign admissions require the home opening, so this legacy identity
+            // cannot have either here. Let the batch reach its replay checkpoint.
+            tracing::warn!(?peer, principal = %claimed.principal_id, "peer revocation lacks a home binding; ignored");
+            return Ok(Foreign::Ignored);
+        }
+    }
+    crate::authority::prove_foreign(shared, &entry.credential, &entry.event).await
+}
+
+/// Serve an authenticated link until it ends: the authority first, then secret ends and ordinary
 /// traffic, incoming messages handled without blocking the link.
 async fn run_link<P, J>(shared: Arc<Shared<P, J>>, peer: BrokerId, mut wire: Wire)
 where
@@ -1880,9 +2125,25 @@ where
         }
     };
     let (priority, mut priority_rx) = mpsc::channel(LANE);
+    // How many of the confirmed revocations went into that lane, or were there before this link.
+    let (caught_up, mut caught) = watch::channel(*federation.revocations.borrow());
+    let (ends, mut ends_rx) = mpsc::channel(LANE);
     let (normal, mut normal_rx) = mpsc::channel(LANE);
-    let epoch = federation.link_epoch.fetch_add(1, Ordering::Relaxed);
+    // Retire the previous owner before exposing a new link. A third arrival
+    // also cancels a replacement that is still waiting for the old cleanup.
+    let Some(room) = federation.rooms.get(&peer) else {
+        return;
+    };
     let reset = shared.cancel.child_token();
+    std::mem::replace(
+        &mut *room.latest.lock().unwrap_or_else(|e| e.into_inner()),
+        reset.clone(),
+    )
+    .cancel();
+    let _serving = room.serving.lock().await;
+    if reset.is_cancelled() {
+        return;
+    }
     let ready = Arc::new(LinkReady::default());
     federation
         .links
@@ -1892,9 +2153,8 @@ where
             peer,
             Link {
                 ready: ready.clone(),
-                priority: priority.clone(),
+                ends,
                 normal,
-                epoch,
                 reset: reset.clone(),
             },
         );
@@ -1918,6 +2178,7 @@ where
         .map(|pinned| pinned.orgs.clone())
         .unwrap_or_default();
     let replay_reset = reset.clone();
+    let source = federation.clone();
     let worker_priority = priority.clone();
     shared.tracker.spawn(async move {
         let positions = tokio::select! {
@@ -1925,32 +2186,40 @@ where
             () = replay_reset.cancelled() => return,
         };
         let replayed = tokio::select! {
-            result = crate::authority::replay_revocations(&replay, &excluded, &positions, &priority) => result,
+            result = crate::authority::replay_revocations(&replay, (&source.revocations, &caught_up), &excluded, &positions, &priority) => result,
             () = replay_reset.cancelled() => return,
         };
-        if replayed.is_err() || priority.send(PeerMessage::AuthoritySynced).await.is_err() {
+        if let Err(error) = replayed {
+            tracing::warn!(%error, ?peer, "revocation delivery interrupted; resuming on the next link");
             replay_reset.cancel();
         }
     });
-    // The peer's authority events are applied in order, one at a time, and each one applied is
-    // relayed to the other peers (the first time its route's message ID is seen).
-    let (authority, mut authority_rx) = mpsc::channel::<ForeignEvent>(LANE);
+    // Checkpoints and changes from this peer are processed in wire order.
+    let (events, mut authority_rx) = mpsc::channel(LANE);
+    let authority = AuthorityQueue {
+        events,
+        bytes: Arc::new(Semaphore::new(MAX_MESSAGE)),
+    };
     let worker = shared.clone();
     let worker_federation = federation.clone();
-    let sessions = federation.sessions.clone();
     let worker_reset = reset.clone();
     let worker_ready = ready.clone();
     shared.tracker.spawn(async move {
         loop {
             let next = tokio::select! {
-                next = authority_rx.recv() => next,
+                next = authority_rx.recv() => next.map(|(event, _permit)| event),
                 () = worker_reset.cancelled() => None,
             };
-            let (credential, event, route) = match next {
-                Some(ForeignEvent::Change(credential, event, route)) => (credential, *event, route),
+            let entry = match next {
+                Some(ForeignEvent::Change(entry)) => entry,
                 Some(ForeignEvent::Position(positions)) => {
                     // The checkpoint follows every preceding durable application. Losing a
-                    // checkpoint may replay a batch; it can never skip an unapplied event.
+                    // checkpoint may replay a batch; it can never skip an unapplied event. One that
+                    // cannot be proven yet was kept before; one that found no room there must come
+                    // again, so nothing behind it is checkpointed.
+                    if worker_ready.turned_away.get().is_some() {
+                        continue;
+                    }
                     let persisted: BrokerResult<()> = async {
                         let mut tx = worker
                             .journals
@@ -1989,49 +2258,49 @@ where
                 }
                 None => break,
             };
-            let claimed = &credential.statement;
-            match crate::identity::of_another_org(&worker, claimed.principal_id, claimed.org).await
-            {
-                Ok(false) => {}
-                // Neither kept nor passed on. The link stands: the peer may only relay what another
-                // org made up.
-                Ok(true) => {
-                    tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation names somebody of another org; ignored");
-                    continue;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, ?peer, "a peer's revocation could not be judged; link reset");
-                    worker_reset.cancel();
-                    break;
-                }
-            }
-            let relayed = (credential.clone(), event.clone());
-            let applied =
-                crate::authority::apply_foreign(&worker, &sessions, &credential, event).await;
-            if applied.is_ok() {
-                let first = worker_federation
-                    .seen
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .check(route.message)
-                    .is_none();
-                if first {
-                    worker_federation.relay_authority(&route, |route| PeerMessage::Authority {
-                        route,
-                        credential: relayed.0.clone(),
-                        event: Box::new(relayed.1.clone()),
-                    });
-                }
-            }
-            if let Err(error) = applied {
+            let taken = tokio::select! {
+                () = worker_reset.cancelled() => break,
+                result = crate::unproven::take(
+                    &worker,
+                    &worker_federation,
+                    peer,
+                    &worker_ready.turned_away,
+                    entry,
+                ) => result,
+            };
+            if let Err(error) = taken {
                 tracing::warn!(%error, ?peer, "a peer's revocation was not applied; link reset");
                 worker_reset.cancel();
                 break;
             }
         }
     });
+    // Two control messages, plus one slot each for the permit-limited page
+    // request, checkpoint and reply. The wire reader is the only producer.
+    const RESERVED: usize = 3;
+    let (mirror_tx, mirror_rx) = mpsc::channel(2 + RESERVED);
+    let mut parts = crate::mirror::Parts::default();
+    let mut assembling = None;
+    let (out, mut mirrored) = mpsc::channel(1);
+    let broker = shared.clone();
+    let links = federation.clone();
+    let stop = reset.clone();
+    let gate = ready.clone();
+    shared.tracker.spawn(async move {
+        tokio::select! {
+            result = mirror_link(broker, links, peer, gate, mirror_rx, out) => {
+                if let Err(error) = result {
+                    tracing::warn!(?peer, %error, "peer journal mirror stopped");
+                }
+            }
+            () = stop.cancelled() => {}
+        }
+    });
     let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
+    // The next message of the lower lanes, or of the journal mirror (then true). A confirmed revocation
+    // may still be on its way to its lane. Neither its confirmation nor its reader waits for the mirror.
+    let mut held = None;
     let mut last_heard = tokio::time::Instant::now();
     loop {
         tokio::select! {
@@ -2040,18 +2309,31 @@ where
             Some(message) = priority_rx.recv() => {
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
-            Some(message) = normal_rx.recv() => {
-                // Cursor recovery uses solicited responses. No live content may leave a
-                // fail-closed sequencer or forwarding broker, even if it was already queued.
-                if matches!(message, PeerMessage::Deliver { .. })
-                    && shared.journals.require_not_fail_closed().is_err()
-                {
-                    continue;
-                }
+            () = level(&mut caught, &federation.revocations), if held.is_some() => {
+                // What the worker queued before it was level goes first.
+                let message = match priority_rx.try_recv() {
+                    Ok(ahead) => ahead,
+                    Err(_) => {
+                        let Some((message, copy)) = held.take() else { continue };
+                        if copy && federation.require_trust(peer).is_err() { break }
+                        // Cursor recovery uses solicited responses. No live content may leave a
+                        // fail-closed sequencer or forwarding broker, even if it was already queued.
+                        if matches!(message, PeerMessage::Deliver { .. })
+                            && shared.journals.require_not_fail_closed().is_err()
+                        {
+                            continue;
+                        }
+                        message
+                    }
+                };
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
+            // A full end queue can stall its own delivery pumps, but never
+            // consumes the last slot needed by an authority event (§18.6).
+            Some(message) = ends_rx.recv(), if held.is_none() => held = Some((message, false)),
+            Some(message) = normal_rx.recv(), if held.is_none() => held = Some((message, false)),
             message = wire.recv() => {
-                let Some(message) = message else { break };
+                let Some((message, size)) = message else { break };
                 if federation.require_trust(peer).is_err() { break; }
                 last_heard = tokio::time::Instant::now();
                 if let PeerMessage::AuthorityResume { positions } = message {
@@ -2059,15 +2341,54 @@ where
                     if sender.send(positions).is_err() { break; }
                     continue;
                 }
+                if let PeerMessage::JournalPart { checkpoint, first, last, bytes } = message {
+                    if first {
+                        parts = crate::mirror::Parts::default();
+                        drop(assembling.take());
+                        let limit = if checkpoint { &room.checkpoint } else { &room.reply };
+                        assembling = limit.clone().try_acquire_owned().ok().map(|slot| (checkpoint, slot));
+                    }
+                    if let Some((kind,slot)) = assembling.take() {
+                        if kind!=checkpoint {continue;}
+                        match parts.add(first,last,bytes,checkpoint) {
+                            Ok(Some(bytes)) => {
+                                let part = PeerMessage::JournalPart {checkpoint,first:true,last:true,bytes};
+                                let _ = mirror_tx.try_send((part,Some(slot)));
+                            }
+                            Ok(None) => assembling=Some((kind,slot)),
+                            Err(_) => {
+                                parts=crate::mirror::Parts::default();
+                                tracing::warn!(?peer,"discarded invalid journal fragment");
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if matches!(message, PeerMessage::MirrorStatus {..} | PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
+                    // Feedback and offers can be repeated. Leave room for the
+                    // JournalNext that follows MirrorStatus and JournalStored.
+                    let permit=if matches!(message,PeerMessage::JournalNext{..}) {
+                        let Ok(slot)=room.page.clone().try_acquire_owned() else {continue;};
+                        Some(slot)
+                    } else if mirror_tx.capacity()>RESERVED {
+                        None
+                    } else {continue;};
+                    let _ = mirror_tx.try_send((message,permit));
+                    continue;
+                }
                 let handled = tokio::select! {
-                    result = handle(&shared, &federation, peer, message, &budget, &authority, &ready) => result,
+                    result = handle(&shared, &federation, peer, (message, size), &budget, &authority, &ready) => result,
                     () = reset.cancelled() => break,
+                    // A full inbound queue can hide a disconnected socket
+                    // from the heartbeat loop. Limit only a single stalled send.
+                    () = tokio::time::sleep(HEARTBEAT * 4) => break,
                 };
                 if !handled {
                     tracing::warn!(?peer, "peer protocol refused; link reset");
                     break;
                 }
             }
+            Some(message) = mirrored.recv(), if held.is_none() => held = Some((message, true)),
             _ = heartbeat.tick() => {
                 if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
                     || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
@@ -2078,21 +2399,17 @@ where
         }
     }
     reset.cancel();
-    // The link is gone: forget it (unless a newer one replaced it), end the proxied sessions it
-    // carried, and end the home sessions whose devices used it; those devices resume from their
-    // cursors.
-    {
-        let mut links = federation.links.lock().unwrap_or_else(|e| e.into_inner());
-        if links.get(&peer).is_some_and(|link| link.epoch == epoch) {
-            links.remove(&peer);
-            // No answer can come over a link that is gone: its askers stop waiting now.
-            federation
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, (asked, _)| *asked != peer);
-        }
-    }
+    // The next owner cannot publish a link until all these tables are drained.
+    federation
+        .links
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&peer);
+    federation
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, (asked, _)| *asked != peer);
     let homes = federation
         .homes
         .lock()
@@ -2101,27 +2418,22 @@ where
     for known in homes.into_iter().flatten() {
         known.1.over.cancel();
     }
-    let ended: Vec<Proxied> = {
-        let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<_> = proxied
-            .keys()
-            .filter(|(p, _)| *p == peer)
-            .copied()
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| proxied.remove(&key))
-            .collect()
-    };
-    for proxied in ended {
-        proxied.session.closer.close(Outcome::TargetUnavailable);
-    }
-    let homed: Vec<(DeviceId, SessionId)> = federation
+    federation
+        .proxied
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, entry| entry.disconnect(peer));
+    let mut homed = Vec::new();
+    federation
         .forwarded
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(|(device, peers)| peers.get(&peer).map(|session| (*device, *session)))
-        .collect();
+        .retain(|device, peers| {
+            if let Some(session) = peers.remove(&peer) {
+                homed.push((*device, session));
+            }
+            !peers.is_empty()
+        });
     for (device, session) in homed {
         shared
             .hub
@@ -2129,7 +2441,7 @@ where
     }
     // The relays through this link end; the brokers on their other side hear of it, so the
     // device resumes from its cursors and the sequencer ends its proxied session.
-    let relays: Vec<(BrokerId, DeviceId, SessionId)> = {
+    let relays: Vec<(BrokerId, DeviceAddress, SessionId)> = {
         let mut relayed = federation.relayed.lock().unwrap_or_else(|e| e.into_inner());
         let mut ended = Vec::new();
         relayed.retain(|(next, device), relay| {
@@ -2157,9 +2469,9 @@ async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
-    message: PeerMessage,
+    (message, size): (PeerMessage, usize),
     budget: &Arc<Semaphore>,
-    authority: &mpsc::Sender<ForeignEvent>,
+    authority: &AuthorityQueue,
     ready: &Arc<LinkReady>,
 ) -> bool
 where
@@ -2180,45 +2492,19 @@ where
         return false;
     }
     match message {
-        PeerMessage::AuthorityResume { .. } => return false,
+        PeerMessage::FetchJournals(_)
+        | PeerMessage::JournalCoverage(_)
+        | PeerMessage::FetchEntries
+        | PeerMessage::AuthorityResume { .. } => return false,
         PeerMessage::AuthorityPosition { positions } => {
             return authority
-                .send(ForeignEvent::Position(positions))
-                .await
-                .is_ok();
+                .enqueue(ForeignEvent::Position(positions), size)
+                .await;
         }
-        PeerMessage::AuthoritySynced => return authority.send(ForeignEvent::Synced).await.is_ok(),
+        PeerMessage::AuthoritySynced => return authority.enqueue(ForeignEvent::Synced, size).await,
         PeerMessage::AuthorityReady => {
             ready.outgoing.store(true, Ordering::Release);
-            if let Some(publisher) = shared.publisher.clone() {
-                let retained =
-                    crate::space::run_compute(shared, move || publisher.retained_heads()).await;
-                match retained {
-                    Ok(Some(heads)) => {
-                        // The peer has acknowledged our authority replay. Its incoming
-                        // replay may still be finishing, so the bidirectional gate used
-                        // for member traffic need not be open yet.
-                        let link = federation
-                            .links
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&peer)
-                            .cloned();
-                        let Some(link) = link else { return false };
-                        if link
-                            .normal
-                            .try_send(PeerMessage::JournalHeads(Box::new(heads)))
-                            .is_err()
-                        {
-                            tracing::warn!(?peer, "retained journal head mirror lane unavailable");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(?peer, %error, "retained journal head mirror unavailable");
-                    }
-                }
-            }
+            ready.offer.notify_one();
         }
         #[cfg(feature = "raft")]
         PeerMessage::RaftAnswer { id, .. } => federation.answer(peer, id, message),
@@ -2245,43 +2531,16 @@ where
                 drop(permit);
             });
         }
-        PeerMessage::JournalHeads(heads) => {
-            let Some(configured) = federation.peers.get(&peer) else {
-                return false;
-            };
-            let Some(pinned) = configured.kt.values().find(|p| p.log_key == heads.log_key) else {
-                return false;
-            };
-            if pinned.witnesses != heads.policy {
-                return false;
-            }
-            let snapshot = *heads;
-            let now = shared.now();
-            let path = shared.mirror_directory.join(format!(
-                "{}.rce",
-                data_encoding::HEXLOWER.encode(peer.as_bytes())
-            ));
-            // Await this bounded storage job; an arbitrary peer cannot create detached tasks.
-            let result = crate::space::run_compute(shared, move || {
-                let old = if path.exists() {
-                    Some(crate::wire::decode::<crate::WitnessedHeads>(
-                        &std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?,
-                    )?)
-                } else {
-                    None
-                };
-                snapshot.check_extension(old.as_ref(), now)?;
-                crate::witnessing::persist(&path, &rtk_codec::to_vec(&snapshot)?)
-            })
-            .await;
-            if result.is_err() {
-                return false;
-            }
-        }
+        PeerMessage::JournalHeads(_)
+        | PeerMessage::MirrorStatus { .. }
+        | PeerMessage::JournalStored(_)
+        | PeerMessage::JournalNext { .. }
+        | PeerMessage::JournalPart { .. } => return false,
         PeerMessage::Hello(_) | PeerMessage::Ping => {}
         PeerMessage::Located { id, .. }
         | PeerMessage::Response { id, .. }
         | PeerMessage::Found { id, .. }
+        | PeerMessage::LookupUnavailable { id }
         | PeerMessage::AdmissionValidated { id, .. }
         | PeerMessage::Journal { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
@@ -2308,7 +2567,7 @@ where
                 } else if path.len() < usize::from(MAX_HOPS) {
                     // A request reaching here could still take another hop: look further.
                     federation
-                        .locate_from(space, &path)
+                        .locate_from(space, &path, nested_wait(&path))
                         .await
                         .0
                         .map(|(_, relays)| relays.saturating_add(1))
@@ -2350,7 +2609,8 @@ where
                 return true;
             }
             // Here, where requests come in their order. What serves them runs side by side.
-            let device = origin.certificate.statement.device;
+            let certificate = &origin.certificate.statement;
+            let device = (certificate.principal, certificate.device);
             let known = federation.arrived(peer, device, session);
             if let Some((_, Some(followed))) = known {
                 for other in federation.end_relays(peer, device, followed) {
@@ -2372,6 +2632,9 @@ where
                 );
                 return true;
             };
+            let Some(reply) = federation.link(peer) else {
+                return false;
+            };
             let earlier = federation
                 .seen
                 .lock()
@@ -2386,6 +2649,8 @@ where
                     Some(None) => return,
                     None => {
                         let crosses = crate::introduction::crosses(&frame);
+                        #[cfg(feature = "gateway-links")]
+                        let crosses = crosses || crate::links::is_redemption(&frame);
                         let frames = if crosses
                             || crate::space::exists(&shared, space).await.unwrap_or(false)
                         {
@@ -2423,8 +2688,9 @@ where
                         frames
                     }
                 };
-                federation
-                    .send(peer, PeerMessage::Response { id, frames })
+                let _ = reply
+                    .normal
+                    .send(PeerMessage::Response { id, frames })
                     .await;
                 drop(permit);
             });
@@ -2478,7 +2744,7 @@ where
                     let relayed = onward.is_some_and(|onward| {
                         federation
                             .link(relay.from)
-                            .is_some_and(|link| link.normal.try_send(onward).is_ok())
+                            .is_some_and(|link| link.lane(&onward).try_send(onward).is_ok())
                     });
                     if !relayed {
                         // The relay cannot keep up (or the route is spent): the pairing ends
@@ -2505,22 +2771,26 @@ where
             }
         }
         PeerMessage::Ended { device, session } => {
+            // Cancel lookups before draining relays. Registration checks this token under
+            // the same homes lock, so a late lookup cannot put the relay back.
+            federation.left(peer, device, session);
             // As a forwarding broker: the pairing ended on one side of a relay, so it ends on
             // the other.
             for other in federation.end_relays(peer, device, session) {
                 federation.notify(other, PeerMessage::Ended { device, session });
             }
+            if rtk_env::failpoint!(&format!("broker.relay_ended.{}", device.1)).is_err() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             // As the sequencer: the device's home session ended, and so does its proxied one.
-            federation.left(peer, device, session);
-            let proxied = {
+            {
                 let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
-                match proxied.get(&(peer, device)) {
-                    Some(entry) if entry.home == session => proxied.remove(&(peer, device)),
-                    _ => None,
+                if let Some(entry) = proxied.get_mut(&device)
+                    && entry.home == session
+                    && !entry.disconnect(peer)
+                {
+                    proxied.remove(&device);
                 }
-            };
-            if let Some(proxied) = proxied {
-                proxied.session.closer.close(Outcome::TargetUnavailable);
             }
             // As the home broker: the device's proxied session ended at the sequencer, so its
             // session here ends and the device resumes from its cursors.
@@ -2546,10 +2816,24 @@ where
                 );
                 return true;
             }
+            // Never relay a space end offered as a principal broadcast.
+            // Only its sequencer can sign a notice, for members alone.
+            if matches!(
+                &*event,
+                AuthorityEvent::Revocation {
+                    target: rtk_proto::RevocationTarget::Secret { .. }
+                        | rtk_proto::RevocationTarget::SecretThrough { .. },
+                    ..
+                }
+            ) {
+                return true;
+            }
             return authority
-                .send(ForeignEvent::Change(credential, event, route))
-                .await
-                .is_ok();
+                .enqueue(
+                    ForeignEvent::Change(ForeignRevocation { credential, event }),
+                    size,
+                )
+                .await;
         }
         // Legacy consents are transferable invitations, never completed-admission proof.
         PeerMessage::JournalRead { id, .. } => {
@@ -2607,41 +2891,45 @@ where
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 tracing::debug!(?peer, %principal, %space, %reader, "a peer reads a homed principal's journal for a member");
-                let (page, refused) = match crate::identity::homed_page(&shared, principal, after, space, peer, admissions).await {
-                    Ok(page) => (page.map(Box::new), None),
-                    Err(error) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
+                let (page, refused) = match tokio::time::timeout(ANSWER_WAIT, crate::identity::homed_page(&shared, principal, after, space, peer, admissions)).await {
+                    Ok(Ok(page)) => (page.map(Box::new), None),
+                    Ok(Err(error)) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
+                    Err(_) => (None, Some(Outcome::TargetUnavailable)),
                 };
                 federation.notify(peer, PeerMessage::Journal { id, page, refused });
                 drop(permit);
             });
         }
         PeerMessage::Lookup { id, identifier } => {
-            if shared.journals.require_not_fail_closed().is_err() {
-                federation.notify(peer, PeerMessage::Found { id, response: None });
-                return true;
-            }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                federation.notify(peer, PeerMessage::LookupUnavailable { id });
                 return true;
             };
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
-                let kt = shared.kt.clone();
-                let result = crate::space::run_compute(&shared, move || {
-                    kt.require_complete()?;
-                    kt.lookup(identifier.clone())
-                })
-                .await;
-                let response = match result {
-                    Ok(rtk_kt::LookupResult::Found(found)) => rtk_codec::to_vec(&*found).ok(),
-                    _ => None,
+                let answer = match crate::server::home_lookup(&shared, identifier).await {
+                    Ok(response) => PeerMessage::Found { id, response },
+                    Err(_) => PeerMessage::LookupUnavailable { id },
                 };
-                federation.notify(peer, PeerMessage::Found { id, response });
+                federation.notify(peer, answer);
                 drop(permit);
             });
         }
     }
     true
+}
+
+/// What a peer's device hears when its request was refused with `error` before anything began. What
+/// is only for now is no word about the request (§10.1).
+fn unless_passing(error: BrokerError) -> BrokerError {
+    match rtk_types::HasOutcome::outcome(&error) {
+        Outcome::PolicyInputStale
+        | Outcome::Failed
+        | Outcome::TimedOut
+        | Outcome::JournalUnavailable => BrokerError::refused(Outcome::TargetUnavailable),
+        _ => error,
+    }
 }
 
 /// Relay a device's request for a space this broker does not sequence to the next broker
@@ -2672,9 +2960,26 @@ where
         refusal.corr = corr;
         vec![refusal]
     };
-    let device = origin.certificate.statement.device;
+    let certificate = &origin.certificate.statement;
+    let device = (certificate.principal, certificate.device);
     if !federation.speaks_for(from, origin.credential.statement.org) {
         return refused(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    for authority in &origin.authorities {
+        if let Err(error) = shared.renew_authority(authority.clone()).await {
+            return refused(unless_passing(error));
+        }
+    }
+    if let Err(error) = crate::session::verify_origin(
+        shared,
+        &origin.certificate,
+        &origin.credential,
+        shared.now(),
+        true,
+    )
+    .await
+    {
+        return refused(unless_passing(error));
     }
     // The next broker, and each forwarding broker beyond it, must get a hop to spend.
     if route.hops_left <= 1 {
@@ -2683,7 +2988,7 @@ where
     let located = tokio::select! {
         biased;
         () = over.cancelled() => return refused(BrokerError::refused(Outcome::TargetUnavailable)),
-        located = federation.locate_from(space, &route.path) => located.0,
+        located = federation.locate_from(space, &route.path, nested_wait(&route.path)) => located.0,
     };
     let next = match located {
         Some((next, relays)) if u16::from(relays) + 2 <= u16::from(route.hops_left) => next,
@@ -2696,12 +3001,20 @@ where
             return refused(BrokerError::refused(Outcome::TargetUnavailable));
         }
         let mut relayed = federation.relayed.lock().unwrap_or_else(|e| e.into_inner());
-        if !relayed.contains_key(&(next, device)) && relayed.len() >= RELAYS {
-            return refused(BrokerError::Overloaded {
-                retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
-            });
+        if let Some(current) = relayed.get(&(next, device)) {
+            // This origin has passed the same checks as the first route.
+            // Another path for that session may ask but never redirects replies.
+            if current.home != home {
+                return refused(BrokerError::refused(Outcome::TargetUnavailable));
+            }
+        } else {
+            if relayed.len() >= RELAYS {
+                return refused(BrokerError::Overloaded {
+                    retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
+                });
+            }
+            relayed.insert((next, device), Relay { from, home });
         }
-        relayed.insert((next, device), Relay { from, home });
     }
     let mut path = route.path.clone();
     path.push(federation.id);
@@ -2788,18 +3101,7 @@ where
     let session = match proxied_session(shared, federation, peer, home, over, origin).await {
         Ok(session) => session,
         Err(error) => {
-            // Nothing began. What is only for now is no word about the request (§10.1).
-            let passing = matches!(
-                rtk_types::HasOutcome::outcome(&error),
-                Outcome::PolicyInputStale
-                    | Outcome::Failed
-                    | Outcome::TimedOut
-                    | Outcome::JournalUnavailable
-            );
-            let error = match passing {
-                true => BrokerError::refused(Outcome::TargetUnavailable),
-                false => error,
-            };
+            let error = unless_passing(error);
             let error = match space {
                 Some(space) => to_members(shared, space, origin, error).await,
                 None => error,
@@ -2837,37 +3139,89 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let device = origin.certificate.statement.device;
-    let _creating = federation.creating.lock().await;
+    let certificate = &origin.certificate.statement;
+    let device = (certificate.principal, certificate.device);
+    let gate = {
+        let mut creating = federation
+            .creating
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Only active creators and their waiters keep a gate alive. Reclaim
+        // dead entries before growing the table, including after cancellation.
+        if creating.len() == creating.capacity() {
+            creating.retain(|_, gate| gate.strong_count() != 0);
+        }
+        let slot = creating.entry(device).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let gate = Arc::new(tokio::sync::Mutex::new(()));
+            *slot = Arc::downgrade(&gate);
+            gate
+        })
+    };
+    let _creating = gate.lock().await;
     if over.is_cancelled() {
         return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
-    let existing = federation
-        .proxied
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(peer, device))
-        .cloned();
-    if let Some(existing) = existing {
-        if existing.home == home
-            && existing.session.closer.reason().is_none()
-            && existing.session.expires > shared.now()
-        {
-            existing
-                .session
-                .probationary
-                .store(origin.probationary, Ordering::Release);
-            return Ok(existing.session);
-        }
-        federation
-            .proxied
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(peer, device));
-        existing.session.closer.close(Outcome::TimedOut);
-    }
     if !federation.speaks_for(peer, origin.credential.statement.org) {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    {
+        let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
+        if over.is_cancelled() {
+            return Err(BrokerError::refused(Outcome::TargetUnavailable));
+        }
+        if let Some(existing) = proxied.get_mut(&device) {
+            let session = &existing.session;
+            if existing.home == home
+                && session.closer.reason().is_none()
+                && session.expires > shared.now()
+            {
+                if session.caller.certificate != origin.certificate
+                    || session.caller.credential != origin.credential
+                {
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                existing.peers.insert(peer);
+                session
+                    .probationary
+                    .store(origin.probationary, Ordering::Release);
+                return Ok(session.clone());
+            }
+            // The home serializes its own sessions. Its next request can arrive
+            // over another pinned route before the old route detects the loss.
+            // Only identical authenticated bindings may cross routes.
+            let same = session.caller.certificate == origin.certificate
+                && session.caller.credential == origin.credential;
+            if !same
+                && !existing.peers.contains(&peer)
+                && session.expires > shared.now()
+                && session.closer.reason().is_none()
+            {
+                // The earlier route may still own the old credential until
+                // disconnect or expiry. Retrying then is safe.
+                return Err(BrokerError::refused(Outcome::TargetUnavailable));
+            }
+            if existing.home != home {
+                for old_peer in &existing.peers {
+                    federation.left(*old_peer, device, existing.home);
+                    if *old_peer != peer
+                        && let Some(link) = federation.link(*old_peer)
+                    {
+                        let ended = PeerMessage::Ended {
+                            device,
+                            session: existing.home,
+                        };
+                        // Losing this notification leaves a connected device
+                        // waiting forever. Link cleanup also forces a resume.
+                        if link.normal.try_send(ended).is_err() {
+                            link.reset.cancel();
+                        }
+                    }
+                }
+            }
+            session.closer.close(Outcome::TimedOut);
+            proxied.remove(&device);
+        }
     }
     for authority in &origin.authorities {
         shared.renew_authority(authority.clone()).await?;
@@ -2882,21 +3236,29 @@ where
             origin.probationary,
         )
         .await?;
+    let (ends, queue) = mpsc::channel(LANE);
     federation
         .proxied
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(
-            (peer, device),
+            device,
             Proxied {
+                ends,
+                peers: [peer].into(),
                 home,
                 session: session.clone(),
             },
         );
+    shared.tracker.spawn(urgent_ends(
+        shared.clone(),
+        federation.clone(),
+        session.clone(),
+        queue,
+    ));
     shared.tracker.spawn(pump(
         shared.clone(),
         federation.clone(),
-        peer,
         home,
         session.clone(),
     ));
@@ -2908,20 +3270,103 @@ where
     Ok(session)
 }
 
+/// Both paths use the same authenticated subscription, checks and delivery
+/// identity. A duplicate is dropped at the receiving link (§18.7).
+async fn send_delivery<P, J>(
+    shared: &Shared<P, J>,
+    federation: &Federation,
+    session: &Session,
+    frame: &Frame,
+) -> bool {
+    let device = session.caller.address();
+    let Ok(bytes) = frame.encode() else {
+        return false;
+    };
+    let route = Route::new(
+        federation.id,
+        message_id(
+            "ratatoskr.federation.deliver",
+            &[
+                device.0.as_bytes(),
+                device.1.as_bytes(),
+                session.id.as_bytes(),
+                &bytes,
+            ],
+        ),
+    );
+    let deliver = PeerMessage::Deliver {
+        route,
+        device,
+        frame: frame.clone(),
+    };
+    let peer = federation
+        .proxied
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&device)
+        .filter(|entry| entry.session.id == session.id)
+        .and_then(|entry| entry.peers.first().copied());
+    let Some(peer) = peer else { return false };
+    tokio::select! {
+        sent = federation.send(peer, deliver) => sent,
+        () = session.closer.closed() => false,
+        () = shared.cancel.cancelled() => false,
+    }
+}
+
+/// Bounded per live proxied session. Do not wait for the space actor inside
+/// its fan-out task. The ordinary pump may itself be waiting on a full link.
+async fn urgent_ends<P, J>(
+    shared: Arc<Shared<P, J>>,
+    federation: Arc<Federation>,
+    session: Arc<Session>,
+    mut queue: mpsc::Receiver<Urgent>,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    loop {
+        let (recipient, item) = tokio::select! {
+            next = queue.recv() => match next {
+                Some(next) => next,
+                None => break,
+            },
+            () = session.closer.closed() => break,
+            () = shared.cancel.cancelled() => break,
+        };
+        let joins = crate::session::wake_joins(&session.selection);
+        let Ok(Some(frame)) = item.frame_for(recipient, joins) else {
+            continue;
+        };
+        if session.current(&shared, false).await.is_err() {
+            continue;
+        }
+        let checked =
+            crate::session::delivery_allowed(&shared, item.space, vec![item.seq], recipient).await;
+        // A held message has lost its content since: the ordinary delivery brings its position.
+        use crate::wire::ViewClass::{Header, Skip};
+        let whole = |class: &_| !matches!(class, Skip | Header);
+        if checked.is_ok_and(|classes| classes.first().is_some_and(whole))
+            && !send_delivery(&shared, &federation, &session, &frame).await
+        {
+            break;
+        }
+    }
+}
+
 /// Send a proxied session's deliveries to the device's home broker, waiting when its link is
 /// busy (the session then lags and catches up by cursor, like any slow session). When the
 /// session ends on its own (it expired, or its store reads failed) the home broker hears of it.
 async fn pump<P, J>(
     shared: Arc<Shared<P, J>>,
     federation: Arc<Federation>,
-    peer: BrokerId,
     home: SessionId,
     session: Arc<Session>,
 ) where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let device = session.caller.device;
+    let device = session.caller.address();
     let mut delivery_changed = session.delivery_changed.subscribe();
     let expiry = Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
     let expired = tokio::time::sleep(expiry);
@@ -2935,25 +3380,9 @@ async fn pump<P, J>(
             Err(_) => break true,
         };
         for frame in &frames {
-            let Ok(bytes) = frame.encode() else { continue };
-            let route = Route::new(
-                federation.id,
-                message_id(
-                    "ratatoskr.federation.deliver",
-                    &[device.as_bytes(), session.id.as_bytes(), &bytes],
-                ),
-            );
-            let deliver = PeerMessage::Deliver {
-                route,
-                device,
-                frame: frame.clone(),
-            };
-            let sent = tokio::select! {
-                sent = federation.send(peer, deliver) => sent,
-                () = session.closer.closed() => false,
-            };
+            let sent = send_delivery(&shared, &federation, &session, frame).await;
             if !sent {
-                break 'serve false;
+                break 'serve true;
             }
         }
         if !frames.is_empty() {
@@ -2963,7 +3392,7 @@ async fn pump<P, J>(
         tokio::select! {
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
-            live = session.next_live() => match live {
+            live = session.next_live(), if !pending => match live {
                 Some(live) => session.absorb(live).await,
                 None => break true,
             },
@@ -2972,24 +3401,625 @@ async fn pump<P, J>(
             () = shared.cancel.cancelled() => break false,
         }
     };
-    {
+    let ended = {
         let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
         if proxied
-            .get(&(peer, device))
+            .get(&device)
             .is_some_and(|entry| entry.session.id == session.id)
         {
-            proxied.remove(&(peer, device));
+            proxied.remove(&device)
+        } else {
+            None
         }
-    }
+    };
     session.closer.close(Outcome::TimedOut);
     federation.sessions.end(&shared, &session);
-    if on_its_own {
-        federation.notify(
-            peer,
-            PeerMessage::Ended {
-                device,
-                session: home,
+    if on_its_own && let Some(ended) = ended {
+        for peer in ended.peers {
+            federation.notify(
+                peer,
+                PeerMessage::Ended {
+                    device,
+                    session: home,
+                },
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct MirrorDelay {
+    until: Option<tokio::time::Instant>,
+    seconds: u64,
+}
+impl MirrorDelay {
+    fn arm(&mut self, minimum: u64) -> Duration {
+        self.seconds = (2 * self.seconds).clamp(minimum, 300);
+        let wait = Duration::from_secs(self.seconds);
+        self.until = Some(tokio::time::Instant::now() + wait);
+        wait
+    }
+    fn ready(&self) -> bool {
+        self.until.is_none_or(|t| tokio::time::Instant::now() >= t)
+    }
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Run a step of the journal mirror that reads, seals or writes on the compute pool. While that is
+/// full the step waits: the mirror is never so urgent that it ends for lack of room.
+async fn mirror_work<P, J, T, F>(shared: &Shared<P, J>, job: F) -> BrokerResult<T>
+where
+    F: FnOnce() -> BrokerResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let job = Arc::new(Mutex::new(Some(job)));
+    loop {
+        let work = job.clone();
+        let taken = shared.journals.compute().submit(move || {
+            let job = work.lock().unwrap_or_else(PoisonError::into_inner).take();
+            job.ok_or(BrokerError::Failed("mirror step taken twice"))?()
+        });
+        match taken {
+            Ok(pending) => return pending.await?,
+            Err(rtk_crypto::PoolError::Saturated) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// One worker per authenticated link (§19). Journal reads, signatures and durable writes
+/// never run in the connection loop. At most one entry is being assembled in either direction.
+async fn mirror_link<P, J>(
+    shared: Arc<Shared<P, J>>,
+    federation: Arc<Federation>,
+    peer: BrokerId,
+    gate: Arc<LinkReady>,
+    mut incoming: mpsc::Receiver<(PeerMessage, Option<tokio::sync::OwnedSemaphorePermit>)>,
+    out: mpsc::Sender<PeerMessage>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use crate::mirror;
+    let Some(pin) = federation.peers.get(&peer) else {
+        return Ok(());
+    };
+    if federation
+        .cluster
+        .get()
+        .is_some_and(|members| members.contains(&peer))
+    {
+        return Ok(());
+    }
+    let mut replica = mirror::Replica::new(&shared.mirror_directory, pin.key);
+    let mut offered = BTreeMap::new();
+    let mut waiting = None;
+
+    let mut retry = tokio::time::interval(Duration::from_secs(1));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut request = None;
+    let mut serial = 0u64;
+    let mut offer_delay = MirrorDelay::default();
+    let mut pull_delay = MirrorDelay::default();
+    let mut missing = 0;
+    loop {
+        let (message, budget) = tokio::select! {
+            () = gate.offer.notified(), if waiting.is_none() || offer_delay.ready() => (None,None),
+            _ = retry.tick() => {
+                if waiting.is_some() && offer_delay.ready() {
+                    gate.offer.notify_one();
+                }
+                if replica.want().is_none() || !gate.outgoing.load(Ordering::Acquire) || !pull_delay.ready() {
+                    continue;
+                }
+                if request.take().is_some() {
+                    replica.rotate();
+                    let _=out.send(replica.progress(Some(mirror::Problem::MissingEntry))).await;
+                }
+                (Some(PeerMessage::Ping),None)
+            }
+            message = incoming.recv() => {
+                let (message, permit)=message.ok_or(BrokerError::Failed("mirror link ended"))?;
+                (Some(message),permit)
+            }
+        };
+        federation.require_trust(peer)?;
+        let mut history = Vec::new();
+        let message = if let Some(PeerMessage::JournalPart {
+            checkpoint: true,
+            bytes,
+            ..
+        }) = message
+        {
+            let Ok((heads, steps)) = crate::wire::decode::<(
+                crate::WitnessedHeads,
+                Vec<Signed<mirror::Succession>>,
+            )>(&bytes) else {
+                let _ = out
+                    .send(replica.progress(Some(mirror::Problem::Checkpoint)))
+                    .await;
+                continue;
+            };
+            history = steps;
+            Some(PeerMessage::JournalHeads(Box::new(heads)))
+        } else {
+            message
+        };
+        match message {
+            None => {
+                offer_delay.arm(5);
+                let Some(source) = shared.publisher.clone() else {
+                    continue;
+                };
+                let heads =
+                    match crate::space::run_compute(&shared, move || source.retained_heads()).await
+                    {
+                        Ok(Some(heads)) => heads,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            tracing::warn!(?peer,%error,"retrying retained journal heads");
+                            waiting = Some([0; 32]);
+                            continue;
+                        }
+                    };
+                let bytes = crate::wire::encode(&heads)?;
+
+                offered = mirror::streams(&heads)
+                    .map(|(kind, h)| ((kind, h.scope), h.position))
+                    .collect();
+                waiting = Some(rtk_crypto::sha256(&bytes));
+                let state = shared
+                    .mirror_directory
+                    .parent()
+                    .ok_or(BrokerError::Failed("broker directory"))?
+                    .to_owned();
+                let steps = mirror_work(&shared, move || mirror::steps(&state)).await?;
+                if !steps.is_empty() || bytes.len() > mirror::PART {
+                    let bundle = crate::wire::encode(&(&heads, steps))?;
+                    if bundle.len() > mirror::MAX_HEADS {
+                        let directory = shared.mirror_directory.clone();
+                        let now = shared.now();
+                        let _ = mirror_work(&shared, move || {
+                            mirror::report(
+                                &directory,
+                                peer,
+                                0,
+                                0,
+                                Some(mirror::Problem::Limit),
+                                now,
+                            )
+                        })
+                        .await;
+                        tracing::warn!(?peer, "journal checkpoint exceeds mirror allocation");
+                        continue;
+                    }
+                    for part in mirror::fragments(&bundle, true) {
+                        if out.send(part).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                } else if out
+                    .send(PeerMessage::JournalHeads(Box::new(heads)))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+            Some(PeerMessage::MirrorStatus {
+                stored,
+                target,
+                problem,
+            }) => {
+                let directory = shared.mirror_directory.clone();
+                let now = shared.now();
+                let _ = mirror_work(&shared, move || {
+                    mirror::report(&directory, peer, stored, target, problem, now)
+                })
+                .await;
+            }
+            Some(PeerMessage::JournalStored(digest)) => {
+                if waiting == Some(digest) {
+                    waiting = None;
+                    offer_delay.reset();
+                }
+            }
+            Some(PeerMessage::JournalHeads(heads)) => {
+                if !gate.incoming.load(Ordering::Acquire)
+                    || !pin
+                        .kt
+                        .values()
+                        .any(|p| p.log_key == heads.log_key && p.witnesses == heads.policy)
+                {
+                    let _ = out
+                        .send(replica.progress(Some(mirror::Problem::Checkpoint)))
+                        .await;
+                    continue;
+                }
+                let now = shared.now();
+                let digest = rtk_crypto::sha256(&crate::wire::encode(&heads)?);
+                let (state, result) = mirror_work(&shared, move || {
+                    let result = replica.begin(&heads, &history, now);
+                    Ok((replica, result))
+                })
+                .await?;
+                replica = state;
+                if let Err(error) = result {
+                    let reason = match error {
+                        BrokerError::Config(_) | BrokerError::Failed(_) => mirror::Problem::Storage,
+                        _ => mirror::Problem::Checkpoint,
+                    };
+                    tracing::warn!(?peer,%error,"mirror checkpoint unavailable");
+                    let _ = out.send(replica.progress(Some(reason))).await;
+                    continue;
+                }
+                if request.is_some_and(|(_, cursor)| replica.want() != Some(cursor)) {
+                    request = None;
+                    pull_delay.reset();
+                }
+                let _ = out.send(replica.progress(None)).await;
+                if out.send(PeerMessage::JournalStored(digest)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            Some(PeerMessage::JournalNext {
+                request_id,
+                evidence,
+                after,
+            }) => {
+                if offered
+                    .get(&(evidence, after.scope))
+                    .is_none_or(|n| *n <= after.position)
+                    || shared.journals.require_not_fail_closed().is_err()
+                {
+                    continue;
+                }
+                let journal = if evidence {
+                    &shared.journals.evidence
+                } else {
+                    &shared.journals.authority
+                };
+                let end = offered[&(evidence, after.scope)];
+                let mut head = after;
+                let mut sealed = request_id.to_be_bytes().to_vec();
+                // Bound both entries and bytes, even for a large single record.
+                let entries = journal
+                    .read_page(
+                        head.scope,
+                        head.position + 1,
+                        mirror::BATCH as usize,
+                        mirror::PART,
+                    )
+                    .await
+                    .unwrap_or_default();
+                for entry in entries {
+                    if head.position == end || sealed.len() >= mirror::PART {
+                        break;
+                    }
+                    let next = head.position + 1;
+                    if entry.prev_hash() != head.hash || entry.position() != next {
+                        break;
+                    }
+                    head = entry.head();
+                    let keys = shared.keys.clone();
+                    let bytes =
+                        mirror_work(&shared, move || mirror::seal(&keys, evidence, &entry)).await?;
+                    if sealed.len() + bytes.len() + 10 > mirror::MAX_SEALED {
+                        break;
+                    }
+                    rtk_codec::write_bytes(&mut sealed, &bytes);
+                }
+                if sealed.len() == 8 {
+                    tracing::warn!(
+                        ?peer,
+                        ?after,
+                        "journal entry unavailable or exceeds mirror allocation"
+                    );
+                }
+                for part in mirror::fragments(&sealed, false) {
+                    if out.send(part).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            Some(PeerMessage::JournalPart { bytes: entry, .. }) => {
+                let Some((id, cursor)) = request else {
+                    continue;
+                };
+                let Some(tag) = entry.first_chunk::<8>() else {
+                    continue;
+                };
+                if u64::from_be_bytes(*tag) != id || replica.want() != Some(cursor) {
+                    continue;
+                }
+
+                if entry.len() == 8 {
+                    request = None;
+                    replica.rotate();
+                    pull_delay.reset();
+                    // Give every other scope a turn before waiting on a failed round.
+                    missing += 1;
+                    if missing >= replica.pending_count() {
+                        missing = 0;
+                        pull_delay.arm(5);
+                    }
+                    let _ = out
+                        .send(replica.progress(Some(mirror::Problem::MissingEntry)))
+                        .await;
+                    continue;
+                }
+                let (state, result) = mirror_work(&shared, move || {
+                    let result = replica.keep(&entry[8..]);
+                    Ok((replica, result))
+                })
+                .await?;
+                replica = state;
+                if let Err(error) = result {
+                    tracing::warn!(?peer,%error,"mirror entry not retained; retrying");
+                    request = None;
+                    replica.rotate();
+                    let problem = match error {
+                        BrokerError::Config(_) | BrokerError::Failed(_) => mirror::Problem::Storage,
+                        _ => mirror::Problem::Entry,
+                    };
+                    let _ = out.send(replica.progress(Some(problem))).await;
+                    continue;
+                }
+                missing = 0;
+                pull_delay.reset();
+                let _ = out.send(replica.progress(None)).await;
+                request = None;
+            }
+            _ => {}
+        }
+        // Release the prior bundle before a fast peer can answer our next pull.
+        drop(budget);
+        if gate.outgoing.load(Ordering::Acquire)
+            && let Some((evidence, after)) = replica.want()
+            && pull_delay.ready()
+            && request.is_none()
+        {
+            // Allow a cold object-store walk before expiring the request.
+            pull_delay.arm(60);
+            serial = serial.wrapping_add(1);
+            request = Some((serial, (evidence, after)));
+            if out
+                .send(PeerMessage::JournalNext {
+                    request_id: serial,
+                    evidence,
+                    after,
+                })
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// An offline owner uses the same pinned transport but never joins the running routes.
+pub(crate) struct Fetch(Wire);
+
+impl Fetch {
+    pub(crate) async fn connect(
+        config: &crate::BrokerConfig,
+        name: &str,
+        keys: &crate::BrokerKeys,
+    ) -> BrokerResult<(Self, crate::WitnessedHeads, crate::mirror::Coverage)> {
+        use rtk_env::Clock;
+        let mut settings = crate::launch::federation(config)?.ok_or_else(BrokerError::not_found)?;
+        settings.peers.retain(|peer| peer.name == name);
+        let [pin] = settings.peers.as_slice() else {
+            return Err(BrokerError::Config(
+                "name one pinned federation partner".into(),
+            ));
+        };
+        let peer = pin.id();
+        let url = pin.url();
+        let clock = Arc::new(rtk_env::SystemClock);
+        let links = Federation::new(
+            keys.broker_id(),
+            settings,
+            clock.clone(),
+            Arc::new(Sessions::new(1)),
+            Arc::new(Router::default()),
+        )?;
+        if links.require_trust(peer).is_err() {
+            for (_, org, source, network) in &links.logs {
+                let (mut pin, old) = links.checkpoint_input(peer, *org)?;
+                let (note, proof) = source.head_after(network, old.head()).await?;
+                pin.checkpoint = note;
+                let fresh = pin.verify(Some(&old), &proof, clock.now())?;
+                links.update_checkpoint(peer, *org, &old, fresh)?;
+            }
+            links.require_trust(peer)?;
+        }
+        let destination =
+            rtk_net::Destination::parse(&url).map_err(|_| BrokerError::Failed("mirror address"))?;
+        let ws = links
+            .network
+            .connect_websocket(destination, link_limits(), rtk_net::SendProgress::default())
+            .await
+            .map_err(|_| BrokerError::Failed("mirror connection"))?;
+        let mut exporter = [0; 32];
+        ws.export_keying_material(&mut exporter, crate::server::EXPORTER_LABEL, None)
+            .map_err(|_| BrokerError::Failed("mirror TLS"))?;
+        let mut wire = Wire::Out(Box::new(ws));
+        let hello = PeerHello {
+            from: keys.broker_id(),
+            to: peer,
+            exporter,
+            at: clock.now(),
+        };
+        wire.send(&PeerMessage::FetchJournals(Signed::sign(
+            hello,
+            keys.signing(),
+        )?))
+        .await?;
+        let Some((PeerMessage::Hello(reply), _)) = wire.recv().await else {
+            return Err(BrokerError::refused(Outcome::SignatureInvalid));
+        };
+        verify_hello(
+            &links,
+            &reply,
+            exporter,
+            keys.broker_id(),
+            clock.now(),
+            config.limits.replay_window_ms,
+        )?;
+        let mut reader = Self(wire);
+        let bytes = reader.parts(true).await?;
+        let Some((PeerMessage::JournalCoverage(coverage), _)) = reader.0.recv().await else {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        };
+        Ok((reader, crate::wire::decode(&bytes)?, coverage))
+    }
+
+    pub(crate) async fn ready(&mut self) -> BrokerResult<()> {
+        tokio::time::timeout(HEARTBEAT, self.0.send(&PeerMessage::FetchEntries))
+            .await
+            .map_err(|_| BrokerError::Failed("partner request deadline"))?
+    }
+
+    pub(crate) async fn parts(&mut self, heads: bool) -> BrokerResult<Vec<u8>> {
+        let mut parts = crate::mirror::Parts::default();
+        while let Some((
+            PeerMessage::JournalPart {
+                checkpoint,
+                first,
+                last,
+                bytes,
             },
-        );
+            _,
+        )) = self.0.recv().await
+        {
+            if checkpoint != heads {
+                break;
+            }
+            if let Some(entry) = parts.add(first, last, bytes, heads)? {
+                return Ok(entry);
+            }
+        }
+        Err(BrokerError::refused(Outcome::JournalUnavailable))
+    }
+}
+
+fn preparation_timeout(streams: usize) -> Duration {
+    // Allow for verification of current, independent and interrupted heads,
+    // but bound the time a disconnected owner can occupy its recovery slot.
+    HEARTBEAT
+        .saturating_add(Duration::from_secs(streams as u64))
+        .min(Duration::from_secs(120))
+}
+
+async fn serve_copy<P, J>(
+    shared: &Shared<P, J>,
+    federation: &Federation,
+    peer: BrokerId,
+    file: std::path::PathBuf,
+    mut wire: Wire,
+) -> BrokerResult<()> {
+    use crate::mirror;
+    let (heads, coverage) = mirror_work(shared, {
+        let file = file.clone();
+        move || mirror::offer(&file)
+    })
+    .await?;
+    let heads = Box::new(heads);
+    let streams: Vec<_> = mirror::streams(&heads).collect();
+
+    for part in mirror::fragments(&crate::wire::encode(&heads)?, true) {
+        tokio::time::timeout(HEARTBEAT, wire.send(&part))
+            .await
+            .map_err(|_| BrokerError::Failed("partner copy progress deadline"))??;
+    }
+    let available = coverage.caught_up;
+    tokio::time::timeout(
+        HEARTBEAT,
+        wire.send(&PeerMessage::JournalCoverage(coverage)),
+    )
+    .await
+    .map_err(|_| BrokerError::Failed("partner offer deadline"))??;
+    // Do not start an entry write while the owner verifies the signed checkpoints.
+    let preparation = preparation_timeout(streams.len());
+    if !available
+        || !matches!(
+            tokio::time::timeout(preparation, wire.recv()).await,
+            Ok(Some((PeerMessage::FetchEntries, _)))
+        )
+    {
+        return Ok(());
+    }
+    let mut reader = mirror_work(shared, move || mirror::Reader::open(&file)).await?;
+    for (kind, end) in streams {
+        for position in 1..=end.position {
+            federation.require_trust(peer)?;
+            let bytes;
+            (reader, bytes) = mirror_work(shared, move || {
+                let bytes = reader.read(kind, end.scope, position)?;
+                Ok::<_, BrokerError>((reader, bytes))
+            })
+            .await?;
+            for part in mirror::fragments(&bytes, false) {
+                tokio::time::timeout(HEARTBEAT, wire.send(&part))
+                    .await
+                    .map_err(|_| BrokerError::Failed("partner copy progress deadline"))??;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+
+    #[test]
+    fn mirror_preparation_has_a_deadline_even_for_many_spaces() {
+        assert_eq!(preparation_timeout(1).as_secs(), 11);
+        assert_eq!(preparation_timeout(2_000).as_secs(), 120);
+    }
+
+    #[test]
+    fn mirror_budget_and_delays_are_bounded() {
+        let room = Room::new();
+        let _page = room.page.try_acquire().unwrap();
+        let _checkpoint = room.checkpoint.try_acquire().unwrap();
+        let _reply = room.reply.try_acquire().unwrap();
+        for limit in [&room.page, &room.checkpoint, &room.reply] {
+            assert!(limit.try_acquire().is_err());
+        }
+        let mut pause = MirrorDelay::default();
+        let delays: Vec<_> = (0..9).map(|_| pause.arm(5).as_secs()).collect();
+        assert_eq!(delays, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        pause.reset();
+        assert_eq!(pause.arm(5).as_secs(), 5);
+    }
+
+    #[test]
+    fn mirror_fetch_places_are_per_partner_and_released_on_drop() {
+        let a = Room::new();
+        let b = Room::new();
+        let held = a.fetch.try_acquire().unwrap();
+        assert!(a.fetch.try_acquire().is_err());
+        assert!(b.fetch.try_acquire().is_ok());
+        assert_eq!(a.all.available_permits(), IN_FLIGHT);
+        drop(held);
+        assert!(a.fetch.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn mirror_retry_delays_are_bounded() {
+        let mut pause = MirrorDelay::default();
+        let delays: Vec<_> = (0..5).map(|_| pause.arm(60).as_secs()).collect();
+        assert_eq!(delays, [60, 120, 240, 300, 300]);
+        pause.reset();
+        assert_eq!(pause.arm(60).as_secs(), 60);
     }
 }

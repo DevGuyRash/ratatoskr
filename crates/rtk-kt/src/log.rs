@@ -64,7 +64,44 @@ pub struct KtEntry {
     pub attributes: Vec<KtAttribute>,
 }
 
+impl KtAttribute {
+    /// Neither authenticator credentials nor monitor URLs belong in the public attribute.
+    pub fn attested_key(
+        key: &rtk_proto::KeyMaterial,
+        purpose: rtk_proto::BindingRole,
+        monitored: bool,
+    ) -> Option<Self> {
+        matches!(
+            key,
+            rtk_proto::KeyMaterial::Ssh(_) | rtk_proto::KeyMaterial::OpenPgp { .. }
+        )
+        .then(|| Self::AttestedKey {
+            key: key.clone(),
+            purpose,
+            monitored,
+        })
+    }
+}
+
 impl KtEntry {
+    /// Replace the §20.1 decision markers from the same journal replay as
+    /// the active device list. No earlier marker survives a new publication.
+    pub fn set_deciding_devices(
+        &mut self,
+        decides: impl Fn(rtk_types::DeviceId, &ControllerSet) -> bool,
+    ) {
+        self.attributes
+            .retain(|a| !matches!(a, KtAttribute::DecidingDevice(_)));
+        if let Some(set) = &self.controller_set {
+            for listed in &self.devices {
+                if decides(listed.device, set) {
+                    self.attributes
+                        .push(KtAttribute::DecidingDevice(listed.device));
+                }
+            }
+        }
+    }
+
     /// An ambiguous or missing enrollment confirmation cannot establish first admission.
     pub fn sponsored_admission(&self) -> Option<&rtk_proto::Signed<rtk_proto::SponsoredAdmission>> {
         let mut proofs = self
@@ -83,12 +120,27 @@ impl KtEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KtAttribute {
+    /// The signature on the sole listed credential. A restored authority can attest
+    /// membership to peers before the member reconnects (§4.7, §19).
+    CredentialSignature(rtk_crypto::Signature),
+    /// The authority's original admission, retained across rotations and removals
+    /// so a broker can start journal replay at enrollment (§4.6).
+    EnrollmentCertificate(Box<rtk_proto::Signed<DeviceCertificate>>),
+    /// Still eligible to decide on this principal's journal (§20.1).
+    DecidingDevice(rtk_types::DeviceId),
     /// The authority authenticated the first certificate's external admitting device (§4.2).
     SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.
     Handle(HandleBinding),
     /// An external key's role binding.
     ExternalKeyRole(ExternalKeyRoleBinding),
+    /// Public material for a verified two-way statement (§4.11). Only meaningful
+    /// alongside the corresponding external binding, whose lifetime it shares.
+    AttestedKey {
+        key: rtk_proto::KeyMaterial,
+        purpose: rtk_proto::BindingRole,
+        monitored: bool,
+    },
     /// A two-way identity attestation digest.
     IdentityAttestation { peer: PrincipalId, digest: [u8; 32] },
     /// The digest of the conformance statement a custodian key of this entry earns its class
@@ -324,18 +376,29 @@ impl CheckpointNote {
         Self::from_note(note.to_bytes())
     }
 
+    /// Start a new witnessing round from the log's signed text alone.
+    /// A previous round may already have filled the signature block.
+    pub fn log_only(&self, key: &TransparencyPublicKey) -> Result<Self, KtError> {
+        let signature = self.log_signature(key)?.to_signed_note()?;
+        let note = signed_note::Note::new(self.text(), &[signature])?;
+        Self::from_note(note.to_bytes())
+    }
+
     /// Verify that at least one valid log signature from `key` is present.
     pub fn verify_log_signature(&self, key: &TransparencyPublicKey) -> Result<(), KtError> {
-        if self.signatures.iter().any(|signature| {
-            signature.name == key.name()
-                && signature.key_id == key.key_id()
-                && signature.payload.len() == 64
-                && key.verify_message(self.text(), &signature.payload)
-        }) {
-            Ok(())
-        } else {
-            Err(KtError::SignatureInvalid)
-        }
+        self.log_signature(key).map(drop)
+    }
+
+    fn log_signature(&self, key: &TransparencyPublicKey) -> Result<&NoteSignature, KtError> {
+        self.signatures
+            .iter()
+            .find(|signature| {
+                signature.name == key.name()
+                    && signature.key_id == key.key_id()
+                    && signature.payload.len() == 64
+                    && key.verify_message(self.text(), &signature.payload)
+            })
+            .ok_or(KtError::SignatureInvalid)
     }
 }
 
@@ -426,9 +489,17 @@ pub struct TransparencyLog<S: LogStore> {
     storage: S,
     tree: MemoryBackedTree<Sha256, Vec<u8>>,
     latest: BTreeMap<[u8; 32], LogLeaf>,
+    devices: BTreeMap<PrincipalId, Listings>,
     map_nodes: BTreeMap<(u16, [u8; 32]), [u8; 32]>,
     empty_hashes: [[u8; 32]; 257],
     checkpoint: Option<Vec<u8>>,
+}
+
+/// One view per device and key, in first publication order (§4.5).
+#[derive(Default)]
+struct Listings {
+    seen: std::collections::HashSet<(rtk_types::DeviceId, rtk_crypto::VerifyingKey)>,
+    devices: Vec<DeviceCertificate>,
 }
 
 fn value_hash(entry: &KtEntry, salt: &[u8; 32]) -> Result<[u8; 32], KtError> {
@@ -477,6 +548,7 @@ impl<S: LogStore> TransparencyLog<S> {
             storage,
             tree: MemoryBackedTree::new(),
             latest: BTreeMap::new(),
+            devices: BTreeMap::new(),
             map_nodes: BTreeMap::new(),
             empty_hashes,
             checkpoint: None,
@@ -502,6 +574,7 @@ impl<S: LogStore> TransparencyLog<S> {
                 return Err(KtError::SignatureInvalid);
             }
             Self::cache_map_path(&mut log.map_nodes, key, path);
+            Self::remember(&mut log.devices, &record);
             log.latest.insert(key, record);
             let leaf = to_vec(&checkpoint)?;
             log.tree.push(leaf.clone());
@@ -509,6 +582,24 @@ impl<S: LogStore> TransparencyLog<S> {
             Ok(())
         })?;
         Ok(log)
+    }
+
+    fn remember(devices: &mut BTreeMap<PrincipalId, Listings>, record: &LogLeaf) {
+        if let LookupIdentifier::Principal(principal) = &record.identifier {
+            let listed = devices.entry(*principal).or_default();
+            for cert in &record.entry.devices {
+                if listed.seen.insert((cert.device, cert.device_key)) {
+                    listed.devices.push(cert.clone());
+                }
+            }
+        }
+    }
+
+    /// Historical evidence for a principal, including devices and keys no longer current.
+    pub fn device_history(&self, principal: PrincipalId) -> &[DeviceCertificate] {
+        self.devices
+            .get(&principal)
+            .map_or(&[], |listed| &listed.devices)
     }
 
     // Present and absent queries read the same 256 sibling positions. Only non-empty nodes
@@ -656,6 +747,7 @@ impl<S: LogStore> TransparencyLog<S> {
         let leaf = to_vec(&record.checkpoint)?;
         self.storage.append_leaf(&self.origin, position, &bytes)?;
         Self::cache_map_path(&mut self.map_nodes, key, path);
+        Self::remember(&mut self.devices, &record);
         self.latest.insert(key, record);
         self.tree.push(leaf.clone());
         self.checkpoint = Some(leaf.clone());

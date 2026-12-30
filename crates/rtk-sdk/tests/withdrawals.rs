@@ -20,6 +20,7 @@ fn options(required: &[&CapabilityId]) -> rtk_sdk::space_management::CreationOpt
         policy: None,
         confidentiality: rtk_types::Confidentiality::Sealed,
         discoverability: rtk_types::Discoverability::Private,
+        default_burn: None,
         retention: None,
         group: rtk_mls::GroupPolicy {
             required: required.iter().map(|id| (*id).clone()).collect(),
@@ -656,4 +657,321 @@ async fn optional_locator_withdrawal_allows_admission_without_passing_on_the_old
     assert!(!has_key(&newcomer, space));
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mechanisms_are_checked_without_a_group_requirement() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 9908, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let withdraw = async |name: &str| {
+        let id: CapabilityId = name.parse().unwrap();
+        endpoint
+            .withdraw_capability(
+                Signed::sign(
+                    CapabilityWithdrawal {
+                        capability: id.clone(),
+                        withdrawn_at: pki.now(),
+                        reason: "retired locally".into(),
+                    },
+                    &pki.release,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        Outcome::CapabilityWithdrawn { id }
+    };
+    let refused = withdraw("bridge.notify.fixed").await;
+    assert_eq!(
+        endpoint
+            .check_notify_registration(space, "slack".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        refused
+    );
+
+    for (level, name) in [
+        (rtk_types::LinkLevel::L0, "link.l0"),
+        (rtk_types::LinkLevel::L1, "link.l1"),
+        (rtk_types::LinkLevel::L2, "link.l2"),
+        (rtk_types::LinkLevel::L3, "link.l3"),
+    ] {
+        let refused = withdraw(name).await;
+        let preview = endpoint
+            .preflight_link_inputs(
+                space,
+                Vec::new(),
+                rtk_policy::LinkRequest {
+                    level,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(preview, Err(error) if error.outcome() == refused));
+    }
+    let refused = withdraw("consent.manifest").await;
+    assert!(
+        matches!(endpoint.publish_contact_consent(space).await, Err(error) if error.outcome() == refused)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ping_retirement_retries_refusals_and_skips_finished_and_left_spaces() {
+    use rtk_broker::wire::{OwnPings, OwnPingsResult, ops};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9911, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9912, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let space = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&pki, &alice, &a, &bob, space).await;
+        spaces.push(space);
+    }
+    a.close().await;
+    let leave = bob.endpoint.request_space_leave(spaces[0]).await.unwrap();
+    b.wait_accepted(leave, WAIT).await.unwrap();
+    let space = spaces[1];
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let reads = attempts.clone();
+    broker.answer(
+        ops::OWN_PINGS,
+        Box::new(move |_, _, frame| {
+            assert_eq!(
+                frame.open::<OwnPings>().unwrap().space,
+                space,
+                "a left space was queried"
+            );
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Outcome::NotFound);
+            }
+            Ok(rtk_codec::to_vec(&OwnPingsResult {
+                registrations: vec![],
+            })
+            .unwrap())
+        }),
+    );
+    bob.endpoint
+        .withdraw_capability(
+            Signed::sign(
+                CapabilityWithdrawal {
+                    capability: "webhook.ping".parse().unwrap(),
+                    withdrawn_at: pki.now(),
+                    reason: "retire".into(),
+                },
+                &pki.release,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        b.retire_withdrawn_pings().await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    b.retire_withdrawn_pings().await.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    b.retire_withdrawn_pings().await.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    b.close().await;
+}
+
+#[path = "common/world.rs"]
+mod world;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ping_withdrawal_without_read_sqlite() {
+    ping_without_read(rtk_store::SqlitePrimaryStore::in_memory().unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ping_withdrawal_without_read_postgres() {
+    if let Some((primary, _journal, _cluster)) = common::pg::stores().await {
+        ping_without_read(primary).await;
+    }
+}
+
+async fn ping_without_read<
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+>(
+    primary: P,
+) {
+    use rtk_broker::wire::{
+        AuthorityAck, AuthorityHeads, AuthorityHeadsRead, OwnPings, OwnPingsResult, PingHook,
+        PingHookAction, PingHookStatus, PrincipalStatus, PrincipalStatusSubmit,
+    };
+    use rtk_testkit::{TestCa, WebhookSink};
+    use rtk_types::{DurationMs, RegistrationId};
+    let ca = TestCa::new();
+    let other = WebhookSink::start(&ca).await;
+    let mine = WebhookSink::start(&ca).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pki = world::broker_pki();
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let network = common::loopback_network(
+        &ca,
+        pki.clock.clone(),
+        &[common::port_of(&mine.url()), common::port_of(&other.url())],
+    );
+    let broker = world::builder(&pki, &dir, primary.clone(), &ca, pki.clock.clone())
+        .member_network(network)
+        .start()
+        .await
+        .unwrap();
+    let w = world::attach(pki, alice, dir, primary, ca, broker).await;
+    let space = world::bare_space(&w).await;
+    let (bob, b) = world::second_member(&w, space, 312).await;
+    let a = &w.client;
+    let alice = &w.alice.endpoint;
+    common::confirm_growth(&w.alice, space).await;
+    let grant = async |member: &Member, read: bool| {
+        let mut rights = alice
+            .authority_view(space, member.principal)
+            .await
+            .unwrap()
+            .rights;
+        rights.insert(rtk_policy::Right::new("webhook:register:ping").unwrap());
+        if !read {
+            assert!(rights.remove(&rtk_policy::Right::new("read").unwrap()));
+        }
+        let id = alice
+            .publish_authority(
+                space,
+                member.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(rights),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(alice, || async {
+            alice.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        alice.publish_managed_policy(a, space).await.unwrap();
+    };
+    grant(&w.alice, true).await;
+    grant(&bob, true).await;
+    let own = RegistrationId::from_bytes([2; 16]);
+    for (client, sink, registration) in [
+        (a, &other, RegistrationId::from_bytes([1; 16])),
+        (&b, &mine, own),
+    ] {
+        let status: PingHookStatus = client
+            .request(
+                &PingHook {
+                    space,
+                    action: PingHookAction::Declare {
+                        registration,
+                        sink_url: sink.url(),
+                        expires: w.pki.now().saturating_add(DurationMs::from_hours(1)),
+                        signing: Default::default(),
+                        kind: false,
+                        wake_granted: false,
+                    },
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        let proof = status.challenge.unwrap();
+        let uri: http::Uri = proof.url.parse().unwrap();
+        sink.install_challenge(uri.path().to_owned(), proof.token);
+        let verified: PingHookStatus = client
+            .request(
+                &PingHook {
+                    space,
+                    action: PingHookAction::Verify(registration),
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(verified.state, rtk_webhooks::registration::State::Verified);
+    }
+    grant(&bob, false).await;
+    assert_eq!(
+        b.request::<_, AuthorityHeads>(&AuthorityHeadsRead { space, after: 0 }, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    bob.endpoint
+        .withdraw_capability(
+            Signed::sign(
+                CapabilityWithdrawal {
+                    capability: "webhook.ping".parse().unwrap(),
+                    withdrawn_at: w.pki.now(),
+                    reason: "retire".into(),
+                },
+                &w.pki.release,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    b.stop().await.unwrap();
+    assert_eq!(
+        b.retire_withdrawn_pings().await.unwrap_err().outcome(),
+        Outcome::TargetUnavailable
+    );
+    // The owner can lose permission to register while offline. Cleanup must
+    // remain available through the new session.
+    let status = Signed::sign(
+        PrincipalStatus {
+            principal: bob.principal,
+            org: w.pki.org,
+            version: 1,
+            probationary: true,
+            issued_at: w.pki.now(),
+        },
+        &w.pki.authority,
+    )
+    .unwrap();
+    a.request::<_, AuthorityAck>(&PrincipalStatusSubmit { status }, WAIT)
+        .await
+        .unwrap();
+    let b = world::connect(&w, &bob);
+    b.connected(WAIT).await.unwrap();
+    let listed: OwnPingsResult = b.request(&OwnPings { space }, WAIT).await.unwrap();
+    assert_eq!(listed.registrations, [own]);
+    b.retire_withdrawn_pings().await.unwrap();
+    let thread = alice.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .send_text(space, thread, "after withdrawal".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    other.wait_for(1, WAIT).await;
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert!(
+        mine.deliveries().is_empty(),
+        "withdrawn ping reached the sink"
+    );
+    let remaining: OwnPingsResult = b.request(&OwnPings { space }, WAIT).await.unwrap();
+    assert!(remaining.registrations.is_empty());
+    b.close().await;
+    world::shutdown(w).await;
 }

@@ -67,6 +67,7 @@ impl Api {
                 delegate: rtk_types::DelegateClass::D2,
                 basis: rtk_api::dto::ClassBasis::Declared,
                 s2_guidance: None,
+                x2_unavailable: None,
                 unavailable: vec![],
             },
             running: vec![rtk_api::dto::DaemonRole::Endpoint],

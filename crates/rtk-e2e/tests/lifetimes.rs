@@ -1,5 +1,5 @@
 //! An installation has to keep working (PRD §4.1, §4.7, §17.5), proved with the shipped `rtk` and
-//! `rtkd` under a clock the test moves. Nothing here calls the library or prepares any state: a
+//! `rtkd` under a clock the test moves. The long-journal case seeds signed notices through the SDK. Otherwise a
 //! user sets up two agents, leaves them, and uses them now and then for more than a year.
 //!
 //! It runs with the ordinary test command. It needs Linux, a C compiler as `cc`, and bubblewrap
@@ -16,6 +16,8 @@ mod second_device;
 use moved_clock::MovedClock;
 use nix::sys::signal::Signal;
 use recovery_client::Client;
+use rtk_api::dto::Rce;
+use rtk_labels::inventory::CryptographicMembershipInventory;
 use second_device::SecondDevice;
 use serde_json::{Value, json};
 use std::fs::File;
@@ -80,18 +82,22 @@ impl Machine {
     fn rtk(&self, agent: Option<&str>, args: &[&str]) -> (Value, String) {
         let output = self.command(agent, args).output().unwrap();
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        // The arguments and output may include a pairing code or a handover.
         let mut value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-            panic!(
-                "{args:?} printed no response: {}{said}",
-                String::from_utf8_lossy(&output.stdout)
-            )
+            panic!("{:?} printed no response ({})", args.first(), output.status)
         });
         (value["reply"].take(), said)
     }
 
     fn done(&self, agent: Option<&str>, args: &[&str]) -> Value {
-        let (mut reply, said) = self.rtk(agent, args);
-        assert_eq!(reply["status"], "completed", "{args:?}: {reply} {said}");
+        let (mut reply, _) = self.rtk(agent, args);
+        assert_eq!(
+            reply["status"],
+            "completed",
+            "{:?} returned {}",
+            args.first(),
+            reply["outcome"]
+        );
         reply["result"].take()
     }
 
@@ -131,6 +137,18 @@ impl Machine {
         let page = json!({"cursor": null, "limit": 50, "space": null}).to_string();
         let (reply, _) = self.rtk(agent, &["space", "list", "--args", &page]);
         reply["result"].to_string().contains(space)
+    }
+
+    /// Whoever is in `space`, as this member knows it.
+    fn members(&self, space: &str) -> Vec<String> {
+        let asked = json!({"space": space}).to_string();
+        let shown = self.done(None, &["space", "inventory", "--args", &asked]);
+        let roster: Rce<CryptographicMembershipInventory> =
+            serde_json::from_value(shown["roster"].clone()).unwrap();
+        let members = roster.decode().unwrap().members.into_iter();
+        members
+            .map(|member| member.certificate.principal.to_string())
+            .collect()
     }
 
     /// The message `words`, once this member holds it.
@@ -437,9 +455,13 @@ fn a_daemon_left_alone_does_every_ordinary_thing_as_after_its_start() {
             machine.belongs(Some(&name), &team).then_some(())
         });
         // Bob admits nobody, and he leaves and returns.
+        assert!(machine.members(&team).contains(&bob));
         let leave = json!({"space": team}).to_string();
         machine.rtk(Some("bob"), &["space", "leave", "--args", &leave]);
-        // Until his leave is through, he cannot be invited again.
+        // Whoever does not know yet that he left invites a member, and that ends with his leave.
+        machine.eventually(&today("Bob is out"), || {
+            (!machine.members(&team).contains(&bob)).then_some(())
+        });
         machine.eventually(&today("Bob is invited again"), || {
             let (reply, _) = machine.rtk(None, &["invite", &team, &bob]);
             (reply["status"] == "completed").then_some(())
@@ -648,11 +670,69 @@ struct Returned {
     waiting: Value,
 }
 
+enum Link {
+    Immediate,
+    LostReply,
+    LongJournal,
+}
+
+/// While the daemon is stopped, journal real changes to the classes its device declares.
+/// Fourteen 32 KiB entries exceed one 512 KiB page after base64 encoding.
+async fn long_journal(state: &std::path::Path) {
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let endpoint = runtime.endpoint();
+    let directory = state.join("broker");
+    let mut config = rtk_broker::BrokerConfig::load(&directory.join("broker.toml")).unwrap();
+    config.server.listen.set_port(0);
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    let connector =
+        rtk_sdk::local_broker::connector(&directory, broker.local_addr.port(), endpoint.clock())
+            .unwrap();
+    let client = rtk_sdk::BrokerClient::start_bootstrap(endpoint.clone(), connector);
+    client.connected(WAIT).await.unwrap();
+    let host = rtkd_core::second_device::host_mark(runtime.principal());
+    for n in 0..14 {
+        let mut classes = rtkd_core::platform::device_classes(runtime.device());
+        classes.unmediated_paths = [format!("path-{n}-{}", "x".repeat(32 * 1024))].into();
+        endpoint
+            .state_standing(&client, host, classes, Vec::new())
+            .await
+            .unwrap();
+    }
+    let notices = endpoint.identity_notices().await.unwrap();
+    assert!(rtk_codec::to_vec(&notices).unwrap().len() > 384 * 1024);
+    client.close().await;
+    broker.shutdown().await;
+}
+
 impl Person {
     fn new() -> Self {
+        Self::link(Link::Immediate)
+    }
+
+    fn link(case: Link) -> Self {
         let rtkd = rtk_testkit::bin_path("rtkd", "rtkd");
         let mut home = Machine::new();
         home.done(None, &["up"]);
+        if matches!(case, Link::LongJournal) {
+            let state = home.state.clone();
+            std::thread::Builder::new()
+                .stack_size(rtk_env::STACK)
+                .spawn(move || {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .thread_stack_size(rtk_env::STACK)
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(long_journal(&state));
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
         home.start();
         let up = home.done(None, &["up"]);
         let principal = text(&up, "principal").to_owned();
@@ -662,8 +742,51 @@ impl Person {
 
         let invitation = home.done(None, &["enroll", "--add-device"]);
         let admit = phone.join(&rtkd, &invitation);
-        let admitted = home.done(None, &admit.each_ref().map(String::as_str));
+        let admit = admit.each_ref().map(String::as_str);
+        let mut linked = None;
+        if matches!(case, Link::LostReply) {
+            drop(home.done(None, &admit));
+            let devices = home.done(None, &["device", "list", &principal]);
+            let items = devices["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            let other = items
+                .iter()
+                .find(|item| item["this_device"] == false)
+                .unwrap();
+            linked = Some(text(other, "device").to_owned());
+            home.stop();
+            home.clock.pass_days(21);
+            home.start(); // renew the 30-day credential and its authority certificate
+            home.clock.pass_days(10);
+        }
+        // After a restart the daemon can answer status before its broker is back.
+        // Repeat only the identical admission while the broker is unavailable.
+        let admitted = home.eventually("the linked device is admitted", || {
+            let (mut reply, _) = home.rtk(None, &admit);
+            if reply["outcome"] == "target-unavailable" {
+                return None;
+            }
+            // The broker can also disconnect with the request already in flight.
+            if linked.is_some() && reply["outcome"] == "outcome-unknown" {
+                assert!(text(&reply, "reason").contains("same answer and code"));
+                return None;
+            }
+            assert_eq!(
+                reply["status"], "completed",
+                "admission returned {}",
+                reply["outcome"]
+            );
+            Some(reply["result"].take())
+        });
         let handover = text(&admitted, "handover");
+        if matches!(case, Link::LongJournal) {
+            assert!(handover.len() > 512 * 1024);
+            let state = phone.state.to_str().unwrap();
+            let mut interrupted =
+                Client::start(phone.command(&rtkd, &["device", "finish", "--state-dir", state]));
+            interrupted.say(&handover[..512 * 1024]);
+            interrupted.refusal();
+        }
         // The phone shows the code it made until the person has it on paper, and never after that.
         let finish = |confirm: bool| {
             let state = phone.state.to_str().unwrap();
@@ -678,10 +801,15 @@ impl Person {
             shown
         };
         let shown = finish(true);
-        assert_eq!(shown["controllers"].as_array().unwrap().len(), 2, "{shown}");
-        let written = text(&shown["recovery"], "code").to_owned();
+        assert_eq!(shown["controllers"].as_array().unwrap().len(), 2);
+        let written = shown["recovery"]["code"].as_str().unwrap().to_owned();
         assert!(finish(false)["recovery"].is_null());
         let phone_id = text(&shown, "device").to_owned();
+        if let Some(original) = linked {
+            assert_eq!(phone_id, original);
+            let devices = home.done(None, &["device", "list", &principal]);
+            assert_eq!(devices["items"].as_array().unwrap().len(), 2);
+        }
         home.done(None, &["up"]);
         Self {
             home,
@@ -735,7 +863,7 @@ impl Person {
     }
 
     /// What the daemon answers once the code `written` handed over to another, and that one.
-    fn changes_code(&self, written: &str) -> (Value, String) {
+    fn changes_code(&self, written: &str) -> (Value, String, String) {
         let ask = self.home.done(None, &["enroll", "--change-code"]);
         let mut client = Client::start(self.phone.command(&self.rtkd, &["recovery", "change"]));
         client.say(text(&ask, "handover"));
@@ -747,7 +875,11 @@ impl Person {
         let (sheet, proof) = client.spend(written);
         let changed = ["enroll", "--changed-code", text(&proof, "handover")];
         let (reply, _) = self.home.rtk(None, &changed);
-        (reply, text(&sheet, "code").to_owned())
+        (
+            reply,
+            text(&sheet, "code").to_owned(),
+            changed[2].to_owned(),
+        )
     }
 
     /// Put another device in the phone's place with the code `written`.
@@ -771,7 +903,7 @@ impl Person {
     /// Another device takes the code `written` for a recovery that nobody admitted yet.
     fn takes(&self, name: &str, written: &str) -> Returned {
         let returned = self.takes_from(name, |client| client.spend(written), |command| command);
-        assert_ne!(returned.written, written, "a code works once");
+        assert!(returned.written != written, "a code works once");
         returned
     }
 
@@ -831,6 +963,28 @@ impl Person {
     }
 }
 
+/// §4.3, §4.6, §12.9. Both devices need the decisions made at the end of the journal.
+#[test]
+fn a_long_journal_reaches_both_a_linked_and_a_replacing_device() {
+    let mut person = Person::link(Link::LongJournal);
+    person.decides(&person.phone);
+    let next = person.recover("next", &person.written);
+    person.home.clock.pass(73 * HOUR);
+    let (admitted, finished) = person.ask(&next);
+    assert!(text(&admitted, "handover").len() > 512 * 1024);
+    assert_eq!(finished["controllers"].as_array().unwrap().len(), 2);
+    person.decides(&next.device);
+    person.home.stop();
+}
+
+/// §4.1, §4.3, §4.6. The phone saw no approval before the original credential expired.
+#[test]
+fn a_lost_link_reply_can_be_repeated_after_renewal() {
+    let mut person = Person::link(Link::LostReply);
+    person.decides(&person.phone);
+    person.home.stop();
+}
+
 /// Somebody loses the device that decides for them, and no other of theirs may take its place by
 /// itself: the recovery code on a third one brings that back after the 72 hours in which a device
 /// they had before could have objected (PRD §4.6, §12.9, §20.1). Until then the lost one decides, and
@@ -873,6 +1027,76 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
         .rtk(None, &["device", "revoke", "--args", &taken]);
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
     person.removes(&person.phone_id, &next.device);
+
+    // The first replacement arrived after the local authority adopted this principal.
+    let last = person.recover("last", &next.written);
+    // Give the first replacement the pending announcement. Its keys still decide when
+    // it shows the request, but the window closes before the person confirms.
+    let (_, before) = person.ask(&next);
+    assert_eq!(before["controllers"].as_array().unwrap().len(), 2);
+    assert_eq!(before["objection_until"], last.waiting["objection_until"]);
+    let of = json!({"principal": person.principal}).to_string();
+    let view: rtk_api::dto::ControllerView = serde_json::from_value(
+        person
+            .home
+            .done(None, &["controller", "get", "--args", &of]),
+    )
+    .unwrap();
+    let body = rtk_proto::ControllerStatementBody::ControllerChange {
+        base_version: view.controller_set.decode().unwrap().version(),
+        change: rtk_proto::ControllerSetChange::SetThresholds {
+            use_threshold: 2,
+            change_threshold: 2,
+        },
+        proposed_at: rtk_types::Timestamp::from_millis(
+            (SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + person.home.clock.moved())
+                .as_millis() as u64,
+        ),
+    };
+    let mut signing = Client::start(next.device.command(
+        &person.rtkd,
+        &[
+            "device",
+            "sign",
+            "--state-dir",
+            next.device.state.to_str().unwrap(),
+        ],
+    ));
+    signing.say(&serde_json::to_string(&body).unwrap());
+    let shown = signing.next();
+    person.home.clock.pass(73 * HOUR);
+    signing.say(&format!("CONFIRM {}", text(&shown, "code")));
+    let refusal = signing.refusal();
+    assert!(refusal.contains("separation-required"));
+    assert!(refusal.contains("rtkd recovery finish"));
+    person.decides(&last.device);
+    let (_, current) = person.ask(&last);
+    let previous = text(&decides, "device");
+    let devices = |home: &Machine| {
+        home.done(None, &["device", "list", &person.principal])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| text(item, "device").to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        devices(&person.home)
+            .iter()
+            .any(|device| device == previous)
+    );
+    person.removes(previous, &last.device);
+    person.home.stop();
+    person.home.start();
+    let active = devices(&person.home);
+    assert!(!active.contains(&person.phone_id));
+    assert!(!active.iter().any(|device| device == previous));
+    assert!(
+        active
+            .iter()
+            .any(|device| device == text(&current, "device"))
+    );
+    person.decides(&last.device);
     person.home.stop();
 }
 
@@ -882,9 +1106,17 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
 #[test]
 fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
     let mut person = Person::new();
-    let (changed, written) = person.changes_code(&person.written);
+    let (changed, written, first) = person.changes_code(&person.written);
     assert_eq!(changed["status"], "completed", "{changed}");
-    assert_ne!(written, person.written);
+    assert!(written != person.written);
+    let (changed, current, _) = person.changes_code(&written);
+    assert_eq!(changed["status"], "completed");
+    assert!(text(&changed["result"], "note").contains("counts from now on"));
+    let repeated = person
+        .home
+        .done(None, &["enroll", "--changed-code", &first]);
+    let note = text(&repeated, "note");
+    assert!(note.contains("no longer") && !note.contains("make a new backup"));
 
     // Whoever types the old one is told before anything new is shown.
     let ask = person.home.done(None, &["enroll", "--change-code"]);
@@ -902,57 +1134,25 @@ fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
     let (refused, _) = person.home.rtk(None, &admit);
     assert_ne!(refused["status"], "completed", "{refused}");
 
-    let next = person.recover("next", &written);
+    let stale = person.takes("stale", &written);
+    let admit = ["enroll", "--admit-recovery", stale.admission.as_str()];
+    assert_ne!(person.home.rtk(None, &admit).0["status"], "completed");
+
+    let next = person.recover("next", &current);
     person.home.clock.pass(73 * HOUR);
     person.decides(&next.device);
+    assert_eq!(person.changes_code(&next.written).0["status"], "completed");
+    let repeated = person
+        .home
+        .done(None, &["enroll", "--admit-recovery", &next.admission]);
+    let note = text(&repeated, "note");
+    assert!(note.contains("no longer") && !note.contains("make a new backup"));
     person.home.stop();
 }
 
-/// A FIDO2 key as libfido2's programs show it: what it derives depends on itself, the credential and
-/// the salt. They check what they are asked, and answer in the lines of `fido2-cred(1)` and
-/// `fido2-assert(1)`.
-struct SecurityKey {
-    programs: PathBuf,
-}
-
-impl SecurityKey {
-    fn new(programs: PathBuf, secret: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        const LIST: &str = r#"[ "$*" = -L ] || exit 1
-echo '/dev/hidraw7: vendor=0x1050, product=0x0407 (a key)'
-"#;
-        const CREDENTIAL: &str = r#"[ "$*" = "-M -h -v /dev/hidraw7" ] || exit 1
-read -r hash; read -r party; read -r name; read -r user
-printf '%s\n' "$hash" "$party" packed AAAA
-printf %s "SECRET$user" | sha256sum | cut -c1-32 | tr -d '\n' | base64 -w0
-printf '\nAAAA\n'
-"#;
-        const ASSERTION: &str = r#"[ "$*" = "-G -h -v /dev/hidraw7" ] || exit 1
-read -r hash; read -r party; read -r credential; read -r salt
-printf '%s\n' "$hash" "$party" AAAA AAAA
-printf %s "SECRET$party$credential$salt" | sha256sum | cut -c1-32 | tr -d '\n' | base64 -w0
-echo
-"#;
-        std::fs::create_dir(&programs).unwrap();
-        for (name, script) in [
-            ("fido2-token", LIST),
-            ("fido2-cred", CREDENTIAL),
-            ("fido2-assert", ASSERTION),
-        ] {
-            let path = programs.join(name);
-            let script = script.replace("SECRET", secret);
-            std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        Self { programs }
-    }
-
-    /// `command` on a machine that this key is plugged into.
-    fn plugged_in(&self, mut command: Command) -> Command {
-        command.env("PATH", format!("{}:/usr/bin", self.programs.display()));
-        command
-    }
-}
+#[path = "support/security_key.rs"]
+mod security_key;
+use security_key::SecurityKey;
 
 /// Somebody keeps their recovery code under a security key as well. When the device that decides for
 /// them is lost, the key and the file bring another in its place without the paper; another key does

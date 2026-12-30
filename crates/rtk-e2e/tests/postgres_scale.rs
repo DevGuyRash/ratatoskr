@@ -602,9 +602,12 @@ async fn e1_requires_a_live_quorum_configuration() {
         },
     );
     open_or_refusal::<AuthorityAck>(&client.call(&PolicyChange { space, policy }).await).unwrap();
-    let reserve = |mut spec: Spec, amount| {
+    // Every message is signed before the one it follows is known to be accepted.
+    let genesis = rtk_proto::ChainLink::GENESIS;
+    let reserve = |mut spec: Spec, amount, link| {
         spec.policy_generation = Generation(2);
         let header = altered_header(&id, space, &spec, b"reserve", |h| {
+            h.prev_link = link;
             h.budget_claim = Some(rtk_proto::BudgetClaim {
                 ledger: "compute".into(),
                 amount,
@@ -622,24 +625,22 @@ async fn e1_requires_a_live_quorum_configuration() {
 
     // Lose both answers. The space lane processes these before the next
     // reservation, whose acceptance gives us an independent sequence boundary.
-    let prior_send = reserve(Spec::request(EffectClass::E1), 3);
+    let prior_send = reserve(Spec::request(EffectClass::E1), 3, genesis);
     let prior_settlement = usage(&prior_send, 1);
     let frames = vec![client.frame(&prior_send), client.frame(&prior_settlement)];
     client.send_frames(frames).await;
-    let outstanding = reserve(Spec::text(), 6);
+    let link = genesis.next(1, &prior_send.header).unwrap();
+    let outstanding = reserve(Spec::text(), 6, link);
     let barrier = open_or_refusal::<SendAccepted>(&client.call(&outstanding).await).unwrap();
     let boundary = barrier.annotation.statement.seq.0;
     let settle = usage(&outstanding, 2);
-    let next = message(
-        &id,
-        space,
-        0,
-        &Spec {
-            policy_generation: Generation(2),
-            ..Spec::text()
-        },
-        b"next",
-    );
+    let after = |mut spec: Spec, body: &[u8], link| {
+        spec.policy_generation = Generation(2);
+        let header = altered_header(&id, space, &spec, body, |h| h.prev_link = link);
+        message_with(header, space, 0, body)
+    };
+    let link = link.next(2, &outstanding.header).unwrap();
+    let next = after(Spec::text(), b"next", link);
     let admin = pg.cluster.connect("postgres").await;
     let change = async |sync: bool| {
         admin
@@ -671,16 +672,8 @@ async fn e1_requires_a_live_quorum_configuration() {
         .await
         .unwrap();
     };
-    let required = message(
-        &id,
-        space,
-        0,
-        &Spec {
-            policy_generation: Generation(2),
-            ..Spec::request(EffectClass::E1)
-        },
-        b"needs E1",
-    );
+    let link = link.next(3, &next.header).unwrap();
+    let required = after(Spec::request(EffectClass::E1), b"needs E1", link);
     let preview = rtk_proto::CursorRead {
         space,
         after: rtk_types::Seq(0),
@@ -758,4 +751,64 @@ async fn e1_requires_a_live_quorum_configuration() {
     assert!(!fresh.deduplicated);
     assert_eq!(fresh.annotation.statement.seq.0, boundary + 3);
     client.close().await;
+}
+
+/// PRD §21.4. One live space is enough to check the handoff and promotion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_work_survives_a_new_sequencer_and_primary() {
+    support::binary("rtk-broker", "rtk-broker").await;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        eprintln!("start durable quorum and two brokers");
+        let mut env = environment().await;
+        let (mut first, a) = node(&env, "first", false).await;
+        let (_second, b) = node(&env, "second", false).await;
+        let mut lane = Lane::provision(&env, a).await;
+        let request = request_and_claim(&mut lane.client, lane.space, EffectClass::E1).await;
+        lane.last += 2;
+        let completion = Spec::claim(request, StateChange::Complete, Generation(1));
+        let done = message(&lane.client.id, lane.space, 1, &completion, b"packed");
+        let ack = lane.submit(&done).await.expect("original E1 completion");
+        lane.record(&ack);
+        let terminal = claim(env.pg.as_ref().unwrap(), &lane, request).await;
+        let original = lane.generation;
+        let before = log(env.pg.as_ref().unwrap(), std::slice::from_ref(&lane)).await;
+        eprintln!("move the space and check the earlier completion");
+        first.child.kill().unwrap();
+        assert!(!first.wait().await.success());
+        lane.address = b;
+        lane.reconnect(&env.ca)
+            .await
+            .expect("second sequencer connection");
+        let next = message(&lane.client.id, lane.space, 1, &Spec::text(), b"shipped");
+        let accepted = lane.recover(&next, &env.ca).await;
+        lane.record(&accepted);
+        assert!(lane.generation > original);
+        let after = log(env.pg.as_ref().unwrap(), std::slice::from_ref(&lane)).await;
+        retained(&before, &after);
+        eprintln!("promote the most advanced standby and retry both receipts");
+        promote(env.pg.as_mut().unwrap()).await;
+        for (message, receipt) in [(&done, ack), (&next, accepted)] {
+            let replay = lane.recover(message, &env.ca).await;
+            assert!(replay.deduplicated, "repeated an acknowledged write");
+            assert_eq!(
+                replay.annotation.statement.message_ref(),
+                receipt.annotation.statement.message_ref()
+            );
+            assert_eq!(
+                replay.annotation.statement.generation,
+                receipt.annotation.statement.generation
+            );
+        }
+        let pg = env.pg.as_ref().unwrap();
+        closed(pg, &mut lane, &terminal).await;
+        let last = message(&lane.client.id, lane.space, 1, &Spec::text(), b"delivered");
+        let accepted = lane.recover(&last, &env.ca).await;
+        lane.record(&accepted);
+        let restored = log(pg, std::slice::from_ref(&lane)).await;
+        retained(&after, &restored);
+        assert_eq!(restored.len(), after.len() + 1, "exactly one new message");
+        lane.client.close().await;
+    })
+    .await
+    .expect("failover drill exceeded 90 seconds; see last step");
 }

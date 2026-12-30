@@ -81,6 +81,8 @@ impl Message {
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 wake_window: None,
+                readmitted: None,
+                claim_exhausted: false,
                 space: space(),
                 seq: Seq(1),
                 generation: Generation(1),
@@ -326,6 +328,7 @@ pub(super) fn compare_winners(
             Ok((
                 Signed::sign(
                     Checkpoint {
+                        readmission: None,
                         space: space(),
                         position: Seq(1),
                         chain_heads: vec![chain.head()],
@@ -898,9 +901,10 @@ fn succession_after_burn(
         rtk_identity::DeviceSet::from_initial(certificate, &message.sender.verifying_key(), None)?;
     let rotated = SigningKey::generate(rng, KeyClass::Device);
     devices.apply_device_key_rotation(rtk_identity::DeviceKeyRotation::sign(
+        p(1),
         d(1),
         &message.sender,
-        rotated.verifying_key(),
+        &rotated,
         head.at,
     )?)?;
     let successor = SigningKey::generate(rng, KeyClass::Broker);

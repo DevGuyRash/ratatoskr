@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
 use rtk_crypto::VerifyingKey;
 use rtk_proto::UseResult;
-use rtk_secrets::policy::{Destination, UseForm};
+use rtk_secrets::policy::{ContainedForm, Destination, UseForm};
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
 use std::convert::Infallible;
 use std::future::Future;
@@ -26,8 +26,8 @@ type Body = Full<Bytes>;
 
 /// A pending credential use. The receiver belongs to the daemon's gate, which checks the
 /// caller, journals through EffectRunner, signs the exact content digest and replies once.
-/// The tool's request itself never leaves custody (§17.5): only its origin and the digest of
-/// the use's content reach the gate, and for a typed use its parameters.
+/// The tool's request itself never leaves custody (§17.5): only its origin and content digests
+/// reach the gate, and for a typed use its parameters.
 pub struct PendingUse {
     pub handle: SecretHandleId,
     pub use_name: String,
@@ -39,13 +39,17 @@ pub struct PendingUse {
     /// It stays in custody: the custodian side of the gate channel uses it, and never forwards
     /// it.
     pub content: Option<Vec<u8>>,
-    /// SHA-256 of `content`, the only form of it the gate signs into the passport and journals.
+    /// SHA-256 of `content`, signed into the passport for this run.
     pub content_digest: Option<[u8; 32]>,
+    /// Journal binding across runs. Only the designated credential slot is run-specific.
+    pub approval_digest: Option<[u8; 32]>,
     /// A typed use's parameters, as the confined tool asked (§7.11 `secret.use{handle, use,
     /// parameters}`); `None` for an intercepted request, whose parameters are the gate's.
     pub parameters: Option<crate::adapter::ParamMap>,
     pub credential_required: bool,
     pub authorize: oneshot::Sender<Result<ProxyPermit>>,
+    /// Only a veiled use asks for fresh authority once its guest is ready.
+    pub ready: Option<oneshot::Receiver<crate::cells::GateReply>>,
     /// Receive the signed use-ledger result so the gate can finish EffectRunner's outcome.
     pub completed: oneshot::Receiver<UseAnswer>,
 }
@@ -66,6 +70,23 @@ pub struct ProxyInfo {
     pub address: SocketAddr,
     pub ca_der: Vec<u8>,
     pub placeholder: String,
+    veiled: bool,
+}
+
+impl ProxyInfo {
+    /// Keep the tool and both ends of the control channel open for the cell's
+    /// startup and run budgets, with five seconds for the surrounding work.
+    pub fn request_deadline(&self) -> std::time::Duration {
+        request_deadline(self.veiled)
+    }
+}
+
+fn request_deadline(veiled: bool) -> std::time::Duration {
+    if veiled {
+        crate::cells::VEILED_USE_WAIT
+    } else {
+        REQUEST_DEADLINE
+    }
 }
 
 /// How a session's credential requests reach the destination.
@@ -92,6 +113,7 @@ struct Session {
     handle: SecretHandleId,
     use_name: String,
     route: Route,
+    slot: Option<(ContainedForm, String)>,
     cell_key: VerifyingKey,
     origin: String,
     intercept: std::collections::BTreeSet<rtk_net::Origin>,
@@ -112,6 +134,9 @@ struct Session {
     /// `secret-echo-detected` records of what the tool sent, each committed when its check
     /// matched; the tool's output reports them.
     echoes: Mutex<Vec<rtk_proto::Signed<crate::UseLedgerEntry>>>,
+    /// Why the tool's latest request for the credential never reached the gate: it could not be
+    /// checked, or the session had run out.
+    refused: Mutex<Option<Outcome>>,
     /// Credential uses the custodian admitted and performed in this session. The tool's output
     /// is returned only as part of such a use (§7.11 step 7).
     admitted: std::sync::atomic::AtomicU64,
@@ -120,11 +145,50 @@ struct Session {
     ca: Arc<Mutex<CertifiedIssuer<'static, KeyPair>>>,
     authorize: mpsc::Sender<PendingUse>,
 }
+impl Session {
+    fn refused(&self) -> std::sync::MutexGuard<'_, Option<Outcome>> {
+        self.refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Refuse a request once the wall clock passed the session's end. The timer that closes the
+    /// session is monotonic and may still run then.
+    fn require_live(&self, credential_required: bool) -> Result<()> {
+        if self.custodian.now() < self.expires {
+            return Ok(());
+        }
+        let outcome = Outcome::PolicyInputStale;
+        if credential_required {
+            *self.refused() = Some(outcome.clone());
+        }
+        Err(outcome.into())
+    }
+
+    /// Hand a request to the gate. One for the credential takes the place of any refused before
+    /// it. Requests overlap, so it does so here and not where its check ended, and under the lock,
+    /// so that both follow one order.
+    fn hand_to_gate(&self, request: PendingUse) -> Result<()> {
+        let credential_required = request.credential_required;
+        let mut refused = self.refused();
+        self.authorize
+            .try_send(request)
+            .map_err(|_| Error::from(Outcome::Overloaded))?;
+        if credential_required {
+            *refused = None;
+        }
+        Ok(())
+    }
+}
 /// A confined tool's stdout and stderr after its session scrubbed them, and the use-ledger
 /// records of `secret-echo-detected` of its session: what it sent, and the output itself.
 pub struct ToolOutput {
     pub output: Vec<u8>,
     pub echoes: Vec<rtk_proto::Signed<crate::UseLedgerEntry>>,
+    /// Why the tool's latest request for the credential was refused before the gate learned of it:
+    /// the session could not check it, as while the revocation feed is stale, or had run out. The
+    /// output is then withheld unchecked.
+    pub refused: Option<Outcome>,
 }
 
 /// Collects a confined tool's stdout and stderr inside its custodian-owned session (§7.11
@@ -171,10 +235,12 @@ impl OutputCollector {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             )
         };
-        if captured.is_empty() {
+        let refused = session.refused().clone();
+        if captured.is_empty() || refused.is_some() {
             return Ok(ToolOutput {
                 output: Vec::new(),
                 echoes: reported(),
+                refused,
             });
         }
         if session.admitted.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -189,6 +255,7 @@ impl OutputCollector {
             return Ok(ToolOutput {
                 output: captured.to_vec(),
                 echoes: reported(),
+                refused: None,
             });
         }
         let placeholder = session.placeholder.as_bytes();
@@ -229,7 +296,11 @@ impl OutputCollector {
         if output.len() > 2 * limit {
             return Err(Error::new(Outcome::Overloaded, "scrubbed output bounds"));
         }
-        Ok(ToolOutput { output, echoes })
+        Ok(ToolOutput {
+            output,
+            echoes,
+            refused: None,
+        })
     }
 }
 
@@ -265,6 +336,7 @@ impl Custodian {
                 .handle(&handle)
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            self.check_feed(&record, self.now())?;
             let lineage = record.lineage;
             if crate::usepath::comparisons_ended(txn, lineage) {
                 return Ok(Checked::Ended);
@@ -298,6 +370,9 @@ impl Custodian {
             Ok(Checked::Found(Box::new(txn.record(
                 keys,
                 crate::UseLedgerEntry {
+                    receipt: None,
+                    readers: crate::state::ledger_readers(&policy),
+                    scope: None,
                     seq: 0,
                     use_class: None,
                     handle,
@@ -371,6 +446,7 @@ impl EgressProxy {
                     .get(&handle)
                     .ok_or_else(|| Error::from(Outcome::NotFound))?;
                 // A revoked, burned or expired secret opens no session (§7.11 revoke and burn).
+                custodian.check_feed(record,custodian.now())?;
                 record.state.live(&record.bundle.policy, now, now)?;
                 let clause = record.bundle.policy.clause(&use_name)?;
                 let cell = state
@@ -457,7 +533,12 @@ impl EgressProxy {
                 Ok((origin, record.clone(), route, tier_l, uses))
             })
             .await?;
-        let veiled = record.bundle.policy.clause(&use_name)?.form.is_veiled();
+        let form = &record.bundle.policy.clause(&use_name)?.form;
+        let veiled = form.is_veiled();
+        let slot = match form {
+            UseForm::Contained { form, position, .. } => Some((*form, position.clone())),
+            _ => None,
+        };
         let mut intercept: std::collections::BTreeSet<_> = origin.iter().cloned().collect();
         let origin = origin
             .map(|origin| origin.as_str().to_owned())
@@ -540,6 +621,7 @@ impl EgressProxy {
         let placeholder = placeholder(&custodian);
         let placeholder_scrubber = crate::scrub::Scrubber::new(placeholder.as_bytes());
         let info = ProxyInfo {
+            veiled,
             address: listener
                 .local_addr()
                 .map_err(|_| Error::failed("proxy listener"))?,
@@ -553,6 +635,7 @@ impl EgressProxy {
                 handle,
                 use_name,
                 route,
+                slot,
                 cell_key,
                 origin,
                 intercept,
@@ -562,6 +645,7 @@ impl EgressProxy {
                 uses,
                 veiled,
                 echoes: Mutex::new(Vec::new()),
+                refused: Mutex::new(None),
                 admitted: std::sync::atomic::AtomicU64::new(0),
                 expires,
                 placeholder,
@@ -607,6 +691,7 @@ impl EgressProxy {
 async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result<()> {
     let (upgrade_tx, upgrade_rx) = oneshot::channel();
     let upgrade_tx = Arc::new(Mutex::new(Some(upgrade_tx)));
+    let deadline = request_deadline(session.veiled);
     let connection_session = session.clone();
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
         let tx = upgrade_tx.clone();
@@ -616,8 +701,7 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
                 && request.uri().authority().is_none()
                 && request.uri().path() == TYPED_USE_PATH
             {
-                let result =
-                    tokio::time::timeout(REQUEST_DEADLINE, typed_use(request, session)).await;
+                let result = tokio::time::timeout(deadline, typed_use(request, session)).await;
                 return Ok::<_, Infallible>(match result {
                     Ok(Ok(response)) => response,
                     Ok(Err(error)) => refusal(error.outcome),
@@ -663,7 +747,7 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
         .max_buf_size(MAX_HEADER_BYTES)
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
-    tokio::time::timeout(REQUEST_DEADLINE, connection)
+    tokio::time::timeout(deadline, connection)
         .await
         .map_err(|_| Error::from(Outcome::TimedOut))?
         .map_err(|_| Error::malformed("proxy CONNECT"))?;
@@ -733,9 +817,8 @@ async fn request_use(
     session: Arc<Session>,
     origin: String,
 ) -> Result<hyper::Response<Body>> {
-    if session.custodian.now() >= session.expires {
-        return Err(Outcome::PolicyInputStale.into());
-    }
+    let credential_required = origin == session.origin;
+    session.require_live(credential_required)?;
     let (parts, incoming) = request.into_parts();
     let host = parts
         .headers
@@ -780,7 +863,6 @@ async fn request_use(
         body,
         placeholder: session.placeholder.clone(),
     };
-    let credential_required = origin == session.origin;
     // A request whose method, path, headers or body carries the value, a component of it or an
     // encoding of either is refused here, before any part of it leaves custody, and recorded as
     // an echo (§7.11 scrubbing). The origin and the placeholder are the session's own. Checking
@@ -796,8 +878,9 @@ async fn request_use(
             fields.extend([name.as_bytes(), value.as_bytes()]);
         }
         fields.push(&request.body);
-        refuse_carried(&session, &session.use_name, &fields).await?;
+        refuse_carried(&session, &session.use_name, credential_required, &fields).await?;
     }
+    rtk_env::failpoints::rendezvous("custodian.session.before_gate").await;
     let resigned = credential_required && session.route != Route::Substitute;
     let content = if resigned {
         adapter_request(&request)?
@@ -805,24 +888,35 @@ async fn request_use(
         request.encode()?
     };
     let content_digest = rtk_crypto::sha256(&content);
+    let approval_digest = if resigned {
+        content_digest
+    } else {
+        let slot = if credential_required {
+            session.slot.as_ref()
+        } else {
+            None
+        };
+        // Invalid slots still follow the normal use refusal path. They cannot
+        // match a normalized approval.
+        request.approval_digest(slot).unwrap_or(content_digest)
+    };
     let original = request;
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();
-    session
-        .authorize
-        .try_send(PendingUse {
-            handle: session.handle,
-            use_name: session.use_name.clone(),
-            cell_key: session.cell_key,
-            origin: origin.clone(),
-            content: Some(content.clone()),
-            content_digest: Some(content_digest),
-            parameters: None,
-            credential_required,
-            authorize,
-            completed,
-        })
-        .map_err(|_| Error::from(Outcome::Overloaded))?;
+    session.hand_to_gate(PendingUse {
+        handle: session.handle,
+        use_name: session.use_name.clone(),
+        cell_key: session.cell_key,
+        origin: origin.clone(),
+        content: Some(content.clone()),
+        content_digest: Some(content_digest),
+        approval_digest: Some(approval_digest),
+        parameters: None,
+        credential_required,
+        authorize,
+        ready: None,
+        completed,
+    })?;
     let permit = permit
         .await
         .map_err(|_| Error::from(Outcome::JournalUnavailable))??;
@@ -852,12 +946,14 @@ async fn request_use(
                     },
                     ledger: None,
                     reserve: None,
+                    retry_ready: false,
                     before_call: false,
                 },
                 Err(error) => UseAnswer {
                     result: UseResult::Refused(error.outcome),
                     ledger: None,
                     reserve: None,
+                    retry_ready: false,
                     before_call: false,
                 },
             }
@@ -899,7 +995,12 @@ fn admitted(session: &Session, answer: &UseAnswer) {
 /// shows only within N_try and the rate, and only as a whole; a match is recorded as
 /// `secret-echo-detected` and ends a Tier L lineage's comparisons in the same transaction,
 /// before the refusal shows.
-async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> Result<()> {
+async fn refuse_carried(
+    session: &Session,
+    use_name: &str,
+    credential_required: bool,
+    fields: &[&[u8]],
+) -> Result<()> {
     let placeholder = session.placeholder.as_bytes();
     let checked = session
         .custodian
@@ -912,7 +1013,12 @@ async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> 
                     .any(|field| session.output_scrubber.found_outside(field, placeholder))
             }
         })
-        .await?;
+        .await
+        .inspect_err(|error| {
+            if credential_required {
+                *session.refused() = Some(error.outcome.clone());
+            }
+        })?;
     match checked {
         Checked::Clean => Ok(()),
         Checked::Ended => Err(Error::new(
@@ -975,9 +1081,7 @@ async fn typed_use(
     if session.route != Route::Typed {
         return Err(crate::adapter::schema::outside());
     }
-    if session.custodian.now() >= session.expires {
-        return Err(Outcome::PolicyInputStale.into());
-    }
+    session.require_live(true)?;
     let body = read_body(request.into_body()).await?;
     let typed: TypedUse =
         serde_json::from_slice(&body).map_err(|_| Error::malformed("typed secret use"))?;
@@ -1018,7 +1122,7 @@ async fn typed_use(
     // Nothing crosses from a veiled session's tool, which never held the value; a comparison
     // would only be an uncharged oracle.
     if !session.veiled {
-        refuse_carried(&session, &typed.use_name, &fields).await?;
+        refuse_carried(&session, &typed.use_name, true, &fields).await?;
     }
     let content_digest = content.as_deref().map(rtk_crypto::sha256);
     let mut signed = parameters.clone();
@@ -1030,21 +1134,21 @@ async fn typed_use(
     }
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();
-    session
-        .authorize
-        .try_send(PendingUse {
-            handle: session.handle,
-            use_name: typed.use_name.clone(),
-            cell_key: session.cell_key,
-            origin: String::new(),
-            content: content.clone(),
-            content_digest,
-            parameters: Some(parameters),
-            credential_required: true,
-            authorize,
-            completed,
-        })
-        .map_err(|_| Error::from(Outcome::Overloaded))?;
+    let (gate, ready) = session.veiled.then(oneshot::channel).unzip();
+    session.hand_to_gate(PendingUse {
+        handle: session.handle,
+        use_name: typed.use_name.clone(),
+        cell_key: session.cell_key,
+        origin: String::new(),
+        content: content.clone(),
+        content_digest,
+        approval_digest: content_digest,
+        parameters: Some(parameters),
+        credential_required: true,
+        authorize,
+        ready,
+        completed,
+    })?;
     let ProxyPermit::Credential(mut call) = permit
         .await
         .map_err(|_| Error::from(Outcome::JournalUnavailable))??
@@ -1070,7 +1174,10 @@ async fn typed_use(
         return Err(Outcome::HeaderMismatch.into());
     }
     call.content = content.map(Into::into);
-    let answer = session.custodian.use_secret(*call).await;
+    let answer = match gate {
+        Some(gate) => session.custodian.use_with_gate(*call, gate).await,
+        None => session.custodian.use_secret(*call).await,
+    };
     admitted(&session, &answer);
     let _ = completion.send(answer.clone());
     match answer.result {

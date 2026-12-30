@@ -1071,7 +1071,7 @@ async fn a_grant_revocation_storage_failure_rolls_back_and_the_same_item_can_ret
     let revoked_rows = || {
         database
             .query_row(
-                "SELECT COUNT(*) FROM sdk_records WHERE kind='grant-revoked-until'",
+                "SELECT COUNT(*) FROM sdk_records WHERE kind='grant-revoked-at'",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -1081,7 +1081,7 @@ async fn a_grant_revocation_storage_failure_rolls_back_and_the_same_item_can_ret
     database
         .execute_batch(
             "CREATE TRIGGER fail_grant_revocation BEFORE INSERT ON sdk_records
-        WHEN NEW.kind='grant-revoked-until'
+        WHEN NEW.kind='grant-revoked-at'
         BEGIN SELECT RAISE(ABORT, 'injected revocation write failure'); END;",
         )
         .unwrap();

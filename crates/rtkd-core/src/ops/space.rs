@@ -323,6 +323,7 @@ pub(super) async fn dispatch(
         (OperationId::Dm, Request::Dm(input)) => {
             use rtk_api::dto::DmRequest;
             let template = endpoint.release_template(SpaceTemplate::Direct)?;
+            let mut choosing = None;
             let direct = match input {
                 DmRequest::FromBridged { from_bridged } => {
                     endpoint
@@ -334,25 +335,21 @@ pub(super) async fn dispatch(
                     let peer = super::handle::target(&context, &endpoint, target).await?;
                     context.introducible(peer).await;
                     let sdk = endpoint.endpoint();
+                    if !new {
+                        choosing = Some(endpoint.direct_opens.lock().await);
+                    }
                     if !new && sdk.direct_space(peer).await.map_err(domain)?.is_none() {
-                        // They started it: this side joins theirs instead of opening another.
-                        match sdk.incoming_direct(peer).await.map_err(domain)? {
-                            Some(rtk_sdk::IncomingDirect::Held(proposal)) => {
-                                return crate::api::reported(
-                                    operation,
-                                    Outcome::CeremonyRequired,
-                                    Some(proposal),
-                                    Some("they already introduced themselves: read it with `rtk confirm PROPOSAL` and decide"),
-                                );
-                            }
-                            Some(rtk_sdk::IncomingDirect::Opening(_)) => {
-                                context.opened(&endpoint, peer).await?;
-                            }
-                            None => {}
+                        if let Some(incoming) = sdk.incoming_direct(peer).await.map_err(domain)? {
+                            drop(choosing);
+                            return incoming_conversation(
+                                operation, &context, &endpoint, peer, incoming,
+                            )
+                            .await;
                         }
                         // Asked again, the same introduction goes on waiting.
                         let waiting = sdk.waiting_introduction(peer).await.map_err(domain)?;
                         if let Some((space, proposal)) = waiting {
+                            drop(choosing);
                             return introduced(
                                 operation, &context, &endpoint, peer, space, proposal,
                             )
@@ -389,6 +386,7 @@ pub(super) async fn dispatch(
                         .prepare_outgoing_invitation(*invitation)
                         .await
                         .map_err(domain)?;
+                    drop(choosing);
                     introduced(operation, &context, &endpoint, peer, space, proposal.id).await
                 }
             }
@@ -640,6 +638,35 @@ async fn create(
     )
 }
 
+/// A crossing proposal can arrive before the command or while it waits.
+async fn incoming_conversation(
+    operation: OperationId,
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    peer: rtk_types::PrincipalId,
+    incoming: rtk_sdk::IncomingDirect,
+) -> Result<Value> {
+    match incoming {
+        rtk_sdk::IncomingDirect::Held(proposal) => crate::api::reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(proposal),
+            Some(
+                "they already introduced themselves: read it with `rtk confirm PROPOSAL` and decide",
+            ),
+        ),
+        rtk_sdk::IncomingDirect::Opening(space) => {
+            context.opened(endpoint, peer).await?;
+            let info = endpoint
+                .endpoint()
+                .space_info(space)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, space_view(&info))
+        }
+    }
+}
+
 /// What `dm` answers about an introduction on its way: the open space, or that it waits.
 async fn introduced(
     operation: OperationId,
@@ -655,6 +682,17 @@ async fn introduced(
         let info = endpoint.endpoint().space_info(space).await;
         return crate::api::completed(operation, space_view(&info.map_err(domain)?));
     }
+    if sent.reuse_direct && sent.status == rtk_sdk::IntroductionStatus::Ended(Outcome::NotAdmitted)
+    {
+        let sdk = endpoint.endpoint();
+        if let Some(incoming) = sdk.incoming_direct(peer).await.map_err(domain)? {
+            return incoming_conversation(operation, context, endpoint, peer, incoming).await;
+        }
+        if let Some(open) = sdk.direct_space(peer).await.map_err(domain)? {
+            let info = sdk.space_info(open).await.map_err(domain)?;
+            return crate::api::completed(operation, space_view(&info));
+        }
+    }
     // The broker knows nobody to hold it for, so it waits for no person (§12.9, §18.1).
     if sent.status == rtk_sdk::IntroductionStatus::Ended(Outcome::NotFound) {
         return crate::api::reported(
@@ -667,6 +705,9 @@ async fn introduced(
         );
     }
     if let rtk_sdk::IntroductionStatus::Ended(outcome) = sent.status {
+        if outcome == Outcome::SignatureInvalid {
+            return crate::api::reported(operation, outcome, None, Some(super::airlock::MISMATCH));
+        }
         return crate::api::reported(
             operation,
             outcome,
@@ -678,6 +719,23 @@ async fn introduced(
     }
     // Nobody thinks about what never left this machine (§12.9).
     if !sent.submitted {
+        if endpoint
+            .endpoint()
+            .who(peer)
+            .await
+            .map_err(domain)?
+            .credential
+            .is_none()
+        {
+            return crate::api::reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(proposal),
+                Some(
+                    "Their home organization is not known yet. Nobody was asked. This device will check again and send the introduction once it can verify who they are.",
+                ),
+            );
+        }
         return crate::api::reported(
             operation,
             Outcome::CeremonyRequired,
@@ -979,6 +1037,9 @@ async fn remove(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    if principal == endpoint.principal() {
+        context.require_secret_owner().await?;
+    }
     if device == Some(endpoint.device()) {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -1017,7 +1078,12 @@ async fn remove(
                 },
             );
         }
-        if info.state == rtk_sdk::SpaceState::Rejoining {
+        if endpoint
+            .endpoint()
+            .awaits_return(space)
+            .await
+            .map_err(domain)?
+        {
             // Nothing can be signed into the space without a fresh leaf (PRD §4.6). The ends of what
             // this device knows it gave are written now, and the daemon goes on publishing them.
             let published = crate::secret_ends::end_all_in(context, endpoint, space)
@@ -1038,9 +1104,15 @@ async fn remove(
                     operation,
                     Outcome::LeavePending,
                     None,
-                    Some(&format!(
-                        "This device gave the space up. It was restored from a backup, so its old place there, if it still has one, stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
-                    )),
+                    Some(&if info.state == rtk_sdk::SpaceState::Contradicted {
+                        format!(
+                            "This device gave the space up. It had stopped there because it missed a change, and cannot sign a leave. If it still has a place there, that stays until a member removes it. {ended_secrets} secrets it shared {known}."
+                        )
+                    } else {
+                        format!(
+                            "This device gave the space up. It was restored from a backup, so its old place there, if it still has one, stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
+                        )
+                    }),
                 );
             }
             return crate::api::completed(
@@ -1086,46 +1158,50 @@ async fn remove(
             )),
         );
     }
-    let mut devices = endpoint
-        .endpoint()
-        .managed_member_devices(space, principal, true)
-        .await
-        .map_err(domain)?;
-    devices.retain(|member| device.is_none_or(|device| device == *member));
-    if devices.is_empty() {
-        return Err(Error::refused(
-            Outcome::NotFound,
-            "this device of theirs is not in the space",
-        ));
-    }
-    // The order is about their membership as it is now. While one device is taken out, somebody may
-    // let another one in again.
-    let mut members = Vec::new();
-    for device in devices {
-        let since = endpoint.endpoint().admitted_at(space, device).await;
-        members.push((device, since.map_err(domain)?));
+    let sdk = endpoint.endpoint();
+    // Who may not remove anybody hears that, whether or not the sequencer can be reached. An order
+    // is kept only where it can be: it goes on by itself once it is written down.
+    match sdk.managed_member_devices(space, principal, true).await {
+        Err(error) if error.outcome() != Outcome::NotFound => return Err(domain(error)),
+        _ => {}
     }
     let client = endpoint.sequencer().await?;
-    // This decision is the later one: an open invitation does not bring them back.
-    endpoint
-        .endpoint()
-        .end_invitations(space, principal)
+    let members = sdk
+        .order_removal(space, principal, device)
         .await
         .map_err(domain)?;
+    if members.is_empty() {
+        // A later admission is a new decision. Check absence against the sequencer,
+        // without silently extending the operator's order to a stay they never saw.
+        client
+            .read_through(space, std::time::Duration::from_secs(10))
+            .await
+            .map_err(domain)?;
+        match sdk.managed_member_devices(space, principal, true).await {
+            Ok(devices) if devices.iter().any(|d| device.is_none_or(|only| *d == only)) => {
+                return Err(domain(Outcome::CasConflict));
+            }
+            Err(error) if error.outcome() != Outcome::NotFound => return Err(domain(error)),
+            _ => {
+                return Err(Error::refused(
+                    Outcome::NotFound,
+                    "no matching device is in the space",
+                ));
+            }
+        }
+    }
     let generation = endpoint
         .endpoint()
         .space_info(space)
         .await
         .map_err(domain)?
         .policy_generation;
-    let sdk = endpoint.endpoint();
-    // Every device is tried, whatever becomes of another.
-    let mut unfinished = Vec::new();
+    // Only one commit can be outstanding. The other admissions are durable already.
     let mut refused = None;
     for (device, since) in &members {
         match take_out(sdk, &client, space, *device, *since).await {
             Ok(()) => {}
-            Err(NotOut::Unanswered) => unfinished.push(*device),
+            Err(NotOut::Unanswered) => break,
             Err(NotOut::Refused(error)) => {
                 refused.get_or_insert(error);
             }
@@ -1154,15 +1230,13 @@ async fn remove(
         (inside, seq) = left().await?;
     }
     if !inside.is_empty() {
-        let others = inside.iter().any(|device| !unfinished.contains(device));
-        return Err(match (unfinished.is_empty(), others) {
-            (false, false) => unknown(),
-            (false, true) => Error::refused(
+        if sdk.removal_pending(space, inside).await.map_err(domain)? {
+            return Err(Error::refused(
                 Outcome::OutcomeUnknown { reason: None },
-                "the broker has not confirmed the removal of one of their devices, so whether it happened is not known yet. This daemon goes on trying that one by itself, and not the others that are still in the space. Look at the space again in a minute or two and remove those again",
-            ),
-            (true, _) => refused.unwrap_or_else(|| domain(Outcome::CasConflict)),
-        });
+                "the removal has not finished. This daemon continues with the original admissions only. Check the space again before repeating the order",
+            ));
+        }
+        return Err(refused.unwrap_or_else(|| domain(Outcome::CasConflict)));
     }
     let returns = endpoint
         .endpoint()
@@ -1320,8 +1394,48 @@ pub(super) async fn creation_plan(
 
 async fn creation_options(
     endpoint: &EndpointRuntime,
-    input: rtk_api::dto::SpaceCreateRequest,
+    mut input: rtk_api::dto::SpaceCreateRequest,
 ) -> Result<rtk_sdk::space_management::CreationOptions> {
+    let mut default_burn = input.default_burn.map(rtk_proto::HeaderBurnClass::from);
+    if input.keep_little {
+        let retention = rtk_types::RetentionClass::new(
+            rtk_types::DurationMs::ZERO,
+            Some(rtk_types::DurationMs::from_days(7)),
+        );
+        let preset = rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([
+                rtk_types::BurnTrigger::AfterAck,
+                rtk_types::BurnTrigger::AfterDuration {
+                    after: rtk_types::DurationMs::from_days(1),
+                },
+            ]),
+            hide_until_floor: false,
+        };
+        if input.template.as_str() != SpaceTemplate::Team.id()
+            || input.confidentiality != rtk_types::Confidentiality::Sealed
+            || input.discoverability != rtk_types::Discoverability::Private
+            || input.history_policy != rtk_api::dto::HistoryPolicy::None
+            || !input.archive_custodians.is_empty()
+            || input.policy.as_ref().is_some_and(|p| {
+                !p.history_none
+                    || p.incident_auditor
+                    || p.incident_retention_floor_days.is_some()
+                    || p.community_reporting
+                    || p.join_mode != rtk_proto::JoinMode::InviteOnly
+                    || p.confidentiality != input.confidentiality
+                    || p.discoverability != input.discoverability
+            })
+            || input.retention.is_some() && input.retention != retention
+            || default_burn.as_ref().is_some_and(|burn| *burn != preset)
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "Keep little needs a private, sealed, invite-only team with no history, archive, reporting or auditor, zero floor, a seven-day ceiling and deletion on acknowledgment or after one day. Use preflight and edit the expanded policy for other settings.",
+            ));
+        }
+        input.retention = retention;
+        default_burn = Some(preset);
+    }
     let (witness_k, witness_keys) = if let Some(witnesses) = input.witnesses {
         let keys = endpoint
             .endpoint()
@@ -1358,6 +1472,7 @@ async fn creation_options(
         policy: input.policy,
         confidentiality: input.confidentiality,
         discoverability: input.discoverability,
+        default_burn,
         retention: input.retention,
         group,
         witness_k,

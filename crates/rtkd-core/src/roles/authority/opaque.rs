@@ -42,6 +42,26 @@ pub enum OpaqueOperation {
     /// The frame's secret is the credential issued by a bridge or gateway `Finish`.
     WebSession(OpaquePurpose),
     EndBridgeSession,
+    FinishBackup(OpaqueLoginId),
+}
+
+impl rtk_proto::FrameBody for OpaqueOperation {
+    const CAP: &'static str = "identity.backup/1";
+    const OP: &'static str = "opaque";
+}
+
+impl OpaqueOperation {
+    /// Only backup exchanges may cross the public organization transport.
+    pub(super) fn is_backup(&self) -> bool {
+        let purpose = match self {
+            Self::Register(s) => s.statement.purpose,
+            Self::Upload { authorization, .. } => authorization.statement.purpose,
+            Self::Login { purpose, .. } => *purpose,
+            Self::FinishBackup(_) => return true,
+            _ => return false,
+        };
+        purpose == OpaquePurpose::BackupRetrieval
+    }
 }
 
 /// The purpose gate, ahead of everything else. A password never authenticates to the broker and
@@ -52,6 +72,7 @@ fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
         OpaqueOperation::Register(request) => request.statement.purpose,
         OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
         OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => *purpose,
+        OpaqueOperation::FinishBackup(_) => OpaquePurpose::BackupRetrieval,
         OpaqueOperation::Finish(_) => return Ok(()),
         OpaqueOperation::FinishBridge(_) | OpaqueOperation::EndBridgeSession => {
             OpaquePurpose::BridgeSession
@@ -69,7 +90,7 @@ fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
 #[derive(Default)]
 pub(super) struct Sessions {
     #[cfg(feature = "opaque")]
-    logins: std::collections::BTreeMap<OpaqueLoginId, Pending>,
+    logins: std::collections::VecDeque<(OpaqueLoginId, Pending)>,
     #[cfg(feature = "opaque")]
     web: std::collections::BTreeMap<[u8; 32], WebSession>,
 }
@@ -80,7 +101,27 @@ const MAX_LOGINS: usize = 32;
 const MAX_WEB_SESSIONS: usize = 128;
 
 #[cfg(feature = "opaque")]
+fn eviction(
+    held: impl ExactSizeIterator<Item = rtk_authority::RequesterKey>,
+    requester: rtk_authority::RequesterKey,
+) -> Option<usize> {
+    // Only unfinished exchanges are evictable. The authority charges the
+    // account and requester independently before a login reaches this queue.
+    const PER_REQUESTER: usize = 4;
+    let full = held.len() >= MAX_LOGINS;
+    let mut own = held
+        .enumerate()
+        .filter_map(|(i, k)| (k == requester).then_some(i));
+    let first = own.next();
+    if first.is_some() && own.count() + 1 >= PER_REQUESTER {
+        first
+    } else {
+        full.then_some(0)
+    }
+}
+#[cfg(feature = "opaque")]
 struct Pending {
+    requester: rtk_authority::RequesterKey,
     login: rtk_authority::OpaqueLogin,
     purpose: OpaquePurpose,
     expiry: Timestamp,
@@ -109,7 +150,7 @@ fn require_live_human(
 impl Sessions {
     #[cfg(feature = "opaque")]
     fn prune(&mut self, now: Timestamp) {
-        self.logins.retain(|_, login| now < login.expiry);
+        self.logins.retain(|(_, login)| now < login.expiry);
         self.web.retain(|_, session| now < session.expiry);
     }
 
@@ -176,36 +217,47 @@ impl Sessions {
                     if secret.is_some() {
                         return Err(Error::Refused(Outcome::Malformed));
                     }
-                    if self.logins.len() >= MAX_LOGINS {
-                        return Err(Error::Overloaded {
-                            retry_after: DurationMs::from_mins(1),
-                        });
-                    }
                     let mut id = [0; 16];
                     OsRng.fill_bytes(&mut id);
                     let id = OpaqueLoginId(id);
                     let (login, response) = authority
                         .opaque_login(requester, principal, purpose, request, &mut OsRng)
                         .await?;
-                    self.logins.insert(
+                    if let Some(index) = eviction(
+                        self.logins.iter().map(|(_, held)| held.requester),
+                        requester,
+                    ) {
+                        self.logins.remove(index);
+                    }
+                    self.logins.push_back((
                         id,
                         Pending {
+                            requester,
                             login,
                             purpose,
                             expiry,
                         },
-                    );
+                    ));
                     AuthorityResponse::OpaqueMessage {
                         login: Some(id),
                         response,
                         label: rtk_authority::OPAQUE_HOST_PATH.into(),
                     }
                 }
-                OpaqueOperation::Finish(id) | OpaqueOperation::FinishBridge(id) => {
-                    let pending = self
+                OpaqueOperation::Finish(id)
+                | OpaqueOperation::FinishBridge(id)
+                | OpaqueOperation::FinishBackup(id) => {
+                    let (index, (_, pending)) = self
                         .logins
-                        .get(&id)
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (held, _))| *held == id)
                         .ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    if matches!(operation, OpaqueOperation::FinishBackup(_))
+                        && pending.purpose != OpaquePurpose::BackupRetrieval
+                    {
+                        return Err(Error::Refused(Outcome::NotAdmitted));
+                    }
                     if matches!(operation, OpaqueOperation::FinishBridge(_))
                         && pending.purpose != OpaquePurpose::BridgeSession
                     {
@@ -219,9 +271,9 @@ impl Sessions {
                         });
                     }
                     // Only a finalization attempt consumes the exchange.
-                    let pending = self
+                    let (_, pending) = self
                         .logins
-                        .remove(&id)
+                        .remove(index)
                         .ok_or(Error::Refused(Outcome::NotAdmitted))?;
                     let finalization = secret.ok_or(Error::Refused(Outcome::Malformed))?;
                     let access = authority
@@ -306,6 +358,18 @@ mod tests {
 
     #[cfg(feature = "opaque")]
     #[test]
+    fn pending_logins_evict_in_arrival_order_and_isolate_requesters() {
+        let key = |n| rtk_authority::RequesterKey::from_bytes([n; 32]);
+        let mut held = vec![key(0), key(1), key(2), key(1), key(1), key(1)];
+        assert_eq!(eviction(held.iter().copied(), key(1)), Some(1));
+        assert_eq!(eviction(held.iter().copied(), key(2)), None);
+        held.extend((6..32).map(key));
+        assert_eq!(eviction(held.iter().copied(), key(32)), Some(0));
+        assert_eq!(eviction(held.iter().copied(), key(1)), Some(1));
+    }
+
+    #[cfg(feature = "opaque")]
+    #[test]
     fn web_access_requires_an_unexpired_active_human() {
         use rtk_proto::PrincipalKind::*;
         let now = Timestamp::from_millis(42);
@@ -370,6 +434,29 @@ mod tests {
             },
             OpaqueOperation::WebSession(purpose),
         ]
+    }
+
+    #[test]
+    fn only_backup_steps_cross_the_public_authority_channel() {
+        for purpose in [
+            OpaquePurpose::BackupRetrieval,
+            OpaquePurpose::BridgeSession,
+            OpaquePurpose::GatewaySession,
+            OpaquePurpose::BrokerAuthentication,
+            OpaquePurpose::LinkRead,
+        ] {
+            for operation in every_operation(purpose) {
+                assert_eq!(
+                    operation.is_backup(),
+                    purpose == OpaquePurpose::BackupRetrieval
+                        && !matches!(operation, OpaqueOperation::WebSession(_))
+                );
+            }
+        }
+        let id = super::OpaqueLoginId([0; 16]);
+        assert!(!OpaqueOperation::Finish(id).is_backup());
+        assert!(!OpaqueOperation::FinishBridge(id).is_backup());
+        assert!(OpaqueOperation::FinishBackup(id).is_backup());
     }
 
     #[test]

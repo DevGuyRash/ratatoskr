@@ -134,11 +134,12 @@ pub(crate) enum Live {
 }
 
 /// A session's subscription to one space, as the fan-out sees it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Subscriber {
+    pub(crate) closer: Arc<Closer>,
     pub(crate) session: SessionId,
     pub(crate) tx: mpsc::Sender<Live>,
-    pub(crate) lagged: Arc<AtomicBool>,
+    pub(crate) lagged: AtomicBool,
 }
 
 impl Subscriber {
@@ -158,10 +159,7 @@ impl Subscriber {
         }
         match self.tx.try_send(Live::Item(item.clone())) {
             Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.lagged.store(true, Ordering::Release);
-                true
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => self.cursor(),
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
@@ -313,8 +311,8 @@ impl Closer {
 /// devices flagged `device-duplicate` (§4.4).
 #[derive(Default)]
 pub(crate) struct Hub {
-    sessions: Mutex<HashMap<DeviceId, Vec<SessionLink>>>,
-    duplicates: Mutex<std::collections::HashSet<DeviceId>>,
+    sessions: Mutex<HashMap<crate::DeviceAddress, Vec<SessionLink>>>,
+    duplicates: Mutex<std::collections::HashSet<crate::DeviceAddress>>,
     /// Where the flagged devices are recorded, so a restarted broker keeps refusing them.
     record: Option<PathBuf>,
     /// Serializes writes of the record.
@@ -322,22 +320,38 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
-    /// A hub whose `device-duplicate` flags are kept in the file at `record` (one 16-byte
-    /// device ID after another), loaded now: a flagged device stays refused across restarts
-    /// until it is revoked. A damaged record refuses the start.
+    // A non-multiple of 16 distinguishes every new file from legacy lists of device IDs.
+    const HEADER: &[u8] = b"RTK-duplicates-2\n";
+
+    /// Load the principal and device of each duplicate before taking sessions.
     pub(crate) fn recorded(record: PathBuf) -> BrokerResult<Self> {
         let duplicates = match std::fs::read(&record) {
-            Ok(bytes) if bytes.len() % 16 == 0 => bytes
-                .as_chunks::<16>()
-                .0
-                .iter()
-                .map(|chunk| DeviceId::from_bytes(*chunk))
-                .collect(),
-            Ok(_) => {
-                return Err(BrokerError::Config(format!(
-                    "the device-duplicate record {} is damaged",
-                    record.display()
-                )));
+            Ok(bytes) => {
+                let Some(entries) = bytes
+                    .strip_prefix(Self::HEADER)
+                    .filter(|entries| entries.len().is_multiple_of(32))
+                else {
+                    return Err(BrokerError::Config(format!(
+                        "legacy or damaged device-duplicates record {}. Restore a principal-scoped backup or revoke the affected devices before removing this file and restarting",
+                        record.display()
+                    )));
+                };
+                entries
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .map(|entry| {
+                        let (owner, device) = entry.split_at(16);
+                        let mut principal = [0; 16];
+                        let mut id = [0; 16];
+                        principal.copy_from_slice(owner);
+                        id.copy_from_slice(device);
+                        (
+                            rtk_types::PrincipalId::from_bytes(principal),
+                            DeviceId::from_bytes(id),
+                        )
+                    })
+                    .collect()
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(error) => {
@@ -360,13 +374,16 @@ impl Hub {
             return;
         };
         let _writing = self.writing.lock().await;
-        let snapshot: Vec<u8> = self
+        let mut snapshot = Self::HEADER.to_vec();
+        for (principal, device) in self
             .duplicates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .flat_map(|device| *device.as_bytes())
-            .collect();
+        {
+            snapshot.extend_from_slice(principal.as_bytes());
+            snapshot.extend_from_slice(device.as_bytes());
+        }
         let temporary = record.with_extension("partial");
         let written = crate::publish_bytes(&temporary, record, &snapshot).await;
         if let Err(error) = written {
@@ -382,7 +399,7 @@ impl Hub {
     /// clone.
     pub(crate) async fn register(
         &self,
-        device: DeviceId,
+        device: crate::DeviceAddress,
         link: SessionLink,
     ) -> Result<(), Outcome> {
         loop {
@@ -423,7 +440,10 @@ impl Hub {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(device);
-                tracing::warn!(%device, "two live sessions present one device key; both closed");
+                tracing::warn!(
+                    ?device,
+                    "two live sessions present one device key; both closed"
+                );
                 self.persist().await;
                 return Err(Outcome::DeviceDuplicate);
             }
@@ -446,7 +466,7 @@ impl Hub {
     /// that connects later ends it (see [`Liveness::passive`]).
     pub(crate) fn register_passive(
         &self,
-        device: DeviceId,
+        device: crate::DeviceAddress,
         link: SessionLink,
     ) -> Result<(), Outcome> {
         if self
@@ -468,7 +488,7 @@ impl Hub {
     }
 
     /// Forget a session.
-    pub(crate) fn unregister(&self, device: DeviceId, session: SessionId) {
+    pub(crate) fn unregister(&self, device: crate::DeviceAddress, session: SessionId) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(live) = sessions.get_mut(&device) {
             live.retain(|link| link.session != session);
@@ -479,7 +499,7 @@ impl Hub {
     }
 
     /// Whether `device` has a live session.
-    pub(crate) fn is_online(&self, device: DeviceId) -> bool {
+    pub(crate) fn is_online(&self, device: crate::DeviceAddress) -> bool {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -489,12 +509,12 @@ impl Hub {
 
     /// Deliver a frame to every live session of `device` (best effort: a full session channel
     /// drops it, and the receipt or denial stays recorded at the broker).
-    pub(crate) fn send(&self, device: DeviceId, frame: &Frame) {
+    pub(crate) fn send(&self, device: crate::DeviceAddress, frame: &Frame) {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(live) = sessions.get(&device) {
             for link in live {
                 if link.tx.try_send(Live::Frame(frame.clone())).is_err() {
-                    tracing::debug!(%device, "session channel full; forwarded frame dropped");
+                    tracing::debug!(?device, "session channel full; forwarded frame dropped");
                 }
             }
         }
@@ -503,7 +523,7 @@ impl Hub {
     /// Offer a frame a peer delivered for `device` to its live sessions. A session whose channel
     /// is full is closed (it resumes from its cursor, like any slow client); false when no
     /// session took the frame.
-    pub(crate) fn offer(&self, device: DeviceId, frame: Frame) -> bool {
+    pub(crate) fn offer(&self, device: crate::DeviceAddress, frame: Frame) -> bool {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let Some(live) = sessions.get_mut(&device) else {
             return false;
@@ -526,7 +546,7 @@ impl Hub {
     }
 
     /// End every live session of `device` with `outcome`.
-    pub(crate) fn close(&self, device: DeviceId, outcome: &Outcome) {
+    pub(crate) fn close(&self, device: crate::DeviceAddress, outcome: &Outcome) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(live) = sessions.remove(&device) {
             for link in live {
@@ -536,7 +556,12 @@ impl Hub {
     }
 
     /// End one session of `device` with `outcome`.
-    pub(crate) fn close_session(&self, device: DeviceId, session: SessionId, outcome: &Outcome) {
+    pub(crate) fn close_session(
+        &self,
+        device: crate::DeviceAddress,
+        session: SessionId,
+        outcome: &Outcome,
+    ) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(live) = sessions.get_mut(&device) {
             live.retain(|link| {
@@ -554,7 +579,11 @@ impl Hub {
     }
 
     /// End every live session of every device in `devices`.
-    pub(crate) fn close_all(&self, devices: impl IntoIterator<Item = DeviceId>, outcome: &Outcome) {
+    pub(crate) fn close_all(
+        &self,
+        devices: impl IntoIterator<Item = crate::DeviceAddress>,
+        outcome: &Outcome,
+    ) {
         for device in devices {
             self.close(device, outcome);
         }

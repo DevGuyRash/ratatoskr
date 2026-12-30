@@ -606,6 +606,11 @@ pub fn run_program(
         |outcome, started: Instant| save(directory, &program, outcome, started.elapsed().as_secs());
     let started = Instant::now();
     write(Outcome::Unfinished, started)?;
+    let id = program.id();
+    if crate::evidence::reach::tracked(&id) {
+        let hash = crate::supply::digest(&std::fs::read(executable).map_err(|e| e.to_string())?);
+        std::fs::write(directory.join(format!("{id}.sha256")), hash).map_err(|e| e.to_string())?;
+    }
     let file = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     let limit = match std::env::var("RTK_CI_PROGRAM_MINUTES") {
         Ok(minutes) => Some(Duration::from_secs(

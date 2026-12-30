@@ -280,6 +280,9 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         } else {
             taken["content"] = json!({"body": body});
         }
+        if let Some(relation) = event.pointer("/content/m.relates_to") {
+            taken["content"]["m.relates_to"] = relation.clone();
+        }
         Ok(Some(taken))
     }
 
@@ -350,6 +353,8 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
             let mut taken = json!({
                 "update_id": id, "bridge_workspace": namespace, "bridge_account": self.profile.account,
                 "message": {
+                    "reply_id": message.pointer("/reply_to_message/message_id"),
+                    "thread_id": message.get("message_thread_id"),
                     "message_id": message.get("message_id"), "date": message.get("date"),
                     "chat": {
                         // An attachment names a group by the number it had then: the first, or this.

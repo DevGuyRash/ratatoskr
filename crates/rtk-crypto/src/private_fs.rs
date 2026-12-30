@@ -89,8 +89,19 @@ pub fn append(path: impl AsRef<Path>) -> io::Result<File> {
 /// Create a new file without opening an existing name. Verify Windows
 /// inheritance before the first byte can be written.
 pub fn create(path: impl AsRef<Path>) -> io::Result<File> {
-    let path = path.as_ref();
+    create_new(path.as_ref(), OpenOptions::new())
+}
+
+#[cfg(windows)]
+pub(crate) fn create_segment(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Allow live readers, but no deletion before rotation closes the writer.
     let mut options = OpenOptions::new();
+    options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    create_new(path, options)
+}
+
+fn create_new(path: &Path, mut options: OpenOptions) -> io::Result<File> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     {

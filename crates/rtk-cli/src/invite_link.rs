@@ -9,13 +9,9 @@ use rtk_api::{
 };
 use rtk_types::{LinkId, LinkLevel, SpaceId, ThreadId, Timestamp};
 
-/// The longest a join link works.
-const LONGEST: &str = "24h";
-
 #[derive(clap::Args, Debug)]
 pub struct Terms {
-    /// With `--link`: how long the link works, such as `30m` or `12h`. At most 24h, which is also
-    /// what it gets without this.
+    /// With `--link`: how long the link works, such as `30m` or `2d`. Defaults to 24h, at most 7d.
     #[arg(long, value_name = "TIME", requires = "link")]
     pub expires: Option<String>,
     /// With `--link`: how many may come in by it. One without this.
@@ -27,7 +23,7 @@ pub struct Terms {
     pub threads: Vec<ThreadId>,
     /// With `--link`: admit whoever redeems it without comparing codes first. Anybody who gets
     /// the link then joins, your server's host included, and the space is open-sealed while the
-    /// link works.
+    /// link works. The redeemer's server sees the ticket in cleartext.
     #[arg(long, requires = "link", conflicts_with = "enroll")]
     pub no_approval: bool,
     /// With `--link`: make somebody new of your organization instead of a guest: the machine that
@@ -56,13 +52,23 @@ pub struct Told {
 
 /// The `link.create` of a link into `space`, or of an enrollment link that `space` knows of.
 pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceError> {
-    let lifetime = terms.expires.clone().unwrap_or_else(|| LONGEST.to_owned());
-    let length = crate::link::parse_expiry(&lifetime).ok_or(SurfaceError::Malformed)?;
-    if crate::link::parse_expiry(LONGEST).is_none_or(|longest| length > longest) {
-        return Err(SurfaceError::BoundViolated(
-            rtk_types::Param::TicketLifetime,
-        ));
-    }
+    use rtk_types::{
+        Param,
+        defaults::{TICKET_LIFETIME, Value},
+    };
+    let (lifetime, length) = match &terms.expires {
+        Some(text) => (
+            text.clone(),
+            crate::link::parse_expiry(text).ok_or(SurfaceError::Malformed)?,
+        ),
+        None => (
+            format!("{}h", TICKET_LIFETIME.as_millis() / 3_600_000),
+            TICKET_LIFETIME,
+        ),
+    };
+    Param::TicketLifetime
+        .check(Value::Duration(length))
+        .map_err(|_| SurfaceError::BoundViolated(Param::TicketLifetime))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -120,6 +126,10 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
 }
 
 impl Told {
+    pub(crate) fn warning(&self) -> Option<&'static str> {
+        (!self.approval && self.enroll.is_none()).then_some("The redeemer's server sees the ticket in cleartext and could use it to join without your approval.")
+    }
+
     /// What the creator of link `link`, shared as `url`, reads.
     pub fn text(&self, link: &str, url: &str) -> String {
         let lifetime = &self.lifetime;
@@ -160,7 +170,9 @@ impl Told {
                  No such device yet: run `rtk enroll --add-device` here and `rtkd device join` on \
                  another machine of yours."
             ));
-        } else {
+        } else if let Some(warning) = self.warning() {
+            text.push(' ');
+            text.push_str(warning);
             text.push_str(
                 " They are in without asking you, so anybody who gets this link can join, and \
                  the space shows as open-sealed while it works.",
@@ -182,7 +194,7 @@ impl Told {
         };
         format!(
             "{url}\n\n\
-             Who can join: {who} with this link and an identity on your server.\n\
+             Who can join: {who} with this link and an identity on your server or an approved partner's.\n\
              As what: a guest, who reads every thread from then on and writes in {threads} only.\n\
              Until: {lifetime} from now. `rtk link revoke {link}` ends it sooner, and \
              `--remove-guests` also removes who came by it.\n\n\

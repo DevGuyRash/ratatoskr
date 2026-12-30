@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+dev-logs = ["rtk-env/dev-logs"]
 default = ["openpgp", "smime"]
 calls = ["dep:rtk-calls"]
 # Hooks that let a test play a dishonest member (a committer that lies in the state it hands over).
@@ -19,7 +20,8 @@ ohttp = ["rtk-net/ohttp", "dep:rustls"]
 openpgp = ["rtk-identity/openpgp"]
 smime = ["rtk-identity/smime"]
 # B2: optional public service surfaces used by the separately built gateway.
-gateway = ["surface", "dep:rtk-ipc", "dep:rtk-custodian", "dep:rtk-secrets"]
+gateway = ["secret-driver", "dep:rtk-ipc", "rtk-custodian/remote-custodian", "rtk-custodian/adapter-http", "rtk-custodian/adapter-ci", "rtk-custodian/adapter-crypto"]
+secret-driver = ["surface", "dep:rtk-custodian", "dep:rtk-secrets"]
 # Held messages as the surface contract returns them (the daemon's local API and the gateway).
 surface = ["dep:rtk-api"]
 
@@ -108,6 +110,10 @@ required-features = ["test-support"]
 
 [[test]]
 name = "newcomer"
+required-features = ["test-support"]
+
+[[test]]
+name = "server_controls"
 required-features = ["test-support"]
 
 [[test]]

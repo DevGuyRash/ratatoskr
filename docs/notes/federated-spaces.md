@@ -4,7 +4,7 @@
 
 ## How it works
 
-Each device talks to its own broker and to no other. A space is sequenced by the broker of the org it was made in. The other org's broker hands its members' requests over the peer link and hands the answers back. It cannot sign in the sequencer's place, and an endpoint checks every item of the space under the sequencer's key.
+Each device keeps its authenticated session at its own broker. It can fetch a public ticket box or log proof from a partner. A space is sequenced by the broker of the org it was made in. The other org's broker hands its members' requests over the peer link and hands the answers back. It cannot sign in the sequencer's place, and an endpoint checks every item of the space under the sequencer's key.
 
 1. **An invitation crosses.** The inviter's broker hands each step to the broker that homes the recipient's org (`introduction.across`). That broker keeps the introduction like any other, with its own limits and refusals. The recipient answers at the own broker.
 2. **The recipient joins.** The invitation names the sequencer and is signed by the inviting device. The endpoint takes the key of that broker from its own list of partners. A broker the list does not name is refused as `not-admitted` before anybody is asked.
@@ -23,7 +23,13 @@ Not chosen: each person comparing a partner's fingerprint, which would make ever
 
 **The price of a partner without witnesses.** Nobody but itself watches its log, so it can show different members different devices of its own people. The list an org installs protects that org from the partner. Only the list the partner installed protects the partner.
 
-**A principal keeps its org.** A person's first device certifies itself and names no org, so any org's authority could sign a credential for that person. A broker takes a peer's word only for people its own log does not name under another org (`of_another_org` in `rtk-broker/src/identity.rs`). An endpoint keeps the org it holds somebody under, and only its own org's log corrects a partner's claim (`record_verified` in `rtk-sdk/src/facts.rs`).
+**A principal keeps its org.** A first device can certify itself. A partner could copy that certificate and sign a credential of its own for the person. To prevent this even on first contact, a new principal ID commits to its home organization. It is the first 16 bytes of SHA-256 over the ASCII string `ratatoskr.principal-home/1`, the raw organization ID and a fresh random 16-byte public nonce, in that order. The authority signs the nonce in the credential. For a separate authority, `rtkd org-root invite` chooses the number and shows the ID before signing the invitation plan. The service checks that pair with `PrincipalCredential::id_for_home` and signs the same pair on enrollment. Renewal, recovery, restore, renaming and root changes preserve both. An ID made without this evidence works only within its home deployment.
+
+**What a device checks.** The credential must verify under the pinned root and the ID must match its org and nonce. A first introduction also needs the principal's witnessed KT lookup. This covers invitations, join requests, link creators and redeemers, membership changes and the members presented in a Welcome. A lookup that selects a partner before an introduction must itself prove the binding in that partner's log. A handle additionally needs its exact lookup in its own domain. The device takes a journal receipt or progress statement only under the broker key pinned for the verified home. Roles and departures use the org from the verified credential. A name shown at a decision never replaces the organization ID.
+
+**When evidence is missing.** The home is unknown (`policy-input-stale`). The device keeps the facts and journal position it already has. Pending introductions, reservations and journal reads are retried. A nonce that gives a different ID is a forgery (`signature-invalid`). That answer cannot change the home or prevent a valid answer from a different log being checked.
+
+**At the broker.** A foreign session or revocation needs a credential whose ID matches the named organization. The peer must be pinned for that organization. The home broker checks a device against its current KT entry and signs the public nonce with its admission. The sequencer verifies the binding before admitting the device. A later journal read must name the home proved by the admission receipt. A missing proof can be supplied on retry. A mismatched record cannot advance the journal or change the roster. When more than one peer is configured for the same organization, a question that requires a single home waits for an unambiguous route.
 
 **A domain belongs to one org.** A list that names the own org's domain for a partner, or one domain twice, counts for nothing.
 
@@ -35,14 +41,14 @@ Not chosen: each person comparing a partner's fingerprint, which would make ever
 
 Both servers peer, and both organizations install each other's connection file in their list. A broker trusts a peer only with a witnessed head of each of its orgs' logs that is less than an hour old. It reads those heads itself from the address in the `kt` file (`LogSource`), every ten minutes. Without an address somebody has to bring them, and the broker does not start with an old one.
 
+The partner list confirmation, invitation from a foreign sequencer and space label explain the route (§18.7). The sequencer sees membership and timing for the whole space. Both servers see headers for traffic they handle and the space, device, cursor positions, revocation identifiers and timing of feed queries. These queries carry no secret values. The label links to each operator's statement.
+
 ## What is left
 
 - **Introductions reach only a direct peer.** A space works through a forwarding broker, an invitation does not: the forwarding broker knows no such recipient.
-- **A link made at another org's server is refused** with `target-mismatch` (`rtkd-core/src/ops/link.rs`).
+- A guest ticket must come from the local server or exactly one installed partner. A different origin is refused with `target-mismatch`. [How guest tickets cross the peer link](join-links.md#guest-tickets-between-partners).
 - **The directory lists what the own broker serves.** Somebody who knows a space at a partner can ask to join it.
 - **A partner that changes its broker's key** ends the spaces joined under the old one. They stay readable.
 - **The list counts from the start of a session.** A partner taken off it while a session runs is followed until the next one.
 - **A space has people of two orgs at most.** A member can check the people of a third org only if its own administrator lists that org too, and whoever invites them cannot know. The invitation is refused with `capability-absent`.
-- **A partner can claim somebody of a third org** whom an endpoint never met. Nothing that endpoint holds says otherwise.
-- **Nobody is told at the consent** that another organization's server runs the space and sees its metadata (§18.7).
 - **Offline bundles between members of two orgs** carry the head of the sender's own log, which the receiver compares with that of its own. Nobody has tried what comes of it.

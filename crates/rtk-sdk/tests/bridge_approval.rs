@@ -336,6 +336,23 @@ async fn a_made_up_request_under_a_registration_changes_nothing() {
         }
         let standing = alice.endpoint.bridge_approval(space, &asked).await.unwrap();
         assert_eq!(standing.len(), 1);
+        assert!(
+            alice
+                .endpoint
+                .approval_still_counts(space, asked.clone(), standing.clone())
+                .await
+                .unwrap()
+        );
+        let mut stripped = serde_json::to_value(&standing).unwrap();
+        stripped["approvals"][0]["posture"] = serde_json::Value::Null;
+        let stripped = serde_json::from_value(stripped).unwrap();
+        assert!(
+            !alice
+                .endpoint
+                .approval_still_counts(space, asked.clone(), stripped)
+                .await
+                .unwrap()
+        );
         let consumed = alice
             .endpoint
             .consume_bridge_approval(space, &asked, &standing);

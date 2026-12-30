@@ -138,6 +138,9 @@ fn rehearsal_reports_all_102_passes_for_every_requested_seed() {
         "native platform",
         "R0/R1/R2",
         "pseudo-terminal",
+        "controller objection windows",
+        "secret spend registers",
+        "reconciliation",
     ] {
         assert!(scope.contains(limit), "{scope}");
     }
@@ -204,5 +207,97 @@ fn inbox_and_watch_start_with_an_immediate_bounded_page() {
         assert_eq!(body["wait"], 0);
         assert_eq!(body["mentioned"], false);
         assert_eq!(body["replied_to"], false);
+    }
+}
+
+#[test]
+fn guided_link_needs_the_same_server_and_directs_automation_to_enroll() {
+    let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
+    let empty = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(&binary)
+            .env_clear()
+            .arg("--state-dir")
+            .arg(empty.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let refused = run(&["computer", "join"]);
+    assert!(!refused.status.success());
+    let text = String::from_utf8(refused.stdout).unwrap();
+    assert!(
+        text.contains("not-admitted") && text.contains("rtk connect"),
+        "{text}"
+    );
+    let automated = run(&["--json", "computer", "add"]);
+    let response: serde_json::Value = serde_json::from_slice(&automated.stdout).unwrap();
+    assert_eq!(response["operation"], "enroll");
+    assert_eq!(response["reply"]["outcome"], "malformed");
+    assert!(
+        response["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("approve")
+    );
+    assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn open_guest_link_warns_about_the_redeemers_server() {
+    let help = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
+        .args(["invite", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8_lossy(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("redeemer's server sees the ticket in cleartext"),
+        "{text}"
+    );
+}
+
+#[test]
+fn invitation_lifetime_uses_the_ticket_default_and_ceiling() {
+    use clap::Parser;
+    use rtk_cli::command::{Cli, invocation};
+    let space = rtk_types::SpaceId::from_bytes([9; 16]).to_string();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    for (expiry, days) in [
+        (None, 1u128),
+        (Some("2d"), 2),
+        (Some("7d"), 7),
+        (Some("604801s"), 0),
+    ] {
+        let mut args = vec!["rtk", "invite", space.as_str(), "--link"];
+        if let Some(value) = expiry {
+            args.extend(["--expires", value]);
+        }
+        let before = now();
+        let result = invocation(Cli::try_parse_from(args).unwrap().command);
+        if days == 0 {
+            assert!(matches!(
+                result,
+                Err((
+                    _,
+                    rtk_cli::SurfaceError::BoundViolated(rtk_types::Param::TicketLifetime)
+                ))
+            ));
+        } else {
+            let request: rtk_api::dto::LinkCreateRequest =
+                serde_json::from_slice(&result.unwrap().unwrap().arguments).unwrap();
+            let delta = days * 86_400_000;
+            assert!(
+                (before + delta..=now() + delta).contains(&u128::from(request.expiry.as_millis()))
+            );
+        }
     }
 }

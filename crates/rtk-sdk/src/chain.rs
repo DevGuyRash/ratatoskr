@@ -191,6 +191,17 @@ pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Resu
     ctx.tx.put(kind::SENDER_CHAIN, &key, &next)
 }
 
+/// The authenticated Add at the start of this stay survives later epochs (§4.6, §7.7).
+pub(crate) fn readmission(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<Option<Box<rtk_proto::SignedAnnotation>>> {
+    let joined = crate::space::load(ctx.tx, space)?.joined_at;
+    Ok(crate::receive::shown(ctx.tx, space, joined)?
+        .filter(|item| item.statement.readmitted == Some(ctx.inner.device))
+        .map(Box::new))
+}
+
 /// The checkpoint a committer signs into a Welcome: every sender chain head of the space at the
 /// commit's position and the epoch the commit produced (§9.1).
 pub(crate) fn checkpoint(
@@ -219,6 +230,7 @@ pub(crate) fn checkpoint(
             epoch,
             epoch_authenticator,
             signer: ctx.inner.device,
+            readmission: readmission(ctx, space)?,
         },
         ctx.inner.keys().signing(),
     )?)

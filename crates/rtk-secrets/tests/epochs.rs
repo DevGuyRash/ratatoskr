@@ -43,7 +43,10 @@ fn one_shot_v_authorizations_and_transition_barrier() {
         quarantine: [6; 32],
     };
     let q = proof(&v, v.transition_command(&next, &heads).unwrap());
+    let preview = v.preview_transition(next.clone(), heads.clone()).unwrap();
+    assert_eq!(preview.committed_releases[&ReleaseId([1; 16])], [8; 32]);
     let digest = v.begin_transition(next, heads, Some(&q), true).unwrap();
+    assert_eq!(digest, preview);
     assert_eq!(digest.redemptions[&a.id], Redemption::Redeemed);
     assert_eq!(digest.redemptions[&pending.id], Redemption::Expired);
     assert!(
@@ -68,6 +71,16 @@ fn one_shot_v_authorizations_and_transition_barrier() {
             .unwrap_err()
             .outcome(),
         Outcome::SecretBudgetUnreachable
+    );
+    assert!(
+        v.authorize(
+            AuthorizationId([5; 16]),
+            [8; 32],
+            Some(ReleaseId([1; 16])),
+            Some(&proof(&v, [8; 32]))
+        )
+        .is_err(),
+        "the successor cannot issue a fresh authorization for a consumed release"
     );
     v.observe_conflicting_anchor();
     assert!(
@@ -236,6 +249,9 @@ fn operator_label_counts_only_actual_current_independent_cosigners() {
         bootstrap: false,
     })
     .unwrap();
+    assert!(
+        matches!(operator_guarantee(&v,None,None),OperatorGuarantee::Unavailable(reason) if !reason.contains("bootstrap"))
+    );
     let mut q = QuorumEvidence {
         epoch: v.epoch(),
         command: [1; 32],

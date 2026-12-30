@@ -52,7 +52,7 @@ pub mod calls;
 pub mod public_fetch;
 mod push;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
-pub use org_reissue::{IssuedCredential, OrgCredentials};
+pub use org_reissue::{CarriedDecision, IssuedCredential, OrgCredentials};
 pub use rtk_retention::derivatives::excerpt_digest;
 
 /// Public service contracts for the separately built gateway (PRD B2). These are the
@@ -76,6 +76,7 @@ pub mod services {
     pub use rtk_policy as policy;
     pub use rtk_proto as proto;
     pub use rtk_retention as retention;
+    pub use rtk_secrets as secrets;
     pub use rtk_secrets::custody;
     pub use rtk_store as store;
     pub use rtk_types as types;
@@ -87,7 +88,8 @@ mod acceptance;
 mod acknowledgment;
 mod activation;
 pub use activation::{
-    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage, WokenMessage,
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, OpenRequestPage, Unread,
+    UnreadPage, WokenMessage,
 };
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
@@ -111,10 +113,10 @@ mod bundle;
 mod burn;
 mod capability;
 pub use bridge_approval::{
-    ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement, BridgeApproved,
-    BridgeAttachment, BridgeDeclaration, EgressWebhook, HeldAttachment, MIRROR_APPROVAL,
-    OP as BRIDGE_ATTACH_OP, RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of,
-    platform_display, platform_effect,
+    ATTACHMENT_CONTROL as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement,
+    BridgeApproved, BridgeAttachment, BridgeDeclaration, EgressWebhook, HeldAttachment,
+    MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP, RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS,
+    attachment_of, platform_display, platform_effect,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -134,6 +136,8 @@ mod declaration;
 mod delegate;
 mod departure;
 mod derivation;
+mod device_changes;
+mod device_history;
 mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
@@ -148,7 +152,7 @@ mod error;
 mod evidence;
 mod extension;
 pub mod external;
-pub use egress::{EgressGrowth, StandingPath};
+pub use egress::{EgressGrowth, OrgDestinations, StandingPath};
 pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
 pub use link_enroll::{EnrollSpec, LinkAnswer, LinkEnrollment};
 pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};
@@ -159,7 +163,8 @@ mod transparent;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
 pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
 pub use transparency::{
-    KtSource, MonitorState, OperatorObservation, TransparencyStatus, alert_id, describe_alert,
+    KtSource, MonitorState, OperatorChange, OperatorObservation, TransparencyStatus, alert_id,
+    describe_alert,
 };
 mod gateway_inventory;
 mod governance;
@@ -172,6 +177,7 @@ mod gateway_read;
 mod handling;
 mod handoff;
 mod identity_bindings;
+pub use identity_bindings::replay_authority;
 mod identity_card;
 mod identity_confirm;
 mod identity_journal;
@@ -192,25 +198,28 @@ pub use contact::{
 };
 mod join_link;
 pub use introduction::Introduction;
-pub use space_archive::{ArchivedMessage, SpaceArchive};
+pub use space_archive::{ArchivedMessage, SpaceArchive, archive_warning};
 mod keys;
 mod label_state;
 mod ledger_retention;
 mod lineage;
 mod link_enroll;
 mod link_join;
+mod link_refusal;
 pub mod links;
 mod org_handles;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
 mod local_delegate;
 mod mention;
+mod missed;
 mod monetary;
 mod native_broker;
 mod newcomer;
 mod partner;
 pub mod provision;
 mod sequencer;
+pub use native_broker::UnpublishedSpace;
 pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
 mod state_control;
 #[cfg(feature = "test-support")]
@@ -218,6 +227,7 @@ pub use newcomer::FalseState;
 pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
+pub use operator_labels::{GUEST_ROUTE, PARTNER_EXPOSURE};
 mod ops;
 mod org_reissue;
 mod quiet_hours;
@@ -225,6 +235,7 @@ mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
 pub use security_answers::{CheckedConditions, HeldVisibility};
+mod openings;
 mod outbound;
 mod outbox;
 mod permission;
@@ -238,7 +249,10 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
-pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
+pub use identity_ticket::{
+    FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented,
+    binding_of as presented_recovery_binding, presentation_rendering,
+};
 pub use recovery_handoff::{BackupRecipient, RECOVERY_CODE_CONTEXT, ReleasedCode};
 mod broker_consent;
 mod reinitialize;
@@ -264,7 +278,11 @@ mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 mod secret_consent;
+mod secret_delivery;
+#[cfg(feature = "secret-driver")]
+pub mod secret_driver;
 pub mod secret_gate;
+mod secret_proof;
 mod secret_standing;
 mod secret_word;
 mod space;
@@ -331,7 +349,9 @@ pub use effect::{
     ExternalSystem, HttpSystem, LookupAnswer, Shown,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
-pub use error::{CLOCKS_APART, DATED_AHEAD, NotifyRefused, Result, SdkError, Withheld};
+pub use error::{
+    CLOCKS_APART, ConsentRefused, DATED_AHEAD, NotifyRefused, Result, SdkError, Withheld,
+};
 pub use evidence::EvidenceHead;
 pub use extension::VerifiedRequest;
 pub use facts::{
@@ -356,7 +376,7 @@ pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use local_delegate::{DelegateEnd, DelegateScope, LocalDelegate, delegate_principal};
-pub use mention::ALL_MEMBERS_ROLE;
+pub use mention::{ALL_MEMBERS_ROLE, MentionPullAllowance, PULL_LIFETIME};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, ObservedError, Quoted,
     RegisterValue, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, WATCH_OPERATION,
@@ -370,7 +390,7 @@ pub use push::{PingDecision, PushPlatform, PushStatus};
 pub use qr::QrReceiver;
 pub use quiet_hours::{BrokerQuietHours, QuietHoursReach, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
-pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
+pub use read_claim::{ReadClaimGrant, ReadClaimRequest, ViewTombstone};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
 pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
@@ -395,11 +415,13 @@ pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_delivery::SecretDeliveryRequest;
 pub use secret_gate::SecretGateState;
+pub use secret_proof::is_carried_gift;
 pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use secret_word::SECRET_WORD_LASTS;
 pub use space::{
-    AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
+    AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer, MemberClasses,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,
     SpacePolicy, SpacePosition, SpaceState, Welcome,
 };

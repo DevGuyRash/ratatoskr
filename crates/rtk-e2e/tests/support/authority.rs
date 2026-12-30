@@ -112,6 +112,11 @@ impl Org {
             nonce: 0,
         };
         org.write_configuration();
+        std::io::Write::write_all(
+            &mut rtk_crypto::private_fs::create(org.directory().join("approval-store")).unwrap(),
+            b"separate-service\n",
+        )
+        .unwrap();
         org
     }
     pub fn directory(&self) -> PathBuf {
@@ -155,6 +160,7 @@ impl Org {
     }
     pub fn agent_plan(&mut self, n: u8, controllers: ControllerSet) -> EnrollmentPlan {
         EnrollmentPlan {
+            home_nonce: None,
             principal: PrincipalId::from_bytes([n; 16]),
             kind: PrincipalKind::Agent,
             controllers: Some(controllers),
@@ -179,9 +185,21 @@ impl Daemon {
         Self::start_with(state, &binary()).await
     }
     pub async fn start_with(state: &Path, binary: &Path) -> Self {
-        let mut daemon = Self::spawn(state, binary).await;
+        Self::ready(Self::spawn(state, binary).await, state).await
+    }
+    /// Also let the shipped commands use this test daemon's local API.
+    #[allow(dead_code)]
+    pub async fn start_shared(state: &Path) -> Self {
+        Self::start_shared_with(state, &binary()).await
+    }
+    pub async fn start_shared_with(state: &Path, binary: &Path) -> Self {
+        Self::ready(Self::launch(state, binary, true).await, state).await
+    }
+    async fn ready(mut daemon: Self, state: &Path) -> Self {
         let mut client = rtk_api::LocalClient::new(&daemon.socket, nix::unistd::geteuid().as_raw());
         client.set_token(clone_token(&daemon.token));
+        // The daemon serves before its authority runs, and refuses authority calls until then.
+        let authority = matches!(rtkd_core::roles::authority_provisioning(state), Ok(Some(_)));
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
                 if let Some(status) = daemon.child.try_wait().unwrap() {
@@ -190,13 +208,23 @@ impl Daemon {
                         daemon.errors()
                     );
                 }
-                if client
+                let status = client
                     .call::<rtk_api::ops::DaemonStatus>(
                         &rtk_api::dto::Empty {},
                         Duration::from_secs(5),
                     )
-                    .await
-                    .is_ok()
+                    .await;
+                if let Ok(rtk_api::dto::Response {
+                    reply: rtk_api::dto::Reply::Completed { result },
+                    ..
+                }) = status
+                    && (!authority
+                        || result
+                            .running
+                            .contains(&rtk_api::dto::DaemonRole::Authority)
+                        || daemon
+                            .errors()
+                            .contains("a process of the daemon did not start"))
                 {
                     break;
                 }
@@ -212,7 +240,7 @@ impl Daemon {
         });
         daemon
     }
-    fn errors(&self) -> String {
+    pub(super) fn errors(&self) -> String {
         use std::os::unix::fs::FileExt;
         let mut bytes = vec![0; 64 * 1024];
         let read = self.errors.read_at(&mut bytes, 0).unwrap_or(0);
@@ -220,6 +248,9 @@ impl Daemon {
     }
     /// Start without waiting for readiness, for configurations the daemon must refuse.
     pub async fn spawn(state: &Path, binary: &Path) -> Self {
+        Self::launch(state, binary, false).await
+    }
+    async fn launch(state: &Path, binary: &Path, shared: bool) -> Self {
         use tokio::io::AsyncWriteExt;
         let seed = zeroize::Zeroizing::new([33; 32]);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
@@ -228,6 +259,7 @@ impl Daemon {
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")
+            .args(shared.then_some("--share-token"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(errors.try_clone().unwrap())
@@ -336,6 +368,7 @@ impl Org {
     /// The plan of a human's invitation: the first device supplies its own keys.
     pub fn human_plan(&self, n: u8) -> EnrollmentPlan {
         EnrollmentPlan {
+            home_nonce: None,
             principal: PrincipalId::from_bytes([n; 16]),
             kind: PrincipalKind::Human,
             controllers: None,
@@ -984,6 +1017,17 @@ pub async fn start_enrollment_host(org: &Org) -> Daemon {
 
 /// Enroll the device in `state` as a human of `org`, who can then approve headless devices.
 pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Human {
+    let plan = org.human_plan(2);
+    enroll_with_plan(org, daemon, state, plan).await
+}
+
+/// Redeem the administrator's exact plan using the stopped endpoint's actual device.
+pub async fn enroll_with_plan(
+    org: &mut Org,
+    daemon: &Daemon,
+    state: &Path,
+    plan: EnrollmentPlan,
+) -> Human {
     use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
     let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
         .await
@@ -999,7 +1043,6 @@ pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Hu
         &machine,
     )
     .unwrap();
-    let plan = org.human_plan(2);
     let (ticket, bearer) = issued(
         daemon
             .call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
@@ -1050,6 +1093,7 @@ pub async fn install_person(
             credential: result.credential.clone(),
             authority: authority.clone(),
             chain: vec![rtk_sdk::ChainEntry {
+                proof: rtk_identity::DeviceProof::Enrollment,
                 certificate: result.certificate.clone(),
                 signer,
             }],

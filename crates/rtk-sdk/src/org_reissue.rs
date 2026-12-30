@@ -4,8 +4,10 @@
 use crate::endpoint::{Ctx, IDENTITY};
 use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
+use rtk_broker::wire::IdentitySequenced;
 use rtk_crypto::VerifyingKey;
 use rtk_identity::{Expulsion, IdentityAuthorityKeyCertificate, LinkApproval};
+use rtk_identity::{IdentityEvent, IdentityRecord};
 use rtk_proto::{PrincipalCredential, Signed};
 use rtk_types::{DeviceId, DurationMs, Outcome, Timestamp};
 
@@ -26,6 +28,106 @@ pub struct IssuedCredential {
     pub altered: bool,
 }
 
+pub use rtk_identity::CarriedDecision;
+
+const DECISIONS: &str = "reissued-authority-decision";
+
+fn decision_key(at: &IdentitySequenced) -> Vec<u8> {
+    crate::identity_journal::position_key(at.principal, at.position)
+}
+
+/// The broker receipt always authenticates the original bytes. Substitute only
+/// the re-certified signature for replay, never for forwarding that receipt.
+pub(crate) fn carried(
+    tx: &crate::store::Tx<'_>,
+    at: &IdentitySequenced,
+    event: IdentityEvent,
+) -> Result<IdentityEvent> {
+    let IdentityEvent::Record(
+        old @ (IdentityRecord::AuthorityVeto { .. }
+        | IdentityRecord::Recovery {
+            authority: Some(_), ..
+        }),
+    ) = &event
+    else {
+        return Ok(event);
+    };
+    let Some(new) = tx.get::<CarriedDecision>(DECISIONS, &decision_key(at))? else {
+        return Ok(event);
+    };
+    if new.at != *at || !rtk_identity::same_decision(old, &new.record) {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    // A later replacement may have arrived through the journal alone.
+    // Never obscure the original receipt with an older local signature.
+    if crate::facts::load(tx, at.principal)?
+        .is_some_and(|facts| new.verify(&facts.authority.key).is_err())
+    {
+        return Ok(event);
+    }
+    Ok(IdentityEvent::Record(new.record))
+}
+
+impl Endpoint {
+    /// Journal this authority's retained decisions once, so late readers can
+    /// apply them at their original positions. A lost reply is deduplicated.
+    pub async fn publish_decisions(
+        &self,
+        client: &crate::BrokerClient,
+        access: rtk_broker::wire::AuthorityAccess,
+    ) -> Result<bool> {
+        let principal = access.access.statement.principal;
+        let key = access.authority.key;
+        let missing = self
+            .run(move |ctx| {
+                let held = ctx
+                    .tx
+                    .scan::<CarriedDecision>(DECISIONS, principal.as_bytes())?;
+                if held.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let notices = crate::identity_journal::entries_of(
+                    ctx.tx,
+                    principal,
+                    principal == ctx.principal()?,
+                )?;
+                let published: std::collections::BTreeSet<_> = notices
+                    .iter()
+                    .filter_map(|notice| {
+                        let IdentityEvent::Record(IdentityRecord::Recertified { decision, .. }) =
+                            IdentityEvent::from_authority(&notice.event).ok()??
+                        else {
+                            return None;
+                        };
+                        Some(decision)
+                    })
+                    .collect();
+                Ok(held
+                    .into_iter()
+                    .map(|(_, d)| d)
+                    .filter(|d| {
+                        d.verify(&key).is_ok()
+                            && !rtk_codec::to_vec(d).is_ok_and(|word| published.contains(&word))
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        let any = !missing.is_empty();
+        for held in missing {
+            self.authority_submit(
+                client,
+                access.clone(),
+                IdentityRecord::Recertified {
+                    principal,
+                    decision: rtk_codec::to_vec(&held)?,
+                },
+            )
+            .await?;
+        }
+        Ok(any)
+    }
+}
+
 /// Every credential of the org this endpoint knows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrgCredentials {
@@ -37,6 +139,10 @@ pub struct OrgCredentials {
     pub expelled: Vec<IssuedCredential>,
     /// Every expulsion the key signed.
     pub expulsions: Vec<Expulsion>,
+    /// Verified decisions at their original journal positions.
+    pub decisions: Vec<CarriedDecision>,
+    /// Positions that cannot be certified again. The operator must see these before committing.
+    pub unverified: Vec<IdentitySequenced>,
 }
 
 /// Whether `seen` is `issued` or a renewal of it.
@@ -49,6 +155,19 @@ fn renews(seen: &PrincipalCredential, issued: &PrincipalCredential, now: Timesta
         } == *issued
 }
 
+// A replacement signature can change the authority, never the identity it certifies.
+// A local legacy ID stays local. A proven home cannot lose its opening.
+fn same_member(held: &PrincipalCredential, next: &PrincipalCredential) -> Result<()> {
+    if held.org != next.org
+        || held.principal_id != next.principal_id
+        || held.home_nonce != next.home_nonce
+        || held.kind != next.kind
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
 /// Take on `credential`, signed again with the key `authority` certifies, where its principal is
 /// known here.
 fn take_on(
@@ -59,11 +178,7 @@ fn take_on(
     let Some(mut facts) = crate::facts::load(ctx.tx, credential.statement.principal_id)? else {
         return Ok(());
     };
-    if facts.credential.statement.org != credential.statement.org
-        || facts.credential.statement.kind != credential.statement.kind
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
+    same_member(&facts.credential.statement, &credential.statement)?;
     facts.credential = credential;
     facts.authority = authority.clone();
     crate::facts::record_reissued(ctx.tx, &ctx.inner.trust, ctx.now, facts)
@@ -131,13 +246,57 @@ impl Endpoint {
                     });
                 }
             }
-            let expulsions = crate::departure::signed_with(ctx.tx, &authority)?;
+            let root = crate::trust::root(ctx, own.authority.org)?.for_history();
+            let mut expulsions = crate::departure::signed_with(ctx.tx, &authority)?;
+            let mut seen = std::collections::BTreeSet::new();
+            for store in [kind::IDENTITY_JOURNAL, kind::IDENTITY_NOTICE] {
+                for (_, notice) in ctx.tx.scan::<crate::IdentityNotice>(store, &[])? {
+                    let at = notice.receipt.statement;
+                    let Some(event) = IdentityEvent::from_authority(&notice.event)? else {
+                        continue;
+                    };
+                    let IdentityEvent::Record(record) = carried(ctx.tx, &at, event)? else {
+                        continue;
+                    };
+                    let certificate = match &record {
+                        IdentityRecord::Expulsion { expulsion, .. }
+                            if expulsion.statement.org == root.org() =>
+                        {
+                            if expulsion.verify(&authority).is_ok() {
+                                let word = &expulsion.statement;
+                                expulsions
+                                    .entry((word.principal, word.device))
+                                    .or_insert_with(|| word.clone());
+                            }
+                            continue;
+                        }
+                        IdentityRecord::AuthorityVeto { authority, .. }
+                        | IdentityRecord::Recovery {
+                            authority: Some(authority),
+                            ..
+                        } => authority,
+                        _ => continue,
+                    };
+                    if certificate.org != root.org() || !seen.insert((at.principal, at.position)) {
+                        continue;
+                    }
+                    let decision = CarriedDecision { at, record };
+                    if decision
+                        .verify(&authority)
+                        .is_ok_and(|cert| root.vouched(cert, decision.at.sequenced_at).is_ok())
+                    {
+                        credentials.decisions.push(decision);
+                    } else {
+                        credentials.unverified.push(decision.at);
+                    }
+                }
+            }
             for held in [&mut credentials.issued, &mut credentials.strangers] {
                 let (expelled, kept) =
                     std::mem::take(held)
                         .into_iter()
                         .partition::<Vec<_>, _>(|held| {
-                            expulsions.contains_key(&held.credential.principal_id)
+                            expulsions.contains_key(&(held.credential.principal_id, None))
                         });
                 *held = kept;
                 credentials.expelled.extend(expelled);
@@ -151,9 +310,9 @@ impl Endpoint {
     /// Take on `credentials` and `expulsions`, signed again with the key `authority` certifies under
     /// the root now pinned here: this endpoint's own credential, those of the principals it knows,
     /// and who stays expelled (§4.7). A ticket nobody redeemed yet was made under the old key and
-    /// ends. A credential that has run out since is taken on all the same and waits for its renewal,
-    /// and one of somebody else that does not check is passed over: neither keeps this endpoint from
-    /// going on. An endpoint that this key certifies already took them on, or was enrolled since:
+    /// ends; a re-issuance whose decision is signed again gets another one when asked. A credential
+    /// that has run out since is taken on all the same and waits for its renewal, and one of somebody
+    /// else that does not check is passed over: neither keeps this endpoint from going on. An endpoint that this key certifies already took them on, or was enrolled since:
     /// nothing changes, and a credential renewed since stays.
     pub async fn take_on_reissued(
         &self,
@@ -161,12 +320,31 @@ impl Endpoint {
         credentials: Vec<Signed<PrincipalCredential>>,
         expulsions: Vec<Signed<Expulsion>>,
     ) -> Result<()> {
+        self.take_on_reissued_with_decisions(authority, credentials, expulsions, Vec::new())
+            .await
+    }
+
+    /// Adopt credentials and the signatures for prior decisions in one endpoint transaction.
+    pub async fn take_on_reissued_with_decisions(
+        &self,
+        authority: IdentityAuthorityKeyCertificate,
+        credentials: Vec<Signed<PrincipalCredential>>,
+        expulsions: Vec<Signed<Expulsion>>,
+        decisions: Vec<CarriedDecision>,
+    ) -> Result<()> {
         self.run_changed(move |ctx| {
             let mut identity = ctx.identity()?;
             let mine = |credential: &Signed<PrincipalCredential>| {
                 credential.statement.principal_id == identity.credential.statement.principal_id
             };
             if identity.authority.key == authority.key {
+                let root = crate::trust::root(ctx, identity.credential.statement.org)?;
+                if root.certified(&identity.authority) == &authority && identity.authority != authority {
+                    authority.verify(&root, authority.issued_at)?;
+                    take_on(ctx, identity.credential.clone(), &authority)?;
+                    identity.authority = authority;
+                    ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
+                }
                 return Ok(());
             }
             // A device whose org left it out keeps what it has: it is no member any more.
@@ -175,6 +353,7 @@ impl Endpoint {
                 .find(|credential| mine(credential))
                 .cloned()
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            same_member(&identity.credential.statement, own.verify(&authority.key)?)?;
             for credential in credentials {
                 let (principal, own) = (credential.statement.principal_id, mine(&credential));
                 match crate::receive::verdict(take_on(ctx, credential, &authority))? {
@@ -188,9 +367,24 @@ impl Endpoint {
             for expulsion in expulsions {
                 crate::departure::take_on_reissued(ctx, &authority, expulsion)?;
             }
+            let mut touched = std::collections::BTreeSet::new();
+            let root = crate::trust::root(ctx, authority.org)?;
+            for decision in &decisions {
+                let certificate = decision.verify(&authority.key)?;
+                if certificate.org != authority.org {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                root.vouched(certificate, decision.at.sequenced_at)?;
+                ctx.tx.put(DECISIONS, &decision_key(&decision.at), decision)?;
+                touched.insert(decision.at.principal);
+            }
+            crate::identity_ticket::carry_reissues(ctx, &decisions)?;
             identity.credential = own;
             identity.authority = authority;
             ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
+            for principal in touched {
+                crate::identity_journal::keep_in_force(ctx, principal, true)?;
+            }
             ctx.tx.delete_prefix(kind::ENROLLMENT_TICKET, &[])
         })
         .await

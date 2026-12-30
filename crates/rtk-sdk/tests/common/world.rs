@@ -99,17 +99,16 @@ pub async fn start<P: PrimaryStore + JournalApplier + Clone + 'static>(
     ca: &TestCa,
     clock: Arc<dyn rtk_env::Clock>,
 ) -> rtk_broker::Broker<P, SqliteJournalStore> {
-    start_with_limits(pki, dir, primary, ca, clock, Default::default()).await
+    builder(pki, dir, primary, ca, clock).start().await.unwrap()
 }
 
-pub async fn start_with_limits<P: PrimaryStore + JournalApplier + Clone + 'static>(
+pub fn builder<P: PrimaryStore + JournalApplier + Clone + 'static>(
     pki: &crate::common::Pki,
     dir: &tempfile::TempDir,
     primary: P,
     ca: &TestCa,
     clock: Arc<dyn rtk_env::Clock>,
-    limits: rtk_broker::config::Limits,
-) -> rtk_broker::Broker<P, SqliteJournalStore> {
+) -> BrokerBuilder<P, SqliteJournalStore> {
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
     let leases = Leases::single(keys.broker_id());
     BrokerBuilder::new(
@@ -133,6 +132,7 @@ pub async fn start_with_limits<P: PrimaryStore + JournalApplier + Clone + 'stati
             link_webhook_log_retention: "test lifetime".into(),
             join_request_retention: "test lifetime".into(),
             call_metadata_retention: "test lifetime".into(),
+            encryption_layer: None,
             at_rest_encryption: "test fixture only".into(),
             backup_retention_days: None,
             legal_demand_policy: "test fixture only".into(),
@@ -144,7 +144,6 @@ pub async fn start_with_limits<P: PrimaryStore + JournalApplier + Clone + 'stati
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),
     )
-    .limits(limits)
     .trust(vec![TrustAnchor {
         org: pki.org,
         root: pki.root.verifying_key(),
@@ -154,9 +153,6 @@ pub async fn start_with_limits<P: PrimaryStore + JournalApplier + Clone + 'stati
         generation: 0,
         signers: None,
     }])
-    .start()
-    .await
-    .unwrap()
 }
 
 pub async fn with_primary<P: PrimaryStore + JournalApplier + Clone + 'static>(
@@ -178,7 +174,22 @@ pub async fn with_limits<P: PrimaryStore + JournalApplier + Clone + 'static>(
     limits: rtk_broker::config::Limits,
 ) -> World<P> {
     let ca = TestCa::new();
-    let broker = start_with_limits(&pki, &dir, primary.clone(), &ca, clock, limits).await;
+    let broker = builder(&pki, &dir, primary.clone(), &ca, clock)
+        .limits(limits)
+        .start()
+        .await
+        .unwrap();
+    attach(pki, alice, dir, primary, ca, broker).await
+}
+
+pub async fn attach<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: crate::common::Pki,
+    alice: Member,
+    dir: tempfile::TempDir,
+    primary: P,
+    ca: TestCa,
+    broker: rtk_broker::Broker<P, SqliteJournalStore>,
+) -> World<P> {
     let identity = alice.endpoint.identity().await.unwrap();
     broker
         .kt_append(
@@ -239,11 +250,11 @@ pub async fn shutdown<P: PrimaryStore + JournalApplier + Clone + 'static>(world:
     world.broker.shutdown().await;
 }
 
-/// A session of `member` with the world's broker, which its KT log vouches for.
-pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
+/// Publish the member's credentials without requiring a live session.
+pub async fn publish_member<P: PrimaryStore + JournalApplier + Clone + 'static>(
     world: &World<P>,
     member: &Member,
-) -> BrokerClient {
+) {
     let identity = member.endpoint.identity().await.unwrap();
     world
         .broker
@@ -261,6 +272,14 @@ pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
         )
         .await
         .unwrap();
+}
+
+/// A session of `member` with the world's broker, which its KT log vouches for.
+pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    world: &World<P>,
+    member: &Member,
+) -> BrokerClient {
+    publish_member(world, member).await;
     let client = connect(world, member);
     client.connected(WAIT).await.unwrap();
     client
@@ -268,15 +287,20 @@ pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
 
 /// A client of the world's broker for `member`, whose KT entry it holds already.
 pub fn connect<P>(world: &World<P>, member: &Member) -> BrokerClient {
+    connect_by(connector(world), member)
+}
+
+pub fn connector<P>(world: &World<P>) -> WssConnector {
     let port = world.port;
-    let client = BrokerClient::start_bootstrap(
-        member.endpoint.clone(),
-        WssConnector::new(
-            loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
-            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
-            frame_limits(),
-        ),
-    );
+    WssConnector::new(
+        loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
+        Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+        frame_limits(),
+    )
+}
+
+pub fn connect_by(connector: impl rtk_sdk::Connector, member: &Member) -> BrokerClient {
+    let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector);
     // As every program does once it is attached: from here on it reads and sends.
     client.flush();
     client
@@ -324,4 +348,27 @@ pub async fn give_role(world: &World, space: SpaceId, member: &Member, rights: &
         .await
         .unwrap();
     world.client.wait_accepted(id, WAIT).await.unwrap();
+}
+
+/// A session of `other`, which is another device of `member`'s.
+pub async fn second_session(world: &World, member: &Member, other: &Member) -> BrokerClient {
+    let mut devices = Vec::new();
+    for endpoint in [&member.endpoint, &other.endpoint] {
+        devices.push(endpoint.identity().await.unwrap().certificate.statement);
+    }
+    let credential = &member.facts.credential.statement;
+    let entry = rtk_kt::KtEntry {
+        principal: member.principal,
+        devices,
+        custodian_keys: Vec::new(),
+        credentials: vec![credential.clone()],
+        controller_set: credential.controller_set.clone(),
+        attributes: Vec::new(),
+    };
+    let of = rtk_kt::LookupIdentifier::Principal(member.principal);
+    let listed = world.broker.kt_append(of, entry, world.pki.now()).await;
+    listed.unwrap();
+    let client = connect(world, other);
+    client.connected(WAIT).await.unwrap();
+    client
 }

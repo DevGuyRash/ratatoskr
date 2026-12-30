@@ -95,6 +95,15 @@ async fn an_inspection_reads_each_entry_a_bounded_number_of_times() {
     assert_eq!(health.head(), Some(head));
     let requests = state.requests.load(SeqCst) as u64;
     assert!(requests <= 2 * ENTRIES + 32, "{requests} requests");
+    for (bytes, count) in [(1, 1), (24, 3), (512, 64)] {
+        let page = restarted
+            .read_page(Scope::Deployment, 5, 64, bytes)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), count);
+        assert_eq!(page[0].position(), 5);
+        assert_eq!(page[count - 1].position(), 4 + count as u64);
+    }
     task.abort();
     let _ = task.await;
 }
@@ -390,6 +399,62 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
 }
 #[path = "common/qualified_journal.rs"]
 mod qualified;
+
+/// §19. A read after losing the return's acknowledgment must repair its lock
+/// and successor marker before another process relies on it.
+#[tokio::test]
+async fn an_interrupted_recovery_record_cannot_disappear_or_revert() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let open = || {
+        ObjectJournalStore::new_independent(
+            &endpoint,
+            client.clone(),
+            server::key(),
+            server::deployment(),
+            std::sync::Arc::new(rtk_env::SystemClock),
+        )
+    };
+    let journal = open().await.unwrap();
+    let mut record = rtk_store::Recovery {
+        id: rtk_store::RecoveryId([7; 16]),
+        target: rtk_store::RecoveryTarget {
+            log: [5; 32],
+            authority: vec![rtk_proto::JournalHead::genesis(Scope::Deployment)],
+            evidence: Vec::new(),
+        },
+        whole: false,
+    };
+    state.ignore_retention.store(true, SeqCst);
+    assert!(journal.save_recovery(&record).await.is_err());
+    assert!(journal.recovery().await.is_err());
+    state.ignore_retention.store(false, SeqCst);
+    let reopened = open().await.unwrap();
+    assert_eq!(reopened.recovery().await.unwrap().as_ref(), Some(&record));
+    let path = "/recovery/head";
+    let copying = state.objects.lock().unwrap().get(path).unwrap().clone();
+    state.lose_head_ack.store(true, SeqCst);
+    record.whole = true;
+    assert!(matches!(
+        reopened.save_recovery(&record).await,
+        Err(StoreError::CommitUnknown)
+    ));
+    let whole = open().await.unwrap();
+    assert_eq!(whole.recovery().await.unwrap(), Some(record));
+    state.objects.lock().unwrap().insert(path.into(), copying);
+    assert!(matches!(
+        journal.recovery().await,
+        Err(StoreError::Forged(_))
+    ));
+    state.objects.lock().unwrap().remove(path);
+    assert!(matches!(
+        journal.recovery().await,
+        Err(StoreError::Forged(_))
+    ));
+    task.abort();
+    let _ = task.await;
+}
 
 /// A lost answer does not leave the caller guessing: the store is asked, and a write that has not
 /// landed by then can never land.
@@ -1115,6 +1180,7 @@ async fn sqlite_sends_during_a_conditional_head_put_and_honors_a_lost_cas() {
         .unwrap();
     armed.store(true, SeqCst);
     let kind = JournalKind::Authority;
+    let journal = journal.with_index(kind, primary.object_journal_index());
     let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let append = commit_journal_first(
             &primary,
@@ -1127,6 +1193,11 @@ async fn sqlite_sends_during_a_conditional_head_put_and_honors_a_lost_cas() {
         );
         let send = async {
             entered.notified().await;
+            // Independently visible while the writer still holds the reservation.
+            assert_eq!(
+                journal.pending_applications(None, 1).await.unwrap(),
+                vec![(scope, Some(1))]
+            );
             let mut tx = primary.sequenced(quiet, lease).await.unwrap();
             tx.append_ciphertext(DedupKey([4; 32]), vec![4])
                 .await
@@ -1148,4 +1219,87 @@ async fn sqlite_sends_during_a_conditional_head_put_and_honors_a_lost_cas() {
     let _ = task.await;
     assert!(matches!(result.unwrap(), Err(StoreError::Fenced)));
     assert_eq!(primary.applied_head(kind, scope).await.unwrap().position, 0);
+}
+
+#[tokio::test]
+async fn only_changed_objects_need_replay_and_an_old_ack_cannot_hide_a_new_append() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let dir = tempfile::tempdir().unwrap();
+    let index = || {
+        std::sync::Arc::new(
+            rtk_store::SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+        )
+    };
+    let kind = rtk_store::JournalKind::Authority;
+    let writer = ObjectJournalStore::new(&endpoint, client.clone(), server::key())
+        .await
+        .unwrap()
+        .with_index(kind, index());
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    let scope = Scope::Deployment;
+    for id in 0..32 {
+        writer
+            .advance_generation(
+                Scope::Space(SpaceId::from_bytes([id; 16])),
+                lease.generation,
+                lease.holder,
+            )
+            .await
+            .unwrap();
+    }
+    writer
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let first = writer
+        .append_cas(
+            scope,
+            1,
+            lease,
+            EntryHash::GENESIS,
+            DedupKey([1; 32]),
+            vec![1],
+        )
+        .await
+        .unwrap();
+    let AppendOutcome::Committed(first) = first else {
+        panic!("new entry")
+    };
+    let reader = ObjectJournalStore::new(&endpoint, client, server::key())
+        .await
+        .unwrap()
+        .with_index(kind, index());
+    assert_eq!(
+        reader.pending_applications(None, 128).await.unwrap(),
+        vec![(scope, Some(1))]
+    );
+    writer
+        .append_cas(scope, 2, lease, first.hash, DedupKey([2; 32]), vec![2])
+        .await
+        .unwrap();
+    reader
+        .acknowledge_applications(&[(scope, 1)])
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.pending_applications(None, 128).await.unwrap(),
+        vec![(scope, Some(2))]
+    );
+    reader
+        .acknowledge_applications(&[(scope, 2)])
+        .await
+        .unwrap();
+    state.requests.store(0, SeqCst);
+    assert!(
+        reader
+            .pending_applications(None, 128)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state.requests.load(SeqCst), 0);
+    task.abort();
+    let _ = task.await;
 }

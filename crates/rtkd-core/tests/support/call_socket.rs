@@ -30,6 +30,7 @@ impl ApiExecutor for Executor {
 }
 pub struct Socket {
     pub client: rtk_api::LocalClient,
+    pub authorization: rtk_ipc::BearerToken,
     pub runtime: Arc<rtkd_core::endpoint::EndpointRuntime>,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<rtkd_core::Result<()>>,
@@ -105,6 +106,7 @@ impl Socket {
                 basis: ClassBasis::Declared,
                 unavailable: vec![],
                 s2_guidance: None,
+                x2_unavailable: None,
             },
             running: vec![DaemonRole::Endpoint],
             peers: vec![],
@@ -137,6 +139,7 @@ impl Socket {
         client.set_token(token.authorization_header());
         Self {
             client,
+            authorization: token.authorization_header(),
             runtime,
             cancel,
             task,
@@ -168,7 +171,7 @@ pub fn tone() -> Vec<i16> {
         .map(|i| (12000.0 * (std::f64::consts::TAU * 400.0 * i as f64 / 48000.0).sin()) as i16)
         .collect()
 }
-fn audible(frames: &[CallAudioFrame], from: rtk_types::DeviceId) -> bool {
+pub fn audible(frames: &[CallAudioFrame], from: rtk_types::DeviceId) -> bool {
     frames.iter().any(|f| {
         f.sender == from
             && f.samples

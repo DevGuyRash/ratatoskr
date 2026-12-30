@@ -133,9 +133,10 @@ pub struct OutcomeRecord {
     pub effect_id: EffectId,
     /// The request.
     pub request_id: RequestId,
-    /// The executor's claim generation.
+    /// The claim generation that records this outcome. An E2 lookup
+    /// can finish an earlier holder's attempt under a later fence (§10.4).
     pub claim_generation: Generation,
-    /// The executing device.
+    /// The device recording and signing the outcome.
     pub executor: DeviceId,
     /// When the outcome was recorded.
     pub time: Timestamp,
@@ -151,6 +152,33 @@ pub struct OutcomeRecord {
 }
 
 impl OutcomeRecord {
+    /// Pair an authenticated, journal-fenced outcome with the attempt it
+    /// ends (§10.3–4). Only a successful E2 lookup can cross a claim fence.
+    pub fn matches_attempt(&self, attempt: &AttemptRecord) -> bool {
+        self.attempt_id == attempt.attempt_id
+            && self.effect_id == attempt.effect_id
+            && self.request_id == attempt.request_id
+            && self.matches_holder(
+                attempt.executor,
+                attempt.claim_generation,
+                attempt.effect_class,
+            )
+    }
+
+    /// Check the claim fields retained in a broker's attempt summary.
+    /// The caller must also match the attempt, request and effect IDs.
+    pub fn matches_holder(
+        &self,
+        executor: DeviceId,
+        generation: Generation,
+        class: EffectClass,
+    ) -> bool {
+        (self.claim_generation == generation && self.executor == executor)
+            || (self.claim_generation > generation
+                && class == EffectClass::E2
+                && self.status == OutcomeStatus::Done)
+    }
+
     /// Check the record's own invariants (§10.3, §7.10; Spec 09 §3.9): every explicitly recorded
     /// outcome references its sealed details message (the broker sees that the attempt finished,
     /// or that its result is uncertain, never what it returned), and a disclosure state is the one
@@ -323,12 +351,39 @@ impl GapResolution {
 
 /// Proof of the human decision. The rest of the rendering is reconstructed from the
 /// record and its journal scope, so no untyped proposal bytes enter the journal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReconciliationCeremony {
     pub created_at: Timestamp,
     pub expiry: Timestamp,
     pub confirmation: Signed<crate::CeremonyConfirmation>,
     pub previous: Option<Resolution>,
+    /// RCE of the SDK's signed MemberPosture for the confirming device. Absent
+    /// only in older journal entries, which must retain their signed encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posture: Option<serde_bytes::ByteBuf>,
+}
+
+impl<'de> Deserialize<'de> for ReconciliationCeremony {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            created_at: Timestamp,
+            expiry: Timestamp,
+            confirmation: Signed<crate::CeremonyConfirmation>,
+            previous: Option<Resolution>,
+            #[serde(default)]
+            posture: crate::compat::Newer<Option<serde_bytes::ByteBuf>>,
+        }
+        let f: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            created_at: f.created_at,
+            expiry: f.expiry,
+            confirmation: f.confirmation,
+            previous: f.previous,
+            posture: f.posture.0,
+        })
+    }
 }
 
 /// A reconciler's record, signed by the reconciler's device. Decoding refuses a record that fails
@@ -493,8 +548,13 @@ pub enum DisclosurePath {
     GatewayRead,
     /// A call recording.
     CallRecording,
+    /// Metadata sent to an external media forwarder (§6.14). The nonce links this
+    /// intent to the sealed announcement, which names the operator.
+    CallForwarding([u8; 16]),
     /// A backup the user opted into.
     Backup,
+    /// An unchanged S1 gift and its signed standing across spaces (§7.11).
+    SecretCarry,
 }
 
 /// Who received it (§7.10).

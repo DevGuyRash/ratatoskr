@@ -4,8 +4,8 @@
 //! obtains a one-shot V authorization for exactly that root under the current anchored head,
 //! redeems it through `AnchorGuard::commit`, and writes records, head and V state in one store
 //! transaction that compare-and-sets the head's sequence and fencing token. Only after that
-//! write succeeds does the staged state become the custodian's state; a failed write discards
-//! it. At start the custodian recomputes the root from the stored records and halts when it is
+//! write succeeds does the staged state become the custodian's state. For installed V,
+//! the predecessor reserves exactly one sealed write before the first binding vote. At start the custodian recomputes the root from the stored records and halts when it is
 //! not the anchored digest (rollback or fork below the anchored head).
 use crate::error::{Error, Result};
 use crate::keys::CustodianKeys;
@@ -34,11 +34,14 @@ pub(crate) struct Txn<'s> {
     releases: Option<ReleaseBook>,
     reflection: Option<ReflectionBook>,
     issuance: Option<IssuanceState>,
+    deferred: BTreeMap<SecretHandleId, Option<Deferred>>,
     handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
     twins: BTreeMap<SecretHandleId, Option<TwinGate>>,
     issuer_scopes: BTreeMap<rtk_secrets::VersionId, Option<IssuerScope>>,
+    unposted: BTreeMap<u64, Option<rtk_types::PrincipalId>>,
+    open_uses: BTreeMap<[u8; 32], Option<UseLedgerEntry>>,
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
     open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
@@ -47,6 +50,7 @@ pub(crate) struct Txn<'s> {
     /// V authorizations the staged transitions need besides the anchored commit itself
     /// (registrations, activations, release commits), redeemed against the staged V state.
     pub(crate) verifier: Option<VerifierState>,
+    pub(crate) step: Option<Signed<crate::verifier::AuthorizeRequest>>,
 }
 
 macro_rules! single {
@@ -99,28 +103,45 @@ impl<'s> Txn<'s> {
             releases: None,
             reflection: None,
             issuance: None,
+            deferred: BTreeMap::new(),
             handles: BTreeMap::new(),
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),
             twins: BTreeMap::new(),
             issuer_scopes: BTreeMap::new(),
+            unposted: BTreeMap::new(),
+            open_uses: BTreeMap::new(),
             preflights: BTreeMap::new(),
             pending: BTreeMap::new(),
             open_releases: BTreeMap::new(),
             authority: BTreeMap::new(),
             ledger: Vec::new(),
             verifier: None,
+            step: None,
         }
     }
     single!(meta, meta_mut, meta, Meta);
     single!(registry, registry_mut, registry, LineageRegistry);
+    /// A missing registration is a refusal with no register change.
+    pub(crate) fn terminate_slot(&mut self, handle: SecretHandleId) -> Result<()> {
+        let mut registry = self.registry().clone();
+        registry.terminate_slot(handle)?;
+        self.registry = Some(registry);
+        Ok(())
+    }
     single!(passports, passports_mut, passports, PassportBook);
     single!(releases, releases_mut, releases, ReleaseBook);
     single!(reflection, reflection_mut, reflection, ReflectionBook);
-    pub(crate) fn issuance_mut(&mut self) -> &mut IssuanceState {
-        self.issuance
-            .get_or_insert_with(|| self.base.issuance.clone())
-    }
+    single!(issuance, issuance_mut, issuance, IssuanceState);
+    keyed!(
+        deferred,
+        deferred_mut,
+        put_deferred,
+        remove_deferred,
+        deferred,
+        SecretHandleId,
+        Deferred
+    );
     keyed!(
         handle,
         handle_mut,
@@ -165,6 +186,24 @@ impl<'s> Txn<'s> {
         twins,
         SecretHandleId,
         TwinGate
+    );
+    keyed!(
+        unposted,
+        unposted_mut,
+        put_unposted,
+        remove_unposted,
+        unposted,
+        u64,
+        rtk_types::PrincipalId
+    );
+    keyed!(
+        open_use,
+        open_use_mut,
+        put_open_use,
+        remove_open_use,
+        open_uses,
+        [u8; 32],
+        UseLedgerEntry
     );
     keyed!(
         preflight,
@@ -264,6 +303,10 @@ impl<'s> Txn<'s> {
         let seq = self.meta().ledger_seq;
         entry.seq = seq;
         self.meta_mut().ledger_seq = seq + 1;
+        entry.receipt = entry
+            .observation(&keys.statement_key())?
+            .map(|claim| Signed::sign(claim, keys.device()).map(Box::new))
+            .transpose()?;
         let signed = Signed::sign(entry, keys.device())?;
         self.ledger.push(signed.clone());
         Ok(signed)
@@ -278,17 +321,21 @@ impl<'s> Txn<'s> {
             releases: self.releases,
             reflection: self.reflection,
             issuance: self.issuance,
+            deferred: self.deferred,
             handles: self.handles,
             cells: self.cells,
             attempts: self.attempts,
             twins: self.twins,
             issuer_scopes: self.issuer_scopes,
+            unposted: self.unposted,
+            open_uses: self.open_uses,
             preflights: self.preflights,
             pending: self.pending,
             open_releases: self.open_releases,
             authority: self.authority,
             ledger: self.ledger,
             verifier: self.verifier,
+            step: self.step,
         }
     }
 }
@@ -301,17 +348,21 @@ pub(crate) struct Changes {
     releases: Option<ReleaseBook>,
     reflection: Option<ReflectionBook>,
     issuance: Option<IssuanceState>,
+    deferred: BTreeMap<SecretHandleId, Option<Deferred>>,
     handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
     twins: BTreeMap<SecretHandleId, Option<TwinGate>>,
     issuer_scopes: BTreeMap<rtk_secrets::VersionId, Option<IssuerScope>>,
+    unposted: BTreeMap<u64, Option<rtk_types::PrincipalId>>,
+    open_uses: BTreeMap<[u8; 32], Option<UseLedgerEntry>>,
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
     open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
     authority: BTreeMap<SecretHandleId, Option<AuthorityWatch>>,
     ledger: Vec<Signed<UseLedgerEntry>>,
     verifier: Option<VerifierState>,
+    step: Option<Signed<crate::verifier::AuthorizeRequest>>,
 }
 
 impl Changes {
@@ -322,11 +373,14 @@ impl Changes {
             && self.releases.is_none()
             && self.reflection.is_none()
             && self.issuance.is_none()
+            && self.deferred.is_empty()
             && self.handles.is_empty()
             && self.cells.is_empty()
             && self.attempts.is_empty()
             && self.twins.is_empty()
             && self.issuer_scopes.is_empty()
+            && self.unposted.is_empty()
+            && self.open_uses.is_empty()
             && self.preflights.is_empty()
             && self.pending.is_empty()
             && self.open_releases.is_empty()
@@ -348,11 +402,14 @@ mod key {
     pub(super) const RELEASES: &str = "releases";
     pub(super) const ISSUANCE: &str = "issuance";
     pub(super) const REFLECTION: &str = "reflection";
+    pub(super) const DEFERRED: &str = "deferred/";
     pub(super) const HANDLE: &str = "handle/";
     pub(super) const CELL: &str = "cell/";
     pub(super) const ATTEMPT: &str = "attempt/";
     pub(super) const ISSUER_SCOPE: &str = "issuer-scope/";
     pub(super) const TWIN: &str = "twin/";
+    pub(super) const UNPOSTED: &str = "unposted/";
+    pub(super) const OPEN_USE: &str = "open-use/";
     pub(super) const PREFLIGHT: &str = "preflight/";
     pub(super) const PENDING: &str = "pending/";
     pub(super) const LEDGER: &str = "ledger/";
@@ -383,28 +440,168 @@ impl PendingCommit {
             .prepared
             .anchor
             .commit_command(self.digest, self.prepared.verifier.epoch())?;
-        let (authorization, proof) = custodian
-            .authorize_v(
-                &mut self.prepared.verifier,
+        let proposal = crate::verifier::CommitProposal {
+            previous: self.prepared.anchor.head().clone(),
+            next_digest: self.digest,
+        };
+        let (authorization, proof) = if custodian.installed() {
+            let request = crate::verifier::AuthorizeRequest {
+                custodian: custodian.identity().custodian_key,
+                id: AuthorizationId(custodian.random()),
+                epoch: self.prepared.verifier.epoch(),
                 command,
-                None,
-                Some(crate::verifier::CommitProposal {
-                    previous: self.prepared.anchor.head().clone(),
-                    next_digest: self.digest,
-                }),
+                release: None,
+                anchor: Some(proposal),
+                advance_to: None,
+            };
+            let keys = custodian.inner.keys.clone();
+            let request = custodian
+                .compute(move || Signed::sign(request, keys.device()))
+                .await??;
+            let write = &mut self.prepared.write;
+            let mut head = write
+                .expected
+                .clone()
+                .ok_or_else(|| Error::failed("missing predecessor"))?;
+            let sealed = seal(
+                custodian.keys(),
+                INTENT,
+                &(&*write, &request),
+                custodian.rng().as_mut(),
+            )?;
+            head.pending = Some(sealed.into());
+            // Refuse an intent that the store's bounded decoder could not read back.
+            if rtk_codec::to_vec(&head)?.len() > rtk_codec::Limits::DEFAULT.max_size {
+                return Err(Error::new(Outcome::Overloaded, "prepared write too large"));
+            }
+            custodian
+                .inner
+                .store
+                .commit(Write {
+                    expected: write.expected.take(),
+                    head: head.clone(),
+                    puts: Vec::new(),
+                    deletes: Vec::new(),
+                    verifier: Vec::new(),
+                    seeds: None,
+                })
+                .await?;
+            write.expected = Some(head);
+            custodian
+                .vote(request, &mut self.prepared.verifier, write)
+                .await
+                .map_err(|e| Error::unknown(e.reason))?
+        } else {
+            custodian
+                .authorize_v(
+                    &mut self.prepared.verifier,
+                    command,
+                    None,
+                    Some(proposal),
+                    None,
+                )
+                .await?
+        };
+        let finish = || -> Result<Prepared> {
+            rtk_env::failpoint!("custodian.commit.after_v_authorization")?;
+            self.prepared.anchor.commit(
+                self.presented,
+                self.digest,
+                &mut self.prepared.verifier,
+                &authorization,
+                Some(&proof),
+            )?;
+            self.prepared.write.head.anchored = self.prepared.anchor.head().clone();
+            self.prepared.write.verifier = rtk_codec::to_vec(&self.prepared.verifier)?;
+            Ok(self.prepared)
+        };
+        finish().map_err(|e| {
+            if custodian.installed() {
+                Error::unknown(e.reason)
+            } else {
+                e
+            }
+        })
+    }
+}
+
+const INTENT: &str = "ratatoskr.custodian.prepared/1";
+
+impl crate::Custodian {
+    pub(crate) fn installed(&self) -> bool {
+        self.inner.verifier.as_ref().is_some_and(|v| v.installed)
+    }
+
+    async fn vote(
+        &self,
+        request: Signed<crate::verifier::AuthorizeRequest>,
+        verifier: &mut VerifierState,
+        write: &mut Write,
+    ) -> Result<(Authorization, QuorumEvidence)> {
+        self.inner
+            .verifier
+            .as_ref()
+            .filter(|v| v.installed)
+            .ok_or(Outcome::EpochStale)?
+            .client
+            .collect(
+                request,
+                verifier,
+                Some(&mut write.head.certificate),
+                write.head.step.as_ref(),
+                false,
             )
-            .await?;
-        rtk_env::failpoint!("custodian.commit.after_v_authorization")?;
-        self.prepared.anchor.commit(
-            self.presented,
-            self.digest,
-            &mut self.prepared.verifier,
+            .await
+    }
+
+    /// Any deployment member can relay the original signed request. This
+    /// never re-runs the caller's decision or delivers the caller's result.
+    pub(crate) async fn finish_pending(
+        &self,
+        durable: &Durable,
+        mut head: HeadRecord,
+    ) -> Result<()> {
+        let sealed = head
+            .pending
+            .take()
+            .ok_or_else(|| Error::failed("missing intent"))?;
+        let (mut write, request): (Write, Signed<crate::verifier::AuthorizeRequest>) =
+            unseal(self.keys(), INTENT, &sealed)?;
+        if write.expected.as_ref() != Some(&head) || head != durable.head_record() {
+            return Err(Error::policy(
+                "prepared write does not match the anchored head",
+            ));
+        }
+        let mut digests = durable.digests.clone();
+        for (key, bytes) in &write.puts {
+            digests.insert(key.clone(), rtk_crypto::sha256(bytes));
+        }
+        for key in &write.deletes {
+            digests.remove(key);
+        }
+        let digest = root(&digests)?;
+        let mut anchor = AnchorGuard::new(write.head.anchored.clone());
+        let presented = anchor.head().fencing;
+        let mut verifier: VerifierState =
+            rtk_codec::from_slice(&write.verifier).map_err(Error::unreadable)?;
+        if verifier.epoch().config != durable.verifier.epoch().config
+            || request.statement.command != anchor.commit_command(digest, verifier.epoch())?
+        {
+            return Err(Outcome::EpochStale.into());
+        }
+        head.pending = Some(sealed);
+        write.expected = Some(head);
+        let (authorization, proof) = self.vote(request, &mut verifier, &mut write).await?;
+        anchor.commit(
+            presented,
+            digest,
+            &mut verifier,
             &authorization,
             Some(&proof),
         )?;
-        self.prepared.write.head.anchored = self.prepared.anchor.head().clone();
-        self.prepared.write.verifier = rtk_codec::to_vec(&self.prepared.verifier)?;
-        Ok(self.prepared)
+        write.head.anchored = anchor.head().clone();
+        write.verifier = rtk_codec::to_vec(&verifier)?;
+        self.inner.store.commit(write).await
     }
 }
 
@@ -414,6 +611,8 @@ pub(crate) struct Durable {
     digests: BTreeMap<String, [u8; 32]>,
     pub anchor: AnchorGuard,
     pub verifier: VerifierState,
+    pub certificate: crate::verifier::Certificate,
+    pub step: Option<Signed<crate::verifier::AuthorizeRequest>>,
     /// The key-store counter value the anchored head records. Every commit records the next
     /// value and then advances the key store's monotonic counter to it, so a database restored
     /// behind the key store is detected at its next start (§4.6).
@@ -421,6 +620,9 @@ pub(crate) struct Durable {
     /// Why this custodian stopped committing, if it did: fenced off by a takeover, or a
     /// rollback or fork below its anchored head. A halted custodian refuses every operation.
     pub halted: Option<Outcome>,
+    /// COMMIT may still be in flight. Serialize with it before trusting a snapshot.
+    pub uncertain: bool,
+    pub handover: Option<[u8; 32]>,
 }
 
 pub(crate) fn verifier_set(keys: &CustodianKeys) -> Result<VerifierSet> {
@@ -519,6 +721,17 @@ fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
 }
 
 impl Durable {
+    pub(crate) fn head_record(&self) -> HeadRecord {
+        HeadRecord {
+            anchored: self.anchor.head().clone(),
+            certificate: self.certificate.clone(),
+            counter: self.counter,
+            step: self.step.clone(),
+            handover: self.handover,
+            pending: None,
+        }
+    }
+
     /// A fresh custodian's first state: genesis head at sequence 0, fencing token 1.
     pub(crate) fn genesis(
         keys: &CustodianKeys,
@@ -531,6 +744,10 @@ impl Durable {
         })?;
         let digests = BTreeMap::new();
         let head = HeadRecord {
+            handover: None,
+            pending: None,
+            certificate: Vec::new(),
+            step: None,
             anchored: rtk_secrets::epoch::AnchoredHead {
                 epoch: verifier.epoch(),
                 sequence: rtk_types::Seq(0),
@@ -542,11 +759,15 @@ impl Durable {
         Ok((
             Self {
                 state: State::new(keys.custodian_key()),
+                certificate: Vec::new(),
+                step: None,
                 digests,
                 anchor: AnchorGuard::new(head.anchored.clone()),
                 verifier,
                 counter,
                 halted: None,
+                handover: None,
+                uncertain: false,
             },
             head,
         ))
@@ -582,7 +803,11 @@ impl Durable {
             anchor,
             verifier,
             counter: head.counter,
+            certificate: head.certificate,
+            step: head.step,
+            handover: head.handover,
             halted,
+            uncertain: false,
         })
     }
 
@@ -603,7 +828,10 @@ impl Durable {
             key::REFLECTION => state.reflection = unseal(keys, name, sealed)?,
             key::ISSUANCE => state.issuance = unseal(keys, name, sealed)?,
             _ => {
-                if let Some(id) = local.strip_prefix(key::HANDLE) {
+                if let Some(id) = local.strip_prefix(key::DEFERRED) {
+                    let id = SecretHandleId::from_bytes(parse_hex(id)?);
+                    state.deferred.insert(id, unseal(keys, name, sealed)?);
+                } else if let Some(id) = local.strip_prefix(key::HANDLE) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
                     state.handles.insert(id, unseal(keys, name, sealed)?);
                 } else if let Some(id) = local.strip_prefix(key::CELL) {
@@ -621,6 +849,14 @@ impl Durable {
                         rtk_secrets::VersionId(parse_hex(id)?),
                         unseal(keys, name, sealed)?,
                     );
+                } else if let Some(id) = local.strip_prefix(key::UNPOSTED) {
+                    let seq = u64::from_str_radix(id, 16)
+                        .map_err(|_| Error::malformed("ledger post key"))?;
+                    state.unposted.insert(seq, unseal(keys, name, sealed)?);
+                } else if let Some(id) = local.strip_prefix(key::OPEN_USE) {
+                    state
+                        .open_uses
+                        .insert(parse_hex(id)?, unseal(keys, name, sealed)?);
                 } else if let Some(id) = local.strip_prefix(key::PREFLIGHT) {
                     state
                         .preflights
@@ -699,7 +935,7 @@ impl Durable {
         let mut digests = self.digests.clone();
         let mut put = |name: String, sealed: Vec<u8>, digests: &mut BTreeMap<String, [u8; 32]>| {
             digests.insert(name.clone(), rtk_crypto::sha256(&sealed));
-            puts.push((name, sealed));
+            puts.push((name, sealed.into()));
         };
         macro_rules! single {
             ($field:ident, $key:expr) => {
@@ -734,6 +970,9 @@ impl Durable {
                 }
             };
         }
+        keyed!(deferred, key::DEFERRED, |id: &SecretHandleId| hex(
+            id.as_bytes()
+        ));
         keyed!(handles, key::HANDLE, |id: &SecretHandleId| hex(
             id.as_bytes()
         ));
@@ -745,6 +984,8 @@ impl Durable {
             key::ISSUER_SCOPE,
             |id: &rtk_secrets::VersionId| hex(&id.0)
         );
+        keyed!(unposted, key::UNPOSTED, |seq: &u64| format!("{seq:016x}"));
+        keyed!(open_uses, key::OPEN_USE, |id: &[u8; 32]| hex(id));
         keyed!(preflights, key::PREFLIGHT, |id: &[u8; 32]| hex(id));
         keyed!(pending, key::PENDING, |id: &SecretHandleId| hex(
             id.as_bytes()
@@ -777,8 +1018,12 @@ impl Durable {
             None => previous.fencing,
         };
         let write = Write {
-            expected: Some((previous.sequence.0, previous.fencing)),
+            expected: Some(self.head_record()),
             head: HeadRecord {
+                handover: None,
+                pending: None,
+                step: changes.step.clone().or_else(|| self.step.clone()),
+                certificate: self.certificate.clone(),
                 anchored: anchor.head().clone(),
                 counter,
             },
@@ -815,13 +1060,27 @@ impl Durable {
             verifier,
             counter,
         } = prepared;
+        let certificate = write.head.certificate.clone();
+        let step = write.head.step.clone();
+        let reserved = write.expected.as_ref().is_some_and(|h| h.pending.is_some());
         if let Err(e) = store.commit(write).await {
+            if reserved {
+                self.uncertain = true;
+                return Err(Error::unknown(e.reason));
+            }
+            // Never serve a possibly stale view if a lost COMMIT reply
+            // could not be resolved under the head lock. The next call rechecks.
+            if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) {
+                self.uncertain = true;
+            }
             if e.outcome == Outcome::Fenced {
                 tracing::warn!("custodian fenced off: another custodian holds the anchored head");
                 self.halted = Some(Outcome::Fenced);
             }
             return Err(e);
         }
+        self.certificate = certificate;
+        self.step = step;
         self.publish(changes, digests, anchor, verifier);
         self.counter = counter;
         Ok(())
@@ -865,11 +1124,14 @@ impl Durable {
                 }
             }
         }
+        apply(&mut state.deferred, changes.deferred);
         apply(&mut state.handles, changes.handles);
         apply(&mut state.cells, changes.cells);
         apply(&mut state.attempts, changes.attempts);
         apply(&mut state.twins, changes.twins);
         apply(&mut state.issuer_scopes, changes.issuer_scopes);
+        apply(&mut state.unposted, changes.unposted);
+        apply(&mut state.open_uses, changes.open_uses);
         apply(&mut state.preflights, changes.preflights);
         apply(&mut state.pending, changes.pending);
         apply(&mut state.open_releases, changes.open_releases);

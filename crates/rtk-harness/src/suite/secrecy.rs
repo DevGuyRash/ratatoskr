@@ -74,6 +74,7 @@ pub(super) fn projections(
             shared: None,
             host_readable: false,
             wake: true,
+            context_only: false,
             flags: Default::default(),
             origin: None,
             body: Body::Text(format!("summary {text}").into()),
@@ -98,6 +99,7 @@ pub(super) fn projections(
     let meta = SecretPutRequest {
         source: Default::default(),
         metadata: SecretMetadataInput {
+            recipient_devices: Default::default(),
             space: space(),
             display_name: "fixture".into(),
             kind: SecretKind::Token,

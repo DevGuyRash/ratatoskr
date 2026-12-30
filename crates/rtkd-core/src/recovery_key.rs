@@ -161,32 +161,7 @@ pub async fn seal(principal: PrincipalId, kept: &Sealed) -> Result<()> {
         ));
     }
     let device = key_device(kept.device.as_deref())?;
-    eprintln!(
-        "rtkd: your security key is asked three times: for a new credential, and twice for its secret"
-    );
-    let made = ask(
-        "fido2-cred",
-        &["-M", "-h", "-v", &device],
-        &[
-            text(&random::<32>()),
-            RELYING_PARTY.to_owned(),
-            "recovery code".to_owned(),
-            text(&random::<16>()),
-        ],
-    )?;
-    // The client data hash, the relying party, the format and the authenticator data come first.
-    let credential = value(&made, 4)?;
-    let salt = random::<32>();
-    // The salt is new, so this key seals nothing else.
-    let key = derived(&device, &credential, &salt)?;
-    // Nobody may find out only after a loss that the key does not say the same again.
-    if derived(&device, &credential, &salt)?.expose_secret() != key.expose_secret() {
-        return Err(Error::refused(
-            Outcome::CapabilityAbsent,
-            "the security key did not give the same secret twice, so nothing was sealed",
-        ));
-    }
-
+    let (credential, salt, key) = make_credential(&device, "recovery code")?;
     let mut input = DeviceInput::stdin();
     recovery::print(&serde_json::json!({
         "rendered": format!("Seal the recovery code of principal {principal} under your security key. Type the recovery code."),
@@ -263,4 +238,62 @@ fn read(file: &Path) -> Result<Vec<u8>> {
         .take(64 * 1024)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Credential ID and salt may travel with the backup. Only the authenticator returns the
+/// verified hmac-secret (the FIDO2 primitive behind WebAuthn PRF, §4.2).
+pub fn backup_passkey(file: &Path, create: bool) -> Result<AeadKey> {
+    let device = key_device(None)?;
+    let key = if create {
+        let (credential, salt, key) = make_credential(&device, "endpoint backup")?;
+        let bytes = rtk_codec::to_vec(&(credential.as_slice(), salt))
+            .map_err(|_| Error::malformed("passkey"))?;
+        let mut output = std::fs::File::create_new(file)?;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        key
+    } else {
+        let (credential, salt): (Vec<u8>, [u8; 32]) = rtk_codec::from_slice(&read(file)?)
+            .map_err(|_| Error::malformed("backup passkey file"))?;
+        derived(&device, &credential, &salt)?
+    };
+    let mut backup = Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        &[],
+        key.expose_secret(),
+        b"ratatoskr.endpoint-backup.fido2",
+        backup.as_mut(),
+    )
+    .map_err(|_| Error::malformed("backup passkey"))?;
+    Ok(AeadKey::from_bytes(backup))
+}
+
+fn make_credential(device: &str, name: &str) -> Result<(Zeroizing<Vec<u8>>, [u8; 32], AeadKey)> {
+    eprintln!(
+        "rtkd: your security key is asked three times: for a new credential, and twice for its secret"
+    );
+    let made = ask(
+        "fido2-cred",
+        &["-M", "-h", "-v", device],
+        &[
+            text(&random::<32>()),
+            RELYING_PARTY.to_owned(),
+            name.to_owned(),
+            text(&random::<16>()),
+        ],
+    )?;
+    // The client data hash, the relying party, the format and the authenticator data come first.
+    let credential = value(&made, 4)?;
+    let salt = random::<32>();
+    // The salt is new, so this key seals nothing else.
+    let key = derived(device, &credential, &salt)?;
+    // Nobody may find out only after a loss that the key does not say the same again.
+    if derived(device, &credential, &salt)?.expose_secret() != key.expose_secret() {
+        return Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "the security key did not give the same secret twice, so nothing was sealed",
+        ));
+    }
+
+    Ok((credential, salt, key))
 }

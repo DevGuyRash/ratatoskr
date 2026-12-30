@@ -358,6 +358,8 @@ impl DisclosureLine {
                 rtk_proto::DisclosurePath::Archive => "archive".into(),
                 rtk_proto::DisclosurePath::GatewayRead => "gateway read".into(),
                 rtk_proto::DisclosurePath::CallRecording => "call recording".into(),
+                rtk_proto::DisclosurePath::SecretCarry=>"sealed gift, original space and log position, signed status and deletion updates".into(),
+                rtk_proto::DisclosurePath::CallForwarding(_) => "call forwarding".into(),
                 rtk_proto::DisclosurePath::Backup => "user backup".into(),
             },
             recipient_class: match intent.recipient_class {
@@ -578,16 +580,31 @@ pub enum ExternalKeyStatus {
     CheckedAt(#[schemars(with = "u64")] Timestamp),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeyAttestation {
+    /// The purpose of the signed pair, separate from any current authority.
+    pub purpose: String,
+    #[schemars(with = "u64")]
+    pub valid_from: Timestamp,
+    #[schemars(with = "u64")]
+    pub expiry: Timestamp,
+    pub controller_to_key: String,
+    pub key_to_principal: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyMaterialView {
+    pub forge_advisories: Vec<String>,
     /// The key's identifier, in hex.
     pub key: String,
     pub material: String,
     pub roles: Vec<KeyRoleView>,
     pub external_status: ExternalKeyStatus,
+    pub external_status_warning: Option<String>,
     pub revoked: bool,
     /// Whether both directions of its identity attestation were verified when it was bound.
     /// `null` for a native key, which needs none.
     pub two_way_attested: Option<bool>,
+    pub attestations: Vec<KeyAttestation>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyAnswer {
@@ -660,6 +677,14 @@ pub struct LossAnswer {
     pub lost: Vec<String>,
 }
 
+/// How the call of an attempt ended, as the device that made it knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeldAnswer {
+    Done,
+    Refused,
+}
+
 /// One external effect whose outcome nobody knows, with its attempt record (§10.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnknownEffect {
@@ -683,6 +708,10 @@ pub struct UnknownEffect {
     /// Whether this device's own log says it started the call. `null` for another executor's
     /// attempt, whose log is not here.
     pub call_started: Option<bool>,
+    /// What this device was answered where the journal did not take it: only this device knows.
+    /// `null` says nothing about another executor, which may hold such an answer and shows it when
+    /// it is asked itself.
+    pub held_answer: Option<HeldAnswer>,
     /// Whether the reader holds `reconcile` in the space.
     pub may_reconcile: bool,
 }
@@ -698,6 +727,8 @@ pub struct UnknownAnswer {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GuaranteeLine {
+    #[serde(default)]
+    pub conditions: crate::guarantees::ConditionStates,
     pub id: String,
     pub statement: String,
     /// `false` when a bound or condition fails; `null` when some condition was not checked or
@@ -713,25 +744,31 @@ pub struct GuaranteeLine {
 }
 impl GuaranteeLine {
     fn new(view: &GuaranteeView, checked: &BTreeSet<String>) -> Self {
-        let unchecked: Vec<String> = view
-            .record
-            .conditions
+        let mut conditions = view.states();
+        for (name, holds) in &mut conditions {
+            if !checked.contains(name) {
+                *holds = None;
+            }
+        }
+        let unchecked: Vec<_> = conditions
             .iter()
-            .map(|condition| &condition.name)
-            .filter(|name| !checked.contains(*name))
-            .cloned()
+            .filter(|(_, holds)| holds.is_none())
+            .map(|(name, _)| name.clone())
             .collect();
         Self {
+            conditions,
             id: view.record.id.clone(),
             statement: view.record.statement.clone(),
-            in_force: if view.is_unavailable() {
+            in_force: if view.is_unavailable() && view.evidence_label != "unproven in this build" {
                 Some(false)
             } else if unchecked.is_empty() && view.assurance.is_some() {
                 Some(true)
             } else {
                 None
             },
-            assurance: view.assurance.map(|level| level.to_string()),
+            assurance: view
+                .observed_assurance(unchecked.is_empty())
+                .map(|level| level.to_string()),
             unavailable: view
                 .unavailable
                 .as_ref()
@@ -782,6 +819,9 @@ pub struct SecurityAnswer {
     text: String,
     not_established: Vec<String>,
 }
+pub const STALE_KEY_WARNING: &str =
+    "external-status-stale: An external revocation could be unseen.";
+
 impl SecurityAnswer {
     fn new(question: QuestionId, answer: TypedAnswer, text: String) -> Self {
         Self {
@@ -1078,6 +1118,25 @@ impl SecurityAnswer {
                                 Some(format!(" (its issuer's status read {})", when(at)))
                             }
                         },
+                        key.external_status_warning
+                            .as_ref()
+                            .map(|warning| format!(" ({warning})")),
+                        (!key.forge_advisories.is_empty())
+                            .then(|| format!("\n  {}", key.forge_advisories.join("\n  "))),
+                        (!key.attestations.is_empty()).then(|| key
+                            .attestations
+                            .iter()
+                            .map(|pair| {
+                                format!(
+                                    "\n  {} ({} to {}): {}. {}. Control at signing time only.",
+                                    pair.purpose,
+                                    when(pair.valid_from),
+                                    when(pair.expiry),
+                                    pair.controller_to_key,
+                                    pair.key_to_principal
+                                )
+                            })
+                            .collect::<String>()),
                         (key.two_way_attested == Some(false))
                             .then(|| " (not attested in both directions)".to_owned()),
                     ]
@@ -1196,6 +1255,20 @@ impl SecurityAnswer {
                     ""
                 },
             ));
+            match (effect.held_answer, effect.call_started, effect.executor) {
+                (Some(HeldAnswer::Done), ..) => {
+                    text.push_str(". This device made the call and was told that it was done; the shared record does not have that. Settle it from here as confirmed-done");
+                }
+                (Some(HeldAnswer::Refused), ..) => {
+                    text.push_str(". This device made the call and was told that it was refused; the shared record does not have that");
+                }
+                (None, None, Some(executor)) => {
+                    text.push_str(&format!(
+                        ". Device {executor} made the attempt and may hold the answer: run rtk reconcile there before you decide that it was not done"
+                    ));
+                }
+                _ => {}
+            }
         }
         if answer.in_progress > 0 {
             text.push_str(&format!(
@@ -1214,20 +1287,20 @@ impl SecurityAnswer {
             .collect();
         let text = guarantees
             .iter()
-            .map(|line| match &line.unavailable {
-                Some(reason) => format!("{}: unavailable ({reason})", line.id),
-                None => format!(
-                    "{}: {}{}",
-                    line.id,
-                    line.assurance
-                        .as_deref()
-                        .unwrap_or("unproven in this build"),
-                    if line.unchecked.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; not checked here: {}", line.unchecked.join(", "))
-                    }
-                ),
+            .map(|line| {
+                let mut text = match &line.unavailable {
+                    Some(reason) => format!("{}: unavailable ({reason})", line.id),
+                    None => format!(
+                        "{}: {}",
+                        line.id,
+                        line.assurance.as_deref().unwrap_or("not established")
+                    ),
+                };
+                if !line.unchecked.is_empty() {
+                    text.push_str(". Not checked here: ");
+                    text.push_str(&line.unchecked.join(", "));
+                }
+                text
             })
             .collect::<Vec<_>>()
             .join("\n");

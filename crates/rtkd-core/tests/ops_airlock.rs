@@ -443,3 +443,249 @@ async fn a_device_that_is_not_known_to_have_joined_is_shown_with_the_command_tha
     drop((alice, bob, carol, client));
     fixture.close().await;
 }
+
+#[path = "../../rtk-sdk/tests/common/introduction_wire.rs"]
+mod wire;
+
+/// A sender running a future build. Sign its own proposal and put it through the
+/// normal broker mailbox without relying on this build to offer the future controls.
+async fn future_invitation(
+    alice: &EndpointRuntime,
+    carol: &EndpointRuntime,
+    signer: &rtk_crypto::SigningKey,
+) -> rtk_broker::wire::IntroductionRead {
+    use rtk_broker::wire::{
+        Accepted, IntroductionCardRead, IntroductionCards, IntroductionRead, IntroductionStep,
+        IntroductionSubmit,
+    };
+    let client = alice.sequencer().await.unwrap();
+    let card = async |principal| {
+        let cards: IntroductionCards = client
+            .request(&IntroductionCardRead { principal }, governance::WAIT)
+            .await
+            .unwrap();
+        rtk_codec::from_slice::<wire::Card>(&cards.cards[0].1).unwrap()
+    };
+    let recipient = carol.principal();
+    let template = alice
+        .release_template(rtk_policy::SpaceTemplate::Direct)
+        .unwrap();
+    let rtk_sdk::DirectSpace::Proposed { invitation, .. } = alice
+        .endpoint()
+        .open_direct(template, recipient, true, None)
+        .await
+        .unwrap()
+    else {
+        panic!("new direct space")
+    };
+    let mut statement = invitation.statement;
+    assert!(
+        statement.group.required.remove(
+            &rtk_types::capabilities::SPACE_CONTROLS
+                .parse::<rtk_types::CapabilityId>()
+                .unwrap()
+        )
+    );
+    statement
+        .group
+        .required
+        .insert("space.controls/999".parse().unwrap());
+    let step = wire::Step {
+        card: card(alice.principal()).await,
+        handoff: rtk_sdk::JoinHandoff::Invitation(Signed::sign(statement, signer).unwrap(), vec![]),
+    };
+    let id = rtk_types::IntroductionId::from_bytes([42; 16]);
+    let aad = rtk_codec::to_vec(&(id, alice.principal(), recipient)).unwrap();
+    let to = card(recipient).await.key.statement;
+    let key = rtk_crypto::AeadKey::from_bytes(zeroize::Zeroizing::new([7; 32]));
+    let nonce = rtk_crypto::AeadNonce([7; 12]);
+    let share = rtk_crypto::hpke_seal(
+        &to.key,
+        b"ratatoskr.introduction",
+        &aad,
+        key.expose_secret(),
+    )
+    .unwrap();
+    let sealed = wire::Sealed {
+        shares: [(to.device, share)].into(),
+        nonce: nonce.0,
+        body: key
+            .seal(&nonce, &aad, &rtk_codec::to_vec(&step).unwrap())
+            .unwrap(),
+    };
+    let request = IntroductionSubmit {
+        recipient,
+        id,
+        step: IntroductionStep::Introduce(rtk_codec::to_vec(&sealed).unwrap().into()),
+    };
+    let _: Accepted = client.request(&request, governance::WAIT).await.unwrap();
+    IntroductionRead { recipient, id }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_recipient_keeps_the_missing_requirement_after_restart() {
+    let mut fixture = governance::Fixture::with_stranger(3).await;
+    let carol = fixture.members.pop().unwrap();
+    let alice = &fixture.members[0];
+    let dir = fixture.dirs[2].path();
+    let a = api::Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let c = api::Api::start(dir, carol.clone()).await;
+    let sending = tokio::spawn(a.context().run_introductions());
+    let receiving = tokio::spawn(c.context().run_introductions());
+    reachable(alice, &carol).await;
+    reachable(&carol, alice).await;
+    let read = future_invitation(alice, &carol, &fixture.devices[0]).await;
+    let expected = Outcome::UnsupportedRequirement {
+        id: "space.controls/999".parse().unwrap(),
+    };
+    let view = eventually(async || {
+        let view = airlock(&c).await;
+        (!view.unsupported.is_empty()).then_some(view)
+    })
+    .await;
+    assert_eq!(view.unsupported.as_slice(), std::slice::from_ref(&expected));
+    assert!(view.held.is_empty());
+    let client = alice.sequencer().await.unwrap();
+    let ended = eventually(async || {
+        let content: rtk_broker::wire::IntroductionContent =
+            client.request(&read, governance::WAIT).await.ok()?;
+        content.ended.then_some(content)
+    })
+    .await;
+    assert!(!ended.joined && ended.answer.is_none());
+    assert!(airlock(&a).await.unsupported.is_empty());
+    c.context().lifecycle.shutdown.cancel();
+    receiving.await.unwrap();
+    c.close().await;
+    carol
+        .endpoint()
+        .drive_introductions(&carol.sequencer().await.unwrap(), None)
+        .await
+        .unwrap();
+    restore::release(carol, dir).await;
+    let reopened = Arc::new(governance::open_runtime(dir).await);
+    governance::connect(&reopened, &fixture.address).await;
+    let c = api::Api::start(dir, reopened).await;
+    assert_eq!(airlock(&c).await.unsupported, [expected]);
+    c.close().await;
+    a.context().lifecycle.shutdown.cancel();
+    sending.await.unwrap();
+    a.close().await;
+    drop(client);
+    fixture.close().await;
+}
+
+/// Hold delivery until both daemons have recorded an ordinary open. After
+/// the one decision both reuse the pair. Closing introductions still allows
+/// an invitation from the member of that pair (§6.11, §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_cross_in_the_daemon_and_a_member_can_still_invite() {
+    let fixture = governance::Fixture::new().await;
+    let (alice, carol) = (&fixture.members[0], &fixture.members[2]);
+    let a = api::Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let c = api::Api::start(fixture.dirs[2].path(), carol.clone()).await;
+    for runtime in [alice, carol] {
+        ask_on_contact(runtime).await;
+        let client = runtime.sequencer().await.unwrap();
+        runtime
+            .endpoint()
+            .drive_introductions(&client, None)
+            .await
+            .unwrap();
+    }
+    let (to_c, to_a) = (dm(carol, false, "first"), dm(alice, false, "second"));
+    let (one, two) = tokio::join!(introduce(&a, &to_c), introduce(&c, &to_a));
+    assert_eq!(
+        (one, two),
+        (Outcome::CeremonyRequired, Outcome::CeremonyRequired)
+    );
+    for runtime in [alice, carol, alice, carol] {
+        let client = runtime.sequencer().await.unwrap();
+        runtime
+            .endpoint()
+            .drive_introductions(&client, None)
+            .await
+            .unwrap();
+    }
+    let mut questions = airlock(&a).await.held;
+    questions.extend(airlock(&c).await.held);
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    let item = &questions[0];
+    let (receiver, runtime, key) = if item.sender == alice.principal() {
+        (&c, carol, &fixture.devices[2])
+    } else {
+        (&a, alice, &fixture.devices[0])
+    };
+    assert_eq!(
+        confirm(receiver, runtime, key, item, CeremonyDecision::Confirm).await,
+        Outcome::DurablyQueued
+    );
+    let upkeep = [
+        tokio::spawn(a.context().run_introductions()),
+        tokio::spawn(c.context().run_introductions()),
+    ];
+    eventually(async || {
+        alice.endpoint().space_info(item.space).await.ok()?;
+        carol.endpoint().space_info(item.space).await.ok()
+    })
+    .await;
+    for (api, request) in [(&a, &to_c), (&c, &to_a)] {
+        assert_eq!(
+            api::completed(api.call::<ops::Dm>(request).await).space,
+            item.space
+        );
+    }
+
+    let held = carol
+        .endpoint()
+        .consent_manifest(carol.principal())
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    let rule = held
+        .rules
+        .iter()
+        .position(|r| r.action() == ConsentAction::Contact)
+        .unwrap() as u32;
+    let added = c
+        .call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
+            base_version: held.version,
+            changes: vec![ConsentNarrowChange::ChangeDecision {
+                rule,
+                decision: NarrowDecision::Deny,
+            }],
+        })
+        .await;
+    assert!(matches!(
+        added.reply,
+        Reply::Reported {
+            outcome: Outcome::DurablyQueued,
+            ..
+        }
+    ));
+    let selected = BrokerConsentRequest {
+        rules: vec![rule],
+        rate_limit: None,
+    };
+    api::completed(c.call::<ops::ConsentBrokerFilter>(&selected).await);
+    let invite = InviteRequest {
+        space: fixture.space,
+        target: PrincipalTarget::Id {
+            principal: carol.principal(),
+        },
+        note: None,
+    };
+    api::completed(a.call::<ops::SpaceInvite>(&invite).await);
+    eventually(async || carol.endpoint().space_info(fixture.space).await.ok()).await;
+    say(carol, alice, fixture.space).await;
+    for api in [&a, &c] {
+        api.context().lifecycle.shutdown.cancel();
+    }
+    for task in upkeep {
+        task.await.unwrap();
+    }
+    a.close().await;
+    c.close().await;
+    fixture.close().await;
+}

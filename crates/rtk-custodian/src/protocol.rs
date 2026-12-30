@@ -184,7 +184,14 @@ pub enum AttemptReport {
         /// For an `exchange`, what it created. Of a use, nothing that it returned.
         created: Option<Box<IngestAnswer>>,
     },
-    /// The issuer of an `exchange` refused it: nothing was issued.
+    /// An issued credential has since been revoked at its issuer.
+    ExchangeRevoked,
+    /// The webhook adapter returned the sink's HTTP status. An answer alone is not delivery.
+    Webhook {
+        /// Only the status, never the sink's response body.
+        status: u16,
+    },
+    /// The destination refused a use or exchange and nothing took effect.
     Refused(Outcome),
     /// This custodian does not know, or knows no such call.
     Unknown,
@@ -292,14 +299,18 @@ pub enum IngestAnswer {
 /// space's sequencer that signs spend-register winners.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptFacts {
+    /// Original maker signature over a repaired S1 envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<Box<rtk_proto::SecretRepair>>,
+    /// Required with a creator-sealed S1 policy for another space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<Box<Signed<rtk_proto::SecretProof>>>,
     /// The creator's capability root.
     pub creator_root: CapabilityRoot,
     /// The secret's space.
     pub space: rtk_types::SpaceId,
     /// The space sequencer's key, for sequenced budgets.
     pub sequencer: Option<VerifyingKey>,
-    /// For a twin: the primary secret whose MRA-2 reads it gates.
-    pub twin_of: Option<SecretHandleId>,
     /// How the value was created (the handle's creation-path label).
     pub origin: rtk_proto::IngestOrigin,
     /// KT-authenticated statement keys of the custodians that relayed it, by custodian key.
@@ -328,9 +339,7 @@ pub struct DeviceActivation {
 
 /// Effective authority and other domain decisions the gate supplies with each use. For a use the
 /// gate can only lose availability by lying here: policy, budgets, ledgers and passports are the
-/// custodian's own checks (§7.11 zero-trust table, "breached gate"). A relay is different: whom
-/// the value is sealed to is the gate's word too ([`RelayCall`]), so a custodian that must hold
-/// against its gate makes none.
+/// custodian's own checks (§7.11 zero-trust table, "breached gate"). For a relay the recipient also supplies independent evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFacts {
     /// §14.3: the durable rtk-delivery reservation for this provider call. The gate owns its
@@ -429,6 +438,10 @@ pub struct UseAnswer {
     /// failure after a call, says nothing about the destination.
     #[serde(default)]
     pub before_call: bool,
+    /// The journaled attempt is retryable under its original key after a
+    /// proved transport failure before the first request byte (§10.2).
+    #[serde(default)]
+    pub retry_ready: bool,
 }
 impl UseAnswer {
     /// Whether this answer leaves open whether the use's external effect happened (§10.2). The
@@ -447,6 +460,11 @@ impl UseAnswer {
 /// gate relays nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCall {
+    /// Canonical surface intent for durable submission on the endpoint.
+    pub intent: [u8; 32],
+    pub after: rtk_types::Seq,
+    /// The target device, KT entry and signed acceptance for a separate custodian.
+    pub evidence: Option<Box<crate::KeyEvidence>>,
     /// The relay request (`narrowing` is the RCE [`RelayNarrowing`]).
     pub request: RelayRequest,
     /// The relaying principal.
@@ -585,10 +603,72 @@ pub struct ReserveProgress {
     pub winner: Option<rtk_secrets::budget::SpendStamp>,
 }
 
+/// Sealed transfer and retry binding committed with the debit (§7.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCopy {
+    pub request: rtk_types::RequestId,
+    pub intent: [u8; 32],
+    pub binding: [u8; 32],
+    pub seq: u64,
+    pub handle: SecretHandle,
+    pub generation: rtk_types::Generation,
+    pub payload: Option<SecretPayload>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayLookup {
+    Request(rtk_types::RequestId),
+    Entry(u64),
+}
+
 /// Calls on the use socket (the gate only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// §7.11 Only a locally approved recovery key, and never a partitioned slice.
+    BackupCustody {
+        recovery: X25519Public,
+        declaration: String,
+        standing: crate::backup::Standing,
+    },
+    /// §4.5 Remote only. Obtain a public proposal or commit the certifier's signed change.
+    RotateCustodian {
+        evidence: Box<crate::KeyEvidence>,
+        rotations: Vec<rtk_identity::DeviceKeyRotation>,
+        rotation: Option<Box<crate::KeyRotation>>,
+    },
+    /// Interrupt the HTTP exchange of this journaled generation (§14.3). Done means
+    /// the transport was signalled, never that the provider stopped or refunded it.
+    CancelGeneration {
+        attempt: rtk_types::AttemptId,
+        ext_key: rtk_proto::ExtKey,
+    },
+    /// Obtain or repeat this delivery's challenge. Only a signed reply advances it.
+    Feed { handle: SecretHandleId },
+    /// A scheduled refresh, as distinct from a foreground request for a challenge.
+    RefreshFeed { handle: SecretHandleId },
+    /// Refresh a carried gift without granting access to its source journal.
+    Standing(Box<Signed<rtk_proto::SecretProof>>),
+    ApplyFeed {
+        /// Required for a partner page, absent for home.
+        admission: Option<Box<Signed<rtk_proto::admission::AdmissionReceipt>>>,
+        handle: SecretHandleId,
+        #[serde(with = "serde_bytes")]
+        snapshot: Vec<u8>,
+    },
+    RelayCopy {
+        principal: PrincipalId,
+        lookup: RelayLookup,
+    },
+    Redeliver {
+        id: [u8; 32],
+        next: rtk_crypto::X25519Public,
+        proof: Option<Box<crate::KeyEvidence>>,
+    },
+    Delivered {
+        receipt: Signed<rtk_proto::SecretReceipt>,
+        proof: Option<Box<crate::KeyEvidence>>,
+    },
     /// A sequenced use's checks without its use: every preceding check passes, then the passport
     /// waits for its spend-register winner (§7.11 `sequenced`). `Done` means a winner or an
     /// existing attempt is already held here; the use itself rechecks all of it.
@@ -639,6 +719,13 @@ pub enum GateCall {
     Use(Box<UseCall>),
     /// Record D3/D4 controller evidence at grant time, without performing or spending a use.
     RecordGrant(Box<UseCall>),
+    /// The creator's gate checked the activation and controller threshold.
+    /// Record the grants even when no recipient ever uses the secret.
+    ActivatedGrants {
+        space: rtk_types::SpaceId,
+        policy: Box<UsePolicy>,
+        grants: Vec<GrantFacts>,
+    },
     /// `secret.relay`.
     Relay(Box<RelayCall>),
     /// A sequenced secret's relay before its transfer (§7.11: "first reserves the transferred
@@ -677,6 +764,13 @@ pub enum GateCall {
         /// The generation that is over.
         generation: Generation,
     },
+    /// Discard staging for exactly one installed or abandoned import. Never retire a held value.
+    FinishImport {
+        /// The secret.
+        handle: SecretHandleId,
+        /// Only this version of the staged import.
+        generation: Generation,
+    },
     /// `rtk explain secret`.
     Explain {
         /// The secret.
@@ -684,6 +778,15 @@ pub enum GateCall {
     },
     /// Read the installed, reviewed adapter classes without planning or invoking a use.
     AdapterClasses { operations: Vec<(String, String)> },
+    /// Metadata with a page starting at this inclusive sequence.
+    ExplainPage { handle: SecretHandleId, after: u64 },
+    /// Signed uses still awaiting durable enqueue by this principal.
+    Unposted { principal: PrincipalId, after: u64 },
+    /// The endpoint has durably queued these ledger sequence numbers.
+    Queued {
+        principal: PrincipalId,
+        sequences: Vec<u64>,
+    },
     /// The use ledger of a secret from a sequence number on.
     Ledger {
         /// The secret.
@@ -693,6 +796,16 @@ pub enum GateCall {
     },
     /// The custodian's signed conformance statement (§25 F2).
     Conformance,
+    /// The endpoint has installed the credential or ended the handle. Drop the recovery
+    /// envelopes, retaining the attempt and its binding (§10.6).
+    RetireExchange {
+        /// The principal that requested the exchange.
+        principal: PrincipalId,
+        /// The original secret.
+        handle: SecretHandleId,
+        /// The key of the exchange.
+        ext_key: rtk_proto::ExtKey,
+    },
     /// How the call a principal made under this external key ended (§10.2). It calls nobody.
     Attempted {
         /// Who made the call.
@@ -700,6 +813,8 @@ pub enum GateCall {
         /// The key it was journaled under.
         ext_key: rtk_proto::ExtKey,
     },
+    /// The current §3.9 rollback anchor verdict, independent of any handle.
+    VQuorum,
 }
 impl GateCall {
     /// Whether this call puts a value into the custodian's care or uses one there, for which a
@@ -708,16 +823,26 @@ impl GateCall {
     pub fn needs_class(&self) -> bool {
         !matches!(
             self,
-            Self::Inventory { .. }
+            Self::Feed { .. }
+                | Self::RefreshFeed { .. }
+                | Self::ApplyFeed { .. }
+                | Self::Inventory { .. }
                 | Self::Explain { .. }
+                | Self::ExplainPage { .. }
                 | Self::Ledger { .. }
+                | Self::Unposted { .. }
+                | Self::Queued { .. }
                 | Self::AdapterClasses { .. }
+                | Self::CancelGeneration { .. }
                 | Self::Conformance
+                | Self::VQuorum
                 | Self::Attempted { .. }
+                | Self::RetireExchange { .. }
                 | Self::ReserveStatus { .. }
                 | Self::Revoke { .. }
                 | Self::Burn { .. }
                 | Self::Retire { .. }
+                | Self::FinishImport { .. }
                 | Self::DestroyCell { .. }
         )
     }
@@ -726,12 +851,18 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    CustodyBackup(Box<(rtk_proto::CustodyBackup, crate::backup::BackupCoverage)>),
+    NextCustodianKey(X25519Public),
+    /// The next authority page to carry, including for an empty feed.
+    Feed(rtk_proto::endpoint_feeds::FeedQuery),
+    RelayCopy(Option<Box<RelayCopy>>),
+    Redelivered(rtk_proto::SecretEnvelope),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),
     /// A reservation signed by this custodian, to publish in the creating space.
     ReserveProposal(Signed<rtk_secrets::sealed_register::SpendProposal>),
     /// Current metadata only.
-    Inventory(Vec<SecretHandle>),
+    Inventory(Vec<(SecretHandle, Generation)>),
     AdapterClasses(Vec<Option<(rtk_types::UseClass, rtk_types::EffectClass)>>),
     /// The handle a delivered secret shows.
     Accepted(SecretHandle),
@@ -752,7 +883,7 @@ pub enum GateAnswer {
     /// A relay's child secret.
     Relayed {
         /// The child `secret` message payload.
-        child: SecretPayload,
+        child: Box<SecretPayload>,
         /// Uses transferred.
         transferred: u64,
         /// The ledger record of the relay.
@@ -775,6 +906,8 @@ pub enum GateAnswer {
     Refused(Outcome),
     /// How a journaled call ended.
     Attempted(AttemptReport),
+    /// Whether the operator-independent rollback bound holds (§3.9).
+    VQuorum(bool),
 }
 
 /// The custodian's public identity for KT and the endpoint.
@@ -788,4 +921,20 @@ pub struct CustodianIdentity {
     /// nothing is sealed to it.
     #[serde(default)]
     pub earlier: Vec<X25519Public>,
+}
+
+/// The independently released gateway's private channel to its service supervisor (§17.5, B2).
+/// Only the supervisor can open the installation link. Publication is per request.
+#[derive(Serialize, Deserialize)]
+pub struct InstalledUse {
+    pub published: Option<[u8; 32]>,
+    pub call: GateCall,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct InstalledReply {
+    pub identity: CustodianIdentity,
+    /// Digest accepted by both service checks, before key transparency publication.
+    pub verified: Option<[u8; 32]>,
+    pub answer: GateAnswer,
 }

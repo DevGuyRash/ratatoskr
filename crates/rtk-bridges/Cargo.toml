@@ -57,7 +57,7 @@ data-encoding.workspace = true
 rusqlite.workspace = true
 ed25519-dalek.workspace = true
 pgp = { workspace = true, optional = true }
-rsa = { workspace = true, optional = true, features = ["sha2"] }
+rsa = { workspace = true, optional = true, features = ["pkcs1v15"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 
 [dev-dependencies]

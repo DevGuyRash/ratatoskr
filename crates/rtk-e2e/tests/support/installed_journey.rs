@@ -1,5 +1,5 @@
-//! One organization, two installed services and a friend, through the shipped programs alone
-//! (PRD §17.3, §17.5, §17.6, §7.11, §25 E3 and F2).
+//! One or two organizations, two installed services and a friend, through the shipped programs alone
+//! (PRD §18.7, §17.3, §17.5, §17.6, §7.11, §25 E3 and F2).
 //!
 //! The organization's operator runs the server. The endpoint and the Slack bridge are installed
 //! under identities of their own and join it with invitations. Each principal has a second device,
@@ -7,6 +7,8 @@
 //! each of its two tokens only where Slack does, and only the custodians hold them: a post that
 //! arrives was made by `rtkd run` or `rtkd bridge slack` through the installed custodian. Nothing here writes a state file.
 use super::{first_device::Enrolling, *};
+#[path = "journal_witness.rs"]
+mod journal_witness;
 use rtk_testkit::{
     TestCa,
     provider::{ProviderFake, known},
@@ -194,53 +196,164 @@ impl Someone {
 struct Server {
     directory: PathBuf,
     fingerprint: String,
-    process: std::process::Child,
+    process: Option<std::process::Child>,
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = nix::sys::signal::kill(
-            Pid::from_raw(self.process.id() as i32),
-            nix::sys::signal::Signal::SIGTERM,
-        );
-        let _ = self.process.wait();
+        self.stop();
     }
 }
 impl Server {
-    fn start() -> Self {
-        let directory = Path::new("/home/server/server").to_owned();
+    fn stop(&mut self) {
+        let Some(mut process) = self.process.take() else {
+            return;
+        };
+        let _ = nix::sys::signal::kill(
+            Pid::from_raw(process.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        );
+        let _ = process.wait();
+    }
+}
+impl Server {
+    fn start(path: &str, domain: &str, address: &str) -> Self {
+        let directory = Path::new(path).to_owned();
         let said = must(
             as_user(SERVER, program("rtkd"))
                 .args(["server", "init", "--dir"])
                 .arg(&directory)
-                .args(["--domain", "example.org", "--address", ADDRESS])
-                .args(["--listen", ADDRESS, "--member-address", "127.0.0.1"])
+                .args(["--domain", domain, "--address", address])
+                .args(["--listen", address, "--member-address", "127.0.0.1"])
                 .args(["--operator", "Example Org", "--jurisdiction", "NL"])
                 .args(["--infrastructure", "our own rack"]),
         );
-        let fingerprint = said
-            .lines()
+        let fingerprint = Self::fingerprint(&said);
+        let mut server = Self {
+            directory,
+            fingerprint,
+            process: None,
+        };
+        server.run();
+        server
+    }
+    fn fingerprint(said: &str) -> String {
+        said.lines()
             .find_map(|line| line.trim().strip_prefix("Fingerprint"))
             .unwrap_or_else(|| panic!("{said}"))
             .trim()
-            .to_owned();
+            .to_owned()
+    }
+    fn witnessed(&mut self) -> Vec<Process> {
+        self.stop();
+        let ca = TestCa::new();
+        let authority = self.directory.join("witnesses-ca.pem");
+        fs::write(&authority, ca.cert_pem()).unwrap();
+        let mut join = as_user(SERVER, program("rtkd"));
+        join.args(["server", "witnesses", "--dir"])
+            .arg(&self.directory);
+        let mut running = Vec::new();
+        for name in ["north", "south"] {
+            let dir = self.directory.join(name);
+            fs::create_dir(&dir).unwrap();
+            chown(&dir, Some(SERVER), Some(SERVER)).unwrap();
+            fs::copy(
+                self.directory.join("connection.toml"),
+                dir.join("connection.toml"),
+            )
+            .unwrap();
+            chown(dir.join("connection.toml"), Some(SERVER), Some(SERVER)).unwrap();
+            let record = journal_witness::configure(
+                as_user(SERVER, program("rtkd")),
+                &dir,
+                name,
+                &ca.issue_localhost(),
+            );
+            chown(
+                dir.join("witness/witness/tls-key.der"),
+                Some(SERVER),
+                Some(SERVER),
+            )
+            .unwrap();
+            let file = dir.join("record.json");
+            fs::write(&file, record).unwrap();
+            join.arg("--witness").arg(format!(
+                "{},address=127.0.0.1,authority={}",
+                file.display(),
+                authority.display()
+            ));
+            let mut witness = as_user(SERVER, program("rtkd"));
+            witness
+                .args(["witness", "--state-dir"])
+                .arg(dir.join("witness"));
+            running.push(Process::spawn(witness, &dir, "witness"));
+        }
+        let fingerprint = Self::fingerprint(&must(&mut join));
+        assert_ne!(self.fingerprint, fingerprint);
+        self.fingerprint = fingerprint;
+        self.run();
+        running
+    }
+    fn run(&mut self) {
         let process = as_user(SERVER, program("rtkd"))
             .args(["server", "run", "--dir"])
-            .arg(&directory)
+            .arg(&self.directory)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
-        let server = Self {
-            directory,
-            fingerprint,
-            process,
-        };
+        self.process = Some(process);
         eventually("the server", || {
-            let status = server.operator(&["daemon", "status"]);
+            let status = self.operator(&["daemon", "status"]);
             (status["reply"]["status"] == "completed")
                 .then_some(())
                 .ok_or_else(|| status.to_string())
         });
-        server
+    }
+    fn list(&self) -> PathBuf {
+        self.directory.join("partners.rce")
+    }
+    fn open_peering(&self, address: &str) {
+        must(
+            as_user(SERVER, program("rtkd"))
+                .args(["server", "peer", "open", "--dir"])
+                .arg(&self.directory)
+                .args(["--listen", address, "--address", address]),
+        );
+    }
+    fn pin(&self, partner: &Self) {
+        must(
+            as_user(SERVER, program("rtkd"))
+                .args(["server", "peer", "add", "--dir"])
+                .arg(&self.directory)
+                .arg("--connection")
+                .arg(partner.directory.join("connection.toml"))
+                .arg("--peering")
+                .arg(partner.directory.join("peering.toml"))
+                .arg("--fingerprint")
+                .arg(&partner.fingerprint),
+        );
+    }
+    fn sign(&self, partner: &Self) {
+        use std::io::{BufRead, BufReader};
+        let mut child = as_user(SERVER, program("rtkd"))
+            .args(["org-root", "partners", "--state-dir"])
+            .arg(self.directory.join("operator"))
+            .arg("--out")
+            .arg(self.list())
+            .arg(partner.directory.join("connection.toml"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut typed = child.stdin.take().unwrap();
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if let Some(code) = value["code"].as_str() {
+                assert!(value["rendered"].as_str().unwrap().contains("home broker"));
+                writeln!(typed, "CONFIRM {code}").unwrap();
+            }
+        }
+        assert!(child.wait().unwrap().success());
+        result(self.operator(&["install", "--partner-orgs", self.list().to_str().unwrap()]));
     }
     fn operator(&self, words: &[&str]) -> Value {
         let state = self.directory.join("operator");
@@ -318,7 +431,7 @@ fn approve_destination(service: Service, platform: &str) {
     systemctl(&["restart", &service.unit()]);
 }
 
-pub async fn journey(report: &mut Report) {
+pub async fn journey(report: &mut Report, across: bool) {
     for (name, id) in [
         ("operator", OPERATOR),
         ("phone", PHONE),
@@ -341,7 +454,25 @@ pub async fn journey(report: &mut Report) {
     let slack = Service::parse("bridge-slack").unwrap();
 
     // ---- An organization, and two services that join it ----
-    let server = Server::start();
+    let mut server = Server::start("/home/server/server", "example.org", ADDRESS);
+    let mut witnesses = Vec::new();
+    let partner = across.then(|| {
+        let mut peer = Server::start("/home/server/partner", "example.net", "127.0.0.1:8444");
+        witnesses.extend(server.witnessed());
+        witnesses.extend(peer.witnessed());
+        server.open_peering("127.0.0.1:9445");
+        peer.open_peering("127.0.0.1:9446");
+        server.pin(&peer);
+        peer.pin(&server);
+        server.stop();
+        peer.stop();
+        server.sign(&peer);
+        peer.sign(&server);
+        server.run();
+        peer.run();
+        peer.connect(OPERATOR, "/home/operator/partner");
+        peer
+    });
     server.connect(OPERATOR, "/home/operator/connected");
     let network = env.path("slack.network");
     fs::write(
@@ -382,10 +513,23 @@ pub async fn journey(report: &mut Report) {
     options.extend(release.trust());
     options.extend(configured(&[]));
     for service in ["endpoint", "bridge-slack"] {
+        let foreign = across && service == "bridge-slack";
+        let source = if foreign {
+            "/home/operator/partner"
+        } else {
+            "/home/operator/connected"
+        };
+        if let Some(peer) = &partner {
+            let list = if foreign { peer.list() } else { server.list() };
+            options.extend([
+                "--partner-orgs".to_owned(),
+                format!("{service}={}", list.display()),
+            ]);
+        }
         for (option, file) in [
-            ("--broker", "/home/operator/connected/remote-broker.rce"),
-            ("--kt-trust", "/home/operator/connected/kt-trust.rce"),
-            ("--network", network.to_str().unwrap()),
+            ("--broker", format!("{source}/remote-broker.rce")),
+            ("--kt-trust", format!("{source}/kt-trust.rce")),
+            ("--network", network.to_str().unwrap().to_owned()),
         ] {
             options.extend([option.to_owned(), format!("{service}={file}")]);
         }
@@ -393,6 +537,11 @@ pub async fn journey(report: &mut Report) {
     installed(&options);
     let operated: &[&str] = &["--operated-by", "Acme Bridges"];
     for (service, kind) in [(Service::Endpoint, [].as_slice()), (slack, operated)] {
+        let server = if service == slack {
+            partner.as_ref().unwrap_or(&server)
+        } else {
+            &server
+        };
         let name = service.name();
         let ask = |words: &[&str]| rtk(OPERATOR, &[&["--service", &name], words].concat(), b"");
         if service == slack {
@@ -414,10 +563,26 @@ pub async fn journey(report: &mut Report) {
         hold_controllers(service);
         earns_sc2(&name);
     }
-    report.step("an endpoint and a bridge, installed as services, join one organization with invitations and earn SC-2 there; the bridge takes only one that names its operator");
+    report.step(if across {"the installed bridge joins the partner organization and the endpoint joins the home organization"} else {"the installed endpoint and bridge join one organization and earn SC-2"});
 
     // ---- A friend, with a device of their own ----
     server.connect(FRIEND, "/home/friend/state");
+    if across {
+        let list = "/home/friend/partners.rce";
+        fs::copy(server.list(), list).unwrap();
+        chown(list, Some(FRIEND), Some(FRIEND)).unwrap();
+        result(rtk(
+            FRIEND,
+            &[
+                "--state-dir",
+                "/home/friend/state",
+                "install",
+                "--partner-orgs",
+                list,
+            ],
+            b"",
+        ));
+    }
     let friend = Someone {
         user: FRIEND,
         daemon: ["--state-dir".into(), "/home/friend/state".into()],
@@ -453,11 +618,6 @@ pub async fn journey(report: &mut Report) {
     let answer = friend.device.join(&rtkd, &invitation);
     let answer: Vec<&str> = answer.iter().map(String::as_str).collect();
     friend.device.finish(&rtkd, &result(friend.ask(&answer)));
-
-    // The organization's operator gives the friend a name (§13.9).
-    let named = json!({ "principal": their["principal"], "handle": "friend@example.org" });
-    let named = named.to_string();
-    result(server.operator(&["handle", "issue", "--args", &named]));
 
     // ---- A space they share ----
     let endpoint = Someone::service(Service::Endpoint);
@@ -519,6 +679,10 @@ pub async fn journey(report: &mut Report) {
     assert_eq!(notice["space_alias"], "team room");
     assert!(!notice.to_string().contains("swordfish"), "{notice}");
     report.step("`rtkd run`, installed, notices its principal at the platform with a credential the operator created and only the installed custodian holds");
+
+    // Use a fresh disposable value. Neither platform credential permits reveal.
+    reveal_on_phone(&endpoint, &platform.fake.url());
+    report.step("the installed custodian seals a reveal only after the person's decision, and the separately enrolled device opens it");
 
     // ---- `rtkd bridge slack` mirrors the space ----
     let token = platform.bot_token("bridge-slack", &["send", "upload", "download"]);
@@ -601,17 +765,47 @@ pub async fn journey(report: &mut Report) {
         "durably-queued",
     );
     let mut said = 0;
-    eventually("the mirrored message at the platform", || {
-        said += 1;
-        friend.say(&space, &format!("hello from the other side {said}"));
-        std::thread::sleep(Duration::from_secs(5));
-        let posts = platform.mirrored();
-        posts
-            .iter()
-            .any(|text| text.starts_with("hello from the other side"))
-            .then_some(())
-            .ok_or_else(|| format!("{posts:?}"))
-    });
+    eventually_with_diagnostics(
+        "the mirrored message at the platform",
+        || {
+            said += 1;
+            friend.say(&space, &format!("hello from the other side {said}"));
+            std::thread::sleep(Duration::from_secs(5));
+            let posts = platform.mirrored();
+            posts
+                .iter()
+                .any(|text| text.starts_with("hello from the other side"))
+                .then_some(())
+                .ok_or_else(|| format!("{posts:?}"))
+        },
+        || {
+            let mut details = String::new();
+            for (name, device) in [
+                ("friend", &friend),
+                ("endpoint", &endpoint),
+                ("bridge", &bridge),
+            ] {
+                let status = device.ask(&["daemon", "status"]);
+                let inbox = device.ask(&["inbox"]);
+                let received = inbox["reply"]["result"]["messages"]
+                    .as_array()
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .filter(|message| {
+                                message["text"].as_str().is_some_and(|text| {
+                                    text.starts_with("hello from the other side")
+                                })
+                            })
+                            .count()
+                    });
+                details.push_str(&format!("\n{name} daemon status (including reported outbox or delivery holds) {status}, matching inbox messages {received:?}"));
+            }
+            let (_, journal, error) =
+                run(Command::new("/usr/bin/journalctl").args(["-o", "cat", "-u", &slack.unit()]));
+            format!("{details}\nSlack bridge journal\n{journal}{error}")
+        },
+    );
     report.step("`rtkd bridge slack`, installed, mirrors a friend's message after they opted in, with a credential the operator created and only the installed custodian holds");
 
     // ---- What is said at the platform reaches the space ----
@@ -620,10 +814,10 @@ pub async fn journey(report: &mut Report) {
         .slack_says("U0ANN", "hello from the channel", false);
     // The bridge tells its operator what it lacks for that, and takes it up while it runs.
     eventually("the service's log names the missing credential", || {
-        let log = must(Command::new("/usr/bin/journalctl").args(["-u", &slack.unit()]));
+        let log = must(Command::new(program("rtk")).args(["logs", "--system", "--level", "warn"]));
         (log.contains("`[credentials]` has no `slack-socket`"))
             .then_some(())
-            .ok_or(log)
+            .ok_or_else(|| "missing bridge warning".to_owned())
     });
     assert_eq!(platform.fake.sessions().0, 0);
     let socket = platform.app_token();
@@ -638,16 +832,27 @@ pub async fn journey(report: &mut Report) {
             .ok_or_else(|| inbox.to_string())
     };
     let hears = |text: &str| eventually(text, || heard(text));
-    let message = hears("hello from the channel");
-    assert_eq!(message["author"], principal, "{message}");
-    assert_eq!(
-        message["provenance"],
-        format!(
-            "asserted by its bridge: \"U0ANN\" on \"slack/{}\"",
-            known::TEAM
-        ),
-        "{message}"
+    // Inbox delivery can precede the daemon's checks of the registration and
+    // attacher's identity journals (docs/notes/newcomer-state.md).
+    let expected = format!(
+        "asserted by its bridge: \"U0ANN\" on \"slack/{}\"",
+        known::TEAM
     );
+    let message = eventually("the checked bridge attribution", || {
+        let message = heard("hello from the channel")?;
+        if message["provenance"] != expected {
+            return Err(message.to_string());
+        }
+        Ok(message)
+    });
+    assert_eq!(message["message"]["space"], space, "{message}");
+    assert_eq!(message["author"], principal, "{message}");
+    if across {
+        report.step(
+            "the installed partner bridge mirrors both ways and the recipient sees its provenance",
+        );
+        return;
+    }
     // Slack ends a connection after some hours, and the next one is at another host.
     platform.fake.disconnect(false);
     // What is said before that can still come over the old connection.
@@ -663,11 +868,25 @@ pub async fn journey(report: &mut Report) {
     report.step("what somebody writes in the channel reaches the space as what its bridge asserts of them, once the operator configured the token that Slack's socket needs");
 
     // ---- Somebody at the platform starts a conversation ----
-    // The installed bridge finds the name in the log by itself. Until it has, it says so.
+    // The organization's operator gives the friend a name (§13.9) only now: the
+    // bridge holds what the log said of them before.
+    let named = json!({ "principal": their["principal"], "handle": "friend@example.org" });
+    let named = named.to_string();
+    result(server.operator(&["handle", "issue", "--args", &named]));
+    // The installed bridge finds the name in the log by itself, once it learns that the log grew.
     let told = |text: &str| {
-        let posts = platform.fake.posts().into_iter();
-        let mut direct = posts.filter(|post| post.to != known::SLACK_CHANNEL && post.to != "C-ops");
-        direct.any(|post| post.text.contains(text))
+        // The Slack fake opens D0ANN for messages addressed to U0ANN.
+        let mut count = 0;
+        for post in platform
+            .fake
+            .posts()
+            .into_iter()
+            .filter(|post| post.text.contains(text))
+        {
+            assert_eq!(post.to, "D0ANN", "{post:?}");
+            count += 1;
+        }
+        count
     };
     let mut asks = 0;
     eventually("the bridge says what it is about to create", || {
@@ -675,29 +894,65 @@ pub async fn journey(report: &mut Report) {
         let ask = format!("talk friend@example.org{}", " ".repeat(asks));
         platform.fake.slack_says("U0ANN", &ask, true);
         std::thread::sleep(Duration::from_secs(15));
-        told("Bridged conversation")
+        (told("Bridged conversation") > 0)
             .then_some(())
             .ok_or_else(|| format!("{:?}", platform.fake.posts()))
     });
+    let invitations = || {
+        let list = result(friend.ask(&["airlock", "list"]));
+        list["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["proposal"] != invited)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     let asked = eventually("the friend is asked about the conversation", || {
-        let list = friend.ask(&["airlock", "list"]);
-        let held = list["reply"]["result"]["held"].as_array();
-        held.and_then(|held| held.iter().find(|held| held["proposal"] != invited))
-            .map(|invitation| invitation["proposal"].clone())
-            .filter(Value::is_string)
-            .ok_or_else(|| list.to_string())
+        let held = invitations();
+        (held.len() == 1)
+            .then(|| held[0].clone())
+            .ok_or_else(|| format!("{held:?}"))
     });
-    let read = friend.decide(&asked);
-    assert!(read.contains("U0ANN"), "{read}");
-    eventually("the one who asked hears that the friend came", || {
-        told("friend@example.org has joined")
-            .then_some(())
-            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
-    });
+    let pair = &asked["space"];
+    assert!(pair.is_string() && *pair != space, "{asked}");
+    let before = told("Bridged conversation");
     platform
         .fake
-        .slack_says("U0ANN", "is this the friend?", true);
-    hears("is this the friend?");
+        .slack_says("U0ANN", "talk friend@example.org", true);
+    eventually("a repeat request names the same conversation", || {
+        (told("Bridged conversation") > before)
+            .then_some(())
+            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
+    });
+    assert_eq!(invitations(), std::slice::from_ref(&asked));
+    let read = friend.decide(&asked["proposal"]);
+    assert!(read.contains("U0ANN"), "{read}");
+    eventually("the one who asked hears that the friend came", || {
+        (told("friend@example.org has joined") == 1)
+            .then_some(())
+            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
+    });
+    let private = "is this the friend?";
+    platform.fake.slack_says("U0ANN", private, true);
+    eventually("one private message in the accepted pair alone", || {
+        let inbox = result(friend.ask(&["inbox"]));
+        assert!(inbox["next_cursor"].is_null(), "{inbox}");
+        let destinations: Vec<_> = inbox["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["text"] == private)
+            .map(|item| &item["message"]["space"])
+            .collect();
+        if destinations.is_empty() {
+            return Err(inbox.to_string());
+        }
+        assert_eq!(destinations, [pair], "{inbox}");
+        Ok(())
+    });
+    assert!(invitations().is_empty());
+    assert_eq!(told("friend@example.org has joined"), 1);
     report.step("somebody at the platform asks the installed bridge for a member by the name the organization gave them; the member is asked first, and then hears them in a conversation of their own");
 
     // ---- Only root says which spaces the bridge serves ----
@@ -777,4 +1032,80 @@ pub async fn journey(report: &mut Report) {
         }
     }
     report.step("neither credential's value is on a disk outside the custodian's sealed store");
+}
+
+/// §7.11, §17.5, §20.1. Keep one device session alive from the fresh public key to
+/// display. The operator relays the proposal and the sealed reply over the CLI.
+fn reveal_on_phone(endpoint: &Someone, origin: &str) {
+    use std::io::BufRead;
+    let mut bytes = [0; 32];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+    let value = hex(&bytes);
+    let up = result(endpoint.ask(&["up"]));
+    let handle = create_with("endpoint", &up, &value, |policy| {
+        policy["reveal"] = "controller".into();
+        policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
+        policy["contained_uses"] = json!([{
+            "form": {"kind": "http-header", "name": "authorization"},
+            "destination": {"kind": "origin", "origin": origin, "method": "GET", "path_prefix": "/resource"},
+            "rate": {"uses": 1, "per": 60_000},
+        }]);
+    });
+    let mut child = endpoint
+        .device
+        .command(
+            &program("rtkd"),
+            &[
+                "device",
+                "reveal",
+                "--state-dir",
+                endpoint.device.state.to_str().unwrap(),
+            ],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut read = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    let phone = read();
+    let request =
+        json!({"handle": handle, "recipient": up["principal"], "reveal_key": phone["reveal_key"]});
+    let ask = || {
+        let reply = endpoint.args(&["secret", "reveal"], &request);
+        assert!(!reply.to_string().contains(&value));
+        reply
+    };
+    let proposed = eventually("the authority has named the deciding device", || {
+        let reply = ask();
+        (reply["reply"]["status"] == "completed")
+            .then_some(reply.clone())
+            .ok_or_else(|| reply.to_string())
+    });
+    let proposal = result(proposed);
+    assert!(proposal["sealed"].is_null());
+    writeln!(input, "{proposal}").unwrap();
+    let shown = read();
+    let text = shown["rendered"].as_str().unwrap();
+    assert!(text.contains(&handle.to_string()));
+    assert!(text.contains(phone["reveal_key"].as_str().unwrap()));
+    assert!(text.contains("rotate the credential at its source"));
+    assert!(!text.contains(&value));
+    writeln!(input, "CONFIRM {}", shown["code"].as_str().unwrap()).unwrap();
+    let confirmation = read();
+    assert!(!confirmation["secret_grants"].as_array().unwrap().is_empty());
+    let waiting = result(ask());
+    assert_eq!(waiting["proposal"], proposal["proposal"]);
+    assert!(waiting["sealed"].is_null());
+    let reply = endpoint.args(&["confirm"], &confirmation);
+    assert!(!reply.to_string().contains(&value));
+    assert!(result(reply)["seq"].as_u64().unwrap() > 0);
+    let sealed = result(ask());
+    assert_eq!(sealed["proposal"], proposal["proposal"]);
+    assert!(sealed["sealed"].is_string());
+    writeln!(input, "{sealed}").unwrap();
+    assert!(read()["value"].as_str() == Some(value.as_str()));
+    assert!(child.wait().unwrap().success());
+    assert!(!holds(&Service::Endpoint.state(), value.as_bytes()));
 }

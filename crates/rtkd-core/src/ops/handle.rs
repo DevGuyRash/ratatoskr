@@ -154,7 +154,7 @@ pub(super) async fn resolve(
                     .join("identity-authority/configuration.rce")
                     .try_exists()? =>
         {
-            let (authority, _) = crate::identity_authority::open(runtime, state_dir).await?;
+            let authority = crate::identity_authority::open(runtime, state_dir).await?;
             match authority
                 .resolve_handle(runtime.principal(), canonical)
                 .await

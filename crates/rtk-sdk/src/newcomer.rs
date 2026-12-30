@@ -25,6 +25,11 @@
 //!   receiver that itself holds confirmed state first states its own digest, so that a newcomer
 //!   misled by others learns of the conflict. One that agrees confirms every open admission up to
 //!   its epoch whose source it is not.
+//! * **What nobody told the newcomer.** A holder names what it went on without ([`crate::missed`]).
+//!   Two that lack the same hold one state, so a difference between them is conflicting evidence
+//!   too. If one names a control that the committer did not mention, its agreement may only mean that
+//!   both lack it: the newcomer keeps that to itself as a doubt, holds its agents, and goes on asking
+//!   until a holder that has read it agrees.
 //! * **A sole holder defines the state.** When no other holder is left that an admission could be
 //!   checked against, there is nothing it could differ from, and it is confirmed.
 //!
@@ -42,8 +47,9 @@ use zeroize::Zeroizing;
 
 use crate::andon::{Andon, AndonScope};
 use crate::endpoint::{Ctx, with_mls, with_mls_read};
+use crate::missed;
 use crate::outbox::{self, EntryState};
-use crate::space::{self, PolicyStatement, SpacePolicy, SpaceState};
+use crate::space::{self, PolicyStatement, SpacePolicy, SpaceRecord, SpaceState};
 use crate::store::Tx;
 use crate::{Compose, Endpoint, OutboxId, PrincipalFacts, Result};
 
@@ -60,34 +66,32 @@ const VIEW: &str = "newcomer-view";
 const DUE: &str = "newcomer-due";
 /// The signed handoff behind this device's open admission, kept as evidence, by space.
 const HANDOFF: &str = "newcomer-handoff";
+/// What the state this device was handed may lack without its committer having said so, by space.
+const DOUBT: &str = "newcomer-doubt";
+/// How a device whose admission is settled asked this one for an anchor, and which of them wait for
+/// one, by `space ‖ device`.
+const ASKERS: &str = "newcomer-askers";
+const WAITING: &str = "newcomer-waiting";
 /// The anchor that states this device's side of a contradiction, by space.
 const EVIDENCE: &str = "newcomer-evidence";
-
-/// A control of another member whose content never reached this device, by space.
-const GAPS: &str = "newcomer-gaps";
 
 /// How many epoch starts a device keeps: an anchor may name any of them.
 const EPOCHS: u64 = 64;
 /// How many principals answer an admission without being asked. Each request widens the circle
 /// fourfold, so absent holders are passed over without every member answering every admission.
 const ANSWERING: usize = 3;
+/// How many anchors a device sends within an hour because of the doubts of one other.
+const ANSWERS: u32 = 3;
 /// The least sequenced time between two requests of one device that count.
 const REQUEST_GAP: DurationMs = DurationMs::from_mins(1);
 /// How long a device waits for an unasked anchor, and between its requests.
 const PATIENCE: DurationMs = DurationMs::from_mins(5);
-/// How long a device that missed a control waits before it asks again: those who could tell may be gone.
-fn patience(asked: u32) -> DurationMs {
-    let doubled = PATIENCE.as_millis() << asked.saturating_sub(1).min(8);
-    DurationMs::from_millis(doubled)
-}
 /// What a receiver accepts of an anchor or a request.
 const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_size: 4096,
     max_depth: 4,
-    max_seq_len: MISSED,
+    max_seq_len: missed::NAMED,
 };
-/// How many missed controls a device keeps and names one by one.
-const MISSED: usize = 256;
 
 /// An admission no second holder has confirmed yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,10 +108,56 @@ pub(crate) struct Admission {
     asked_at: Option<Timestamp>,
 }
 
+/// This device's own check of what it was handed, from its admission until it is settled. No digest
+/// covers it: which admissions are open is the same for all, whatever this one was told.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Doubt {
+    of: Admission,
+    /// What the committer said that its state lacks.
+    told: missed::Missed,
+    /// Whether this device was in the space before.
+    returned: bool,
+    /// Whether a holder agreed, whatever it said that it lacks.
+    agreed: bool,
+    /// The controls that may be missing here though the committer did not say so.
+    untold: BTreeSet<Seq>,
+    /// How often this device asked about them, and when it last did.
+    asked: u32,
+    asked_at: Option<Timestamp>,
+}
+impl Doubt {
+    /// A holder that lacks `missed` holds the same state as this device, or another.
+    fn hears(&mut self, missed: &missed::Missed, agrees: bool) {
+        let mut untold = missed.beyond(&self.told, self.of.seq);
+        // One that names only the oldest rules out nothing, unless the committer said as much.
+        if agrees && (!missed.has_more() || self.told.has_more()) {
+            // It read whatever it does not name, and that made no difference.
+            if self.agreed {
+                untold.retain(|seq| self.untold.contains(seq));
+            }
+            (self.agreed, self.untold) = (true, untold);
+        } else if !self.agreed {
+            // A difference that neither can explain by what it lacks itself. A device that returned
+            // is let in again for what its committer named.
+            if !agrees && !self.returned {
+                untold.extend(self.told.beyond(missed, self.of.seq));
+            }
+            self.untold.extend(untold);
+        }
+    }
+    fn is_settled(&self) -> bool {
+        self.agreed && self.untold.is_empty()
+    }
+}
+
 /// The state every member derives from the log, in full. Its digest at an epoch's start is what
 /// an anchor names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    archive_periods: crate::space_archive::Periods,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    requests: crate::request_close::Snapshot,
     /// Later devices inherit the original pair opening, even on readmission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paired_at: Option<Timestamp>,
@@ -124,6 +174,14 @@ struct State {
     #[serde(with = "serde_bytes")]
     calls: Option<Vec<u8>>,
     admissions: BTreeMap<DeviceId, Admission>,
+    /// Last sequenced derivative decisions, including withdrawals (§12.9).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    derivatives: BTreeMap<PrincipalId, crate::derivation::Proof>,
+    /// The highest refused generation of everybody who published no decision that counts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    derivative_floors: BTreeMap<PrincipalId, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bridge_admissions: BTreeMap<DeviceId, crate::let_in::Binding>,
     /// The bridges attached to the space, and those whose attachment ended before its expiry.
     bridges: BTreeMap<rtk_types::RegistrationId, crate::bridge_approval::HeldAttachment>,
 }
@@ -141,9 +199,6 @@ struct Handoff {
     commit: Seq,
     newcomer: DeviceId,
     state: State,
-    /// Audience-specific evidence is never part of the shared anchor digest.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    requests: crate::request_close::handoff::Requests,
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
@@ -153,8 +208,11 @@ struct Handoff {
     /// How the roots of its members' orgs came to be the ones they are: a newcomer may have been
     /// installed before. Each authenticates itself.
     roots: Vec<crate::trust::OrgRootStatement>,
-    /// The controls the committer missed, so that the newcomer misses them too.
-    missed: Missed,
+    /// The controls the committer went on without: whatever they changed is missing in the state.
+    missed: missed::Missed,
+    /// The first of them that may have been a stop, or have taken a right from somebody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hole: Option<Seq>,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -162,111 +220,13 @@ impl rtk_proto::Statement for Handoff {
     }
 }
 
-/// The controls a device went on without having read or judged, up to some cut. Each may have been
-/// one of the space's own state, so its state may be behind the members'.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Missed {
-    named: BTreeSet<Seq>,
-    /// Whether there were more than it keeps by name.
-    more: bool,
-}
-impl Missed {
-    fn is_empty(&self) -> bool {
-        self.named.is_empty() && !self.more
-    }
-}
-
-/// The body of an anchor: the digest of the state at the start of `epoch`, and the controls sequenced
-/// before it that its sender missed.
-///
-/// What a sender misses never costs anybody else anything. An anchor that names something and differs
-/// accuses nobody. One that names something and agrees is as good as any: two members that came to
-/// the same state apart from each other hold what the members hold, unless the host kept the same
-/// change from both, and then whoever has it stops them without a word against them.
+/// The body of an anchor: the digest of the state at the start of `epoch`, and the controls
+/// before it that its sender went on without, if there are any ([`missed::stated`]).
 #[derive(Serialize, Deserialize)]
 struct Anchor {
     epoch: u64,
     digest: [u8; 32],
-    missed: Missed,
-}
-
-/// A missed control as this device keeps it.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-struct Gap {
-    /// The epoch it was missed in: only a later cut shows whether anything is missing.
-    epoch: u64,
-    /// Another principal held the same state at a later cut. It may have missed the same control.
-    agreed: bool,
-}
-/// Every control this device missed and did not learn to be nothing of the state.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Gaps {
-    missed: BTreeMap<Seq, Gap>,
-    /// Those past the limit, as the first of them and the latest gap.
-    rest: Option<(Seq, Gap)>,
-    asked: u32,
-    asked_at: Option<Timestamp>,
-}
-impl Gaps {
-    fn all(&self) -> impl Iterator<Item = (Seq, &Gap)> {
-        let missed = self.missed.iter().map(|(seq, gap)| (*seq, gap));
-        missed.chain(self.rest.iter().map(|(seq, gap)| (*seq, gap)))
-    }
-    /// Those that may be missing from the state at the start of `epoch`.
-    fn before(&self, epoch: u64) -> Missed {
-        let named = self.missed.iter().filter(|(_, gap)| gap.epoch < epoch);
-        Missed {
-            named: named.map(|(seq, _)| *seq).collect(),
-            more: self.rest.is_some_and(|(_, gap)| gap.epoch < epoch),
-        }
-    }
-    fn add(&mut self, seq: Seq, epoch: u64) {
-        let gap = Gap {
-            epoch,
-            agreed: false,
-        };
-        if self.missed.len() < MISSED {
-            self.missed.insert(seq, gap);
-        } else {
-            let first = self.rest.map_or(seq, |(first, _)| first);
-            self.rest = Some((first, gap));
-        }
-        // Something new to ask about.
-        self.asked = 0;
-    }
-    /// An anchor of the cut at `epoch` agrees with this device's own state and names `missed`. What
-    /// its sender did receive changed nothing, or the two states would differ.
-    fn agree(&mut self, epoch: u64, missed: &Missed, another: bool) {
-        if !missed.more {
-            self.missed
-                .retain(|seq, gap| gap.epoch >= epoch || missed.named.contains(seq));
-            self.rest = self
-                .rest
-                .filter(|(_, gap)| gap.epoch >= epoch || !missed.named.is_empty());
-        }
-        let rest = self.rest.iter_mut().map(|(_, gap)| gap);
-        for gap in self.missed.values_mut().chain(rest) {
-            gap.agreed |= another && gap.epoch < epoch;
-        }
-    }
-    /// The first one nobody has agreed about since.
-    fn open(&self) -> Option<(Seq, &Gap)> {
-        self.all().find(|(_, gap)| !gap.agreed)
-    }
-}
-fn gaps(tx: &Tx<'_>, space: SpaceId) -> Result<Gaps> {
-    Ok(tx.get(GAPS, space.as_bytes())?.unwrap_or_default())
-}
-/// Whether this device missed a control of `space` that may have been one of its state.
-pub(crate) fn misses_any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
-    Ok(gaps(tx, space)?.all().next().is_some())
-}
-
-/// Whether this device missed a control of `space` and nobody has been seen to hold the same state
-/// since. Any member can cause that by one control that opens for nobody. It ends when the members
-/// compare after the next membership change, the removal of that member among them.
-pub(crate) fn may_be_behind(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
-    Ok(gaps(tx, space)?.open().is_some())
+    missed: missed::Missed,
 }
 
 /// This device's own bookkeeping, which no digest covers.
@@ -283,8 +243,9 @@ pub enum StateConfirmation {
     /// It derived the state itself, or a holder other than the one that handed it over agreed.
     Confirmed,
     /// It works with the state `source` handed it when it was admitted at `since`; nobody else
-    /// has confirmed that state yet. With this device's own principal as the source: a control at
-    /// `since` never reached it, and nobody has confirmed since that it misses nothing.
+    /// has confirmed that state yet, or only holders that lack a control which `source` did not
+    /// mention. With this device's own principal as the source: it never read a
+    /// control at `since` that may have taken something away.
     Unchecked { source: PrincipalId, since: Seq },
 }
 
@@ -311,34 +272,40 @@ fn view(tx: &Tx<'_>, space: SpaceId) -> Result<View> {
     Ok(tx.get(VIEW, space.as_bytes())?.unwrap_or_default())
 }
 
+fn doubt(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Doubt>> {
+    tx.get(DOUBT, space.as_bytes())
+}
+/// The admission of this device, until it is settled for this device too.
+fn unconfirmed(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Admission>> {
+    Ok(match admission(ctx.tx, space, ctx.inner.device)? {
+        Some(open) => Some(open),
+        None => doubt(ctx.tx, space)?.map(|doubt| doubt.of),
+    })
+}
+/// Whether members lack a control of `space` that whoever let this device in did not mention: it may
+/// have been a stop, and that member may have kept it to itself.
+pub(crate) fn doubted(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let Some(doubt) = doubt(ctx.tx, space)? else {
+        return Ok(false);
+    };
+    Ok(!doubt.untold.is_empty() || admission(ctx.tx, space, ctx.inner.device)?.is_none())
+}
+
 /// How sure this device is of its state in `space`.
 pub(crate) fn confirmation(ctx: &Ctx<'_>, space: SpaceId) -> Result<StateConfirmation> {
-    Ok(match admission(ctx.tx, space, ctx.inner.device)? {
+    Ok(match unconfirmed(ctx, space)? {
         Some(open) => StateConfirmation::Unchecked {
             source: open.source,
             since: open.seq,
         },
-        None => match gaps(ctx.tx, space)?.open() {
-            Some((since, _)) => StateConfirmation::Unchecked {
+        None => match missed::hole(ctx.tx, space)? {
+            Some(since) => StateConfirmation::Unchecked {
                 source: ctx.principal()?,
                 since,
             },
             None => StateConfirmation::Confirmed,
         },
     })
-}
-
-/// A control of another member arrived without its content (the host withheld or damaged it, or it
-/// burned or passed the retention ceiling before this device read it), or was signed with a key this
-/// device does not know and others may ([`Ctx::unjudged`]).
-pub(crate) fn missed(ctx: &mut Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
-    if space::load(ctx.tx, space)?.state != SpaceState::Active {
-        return Ok(());
-    }
-    let epoch = with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
-    let mut gaps = gaps(ctx.tx, space)?;
-    gaps.add(seq, epoch);
-    ctx.tx.put(GAPS, space.as_bytes(), &gaps)
 }
 
 /// How many bytes the state of `space` encodes to.
@@ -355,6 +322,8 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         }
     }
     Ok(State {
+        archive_periods: crate::space_archive::periods(ctx.tx, space)?,
+        requests: crate::request_close::snapshot(ctx.tx, space)?,
         paired_at: record.paired_at,
         pending: crate::space_management::pending_changes(ctx.tx, space)?,
         audits,
@@ -365,10 +334,68 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         #[cfg(not(feature = "calls"))]
         calls: None,
         admissions: admissions(ctx.tx, space)?,
+        derivatives: crate::derivation::projections(ctx, space)?,
+        derivative_floors: crate::derivation::floors(ctx, space)?,
+        bridge_admissions: crate::let_in::bindings(ctx.tx, space)?,
         bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
         policy: record.policy,
     })
+}
+
+/// The state of a space at one position, to go back to when a control that was missing there turns up
+/// ([`crate::missed`]).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Cut {
+    state: State,
+    /// Written only where there is one: a build with calls reads what one without them kept.
+    #[cfg(feature = "calls")]
+    #[serde(default, skip_serializing_if = "no_call")]
+    call: crate::calls::Kept,
+}
+#[cfg(feature = "calls")]
+fn no_call(call: &crate::calls::Kept) -> bool {
+    matches!(call, (None, None))
+}
+/// The state of `space` as it is now.
+pub(crate) fn cut(ctx: &Ctx<'_>, space: SpaceId) -> Result<Cut> {
+    let mut state = capture(ctx, space)?;
+    state.requests = crate::request_close::all(ctx.tx, space)?;
+    Ok(Cut {
+        state,
+        #[cfg(feature = "calls")]
+        call: crate::calls::kept(ctx.tx, space)?,
+    })
+}
+/// Go back to `cut`. The admissions stay as they are: only commits, anchors and requests change them,
+/// and those are not judged again.
+pub(crate) fn restore(ctx: &mut Ctx<'_>, space: SpaceId, cut: &Cut) -> Result<()> {
+    install(ctx, space, &cut.state)?;
+    crate::request_close::restore(ctx.tx, space, &cut.state.requests)?;
+    crate::bridge_approval::restore(ctx.tx, space, &cut.state.bridges)?;
+    crate::let_in::restore(ctx.tx, space, &cut.state.bridge_admissions)?;
+    crate::derivation::restore(ctx, space, &cut.state.derivatives)?;
+    crate::derivation::restore_floors(ctx, space, &cut.state.derivative_floors)?;
+    #[cfg(feature = "calls")]
+    crate::calls::restore(ctx.tx, space, &cut.call)?;
+    Ok(())
+}
+/// Hold `state` from now on, but for its bridges, its call and its admissions.
+fn install(ctx: &mut Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
+    crate::space_archive::install(ctx.tx, space, &state.archive_periods)?;
+    crate::andon::replace(ctx.tx, space, &state.andons)?;
+    crate::space_management::replace_pending(ctx.tx, space, &state.pending)?;
+    for (name, audit) in &state.audits {
+        if let Some(role) = state.policy.roles.get(name) {
+            crate::governance::keep_audit(ctx.tx, &role.statement, audit)?;
+        }
+    }
+    crate::space_management::replace_leaving(ctx.tx, space, &state.leaving)?;
+    let mut record = space::load(ctx.tx, space)?;
+    record.paired_at = state.paired_at;
+    record.policy = state.policy.clone();
+    record.policy_statement = state.statement.clone();
+    space::store(ctx.tx, &record)
 }
 
 /// Whether nothing is left that the admission of `device` could be checked against: every other
@@ -461,8 +488,16 @@ pub(crate) fn epoch_started(
         adds,
         removes.iter().map(|removed| removed.device),
     )?;
-    crate::let_in::members_changed(ctx.tx, space, (committer.device, seq), adds, removes)?;
+    missed::epoch_started(ctx.tx, space)?;
     let group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
+    crate::let_in::members_changed(
+        ctx.tx,
+        space,
+        (committer.device, seq),
+        adds,
+        removes,
+        &group.members,
+    )?;
     let mut open = admissions(ctx.tx, space)?;
     open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));
     for device in adds {
@@ -495,17 +530,21 @@ pub(crate) fn epoch_started(
     {
         record.paired_at = Some(at);
     }
-    settle(
-        &crate::join_link::holders(&record.policy, &group.members),
-        &mut open,
-    );
+    let holders = crate::join_link::holders(&record.policy, &group.members);
+    settle(&holders, &mut open);
     put_admissions(ctx, space, &open)?;
-    crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
+    if let Some(doubt) = doubt(ctx.tx, space)?
+        && sole(&holders, &open, ctx.inner.device, &doubt.of)
+    {
+        ctx.tx.delete(DOUBT, space.as_bytes())?;
+    }
+    crate::governance::follow_roster(&mut record.policy, &group.members, removes, at);
     space::store(ctx.tx, &record)?;
     crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
-    crate::permission::follow_roster(ctx, space, own, &group.members, removes)?;
+    crate::permission::follow_roster(ctx, space, own, &group.members, removes, at)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
+    crate::request_close::epoch(ctx.tx, space, at)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
     view.starts.insert(group.epoch, digest);
@@ -538,6 +577,104 @@ fn handoff_key(
     Ok((AeadKey::from_bytes(Zeroizing::new(bytes)), context))
 }
 
+/// Projecting the Add and releasing it must count the same signers and evidence.
+fn mandatory(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    newcomer: DeviceId,
+    state: State,
+    roster: &[DeviceCertificate],
+) -> Result<Handoff> {
+    let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
+    let mut departed = Vec::new();
+    for principal in signers(ctx, &state)?.difference(&present) {
+        departed.extend(crate::facts::load(ctx.tx, *principal)?);
+    }
+    let labels = Some(crate::label_state::snapshot(ctx, space, roster)?);
+    #[cfg(feature = "test-support")]
+    let labels = if ctx.tx.exists(space::LEGACY_LABELS, space.as_bytes())? {
+        None
+    } else {
+        labels
+    };
+    let roots = crate::trust::rotations(ctx, roster)?;
+    Ok(Handoff {
+        space,
+        commit,
+        newcomer,
+        state,
+        departed,
+        labels,
+        roots,
+        missed: missed::stated(ctx.tx, space, u64::MAX)?,
+        hole: missed::hole(ctx.tx, space)?,
+    })
+}
+
+/// Budget the signed statement's field names, Ed25519 signature, AEAD tag,
+/// byte-string lengths and field framing.
+const SEAL_OVERHEAD: usize = 256;
+
+pub(crate) fn projected_size(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    admission: &space::AdmissionData,
+) -> Result<usize> {
+    let mut state = capture(ctx, space)?;
+    let candidate = &admission.certificate.statement;
+    if let Some(binding) =
+        crate::let_in::Binding::at_add(ctx.tx, space, candidate.device, admission.bridge)?
+    {
+        state
+            .bridge_admissions
+            .entry(candidate.device)
+            .or_insert(binding);
+    }
+    let mut roster = space::roster(ctx, space)?;
+    roster.retain(|member| member.device != candidate.device);
+    roster.push(candidate.clone());
+    crate::governance::arrived(
+        &mut state.policy,
+        candidate.principal,
+        admission.redemption.as_ref(),
+    );
+    // The open admission can settle immediately. Count it until that is known.
+    let commit = Seq(u64::MAX);
+    state.admissions.insert(
+        candidate.device,
+        Admission {
+            seq: commit,
+            epoch: u64::MAX,
+            committer: ctx.inner.device,
+            source: ctx.principal()?,
+            asked: 0,
+            asked_at: None,
+        },
+    );
+    let mut handoff = mandatory(ctx, space, commit, candidate.device, state, &roster)?;
+    if let Some(labels) = &mut handoff.labels {
+        labels.admissions.insert(
+            candidate.device,
+            crate::label_state::provenance(
+                ctx,
+                space,
+                &handoff.state.policy,
+                candidate,
+                u64::MAX,
+                space::admission_path(admission.join_intent.is_some()),
+            )?,
+        );
+        if let Some(d) = &admission.egress {
+            labels
+                .declarations
+                .retain(|(_, old)| old.statement.device != candidate.device);
+            labels.declarations.push((commit, d.clone()));
+        }
+    }
+    Ok(rtk_codec::to_vec(&handoff)?.len() + SEAL_OVERHEAD)
+}
+
 /// The committer of the Add at `commit`, once it is applied in full: the state sealed for
 /// `newcomer`, which its Welcome carries.
 pub(crate) fn handoff(
@@ -545,46 +682,23 @@ pub(crate) fn handoff(
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
-    welcome: &space::Welcome,
 ) -> Result<Vec<u8>> {
     let state = capture(ctx, space)?;
     #[cfg(feature = "test-support")]
     let state = falsified(ctx, space, state)?;
     let roster = space::roster(ctx, space)?;
-    let recipient = roster
-        .iter()
-        .find(|member| member.device == newcomer)
-        .ok_or(Outcome::NotAdmitted)?
-        .principal;
-    let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
-    let mut departed = Vec::new();
-    for principal in signers(ctx, &state)?.difference(&present) {
-        departed.extend(crate::facts::load(ctx.tx, *principal)?);
-    }
-    let labels = Some(crate::label_state::snapshot(ctx, space, &roster)?);
-    let roots = crate::trust::rotations(ctx, space)?;
-    let mut handoff = Handoff {
-        space,
-        commit,
-        newcomer,
-        state,
-        requests: BTreeMap::new(),
-        departed,
-        labels,
-        roots,
-        missed: gaps(ctx.tx, space)?.before(u64::MAX),
+    let handoff = mandatory(ctx, space, commit, newcomer, state, &roster)?;
+    #[cfg(feature = "test-support")]
+    let handoff = match ctx.tx.get::<FalseState>(FALSIFIED, space.as_bytes())? {
+        Some(FalseState {
+            gaps: Some(gaps), ..
+        }) => Handoff {
+            missed: missed::Missed::naming(gaps),
+            hole: None,
+            ..handoff
+        },
+        _ => handoff,
     };
-    // Leave room for signature, seal and field framing within the Welcome budget.
-    let room = crate::identity_card::MAX_WELCOME.saturating_sub(
-        rtk_codec::to_vec(welcome)?.len() + rtk_codec::to_vec(&handoff)?.len() + 256,
-    );
-    handoff.requests = crate::request_close::handoff::capture(
-        ctx,
-        space,
-        recipient,
-        welcome.commit.statement.delivered_at,
-        room,
-    )?;
     let signed = Signed::sign(handoff, ctx.inner.keys().signing())?;
     // The key is used once: it is bound to this epoch, commit and newcomer.
     let (key, aad) = handoff_key(ctx, space, commit, newcomer)?;
@@ -613,14 +727,16 @@ fn signers(ctx: &Ctx<'_>, state: &State) -> Result<BTreeSet<PrincipalId>> {
 
 /// This device joined `space` through the Welcome of the Add at `commit`, committed by
 /// `committer`: verify the state it was handed and install it. The space's record is stored
-/// already, with the invitation's policy, which the handed one replaces.
+/// already, with the invitation's policy, which the handed one replaces. A device that returns
+/// because it missed a control brings what it `held` there: the state may not go back behind that.
 pub(crate) fn accept(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     commit: Seq,
     committer: (DeviceId, PrincipalId),
     committer_key: &VerifyingKey,
-    sealed: &[u8],
+    (sealed, heads): (&[u8], &[rtk_proto::ChainHead]),
+    held: Option<&SpaceRecord>,
 ) -> Result<Option<crate::LabelStateSnapshot>> {
     let me = ctx.inner.device;
     let (key, aad) = handoff_key(ctx, space, commit, me)?;
@@ -640,8 +756,9 @@ pub(crate) fn accept(
     for facts in &handoff.departed {
         // What this device holds may end before the device or the key that signed. Facts that do not
         // extend it are older, and it keeps its own.
-        let recorded =
-            crate::facts::record_signer(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone());
+        let recorded = crate::device_history::take_card(ctx, facts.clone(), |facts| {
+            crate::facts::record_signer(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+        });
         match crate::receive::verdict(recorded)? {
             Ok(()) | Err(Outcome::PolicyInputStale) => {}
             Err(outcome) => return Err(outcome.into()),
@@ -653,38 +770,63 @@ pub(crate) fn accept(
     check_documents(ctx, space, &state)?;
     crate::reporting::verify_held(space, &state.policy, &group.members)?;
     crate::bridge_approval::check_held(&state.policy, &state.bridges, &group.members, commit)?;
-
-    // Whatever this device kept from an earlier stay in the space is not the space's state now.
-    crate::andon::replace(ctx.tx, space, &state.andons)?;
-    crate::space_management::replace_pending(ctx.tx, space, &state.pending)?;
-    for (name, audit) in &state.audits {
-        if let Some(role) = state.policy.roles.get(name) {
-            crate::governance::keep_audit(ctx.tx, &role.statement, audit)?;
+    // Nobody signs that a stop was lifted, and one member says it here. Until another confirms it, or
+    // the log shows it, this device goes on keeping to the stops it knew.
+    let mut stops = BTreeMap::new();
+    if let Some(held) = held {
+        let shared = missed::shared(ctx.tx, space)?;
+        if !crate::governance::continues(
+            ctx,
+            shared
+                .as_ref()
+                .map(|(policy, statement)| (policy, statement)),
+            (&held.policy, &held.policy_statement),
+            (&state.policy, &state.statement),
+        )? {
+            return Err(Outcome::HeaderMismatch.into());
         }
+        if let Some((shared, _)) = &shared {
+            let known = (shared, &held.policy);
+            crate::governance::forget_bindings(ctx.tx, space, known, &state.policy)?;
+        }
+        stops = crate::andon::known(ctx.tx, space)?;
+        crate::approval::returned(ctx.tx, space, commit)?;
     }
-    crate::space_management::replace_leaving(ctx.tx, space, &state.leaving)?;
+
+    // A readmission rolls no author back, and does not refresh an old decision with its own time.
+    crate::derivation::take_over(
+        ctx,
+        space,
+        &state.derivatives,
+        &state.derivative_floors,
+        &handoff.missed,
+    )?;
+    // Whatever this device kept from an earlier stay in the space is not the space's state now.
+    crate::request_close::install(ctx.tx, space, &state.requests)?;
+    install(ctx, space, &state)?;
+    crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
-    let revoked = state.policy.all_revoked();
-    crate::governance::remember_revoked(ctx, revoked.map(|(id, until)| (id.clone(), *until)))?;
-    let mut record = space::load(ctx.tx, space)?;
-    record.paired_at = state.paired_at;
-    record.policy = state.policy.clone();
-    record.policy_statement = state.statement.clone();
-    space::store(ctx.tx, &record)?;
-    crate::request_close::handoff::install(ctx, space, commit, &handoff.requests)?;
+    for (&device, &binding) in &state.bridge_admissions {
+        let member = group
+            .members
+            .iter()
+            .find(|member| member.device == device)
+            .ok_or(Outcome::HeaderMismatch)?;
+        if !binding.agrees_with(ctx.tx, member, heads)? {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        crate::let_in::bind(ctx.tx, space, device, binding)?;
+    }
     #[cfg(feature = "calls")]
     crate::calls::snapshot::install(ctx, space, state.calls.as_deref(), &group)?;
-    ctx.tx.delete_prefix(ADMISSION, space.as_bytes())?;
-    ctx.tx.delete(EVIDENCE, space.as_bytes())?;
-    let mut gaps = Gaps::default();
-    for seq in handoff.missed.named.iter().take(MISSED) {
-        gaps.add(*seq, 0);
+    for of in [ADMISSION, ASKERS, WAITING] {
+        ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
-    if handoff.missed.more {
-        let agreed = false;
-        gaps.rest = Some((commit, Gap { epoch: 0, agreed }));
+    for of in [EVIDENCE, DOUBT] {
+        ctx.tx.delete(of, space.as_bytes())?;
     }
-    ctx.tx.put(GAPS, space.as_bytes(), &gaps)?;
+    let handed = (&handoff.missed, handoff.hole);
+    missed::replace(ctx, space, commit, handed, held.is_some())?;
     crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
     // What is held now is exactly what was handed over, so the digest to compare is its.
@@ -692,9 +834,22 @@ pub(crate) fn accept(
     if capture(ctx, space)?.digest()? != digest {
         return Err(Outcome::HeaderMismatch.into());
     }
-    if state.admissions.contains_key(&me) {
+    if let Some(of) = state.admissions.get(&me) {
         ctx.tx.put(HANDOFF, space.as_bytes(), &signed)?;
+        let doubt = Doubt {
+            of: *of,
+            told: handoff.missed.clone(),
+            returned: held.is_some(),
+            agreed: false,
+            untold: BTreeSet::new(),
+            asked: 0,
+            asked_at: None,
+        };
+        ctx.tx.put(DOUBT, space.as_bytes(), &doubt)?;
     }
+    // One that the state has as well ends in the log.
+    stops.retain(|scope, stop| state.andons.get(scope) != Some(stop));
+    crate::andon::keep(ctx.tx, space, &stops)?;
     ctx.tx.put(
         VIEW,
         space.as_bytes(),
@@ -704,6 +859,7 @@ pub(crate) fn accept(
         },
     )?;
     crate::verification::epoch_started(ctx, space, group.epoch, &group.members)?;
+    crate::derivation::say_again(ctx, space)?;
     Ok(labels)
 }
 
@@ -766,8 +922,25 @@ fn check_documents(ctx: &Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
     crate::governance::verify_held(ctx, space, policy)
 }
 
-/// A sequenced anchor from `device` of `sender`, judged by the one rule every receiver applies.
+/// A sequenced anchor of `author`. Once it settles what this device was handed, a second member says the
+/// same as the one that admitted it, and has read whatever that one may have kept from it.
 pub(crate) fn receive_anchor(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    author: &crate::state_control::Author,
+    bytes: &[u8],
+) -> Result<()> {
+    let open = unconfirmed(ctx, space)?.is_some();
+    judge_anchor(ctx, space, author, bytes)?;
+    if open && unconfirmed(ctx, space)?.is_none() {
+        crate::andon::keep(ctx.tx, space, &BTreeMap::new())?;
+        crate::contradiction::confirmed_by(ctx.tx, space, author.principal)?;
+    }
+    Ok(())
+}
+
+/// Judge an anchor by the one rule every receiver applies.
+fn judge_anchor(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     author: &crate::state_control::Author,
@@ -786,25 +959,54 @@ pub(crate) fn receive_anchor(
     // for others still changes here as it does at every member.
     let own = view(ctx.tx, space)?.starts.get(&anchor.epoch).copied();
     let agrees = own.map(|own| own == anchor.digest);
-    let mut gaps = gaps(ctx.tx, space)?;
     let complete = anchor.missed.is_empty();
-    if agrees == Some(false) && complete {
-        if gaps.before(anchor.epoch).is_empty() {
-            return conflict(ctx, space, author.principal, anchor.epoch);
-        }
-        // This device misses a control and cannot say who is right. It stops, and states nothing
-        // that would halt the others.
-        return space::contradict_with(ctx, space, "missing-control");
-    }
     let (device, sender) = (author.device, author.principal);
+    // What one read and the other did not may explain a difference. Nothing explains one between two
+    // that lack the same.
+    if agrees == Some(false)
+        && anchor
+            .missed
+            .is_same(&missed::stated(ctx.tx, space, anchor.epoch)?)
+    {
+        return conflict(ctx, space, sender, anchor.epoch);
+    }
     let open = admissions(ctx.tx, space)?;
     if open.contains_key(&device) {
         // Only a holder whose own state is confirmed vouches for it.
         return Err(Outcome::PolicyInputStale.into());
     }
-    if agrees == Some(true) {
-        gaps.agree(anchor.epoch, &anchor.missed, sender != ctx.principal()?);
-        ctx.tx.put(GAPS, space.as_bytes(), &gaps)?;
+    let mine = open.get(&ctx.inner.device);
+    let resting = unconfirmed(ctx, space)?;
+    let source = resting.is_some_and(|of| sources(&open, &of).contains(&sender));
+    let own_word = source || device == ctx.inner.device;
+    if let Some(agrees) = agrees
+        && !own_word
+        && let Some(mut doubt) = doubt(ctx.tx, space)?
+    {
+        doubt.hears(&anchor.missed, agrees);
+        match doubt.is_settled() {
+            true => ctx.tx.delete(DOUBT, space.as_bytes())?,
+            false => ctx.tx.put(DOUBT, space.as_bytes(), &doubt)?,
+        }
+    }
+    if agrees == Some(false) && complete {
+        // One whose admission rests on its committer's word alone may have been handed a false state,
+        // whatever that member said it lacks. It takes neither word, and returns through neither. One
+        // that came back knew that member: what it was told is missing explains the difference, and it
+        // returns once more when its time has come.
+        if let Some(mine) = mine
+            && missed::hole(ctx.tx, space)?.is_none()
+            && missed::came_back(ctx.tx, space)?.is_none()
+        {
+            for party in sources(&open, mine).into_iter().chain([sender]) {
+                crate::contradiction::concerns(ctx, space, party)?;
+            }
+            return space::contradict_with(ctx, space, missed::BEHIND);
+        }
+        return missed::differed(ctx.tx, space, anchor.epoch);
+    }
+    if agrees == Some(true) && complete && !own_word {
+        missed::agreed(ctx.tx, space, anchor.epoch)?;
     }
     if !complete {
         // Members that hold one state decide alike whether this one agrees with it, and every member
@@ -820,8 +1022,13 @@ pub(crate) fn receive_anchor(
         .iter()
         .filter(|(_, of)| of.epoch > anchor.epoch || sources(&open, of).contains(&sender))
         .map(|(device, of)| (*device, *of))
-        .collect();
+        .collect::<BTreeMap<_, _>>();
     put_admissions(ctx, space, &left)
+}
+/// Whether this device came back to `space` because it may have missed a stop, and has no more than the
+/// word of the member that let it in for the state it holds.
+pub(crate) fn returned_unconfirmed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(missed::came_back(ctx.tx, space)? == Some(true) && unconfirmed(ctx, space)?.is_some())
 }
 
 /// Two signed statements about one cut disagree: this device's own digest (or the one its
@@ -867,13 +1074,31 @@ fn is_open(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
     }))
 }
 
-/// A sequenced request for an anchor from `device`.
+/// The devices in `space` whose word about its state counts.
+fn holders(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
+    let policy = space::load(ctx.tx, space)?.policy;
+    Ok(crate::join_link::holders(
+        &policy,
+        &space::roster(ctx, space)?,
+    ))
+}
+
+/// A sequenced request for an anchor from `device`. If its admission is settled, it doubts what it was
+/// handed: that changes nothing members agree on, and members answer it as they do an open one.
 pub(crate) fn receive_request(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
     let at = ctx.now;
     let Some(mut of) = admission(ctx.tx, space, device)? else {
-        // Its own admission is settled, and it asks whether it misses a control. That is between
-        // it and whoever answers: nothing members agree on depends on it.
-        return answer_gap(ctx, space, device);
+        if device == ctx.inner.device {
+            return Ok(());
+        }
+        let key = key(space, device);
+        let asker = missed::Asker::asks(ctx.tx.get(ASKERS, &key)?, Seq(0), at);
+        ctx.tx.put(ASKERS, &key, &asker)?;
+        if asker.may_have(ANSWERS) {
+            ctx.tx.put(WAITING, &key, &())?;
+            ctx.tx.put(DUE, space.as_bytes(), &())?;
+        }
+        return Ok(());
     };
     if of
         .asked_at
@@ -887,102 +1112,88 @@ pub(crate) fn receive_request(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceI
     ctx.tx.put(DUE, space.as_bytes(), &())
 }
 
-/// Anchor the latest cut for `device`, which may miss a control, if this device is among those
-/// that answer it and has not anchored that cut yet. One that misses controls itself answers too.
-fn answer_gap(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
-    let view = view(ctx.tx, space)?;
-    let Some((&latest, _)) = view.starts.last_key_value() else {
-        return Ok(());
-    };
-    if device == ctx.inner.device
-        || view.anchored.is_some_and(|(_, epoch)| epoch >= latest)
-        || admission(ctx.tx, space, ctx.inner.device)?.is_some()
-        || !space::load(ctx.tx, space)?.is_operational()
-    {
-        return Ok(());
-    }
-    let open = admissions(ctx.tx, space)?;
-    let roster = space::roster(ctx, space)?;
-    let Some(asker) = roster.iter().find(|member| member.device == device) else {
-        return Ok(());
-    };
-    let (me, asker) = (ctx.principal()?, asker.principal);
-    let rank = |principal: PrincipalId| {
-        rtk_proto::tagged_digest(
-            "ratatoskr.sdk.state-answering",
-            &(space, latest, asker, principal),
-        )
-    };
-    let own = rank(me)?;
-    let mut before = 0;
-    for other in roster
-        .iter()
-        .filter(|member| !open.contains_key(&member.device))
-        .map(|member| member.principal)
-        .collect::<BTreeSet<_>>()
-    {
-        if other != asker && other != me && rank(other)? < own {
-            before += 1;
-        }
-    }
-    if me != asker && before < ANSWERING {
-        queue_anchor(ctx, space, latest)?;
-    }
-    Ok(())
-}
-
 /// After an item of `space` was applied: queue the anchor this device owes an open admission.
 pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     evidence_settled(ctx, space)?;
-    if !ctx.tx.exists(DUE, space.as_bytes())? {
+    // One that may be behind vouches for nobody, and answers once it has read what it lacks. Nor does
+    // one that keeps to a stop which its state does not have.
+    if !ctx.tx.exists(DUE, space.as_bytes())? || crate::andon::held_here(ctx, space)? {
         return Ok(());
     }
     ctx.tx.delete(DUE, space.as_bytes())?;
+    let waiting = ctx.tx.scan::<()>(WAITING, space.as_bytes())?;
+    ctx.tx.delete_prefix(WAITING, space.as_bytes())?;
     let open = admissions(ctx.tx, space)?;
     let me = ctx.inner.device;
-    if open.is_empty()
+    if open.is_empty() && waiting.is_empty()
         || open.contains_key(&me)
         || space::find(ctx.tx, space)?.is_none_or(|record| !record.is_operational())
     {
         return Ok(());
     }
-    // One device answers for a principal: the lowest of those whose own state is confirmed.
-    let mut holders: BTreeMap<PrincipalId, DeviceId> = BTreeMap::new();
     let policy = space::load(ctx.tx, space)?.policy;
-    for member in crate::join_link::holders(&policy, &space::roster(ctx, space)?) {
-        if !open.contains_key(&member.device) {
-            holders
-                .entry(member.principal)
-                .and_modify(|device| *device = (*device).min(member.device))
-                .or_insert(member.device);
-        }
-    }
+    let roster = space::roster(ctx, space)?;
+    // One device answers for a principal: the lowest of those whose own state is confirmed. A doubt of
+    // its own no device settles, so another one of its principal answers that.
+    let answering = |asker: Option<DeviceId>| -> BTreeMap<PrincipalId, DeviceId> {
+        let mut holders: Vec<_> = crate::join_link::holders(&policy, &roster);
+        holders.retain(|of| Some(of.device) != asker && !open.contains_key(&of.device));
+        holders.sort_unstable_by_key(|of| std::cmp::Reverse(of.device));
+        holders
+            .into_iter()
+            .map(|of| (of.principal, of.device))
+            .collect()
+    };
     let principal = ctx.principal()?;
-    if holders.get(&principal) != Some(&me) {
-        return Ok(());
-    }
     let view = view(ctx.tx, space)?;
     let on_its_way = match view.anchored {
         Some((id, epoch)) => is_open(ctx.tx, id)?.then_some(epoch),
         None => None,
     };
-    let mut owed = false;
-    for of in open.values() {
-        owed |= on_its_way.is_none_or(|epoch| epoch < of.epoch)
-            && answers(space, of, principal, holders.keys(), &sources(&open, of))?;
-    }
     // The latest cut serves every open admission at once.
-    if owed && let Some((epoch, _)) = view.starts.last_key_value() {
-        queue_anchor(ctx, space, *epoch)?;
+    let Some((latest, _)) = view.starts.last_key_value() else {
+        return Ok(());
+    };
+    let mut owed = false;
+    let holders = answering(None);
+    for of in open.values() {
+        let asked = (of.seq, of.asked);
+        owed |= holders.get(&principal) == Some(&me)
+            && on_its_way.is_none_or(|epoch| epoch < of.epoch)
+            && answers(space, asked, principal, holders.keys(), &sources(&open, of))?;
+    }
+    // One that lacks something says so. Whether its word ends the doubt, the one that asks can tell.
+    for (key, ()) in waiting {
+        let device: [u8; 16] = crate::store::exact(&key[16..], "asking device")?;
+        let device = DeviceId::from_bytes(device);
+        let Some(mut asker) = ctx.tx.get::<missed::Asker>(ASKERS, &key)? else {
+            continue;
+        };
+        if !roster.iter().any(|member| member.device == device) {
+            continue;
+        }
+        let asked = (Seq(0), asker.times.saturating_sub(1));
+        let holders = answering(Some(device));
+        if holders.get(&principal) == Some(&me)
+            && on_its_way.is_none_or(|epoch| epoch < *latest)
+            && answers(space, asked, principal, holders.keys(), &BTreeSet::new())?
+        {
+            asker.has_one_more();
+            ctx.tx.put(ASKERS, &key, &asker)?;
+            owed = true;
+        }
+    }
+    if owed {
+        queue_anchor(ctx, space, *latest)?;
     }
     Ok(())
 }
 
-/// Whether `principal` is among those that answer an admission, by a digest every member ranks
-/// alike.
+/// Whether `principal` is among those that answer an admission at `seq` whose device asked `asked`
+/// times, by a digest every member ranks alike.
 fn answers<'a>(
     space: SpaceId,
-    of: &Admission,
+    (seq, asked): (Seq, u32),
     principal: PrincipalId,
     holders: impl Iterator<Item = &'a PrincipalId>,
     sources: &BTreeSet<PrincipalId>,
@@ -990,14 +1201,14 @@ fn answers<'a>(
     let rank = |holder: &PrincipalId| -> Result<[u8; 32]> {
         Ok(rtk_proto::tagged_digest(
             "ratatoskr.sdk.state-answering",
-            &(space, of.seq, holder),
+            &(space, seq, holder),
         )?)
     };
     if sources.contains(&principal) {
         return Ok(false);
     }
     let own = rank(&principal)?;
-    let circle = ANSWERING.saturating_mul(4usize.saturating_pow(of.asked));
+    let circle = ANSWERING.saturating_mul(4usize.saturating_pow(asked));
     let mut before = 0usize;
     for holder in holders.filter(|holder| !sources.contains(holder)) {
         if rank(holder)? < own {
@@ -1028,7 +1239,7 @@ fn queue_anchor(ctx: &mut Ctx<'_>, space: SpaceId, epoch: u64) -> Result<OutboxI
         .starts
         .get(&epoch)
         .ok_or_else(|| crate::store::missing("epoch-start digest"))?;
-    let missed = gaps(ctx.tx, space)?.before(epoch);
+    let missed = missed::stated(ctx.tx, space, epoch)?;
     let body = rtk_codec::to_vec(&Anchor {
         epoch,
         digest,
@@ -1047,8 +1258,27 @@ const FALSIFIED: &str = "newcomer-falsified";
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FalseState {
+    /// A false sender position at the named device's Add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_add: Option<(DeviceId, u64)>,
     /// Role versions put in place of the held ones.
     pub roles: BTreeMap<String, Signed<crate::RoleEdit>>,
+    /// Whether the stops in force are left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_stops: bool,
+    /// Grants put beside the held ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<Signed<crate::GrantIssuance>>,
+    /// What it says of these authors' decisions on derivatives: a projection in place of what it holds of
+    /// them, or nothing at all.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decisions: BTreeMap<PrincipalId, Option<rtk_policy::ConsentProjection>>,
+    /// What it says that it went on without, in place of the truth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gaps: Option<BTreeSet<Seq>>,
+    /// Where it says that the authority in force was replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_at: Option<Seq>,
     /// A speaking policy put in place of the held one.
     #[cfg(feature = "calls")]
     pub speaking: Option<crate::calls::SpeakingPolicy>,
@@ -1058,9 +1288,35 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
     let Some(lie) = ctx.tx.get::<FalseState>(FALSIFIED, space.as_bytes())? else {
         return Ok(state);
     };
+    if let Some((device, position)) = lie.at_add {
+        let binding = state
+            .bridge_admissions
+            .get_mut(&device)
+            .ok_or(Outcome::NotFound)?;
+        binding.heard_before.position = position;
+    }
+    if lie.without_stops {
+        state.andons.clear();
+    }
+    state.policy.grants.extend(lie.grants);
+    for (author, decision) in lie.decisions {
+        state.derivative_floors.remove(&author);
+        state.derivatives.remove(&author);
+        if let Some(decision) = decision {
+            let proof = crate::derivation::Proof::unsigned(decision);
+            state.derivatives.insert(author, proof);
+        }
+    }
     for (name, role) in lie.roles {
-        state.audits.remove(&name);
+        // It hands over the record of that very version, if it holds one.
+        match crate::governance::audit(ctx.tx, &role.statement)? {
+            Some(audit) => state.audits.insert(name.clone(), audit),
+            None => state.audits.remove(&name),
+        };
         state.policy.roles.insert(name, role);
+    }
+    if let (Some(at), Some(replaced)) = (lie.replaced_at, &mut state.policy.replacement) {
+        replaced.since = at;
     }
     #[cfg(feature = "calls")]
     if let Some(policy) = lie.speaking {
@@ -1096,7 +1352,7 @@ impl Endpoint {
             Ok(rtk_codec::to_vec(&Anchor {
                 epoch,
                 digest,
-                missed: Missed::default(),
+                missed: missed::Missed::default(),
             })?)
         })
         .await
@@ -1116,34 +1372,42 @@ impl Endpoint {
     }
 
     /// Ask the holders to confirm this device's state wherever that is outstanding for longer
-    /// than an answer normally takes. A driver calls this periodically; each request reaches
-    /// more of the members. Returns the queued requests.
+    /// than an answer normally takes, and for copies of what it went on without. A driver calls this
+    /// periodically; each request reaches more of the members. Returns the queued requests.
     pub async fn request_state_confirmations(&self) -> Result<Vec<OutboxId>> {
         self.run_changed(|ctx| {
             let mut queued = Vec::new();
             for record in space::all(ctx.tx)? {
-                let mut gaps = gaps(ctx.tx, record.space)?;
-                let latest = view(ctx.tx, record.space)?
-                    .starts
-                    .last_key_value()
-                    .map(|(epoch, _)| *epoch);
-                let since = if let Some(of) = admission(ctx.tx, record.space, ctx.inner.device)? {
-                    of.asked_at.unwrap_or(record.opened_at)
-                } else if latest
-                    .is_some_and(|latest| gaps.open().is_some_and(|(_, gap)| gap.epoch < latest))
-                    && record.is_operational()
-                    && gaps
-                        .asked_at
-                        .is_none_or(|asked| ctx.now >= asked.saturating_add(patience(gaps.asked)))
-                {
-                    gaps.asked = gaps.asked.saturating_add(1);
-                    gaps.asked_at = Some(ctx.now);
-                    ctx.tx.put(GAPS, record.space.as_bytes(), &gaps)?;
-                    Timestamp::from_millis(0)
-                } else {
+                if !record.is_operational() {
                     continue;
+                }
+                let me = ctx.inner.device;
+                let alone = holders(ctx, record.space)?
+                    .iter()
+                    .all(|member| member.device == me);
+                queued.extend(missed::due(ctx, &record, alone)?);
+                let admitted = admission(ctx.tx, record.space, me)?;
+                let doubted = doubt(ctx.tx, record.space)?.filter(|_| admitted.is_none());
+                let ask = match (&admitted, &doubted) {
+                    (Some(of), _) => {
+                        let since = of.asked_at.unwrap_or(record.opened_at);
+                        ctx.now >= since.saturating_add(PATIENCE)
+                    }
+                    // Those who read what it may lack can be away for long, or gone.
+                    (None, Some(doubt)) => {
+                        let since = doubt.asked_at.filter(|at| *at <= ctx.now);
+                        since.is_none_or(|at| {
+                            ctx.now >= at.saturating_add(missed::patience(doubt.asked))
+                        })
+                    }
+                    (None, None) => false,
                 };
-                if record.is_operational() && ctx.now >= since.saturating_add(PATIENCE) {
+                if ask && space::load(ctx.tx, record.space)?.is_operational() {
+                    if let Some(mut doubt) = doubted {
+                        doubt.asked = doubt.asked.saturating_add(1);
+                        doubt.asked_at = Some(ctx.now);
+                        ctx.tx.put(DOUBT, record.space.as_bytes(), &doubt)?;
+                    }
                     let body = rtk_codec::to_vec(&())?;
                     queued.push(queue_control(ctx, record.space, REQUEST_CONTROL, body)?);
                 }

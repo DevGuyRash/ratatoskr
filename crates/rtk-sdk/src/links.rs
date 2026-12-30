@@ -15,11 +15,13 @@
 //! sealed. The creator's endpoint ends serving (a signed `link.invalidate`) when it learns of a
 //! burn of an included message, a tightening by an included author, or the loss of its own
 //! authority, and revokes on request; neither recalls what a holder already acquired (§13.6).
+use crate::admission_key::Step;
 use crate::endpoint::Ctx;
 use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
 use rtk_links::{
     LinkVerb, RetrievalMode,
     endpoint::{self as wire, activate_runner},
+    linkbox::ViewKind,
     machine::{Declaration, DropReceiver, IpClass, State},
     snapshot::{Snapshot, SnapshotAttachment, SnapshotMessage},
 };
@@ -42,8 +44,8 @@ pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
 pub(crate) use shortener::register_operations;
 pub use shortener::{
-    MAX_TAG_BYTES, MAX_TAGS, OpenShortening, SHORTEN, ShortReleased, ShortUrl, ShortenArgs,
-    ShortenSpec, UNSHORTEN, UnshortenArgs, short_share_url,
+    MAX_TAG_BYTES, MAX_TAGS, OpenShortening, SHORTEN, ShortCleanup, ShortReleased, ShortUrl,
+    ShortenArgs, ShortenSpec, UNSHORTEN, UnshortenArgs, short_share_url,
 };
 
 const RECORD: &str = "link-record";
@@ -523,6 +525,8 @@ impl Saved {
 enum EndedBy {
     Revoked,
     Invalidated,
+    /// It turned away as many devices as a link can keep out.
+    Leaked,
 }
 
 pub(crate) fn mapped(error: impl HasOutcome) -> SdkError {
@@ -747,12 +751,12 @@ fn authorize_creation(
     capability: &rtk_proto::CapabilityRef,
 ) -> Result<BTreeSet<rtk_policy::Right>> {
     crate::recovery_evidence::require_ready(ctx)?;
+    require_level(ctx.tx, declaration.level)?;
     crate::facts::require_fresh_in(ctx, declaration.space)?;
     let record = crate::space::load(ctx.tx, declaration.space)?;
-    // A link an agent makes is an effect of its own, and it makes none while this device may have
-    // missed a stop.
+    // A link an agent makes is an effect of its own.
     if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
-        && crate::newcomer::may_be_behind(ctx.tx, declaration.space)?
+        && crate::andon::on_own_work(ctx, declaration.space)?.stop_execution
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -834,13 +838,9 @@ fn source_consent(
         &record,
         author,
         held.header.statement.thread,
+        true,
     )?;
-    if ctx
-        .tx
-        .get::<rtk_policy::ConsentProjection>(
-            "derivative-consent",
-            &rtk_codec::to_vec(&(reference.space, author))?,
-        )?
+    if crate::derivation::projection(ctx, reference.space, author)?
         .is_some_and(|projection| projection.value != rtk_proto::DerivativeValue::Allow)
     {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
@@ -876,7 +876,8 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             .filter(|held| held.reference() == *reference && held.has_content())
             .ok_or(Outcome::NotVisible)?;
         let per_principal = held.header.statement.burn_class.is_per_principal();
-        if per_principal || held.header.statement.kind == Kind::Secret {
+        // A control may name no ceiling although the space's ends it ([`crate::state_control`]).
+        if per_principal || matches!(held.header.statement.kind, Kind::Secret | Kind::Control) {
             return Err(Outcome::PolicyDenied.into());
         }
         crate::dispatch::retention_gate(ctx, *reference)?.map_err(SdkError::from)?;
@@ -1237,6 +1238,15 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
 }
 
 impl Endpoint {
+    /// Whether this endpoint recorded a confirmed automatic revocation at the refusal limit.
+    pub async fn link_leaked(&self, link: LinkId) -> Result<bool> {
+        self.run(move |ctx| {
+            let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
+            Ok(saved.is_some_and(|saved| saved.ended == Some(EndedBy::Leaked)))
+        })
+        .await
+    }
+
     /// The space of a link this endpoint created, imported, listed or saw declared, so that
     /// an administrator can inspect and revoke another member's link (§13.8).
     pub async fn link_scope(&self, link: LinkId) -> Result<Option<SpaceId>> {
@@ -1265,7 +1275,13 @@ impl Endpoint {
 
     /// The private holder factor of a link this endpoint created, for its creator's handoff.
     pub async fn link_credential(&self, link: LinkId) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.run(move |ctx| private_get(ctx, SECRET, link)).await
+        self.run(move |ctx| {
+            if let Some(state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
+                require_level(ctx.tx, state.draft.level)?;
+            }
+            private_get(ctx, SECRET, link)
+        })
+        .await
     }
 
     /// A handle exists only while its space is Unlisted or Listed (§13.9).
@@ -1304,6 +1320,7 @@ impl Endpoint {
     pub async fn gateway_handoff(&self, link: LinkId) -> Result<GatewayHandoff> {
         self.run(move |ctx| {
             let state = saved(ctx, link)?;
+            require_level(ctx.tx, state.draft.level)?;
             let secret = private_get(ctx, SECRET, link)?.ok_or(Outcome::NotFound)?;
             let mut lines = std::str::from_utf8(&secret)
                 .map_err(|_| SdkError::from(Outcome::Malformed))?
@@ -1337,7 +1354,7 @@ impl Endpoint {
             None
         };
         self.run_changed(move |ctx| {
-            crate::withdrawal::require_usable(ctx.tx, [&capability(input.level)?])?;
+            require_level(ctx.tx, input.level)?;
             if input.messages.len() > 256
                 || input.rights.len() > 64
                 || input
@@ -1711,7 +1728,7 @@ impl CreationSystem<'_> {
                         let ticket = rtk_links::ticket::seal_box(
                             &fragment,
                             options,
-                            provenance(&declaration),
+                            provenance(&declaration, None),
                             &content,
                             ctx.inner.keys().signing(),
                             ctx.rng,
@@ -1720,18 +1737,18 @@ impl CreationSystem<'_> {
                         rtk_links::machine::NewLink::ticket(active, ticket).map_err(mapped)?
                     }
                     _ => {
-                        let content =
+                        let (kind, content) =
                             box_content(&state.input, &declaration.skipped, &messages, &contents)?;
                         let ciphertext = rtk_links::linkbox::seal(
                             &fragment,
                             options,
-                            provenance(&declaration),
+                            provenance(&declaration, Some(kind)),
                             &content,
                             ctx.inner.keys().signing(),
                             ctx.rng,
                         )
                         .map_err(mapped)?;
-                        rtk_links::machine::NewLink::new(active, Some(ciphertext), None)
+                        rtk_links::machine::NewLink::view(active, ciphertext, kind)
                             .map_err(mapped)?
                     }
                 };
@@ -1828,6 +1845,19 @@ impl CreationSystem<'_> {
     }
 }
 
+/// The level and the corresponding reader mechanism selected for this link (§17.4).
+pub(crate) fn require_level(tx: &crate::store::Tx<'_>, level: LinkLevel) -> Result<()> {
+    crate::withdrawal::require_named(tx, wire::capability(level))?;
+    crate::withdrawal::require_named(
+        tx,
+        match level {
+            LinkLevel::L0 => "reach.r0",
+            LinkLevel::L1 | LinkLevel::L2 => "reach.r2",
+            LinkLevel::L3 => "reach.r1",
+        },
+    )
+}
+
 pub(crate) fn capability(level: LinkLevel) -> Result<CapabilityId> {
     wire::capability(level)
         .parse()
@@ -1835,7 +1865,10 @@ pub(crate) fn capability(level: LinkLevel) -> Result<CapabilityId> {
 }
 
 /// What the creating device signs about a box it seals.
-fn provenance(declaration: &Declaration) -> rtk_links::linkbox::Provenance {
+fn provenance(
+    declaration: &Declaration,
+    view_kind: Option<ViewKind>,
+) -> rtk_links::linkbox::Provenance {
     rtk_links::linkbox::Provenance {
         link: declaration.link,
         creator: declaration.creator,
@@ -1843,6 +1876,7 @@ fn provenance(declaration: &Declaration) -> rtk_links::linkbox::Provenance {
         created_at: declaration.created_at,
         source_label: declaration.source_label,
         level: declaration.level,
+        view_kind,
         content_digest: [0; 32],
     }
 }
@@ -1854,7 +1888,7 @@ fn box_content(
     skipped: &[MessageRef],
     messages: &[Included],
     contents: &[Vec<Vec<u8>>],
-) -> Result<Zeroizing<Vec<u8>>> {
+) -> Result<(ViewKind, Zeroizing<Vec<u8>>)> {
     if input.paste {
         let [(.., body)] = messages else {
             return Err(Outcome::PolicyDenied.into());
@@ -1866,7 +1900,7 @@ fn box_content(
             return Err(Outcome::PolicyDenied.into());
         };
         let _ = body;
-        return Ok(Zeroizing::new(bytes.clone()));
+        return Ok((ViewKind::Paste, Zeroizing::new(bytes.clone())));
     }
     let mut snapshot = Snapshot {
         messages: Vec::new(),
@@ -1898,34 +1932,58 @@ fn box_content(
                 .collect(),
         });
     }
-    Ok(Zeroizing::new(snapshot.encode().map_err(mapped)?))
+    Ok((
+        ViewKind::Snapshot,
+        Zeroizing::new(snapshot.encode().map_err(mapped)?),
+    ))
 }
 
 impl BrokerClient {
     /// A space handle advertises the space's current admission key (§13.9). A space that has
     /// none yet (or whose holders changed since it was made) gets its creator's receiving key
-    /// published and the key rotated, both sequenced, before the handle is planned; a rotation
-    /// that cannot complete fails closed with the key's own outcome.
+    /// published, the key rotated and the card brought in line before the handle is planned. These
+    /// are the steps of [`Endpoint::maintain_admission_keys`], which may be under way already. A
+    /// rotation that cannot complete fails closed with the key's own outcome.
     pub async fn ensure_admission_key(&self, space: SpaceId) -> Result<()> {
         self.endpoint.require_visible_space(space).await?;
-        match self.endpoint.admission_public_key(space).await {
-            Ok(_) => {}
-            Err(error) if error.outcome() == Outcome::PolicyInputStale => {
-                let receiver = self.endpoint.publish_admission_receiver(space).await?;
-                self.wait_accepted(receiver, WAIT).await?;
-                let rotation = self.endpoint.rotate_admission_key(space).await?;
-                self.wait_accepted(rotation, WAIT).await?;
-                self.endpoint.admission_public_key(space).await?;
+        let steps = async {
+            let mut changes = self.endpoint.changes();
+            loop {
+                changes.borrow_and_update();
+                match self.endpoint.maintain_admission_key(self, space).await? {
+                    Step::Idle => return Ok(()),
+                    Step::Receiver | Step::Rotate | Step::Card => continue,
+                    Step::Applied(control) => {
+                        self.wait_accepted(control, WAIT).await?;
+                    }
+                    Step::Unheard => self.flush(),
+                }
+                // What it waits for counts once this endpoint has read it.
+                let read = changes.changed();
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(200), read).await;
             }
-            Err(error) => return Err(error),
+        };
+        // A queued control is only a prerequisite. There is no link yet.
+        match tokio::time::timeout(WAIT, steps).await {
+            Err(_) | Ok(Err(SdkError::Outcome(Outcome::DurablyQueued))) => {
+                return Err(Outcome::TimedOut.into());
+            }
+            Ok(result) => result?,
         }
-        self.endpoint.maintain_admission_key(self, space).await
+        self.endpoint.admission_public_key(space).await.map(drop)
     }
 
     /// Create a prepared link: wait for its typed request to be accepted, claim and run it
     /// under the EffectRunner, and return the live link with its private factor.
     pub async fn create_link(&self, link: LinkId) -> Result<LinkCreated> {
-        let state = self.endpoint.run(move |ctx| saved(ctx, link)).await?;
+        let state = self
+            .endpoint
+            .run(move |ctx| {
+                let state = saved(ctx, link)?;
+                require_level(ctx.tx, state.input.level)?;
+                Ok(state)
+            })
+            .await?;
         let space = state.input.space;
         if state.input.level == LinkLevel::L0 {
             return self.create_handle(link, state).await;
@@ -1965,12 +2023,15 @@ impl BrokerClient {
             }
         };
         match outcome {
-            crate::EffectOutcome::Done { .. } => {}
+            crate::EffectOutcome::Done { .. } | crate::EffectOutcome::DoneWithoutAnswer { .. } => {}
             crate::EffectOutcome::Recovered { record }
                 if record.statement.status == rtk_proto::OutcomeStatus::Done => {}
             crate::EffectOutcome::OutcomeUnknown { reason } => {
                 return Err(Outcome::OutcomeUnknown { reason }.into());
             }
+            crate::EffectOutcome::FailedDefinite {
+                earlier_open: true, ..
+            } => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
             crate::EffectOutcome::FailedDefinite { response, .. } => {
                 let text = std::str::from_utf8(&response.body)
                     .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
@@ -2256,10 +2317,19 @@ impl BrokerClient {
     async fn link_level(&self, space: SpaceId, link: LinkId) -> Result<LinkLevel> {
         let known = self
             .endpoint
-            .run(move |ctx| ctx.tx.get::<Saved>(RECORD, link.as_bytes()))
+            .run(move |ctx| {
+                if let Some(saved) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
+                    return Ok(Some(saved.draft.level));
+                }
+                Ok(ctx
+                    .tx
+                    .get::<Declared>(DECLARED, link.as_bytes())?
+                    .filter(|row| row.space == space)
+                    .map(|row| row.level))
+            })
             .await?;
-        if let Some(saved) = known {
-            return Ok(saved.draft.level);
+        if let Some(level) = known {
+            return Ok(level);
         }
         // A link of someone else's: each level answers only for its own links.
         for level in [LinkLevel::L1, LinkLevel::L2, LinkLevel::L3, LinkLevel::L0] {
@@ -2280,6 +2350,31 @@ impl BrokerClient {
     /// Revoke future serving of a link, journal-first (§13.8). The receipt is kept, so a
     /// retry after a lost reply returns it; nothing already fetched is recalled.
     pub async fn revoke_link(&self, space: SpaceId, link: LinkId) -> Result<wire::LinkRevoked> {
+        self.revoke_for(space, link, EndedBy::Revoked).await
+    }
+
+    /// End this endpoint's own link, which too many strangers redeemed to keep them out one by one.
+    pub(crate) async fn end_leaked(&self, space: SpaceId, link: LinkId) -> Result<()> {
+        match self.revoke_for(space, link, EndedBy::Leaked).await {
+            // It ended already. Expiry and other revocations give the same answer.
+            Err(error) if error.outcome() == Outcome::NotFound => {
+                self.endpoint
+                    .run_changed(move |ctx| {
+                        announce_ended(ctx, space, link)?;
+                        record_revoked(ctx, space, link)
+                    })
+                    .await
+            }
+            ended => ended.map(|_| ()),
+        }
+    }
+
+    async fn revoke_for(
+        &self,
+        space: SpaceId,
+        link: LinkId,
+        cause: EndedBy,
+    ) -> Result<wire::LinkRevoked> {
         let prior = self
             .endpoint
             .run(move |ctx| {
@@ -2320,7 +2415,7 @@ impl BrokerClient {
                 ctx.tx
                     .put(REVOCATION, link.as_bytes(), &(space, retained))?;
                 announce_ended(ctx, space, link)?;
-                record_ended(ctx, space, link, EndedBy::Revoked)
+                record_ended(ctx, space, link, cause)
             })
             .await
             .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
@@ -2443,6 +2538,15 @@ struct PasteState {
     note: Option<crate::OutboxId>,
 }
 
+pub(crate) fn paste_spaces(ctx: &Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
+    Ok(ctx
+        .tx
+        .scan::<PasteState>(PASTE, &[])?
+        .into_iter()
+        .map(|(_, state)| state.space)
+        .collect())
+}
+
 impl Endpoint {
     /// Allocate the paste's note-to-self space once for the canonical paste `intent`.
     pub async fn prepare_paste(
@@ -2473,6 +2577,7 @@ impl Endpoint {
                     policy: None,
                     confidentiality: Confidentiality::Sealed,
                     discoverability: Discoverability::Private,
+                    default_burn: None,
                     retention: Some(retention),
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,

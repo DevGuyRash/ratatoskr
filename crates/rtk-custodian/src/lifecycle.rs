@@ -25,6 +25,8 @@ pub const ROTATE_AT_SOURCE: &str = "rotate the credential at its source";
 /// What `rtk explain secret` shows. It never contains the value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Explanation {
+    /// The recipient whose custody and usage this panel describes.
+    pub held_for: rtk_types::PrincipalId,
     /// Owner-signed metadata; the capability token and secret envelope are absent.
     pub policy: rtk_secrets::policy::UsePolicy,
     pub mode: CarryMode,
@@ -32,6 +34,8 @@ pub struct Explanation {
     pub importer: rtk_types::PrincipalId,
     /// The handle with its labels.
     pub handle: SecretHandle,
+    /// Whether the rollback anchor meets §3.9 against the operator.
+    pub v_quorum: bool,
     /// This custodian's class.
     pub custody: CustodianClass,
     /// Whether that class is attested or declared.
@@ -54,31 +58,72 @@ pub struct Explanation {
     pub residuals: Vec<String>,
     /// Veiled-use availability on this host.
     pub t_cell: TCellStatus,
-    /// The use ledger of this secret, signed by this custodian.
+    /// Totals for the whole local history, independent of pagination.
+    pub performed: u64,
+    pub echoed: bool,
+    /// Count charged to the current budget, including unknown outcomes.
+    pub spent: u64,
+    /// First sequence not included in this page, if any.
+    pub ledger_next: Option<u64>,
+    /// One page of the use ledger, signed by this custodian.
     pub ledger: Vec<Signed<UseLedgerEntry>>,
 }
 
+/// Leave room for the gate envelope and transport framing. Sequences are
+/// inclusive, so callers continue with the last returned sequence plus one.
+pub(crate) fn ledger_page<'a>(
+    entries: impl Iterator<Item = &'a Signed<UseLedgerEntry>>,
+) -> Result<Vec<Signed<UseLedgerEntry>>> {
+    // Explain also renders the page in JSON and in its composed trace.
+    let mut remaining = rtk_ipc::MAX_FRAME_SIZE / 32;
+    let mut page = Vec::new();
+    for entry in entries.take(64) {
+        let size = rtk_codec::to_vec(entry)?.len();
+        if size > remaining {
+            if page.is_empty() && size < rtk_ipc::MAX_FRAME_SIZE / 4 {
+                page.push(entry.clone());
+            } else if page.is_empty() {
+                return Err(Error::failed("ledger entry exceeds page"));
+            }
+            break;
+        }
+        remaining -= size;
+        page.push(entry.clone());
+    }
+    Ok(page)
+}
+
+fn rollback_protection(durable: &crate::commit::Durable) -> OperatorGuarantee {
+    operator_guarantee(&durable.verifier, None, None)
+}
+
 impl Custodian {
+    pub(crate) async fn v_quorum(&self) -> Result<bool> {
+        self.read(|_, durable| Ok(rollback_protection(durable) == OperatorGuarantee::Available))
+            .await
+    }
+
     /// Inventory only handles this principal is named to receive; pending imports remain
     /// explicitly pending and cannot be used before the independent activation ceremony.
     pub async fn inventory(
         &self,
         principal: rtk_types::PrincipalId,
         space: Option<rtk_types::SpaceId>,
-    ) -> Result<Vec<SecretHandle>> {
+    ) -> Result<Vec<(SecretHandle, Generation)>> {
         let records = self
             .read(|state, _| {
                 Ok(state
                     .handles
                     .values()
                     .filter(|record| {
-                        space.is_none_or(|space| record.space == space)
-                            && record
-                                .bundle
-                                .policy
-                                .recipients
-                                .iter()
-                                .any(|r| r.principal == principal)
+                        !record.bundle.pair.as_ref().is_some_and(|pair| {
+                            pair.proof.statement.second == record.bundle.policy.handle
+                        }) && space.is_none_or(|space| record.space == space)
+                            && self
+                                .inner
+                                .keys
+                                .local_recipient(&record.bundle.policy)
+                                .is_ok_and(|r| r.principal == principal)
                     })
                     .cloned()
                     .collect::<Vec<_>>())
@@ -86,9 +131,9 @@ impl Custodian {
             .await?;
         let mut handles = Vec::with_capacity(records.len());
         for record in records {
-            handles.push(self.render(&record).await?);
+            handles.push((self.render(&record).await?, record.bundle.policy.generation));
         }
-        handles.sort_by_key(SecretHandle::id);
+        handles.sort_by_key(|(handle, _)| handle.id());
         Ok(handles)
     }
     /// Revoke: this custodian performs no further use (within the revocation feed's bound
@@ -103,64 +148,89 @@ impl Custodian {
         self.lifecycle(handle, LedgerEvent::Burn).await
     }
 
-    /// Retire: delete the envelope of `generation`, or of an older one, whose value is over for
-    /// this holder alone (its creator rotated without it, or a stay in the space ended). Unlike a
-    /// burn this leaves the handle open to a later generation. Another generation, or none held,
-    /// changes nothing.
+    /// The creator installed or abandoned this import. Its registration and spending stay.
+    pub async fn finish_import(
+        &self,
+        handle: SecretHandleId,
+        generation: Generation,
+    ) -> Result<()> {
+        self.transact(|txn, _| {
+            if txn
+                .pending(&handle)
+                .is_some_and(|pending| pending.bundle.policy.generation == generation)
+            {
+                txn.remove_pending(handle);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Retire every envelope through `generation`, including an import still awaiting
+    /// installation. Expiry, replacement and departure leave later generations open.
     pub async fn retire(&self, handle: SecretHandleId, generation: Generation) -> Result<()> {
         let now = self.now();
-        let keys = &self.inner.keys;
-        self.transact(|txn, _| {
-            let Some(record) = txn.handle_mut(&handle).filter(|record| {
-                record.envelope.is_some() && record.bundle.policy.generation <= generation
-            }) else {
-                return Ok(());
-            };
-            record.envelope = None;
-            txn.record(
-                keys,
-                UseLedgerEntry {
-                    seq: 0,
-                    use_class: None,
-                    handle,
-                    event: LedgerEvent::Rotation,
-                    use_name: String::new(),
-                    destination: String::new(),
-                    stamp: None,
-                    at: now,
-                    outcome: None,
-                    reveal_equivalent: false,
-                    echo_detected: false,
-                    attempt: None,
-                    on_behalf_of: None,
-                },
-            )?;
+        self.transact(|txn, durable| {
+            if txn
+                .deferred(&handle)
+                .is_some_and(|d| d.policy.generation <= generation)
+            {
+                txn.remove_deferred(handle);
+            }
+            clear_staging(txn, handle, generation);
+            if txn
+                .pending(&handle)
+                .is_some_and(|pending| pending.bundle.policy.generation <= generation)
+            {
+                txn.remove_pending(handle);
+            }
+            if txn
+                .handle(&handle)
+                .is_some_and(|r| r.bundle.policy.generation <= generation)
+            {
+                self.end_held(txn, &durable.state, handle, LedgerEvent::Rotation, now)?;
+            }
             Ok(())
         })
         .await?;
         #[cfg(feature = "adapter-platform")]
-        self.inner.platform_sessions.retire(handle).await?;
+        self.inner
+            .platform_sessions
+            .retire(handle, generation)
+            .await?;
         Ok(())
     }
 
     async fn lifecycle(&self, handle: SecretHandleId, event: LedgerEvent) -> Result<()> {
         let now = self.now();
         let keys = &self.inner.keys;
-        self.transact(|txn, _| {
-            let Some(record) = txn.handle_mut(&handle) else {
-                // The staged value of a pending import is its only envelope here. An activated
-                // import not held yet has its envelope at its creator's endpoint: the revocation
-                // or burn is recorded as terminal, so that envelope is never accepted here.
-                if txn.pending(&handle).is_some() {
-                    txn.remove_pending(handle);
-                } else if txn.registry().slot_terminated(handle) {
+        self.transact(|txn, durable| {
+            if txn.deferred(&handle).is_some() {
+                txn.remove_deferred(handle);
+            }
+            // Staging is independent of custody: a replacement can be waiting alongside a
+            // held generation, even on a retry of an end already recorded for that generation.
+            let staged =
+                clear_staging(txn, handle, Generation(u64::MAX)) || txn.pending(&handle).is_some();
+            if staged {
+                txn.remove_pending(handle);
+            }
+            if txn.handle(&handle).is_none() {
+                if txn.registry().slot_terminated(handle) {
                     return Ok(());
+                }
+                if staged {
+                    // A device-to-device import need not have a local registration.
+                    txn.registry_mut().retire_slot(handle);
                 } else {
-                    txn.registry_mut().terminate_slot(handle)?;
+                    txn.terminate_slot(handle)?;
                 }
                 txn.record(
                     keys,
                     UseLedgerEntry {
+                        receipt: None,
+                        readers: Default::default(),
+                        scope: None,
                         seq: 0,
                         use_class: None,
                         handle,
@@ -177,56 +247,100 @@ impl Custodian {
                     },
                 )?;
                 return Ok(());
-            };
-            // Asked again, as its daemon may, it is over already and there is nothing to record.
-            if match event {
-                LedgerEvent::Burn => record.envelope.is_none(),
-                _ => record.revoked,
-            } {
-                return Ok(());
             }
-            match event {
-                LedgerEvent::Burn => {
-                    record.state.burn();
-                    record.envelope = None;
-                }
-                _ => {
-                    record.state.revoke();
-                    record.revoked = true;
-                }
-            }
-            txn.record(
-                keys,
-                UseLedgerEntry {
-                    seq: 0,
-                    use_class: None,
-                    handle,
-                    event: event.clone(),
-                    use_name: String::new(),
-                    destination: String::new(),
-                    stamp: None,
-                    at: now,
-                    outcome: None,
-                    reveal_equivalent: false,
-                    echo_detected: false,
-                    attempt: None,
-                    on_behalf_of: None,
-                },
-            )?;
-            Ok(())
+            self.end_held(txn, &durable.state, handle, event.clone(), now)
         })
         .await?;
         #[cfg(feature = "adapter-platform")]
-        self.inner.platform_sessions.retire(handle).await?;
+        self.inner
+            .platform_sessions
+            .retire(handle, Generation(u64::MAX))
+            .await?;
+        Ok(())
+    }
+
+    /// End a held secret and record it under the same anchored head as its feed cursor.
+    pub(crate) fn end_held(
+        &self,
+        txn: &mut crate::commit::Txn<'_>,
+        state: &crate::state::State,
+        handle: SecretHandleId,
+        event: LedgerEvent,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        if let Some(primary) = txn.handle(&handle)
+            && let Some(other) = primary.twin
+            && primary.bundle.pair.is_some()
+            && txn
+                .handle(&other)
+                .is_some_and(|t| t.bundle.pair == primary.bundle.pair && t.twin.is_none())
+        {
+            self.end_held(txn, state, other, event.clone(), now)?;
+        }
+        if !matches!(event, LedgerEvent::Rotation) && txn.pending(&handle).is_some() {
+            txn.remove_pending(handle);
+        }
+        let Some(held) = txn.handle(&handle) else {
+            return Ok(());
+        };
+        let ended = match event {
+            LedgerEvent::Rotation => held.envelope.is_none(),
+            LedgerEvent::Burn => held.state.burned() && held.envelope.is_none(),
+            _ => held.revoked,
+        };
+        if ended {
+            return Ok(());
+        }
+        let Some(record) = txn.handle_mut(&handle) else {
+            return Ok(());
+        };
+        match event {
+            LedgerEvent::Rotation => record.envelope = None,
+            LedgerEvent::Burn => {
+                record.state.burn();
+                if record.envelope.take().is_none() {
+                    return Ok(());
+                }
+            }
+            _ => {
+                record.state.revoke();
+                record.revoked = true;
+            }
+        }
+        txn.close_ended_debits(self, state)?;
+        txn.record(
+            &self.inner.keys,
+            UseLedgerEntry {
+                receipt: None,
+                readers: Default::default(),
+                scope: None,
+                seq: 0,
+                use_class: None,
+                handle,
+                event,
+                use_name: String::new(),
+                destination: String::new(),
+                stamp: None,
+                at: now,
+                outcome: None,
+                reveal_equivalent: false,
+                echo_detected: false,
+                attempt: None,
+                on_behalf_of: None,
+            },
+        )?;
         Ok(())
     }
 
     /// The handle as this custodian shows it now.
     pub(crate) async fn render(&self, record: &HandleRecord) -> Result<SecretHandle> {
-        Ok(self.panel(record).await?.handle)
+        Ok(self.panel(record).await?.0.handle)
     }
 
-    async fn panel(&self, record: &HandleRecord) -> Result<rtk_secrets::labels::HandlePanel> {
+    async fn panel(
+        &self,
+        record: &HandleRecord,
+    ) -> Result<(rtk_secrets::labels::HandlePanel, bool)> {
         let custody = self.custody();
         let restored = self
             .read(|state, _| Ok(state.meta.restored_at.is_some()))
@@ -237,12 +351,12 @@ impl Custodian {
                 .ledgers()
                 .get(&record.lineage)
                 .ok_or_else(|| Error::failed("lineage ledger"))?;
-            let operator = operator_guarantee(&durable.verifier, None, None);
+            let operator = rollback_protection(durable);
             let adapters = record.bundle.policy.uses.iter().filter_map(|clause| {
                 let UseForm::Bound { adapter, .. } = &clause.form else { return None; };
                 let adapter = self.inner.adapters.get(adapter)?;
                 Some((clause.name.clone(), crate::adapter::admission_metadata(
-                    adapter.manifest(), clause, self.inner.adapters.reviewed(adapter.manifest()),
+                    adapter.manifest(), clause, if clause.twin.is_some() { self.twin_reviewed(clause,record.bundle.pair.as_ref().map(|p|p.proof.statement.issuer.as_str())) } else { self.inner.adapters.reviewed(adapter.manifest()) },
                     &state.reflection, state.twins.get(&record.bundle.policy.handle),
                 )))
             }).collect();
@@ -284,7 +398,9 @@ impl Custodian {
                     labels.push(format!(
                         "{}: adapter {}",
                         u.name,
-                        review_label(self.inner.adapters.review_state(a.manifest()))
+                        review_label(if u.twin.is_some() && self.twin_reviewed(u,record.bundle.pair.as_ref().map(|p|p.proof.statement.issuer.as_str())) {
+                            crate::adapter::ReviewState::Reviewed
+                        } else {self.inner.adapters.review_state(a.manifest())})
                     ));
                 }
             }
@@ -300,22 +416,41 @@ impl Custodian {
                 labels.push(crate::scrub::comparison_bound_label());
             }
             labels.push(crate::scrub::SCRUBBING_IS_ADVISORY.to_owned());
+            // A fresh use machine starts at the policy maximum, including after a
+            // custody restore. Only a verified prefix can substantiate that balance.
+            let sequenced = observed_policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced;
+            let mut remaining = panel.handle.budget_remaining();
+            if sequenced && let Some(log) = &record.spend {
+                remaining = remaining.map(|count| count.min(log.remaining()));
+            }
             panel.handle = SecretHandle::new(
                 panel.handle.id(),
                 panel.handle.display_name().to_owned(),
                 panel.handle.kind(),
                 panel.handle.uses().to_vec(),
-                panel.handle.budget_remaining(),
+                remaining,
                 panel.handle.expiry(),
                 labels,
             );
-            Ok(panel)
+            if sequenced && (record.spend.is_none() || restored && remaining != Some(0)) {
+                panel.handle = panel.handle.without_budget_evidence();
+            }
+            panel.handle = record.bundle.with_grant_labels(panel.handle);
+            Ok((panel, operator == OperatorGuarantee::Available))
         })
         .await
     }
 
     /// `rtk explain secret`.
     pub async fn explain(&self, handle: SecretHandleId) -> Result<Explanation> {
+        self.explain_page(handle, Some(0)).await
+    }
+
+    pub(crate) async fn explain_page(
+        &self,
+        handle: SecretHandleId,
+        after: Option<u64>,
+    ) -> Result<Explanation> {
         let record = self
             .read(|state, _| {
                 state
@@ -325,9 +460,54 @@ impl Custodian {
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))
             })
             .await?;
-        let panel = self.panel(&record).await?;
+        let (panel, v_quorum) = self.panel(&record).await?;
         let custody = self.custody();
-        let ledger = self.ledger(handle, 0).await?;
+        let (ledger, ledger_next, performed, echoed, spent) = self
+            .read(|state, _| {
+                let history = state
+                    .ledger
+                    .values()
+                    .filter(|e| e.statement.handle == handle);
+                let mut performed = 0;
+                let mut echoed = false;
+                let mut spent = 0u64;
+                let policy = &record.bundle.policy;
+                for entry in history.clone().map(|e| &e.statement) {
+                    echoed |= entry.echo_detected;
+                    if entry.event == LedgerEvent::Use && entry.outcome.is_none() {
+                        performed += 1;
+                    }
+                    use rtk_secrets::budget::SpendStamp;
+                    let charge = match entry.stamp {
+                        Some(SpendStamp::Partitioned { slice, .. })
+                            if policy.budget.slices.iter().any(|s| s.id == slice) =>
+                        {
+                            1
+                        }
+                        Some(SpendStamp::Sequenced { uses, .. })
+                            if entry
+                                .scope
+                                .is_none_or(|s| s.generation == policy.generation) =>
+                        {
+                            uses
+                        }
+                        _ => 0,
+                    };
+                    spent = spent.saturating_add(charge);
+                }
+                let mut remaining = history.filter(|e| e.statement.seq >= after.unwrap_or(0));
+                let ledger = if after.is_some() {
+                    ledger_page(remaining.clone())?
+                } else {
+                    Vec::new()
+                };
+                let next = remaining.nth(ledger.len()).map(|e| e.statement.seq);
+                Ok((ledger, next, performed, echoed, spent))
+            })
+            .await?;
+        for entry in &ledger {
+            UseLedgerEntry::verify_receipt(entry, &self.inner.keys.statement_key())?;
+        }
         let mut advice = Vec::new();
         if record.state.rotate_at_source() || record.echoes > 0 {
             advice.push(format!(
@@ -350,6 +530,11 @@ impl Custodian {
                 .push("T-DNR: mediated writes/twinless reads: reviewed, not tested".to_owned());
         }
         Ok(Explanation {
+            held_for: self
+                .inner
+                .keys
+                .local_recipient(&record.bundle.policy)?
+                .principal,
             policy: record.bundle.policy.clone(),
             mode: if record
                 .bundle
@@ -365,6 +550,7 @@ impl Custodian {
             creation: record.origin,
             importer: record.importer,
             handle: panel.handle,
+            v_quorum,
             custody: custody.class,
             attested: custody.basis == rtk_secrets::custody::ClassBasis::Attested,
             evidence: EvidenceStatus::Unreviewed,
@@ -376,24 +562,62 @@ impl Custodian {
             advice,
             residuals,
             t_cell: self.inner.cells.status(),
+            ledger_next,
+            performed,
+            echoed,
+            spent,
             ledger,
         })
     }
 
-    /// The signed use-ledger entries of a secret from sequence `after` on.
+    /// One page starting at `after` inclusive. Continue after the last sequence until empty.
     pub async fn ledger(
         &self,
         handle: SecretHandleId,
         after: u64,
     ) -> Result<Vec<Signed<UseLedgerEntry>>> {
         self.read(|state, _| {
-            Ok(state
-                .ledger
-                .range(after..)
-                .filter(|(_, e)| e.statement.handle == handle)
-                .map(|(_, e)| e.clone())
-                .collect())
+            ledger_page(
+                state
+                    .ledger
+                    .range(after..)
+                    .map(|(_, e)| e)
+                    .filter(|e| e.statement.handle == handle),
+            )
         })
         .await
     }
+}
+
+/// Return whether a delivery was removed. Taking a mutable view of issuance
+/// stages the entire register, even when no entries end.
+fn clear_staging(
+    txn: &mut crate::commit::Txn<'_>,
+    handle: SecretHandleId,
+    through: Generation,
+) -> bool {
+    let issuance = txn.issuance();
+    let staged = issuance
+        .deliveries
+        .values()
+        .any(|row| row.policy.handle == handle && row.policy.generation <= through);
+    if staged
+        || issuance
+            .relays
+            .values()
+            .any(|r| r.handle.id() == handle && r.generation <= through && r.payload.is_some())
+    {
+        let issuance = txn.issuance_mut();
+        for copy in issuance
+            .relays
+            .values_mut()
+            .filter(|r| r.handle.id() == handle && r.generation <= through)
+        {
+            copy.payload = None;
+        }
+        issuance
+            .deliveries
+            .retain(|_, row| row.policy.handle != handle || row.policy.generation > through);
+    }
+    staged
 }

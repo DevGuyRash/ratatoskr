@@ -336,7 +336,7 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
     assert_eq!(*to, carol.principal);
     // Somebody else's name on the same statements is no proof.
     let mut framed = invited.clone();
-    framed.plan.excluded = Some(alice.principal);
+    framed.plan.excluded = [alice.principal].into();
     assert_eq!(
         carol
             .endpoint
@@ -367,6 +367,65 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
         .answer_reinitialization(invited.clone())
         .await
         .unwrap();
+    // A second signer conflicts after the first report. Neither can be invited back.
+    let mut view = carol.endpoint.comparison(space).await.unwrap();
+    alice.endpoint.compare_peer(view.clone()).await.unwrap();
+    let key = carol
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let mut changed = view.checkpoint.statement.clone();
+    changed.epoch_authenticator[0] ^= 1;
+    view.checkpoint = Signed::sign(changed, &key).unwrap();
+    alice.endpoint.compare_peer(view).await.unwrap();
+    let next = alice
+        .endpoint
+        .propose_reinitialization(
+            space,
+            None,
+            vec![],
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.plan.excluded, [bob.principal, carol.principal].into());
+    assert_eq!(next.plan.proofs.len(), 2);
+    let decision = alice.endpoint.proposal(next.proposal).await.unwrap();
+    for member in [bob.principal, carol.principal] {
+        assert!(
+            decision
+                .text
+                .contains(&format!("Principal {member} stays out"))
+        );
+    }
+    // The first plan allowed Carol. New evidence invalidates even that already issued plan.
+    assert_eq!(
+        alice
+            .endpoint
+            .reinitialize(proposed.plan.destination, vec![])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let confirmation = common::confirmed(&alice, next.proposal).await;
+    alice
+        .endpoint
+        .confirm_recovery(next.proposal, confirmation)
+        .await
+        .unwrap();
+    let fresh = alice
+        .endpoint
+        .reinitialize(next.plan.destination, vec![])
+        .await
+        .unwrap();
+    alice.endpoint.publish_space(&a, fresh).await.unwrap();
+    let policy = alice.endpoint.managed_policy(fresh).await.unwrap();
+    assert_eq!(
+        policy.recovery.unwrap().excluded,
+        [bob.principal, carol.principal].into()
+    );
     for client in [a, b] {
         client.close().await;
     }
@@ -518,6 +577,23 @@ async fn a_member_is_not_readmitted_into_an_epoch_it_was_in() {
     let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    // A signed Add at the removal position itself cannot reopen the space. That
+    // refusal leaves the original consent available for the independent epoch check.
+    assert!(welcome.commit.statement.seq > left);
+    let mut earlier = welcome.clone();
+    earlier.commit.statement.seq = left;
+    earlier.commit = Signed::sign(earlier.commit.statement, &pki.broker).unwrap();
+    earlier.checkpoint.statement.position = left;
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    earlier.checkpoint = Signed::sign(earlier.checkpoint.statement, &key).unwrap();
+    let refused = bob.endpoint.accept_welcome(earlier).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CasConflict);
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, left);
+
     let refused = bob.endpoint.accept_welcome(welcome).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::EpochStale);
     assert_eq!(

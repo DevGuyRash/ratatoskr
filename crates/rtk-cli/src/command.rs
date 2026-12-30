@@ -1,3 +1,4 @@
+pub use crate::computer::Computer;
 use crate::{
     DaemonLease, DriverTask, Invocation, NativeOpen, SurfaceClient, SurfaceError,
     daemon_state_for_socket, expected_uid_from_environment, json_arguments,
@@ -72,7 +73,9 @@ pub struct Cli {
     /// Start an owned daemon when no API token is configured.
     #[arg(long, global = true)]
     pub start_daemon: bool,
-    /// Bound each local API exchange; watches bound setup and each idle read.
+    /// Timeout per local API exchange (watches bound setup and each idle read).
+    /// Some commands allow longer. Paste allows at least 70 seconds per exchange and
+    /// retries up to twice after a timeout.
     #[arg(long, global = true, default_value_t = 60)]
     pub timeout_seconds: u64,
     #[command(subcommand)]
@@ -466,6 +469,11 @@ pub enum Command {
     Checkpoint(JsonArgs),
     /// Join an organization, invite somebody, and keep or use a recovery code.
     Enroll(EnrollArgs),
+    /// Link another computer to your identity with a comparison on a separate device.
+    Computer {
+        #[command(subcommand)]
+        command: Computer,
+    },
     /// Devices of a principal. Without a subcommand: what is gone if every device and the
     /// recovery code are lost.
     Device {
@@ -497,6 +505,8 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ReportCommand>,
     },
+    /// Check daemon health, including unavailable secret custody.
+    Doctor(JsonArgs),
     /// Run, stop and inspect the daemon.
     Daemon {
         #[command(subcommand)]
@@ -565,6 +575,10 @@ pub struct LinkCreateArgs {
 /// a request body.
 #[derive(Args, Debug)]
 pub struct JoinLinkArgs {
+    /// Agree to what a link of another organization's server tells both servers, without being asked.
+    /// With --json such a link needs this. A link of your own server never does.
+    #[arg(long)]
+    pub accept_disclosure: bool,
     /// The join link's whole URL, with its fragment; `@FILE` reads it.
     #[arg(conflicts_with = "args")]
     pub url: Option<String>,
@@ -779,6 +793,7 @@ pub struct InstallArgs {
     /// Make the Linux system install, as root; `/opt/ratatoskr/rtkd install --system` upgrades and
     /// removes it. The options after it are those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
+    /// `--gateway-executable`, `--gateway-release`, `--gateway-release-trust`,
     /// `--kt-trust`, `--partner-orgs`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
@@ -840,6 +855,7 @@ pub struct SendArgs {
 #[derive(Args, Debug)]
 pub struct ExplainArgs {
     pub target: Option<String>,
+    /// For secret history, use HANDLE@SEQUENCE with detail.observed.ledger_next.
     pub id: Option<String>,
     #[arg(long)]
     pub diagram: bool,
@@ -914,6 +930,11 @@ pub struct SpaceCreateArgs {
     /// Require proof of a capability from every member (repeatable). Unavailable without build evidence.
     #[arg(long, requires = "name", conflicts_with = "args")]
     pub require_proven: Vec<rtk_types::CapabilityId>,
+    #[arg(long, requires = "name", conflicts_with = "args", help = format!("Delete team messages on the last acknowledgment or after a day. No history or archive. {}", rtk_api::dto::KEEP_LITTLE_WARNING))]
+    pub keep_little: bool,
+    /// Show the full editable policy and expected label without creating the space.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub preview: bool,
     /// A private template: `team`, `swarm` or `announce`.
     #[arg(long, default_value = "team", conflicts_with = "args")]
     pub template: String,
@@ -1111,6 +1132,12 @@ simple_group!(AuthorityCommand { Get => AuthorityGet, Set => AuthoritySet });
 simple_group!(CapabilityCommand { Withdraw => CapabilityWithdraw });
 #[derive(Subcommand, Debug)]
 pub enum ConsentCommand {
+    /// Start consent anew without standing allowances. Read the proposed rules,
+    /// then repeat with the displayed code to sign them.
+    Reset {
+        #[arg(long)]
+        code: Option<String>,
+    },
     /// Show what this agent accepts, and approve it for another 90 days with the printed code.
     Review {
         #[arg(long)]
@@ -1158,7 +1185,7 @@ impl From<WidenTo> for rtk_proto::DerivativeValue {
 impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
-            Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Review { .. } | Self::Reset { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
             Self::Widen { .. } | Self::AllowPull { .. } => OperationId::ConsentLoosen,
             Self::Operation(command) => command.request().0,
@@ -1167,7 +1194,7 @@ impl ConsentCommand {
 }
 simple_group!(ConsentOperation { BrokerFilter => ConsentBrokerFilter, List ("ls") => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, Publish => ConsentPublish, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
-simple_group!(StateCommand { Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
+simple_group!(StateCommand { List => StateList, Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
 simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 #[derive(Subcommand, Debug)]
@@ -1233,7 +1260,7 @@ simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List =
 simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });
 simple_group!(QuorumCommand { Arrange => QuorumArrange, List => QuorumList });
 simple_group!(LocatorCommand { Rotate => LocatorRotate });
-simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
+simple_group!(WakeCommand { RespondOnlyWhenAddressed => AddressedOnly, QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 #[derive(Subcommand, Debug)]
 pub enum DeviceCommand {
@@ -1554,6 +1581,12 @@ pub enum BackupCommand {
         /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
+        /// Also replace the authority's backup (960 KiB via OPAQUE). The host can test guesses offline.
+        #[arg(long, requires = "passphrase_file")]
+        at_authority: bool,
+        /// Add a FIDO2 passkey with PIN and hmac-secret. Carry this new credential file with the backup.
+        #[arg(long)]
+        passkey: Option<PathBuf>,
         /// How long the backup stays readable.
         #[arg(long, default_value = "365d")]
         expire: String,
@@ -1563,8 +1596,14 @@ pub enum BackupCommand {
     },
     /// Restore a backup of this principal. Its spaces are rejoined, never restored.
     Restore {
-        #[arg(long)]
-        backup: PathBuf,
+        #[arg(long, required_unless_present = "at_authority")]
+        backup: Option<PathBuf>,
+        /// Fetch the backup from the organization's OPAQUE authority.
+        #[arg(long, conflicts_with = "backup", requires = "passphrase_file")]
+        at_authority: bool,
+        /// The credential file created with --passkey. Plug in the same security key.
+        #[arg(long, conflicts_with_all=["key_file","passphrase_file"])]
+        passkey: Option<PathBuf>,
         /// The file with the backup's key that `rtkd recovery open-backup` wrote.
         #[arg(long)]
         key_file: Option<PathBuf>,
@@ -1586,6 +1625,15 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         read_secret_value_with_capacity(Some(path), None)
             .map(|bytes| stage(crate::transfer::Source::Bytes(bytes)))
     };
+    let authenticator = |path: &std::path::Path, create| {
+        use rtk_types::HasOutcome;
+        let key = rtkd_core::recovery_key::backup_passkey(path, create).map_err(|e| {
+            SurfaceError::BackupPasskey(e.outcome(), e.context().unwrap_or_default().to_owned())
+        })?;
+        Ok::<_, SurfaceError>(stage(crate::transfer::Source::Bytes(
+            zeroize::Zeroizing::new(key.expose_secret().to_vec()),
+        )))
+    };
     let encode = |operation, request: Value, uploads, output| {
         let mut invocation = Invocation::new(
             operation,
@@ -1601,6 +1649,8 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             space,
             with_history,
             passphrase_file,
+            passkey,
+            at_authority,
             expire,
             output_dir,
         } => {
@@ -1610,7 +1660,12 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                 .map(|text| serde_json::from_value(Value::String(text.trim().to_owned())))
                 .transpose()
                 .map_err(|_| SurfaceError::Malformed)?;
+            let prf = passkey
+                .as_deref()
+                .map(|p| authenticator(p, true))
+                .transpose()?;
             let request = BackupCreateRequest {
+                at_authority,
                 space,
                 history: if with_history {
                     BackupHistory::Recent
@@ -1618,28 +1673,33 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     BackupHistory::None
                 },
                 recovery_key,
+                prf: prf.as_ref().map(|u| u.id),
                 passphrase: passphrase.as_ref().map(|upload| upload.id),
                 expires: rtk_env::SystemClock.now().saturating_add(lifetime),
             };
             encode(
                 OperationId::BackupCreate,
                 serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
-                passphrase.into_iter().collect(),
+                passphrase.into_iter().chain(prf).collect(),
                 Some(output_dir),
             )
         }
         BackupCommand::Restore {
             backup,
+            at_authority: _,
             key_file,
             passphrase_file,
+            passkey,
         } => {
             // `create` writes into a new directory, so that directory names its file too.
-            let backup = if backup.is_dir() {
-                backup.join("000001.rtk")
-            } else {
-                backup
-            };
-            let backup = stage(crate::transfer::Source::File(backup));
+            let backup = backup.map(|path| {
+                let file = if path.is_dir() {
+                    path.join("000001.rtk")
+                } else {
+                    path
+                };
+                stage(crate::transfer::Source::File(file))
+            });
             let (key, upload) = match (key_file, passphrase_file) {
                 (Some(path), None) => {
                     let upload = private(&path)?;
@@ -1649,17 +1709,21 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     let upload = private(&path)?;
                     (BackupKey::Passphrase { upload: upload.id }, upload)
                 }
-                (None, None) => return Err(SurfaceError::NoBackupKey),
+                (None, None) => {
+                    let upload =
+                        authenticator(passkey.as_deref().ok_or(SurfaceError::NoBackupKey)?, false)?;
+                    (BackupKey::Passkey { upload: upload.id }, upload)
+                }
                 _ => return Err(SurfaceError::Malformed),
             };
             let request = BackupRestoreRequest {
-                backup: backup.id,
+                backup: backup.as_ref().map(|u| u.id),
                 key,
             };
             encode(
                 OperationId::BackupRestore,
                 serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
-                vec![backup, upload],
+                backup.into_iter().chain([upload]).collect(),
                 None,
             )
         }
@@ -1882,6 +1946,11 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
             Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
             None => text.clone(),
         };
+        let artifact = if field == "approval" {
+            crate::computer::unwrap_approval(&artifact)
+        } else {
+            artifact
+        };
         let request = serde_json::json!({
             "new_device": false,
             "display_name": "",
@@ -2103,7 +2172,13 @@ fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
         "webhook" => Ok(ExplainTarget::Webhook(parse_id(id)?)),
         "bridge" => Ok(ExplainTarget::Bridge(parse_id(id)?)),
         "notify" => Ok(ExplainTarget::Notify(parse_id(id)?)),
-        "secret" => Ok(ExplainTarget::Secret(parse_id(id)?)),
+        "secret" => match id.split_once('@') {
+            Some((handle, cursor)) => Ok(ExplainTarget::SecretLedger {
+                handle: parse_id(handle)?,
+                after: cursor.parse().map_err(|_| SurfaceError::Malformed)?,
+            }),
+            None => Ok(ExplainTarget::Secret(parse_id(id)?)),
+        },
         "locator" => Ok(ExplainTarget::Locator(parse_value(id)?)),
         "join-request" => Ok(ExplainTarget::JoinRequest(parse_id(id)?)),
         "consent" => Ok(ExplainTarget::Consent(parse_id(id)?)),
@@ -2172,6 +2247,8 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         discoverability,
         required_capabilities: Vec::new(),
         required_proven: args.require_proven.clone(),
+        keep_little: args.keep_little,
+        default_burn: None,
         retention: None,
         policy,
         profile: Default::default(),
@@ -2181,6 +2258,16 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         kt_max_staleness: None,
         verified_within: None,
     };
+    if args.preview {
+        let preview = PreflightRequest {
+            action: PreflightAction::Space(request),
+            cached_only: true,
+        };
+        return Ok(Invocation::new(
+            OperationId::Preflight,
+            serde_json::to_vec(&preview).map_err(|_| SurfaceError::Malformed)?,
+        ));
+    }
     Ok(Invocation::new(
         operation,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
@@ -2496,6 +2583,25 @@ fn redeemed_link(
     Ok((link, uploads))
 }
 
+/// Say in `invocation`, a `join`, that the caller agreed to the notice about a partner's link.
+fn accept_disclosure(invocation: &mut Invocation) -> bool {
+    let Ok(mut join) = serde_json::from_slice::<JoinRequest>(&invocation.arguments) else {
+        return false;
+    };
+    join.accept_disclosure = true;
+    serde_json::to_vec(&join)
+        .map(|arguments| invocation.arguments = arguments)
+        .is_ok()
+}
+
+fn confirm_join() -> bool {
+    use std::io::BufRead;
+    eprintln!("Send the join request? Type yes to continue.");
+    let mut answer = String::new();
+    io::stdin().lock().take(16).read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("yes")
+}
+
 /// `rtk join <URL>` (§13.5).
 fn join_link_invocation(
     url: &str,
@@ -2506,6 +2612,7 @@ fn join_link_invocation(
         space: None,
         link: Some(link),
         note: String::new(),
+        accept_disclosure: false,
         introduction: None,
     };
     let mut invocation = Invocation::new(
@@ -2514,6 +2621,76 @@ fn join_link_invocation(
     );
     invocation.uploads = uploads;
     Ok(invocation)
+}
+
+const PASTE_UNFINISHED: &str = "The content may remain encrypted on the server until it expires. This command gave nobody a link. Running rtk paste again creates a new paste.";
+
+/// Only this invocation can repeat the same intent, including its expiry,
+/// upload IDs and any generated passphrase (§13.10).
+async fn send_paste(
+    client: &mut SurfaceClient,
+    invocation: &Invocation,
+    timeout: Duration,
+    shared: Option<&(PathBuf, Option<crate::session::Agent<'_>>)>,
+) -> Result<Vec<u8>, SurfaceError> {
+    for attempt in 0..3 {
+        if attempt != 0 {
+            for upload in &invocation.uploads {
+                crate::transfer::discard(client, upload.id, timeout).await;
+            }
+            eprintln!("Waiting for the server to finish this paste…");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            // A restarted shared daemon gives this caller a new transfer namespace.
+            // Never change an explicitly configured client into an owner session.
+            if let Some((state, agent)) = shared {
+                let reconnect = async {
+                    loop {
+                        match crate::session::connect(state, *agent, None).await {
+                            Ok((next, _)) => return Ok(next),
+                            Err(SurfaceError::NoDaemon) => {
+                                tokio::time::sleep(Duration::from_millis(200)).await
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                };
+                *client = tokio::time::timeout(Duration::from_secs(15), reconnect)
+                    .await
+                    .map_err(|_| SurfaceError::TimedOut)??;
+            }
+            for upload in &invocation.uploads {
+                if let Err(outcome) = crate::transfer::upload(client, upload, timeout).await {
+                    return serde_json::to_vec(&reported(
+                        OperationId::Paste,
+                        outcome,
+                        Some(PASTE_UNFINISHED),
+                    ))
+                    .map_err(|_| SurfaceError::Malformed);
+                }
+            }
+        }
+        let response = client
+            .call(OperationId::Paste.spec(), &invocation.arguments, timeout)
+            .await;
+        match &response {
+            Err(SurfaceError::TimedOut) => {}
+            Ok(body) => {
+                let mut value: Value =
+                    serde_json::from_slice(body).map_err(|_| SurfaceError::OutcomeUnknown)?;
+                if value["reply"]["outcome"] == Outcome::TimedOut.to_string() {
+                    continue;
+                }
+                if attempt != 0 && value["reply"]["status"] == "reported" {
+                    let reason = value["reply"]["reason"].as_str().unwrap_or_default();
+                    value["reply"]["reason"] = format!("{reason} {PASTE_UNFINISHED}").into();
+                    return serde_json::to_vec(&value).map_err(|_| SurfaceError::Malformed);
+                }
+                return response;
+            }
+            _ => return response,
+        }
+    }
+    Err(SurfaceError::TimedOut)
 }
 
 /// `rtk paste [--once] [--passphrase] [--expire 1d] < file` (§13.10).
@@ -2624,7 +2801,7 @@ async fn seal_deposit(
     invocation: &mut Invocation,
     deposit: crate::Deposit,
     state_dir: Option<&Path>,
-) -> Result<(), (Outcome, String)> {
+) -> Result<(), NativeRefusal> {
     let malformed = |what: &str| (Outcome::Malformed, what.to_owned());
     let passphrase = deposit
         .passphrase
@@ -2826,6 +3003,7 @@ async fn install_system(options: &[std::ffi::OsString]) -> Value {
         return reported(OperationId::Install, Outcome::PolicyDenied, Some(&reason));
     }
     let run = tokio::process::Command::new(crate::daemon_binary())
+        .envs(rtk_env::log::child_env())
         .args(["install", "--system"])
         .args(options)
         .stdin(std::process::Stdio::null())
@@ -3035,10 +3213,34 @@ async fn native_kt_checkpoint(
     })
 }
 
+/// Why a link was not opened, and after how long trying again may help.
+struct NativeRefusal {
+    outcome: Outcome,
+    reason: String,
+    retry_after: Option<rtk_types::DurationMs>,
+}
+impl NativeRefusal {
+    fn emit(self, operation: OperationId, json_mode: bool) -> i32 {
+        let mut value = reported(operation, self.outcome, Some(&self.reason));
+        value["reply"]["retry_after"] = serde_json::json!(self.retry_after);
+        emit_line(render(&value, json_mode));
+        response_exit_code(&value)
+    }
+}
+impl From<(Outcome, String)> for NativeRefusal {
+    fn from((outcome, reason): (Outcome, String)) -> Self {
+        Self {
+            outcome,
+            reason,
+            retry_after: None,
+        }
+    }
+}
+
 async fn native_open(
     native: NativeOpen,
     state_dir: Option<&Path>,
-) -> Result<rtk_links::linkbox::OpenedBox, (Outcome, String)> {
+) -> Result<rtk_links::linkbox::OpenedBox, NativeRefusal> {
     let state = state_dir
         .map(Path::to_owned)
         .unwrap_or_else(crate::default_state_dir);
@@ -3073,7 +3275,13 @@ async fn native_open(
         },
     )
     .await
-    .map_err(|error| (error.outcome(), "link box fetch".to_owned()))?;
+    .map_err(|error| NativeRefusal {
+        outcome: error.outcome(),
+        reason: error
+            .explanation()
+            .unwrap_or_else(|| "link box fetch".to_owned()),
+        retry_after: error.retry_after(),
+    })?;
     let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
         .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
         .id();
@@ -3093,10 +3301,10 @@ async fn native_open(
     let lookup = native_kt_lookup(&fetcher, &origin, creator).await?;
     let checkpoint = native_kt_checkpoint(&fetcher, &origin).await?;
     if checkpoint.head().origin != trust.origin {
-        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()));
+        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()).into());
     }
     let now = rtk_env::SystemClock.now();
-    compute
+    let opened = compute
         .submit(move || {
             let freshness = rtk_kt::evaluate_freshness(
                 &checkpoint,
@@ -3113,7 +3321,8 @@ async fn native_open(
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
         .await
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
-        .map_err(|error| (error.outcome(), "link provenance".to_owned()))
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))?;
+    Ok(opened)
 }
 
 fn emit_native_open(
@@ -3144,14 +3353,15 @@ fn emit_native_open(
         emit_line(render(&value, true));
     } else {
         let mut stdout = io::stdout().lock();
-        let rendered = rtk_links::snapshot::Snapshot::is_snapshot(&opened.content)
-            .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
-            .flatten()
-            .map(|snapshot| render_snapshot(&snapshot));
+        let rendered = (opened.provenance.statement.view_kind
+            == Some(rtk_links::linkbox::ViewKind::Snapshot))
+        .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
+        .flatten()
+        .map(|snapshot| render_snapshot(&snapshot));
         let content = rendered.as_deref().unwrap_or(&opened.content);
-        let _ = stdout.write_all(content);
-        if !content.ends_with(b"\n") {
-            let _ = stdout.write_all(b"\n");
+        if let Err(error) = stdout.write_all(content).and_then(|()| stdout.flush()) {
+            eprintln!("Cannot write opened content: {error}");
+            return rtk_api::outcomes::exit_code(&Outcome::Failed) as i32;
         }
     }
     0
@@ -3175,7 +3385,9 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     for message in &snapshot.messages {
         out.push_str(&message.author.to_string());
         if let Some(delegate) = &message.on_behalf_of {
-            out.push_str(&format!(" (written by its delegate {delegate})"));
+            out.push_str(&format!(" (link creator names delegate {delegate})"));
+        } else {
+            out.push_str(" (delegate attribution unknown)");
         }
         out.push_str(&format!(" at {:?}\n", message.at));
         match &message.payload {
@@ -3357,6 +3569,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 JoinLinkArgs {
                     url: Some(url),
                     passphrase_file,
+                    ..
                 },
             ..
         } => join_link_invocation(&url, passphrase_file.as_deref()).map(Some),
@@ -3462,6 +3675,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Authority { command } => generic(operation, command.request().1).map(Some),
         Command::Capability { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => match command {
+            ConsentCommand::Reset { code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Reset { code },
+            ))),
             ConsentCommand::Review { code } => Ok(Some(consent_step(
                 operation,
                 rtkd_core::consent::Step::Review { code },
@@ -3579,6 +3796,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
         Command::BurnOwnCopy(args) => generic(OperationId::BurnOwnCopy, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
+        Command::Computer { command } => crate::computer::begin(command).map(Some),
         Command::Enroll(args) => enroll_invocation(&args).map(Some),
         Command::Device { command: None } => {
             security_question(&SecurityQuestion::RecoveryLoss {}).map(Some)
@@ -3593,6 +3811,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Report { args, command } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }
+        Command::Doctor(args) => generic(OperationId::DaemonStatus, &args).map(Some),
         Command::Daemon { command } => match command {
             DaemonCommand::Run => return Ok(None),
             DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
@@ -3692,6 +3911,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Availability { command } => command.request().0,
         Command::Directory { command } => command.request().0,
         Command::Space { command } => match command {
+            SpaceCommand::Create(args) if args.preview => OperationId::Preflight,
             SpaceCommand::Create(_) => OperationId::SpaceCreate,
             SpaceCommand::Remove(_) => OperationId::SpaceRemove,
             SpaceCommand::Get(_) => OperationId::SpaceGet,
@@ -3768,7 +3988,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Burn(_) => OperationId::Burn,
         Command::BurnOwnCopy(_) => OperationId::BurnOwnCopy,
         Command::Checkpoint(_) => OperationId::Checkpoint,
-        Command::Enroll(_) => OperationId::Enroll,
+        Command::Enroll(_) | Command::Computer { .. } => OperationId::Enroll,
         Command::Device { command } => command
             .as_ref()
             .map_or(OperationId::SecurityAnswer, DeviceCommand::operation),
@@ -3779,6 +3999,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Report { command, .. } => command
             .as_ref()
             .map_or(OperationId::Report, |c| c.request().0),
+        Command::Doctor(_) => OperationId::DaemonStatus,
         Command::Daemon { command } => match command {
             DaemonCommand::Run | DaemonCommand::Start(_) => OperationId::DaemonStart,
             DaemonCommand::Stop(_) => OperationId::DaemonStop,
@@ -3988,7 +4209,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
         Some(value) => {
             emit_line(render(&value, json_mode));
             // Keep stdout a single schema-checked response for JSON consumers.
-            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. See rtk-e2e for separate process tests.";
+            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. Separate runtime trace tests sample sequencing, claims, ledger reservations, burn, wake, private consent, claim authorization, cost bounds, register resolution, retries and activation recovery. H-LNK-7 checks bridge expiry. Coverage excludes controller objection windows, secret use policy, secret spend registers, reconciliation and remaining authorization, adapter and bridge transitions. See rtk-e2e for separate process tests.";
             if json_mode {
                 eprintln!("{scope}");
             } else {
@@ -4101,6 +4322,12 @@ async fn warn_expiring(client: &SurfaceClient) {
             other.org, other.remedy
         );
     }
+    for waiting in result.unpublished {
+        eprintln!(
+            "The space {} ({}) is not published ({}), so what you write there stays on this device: {}.",
+            waiting.name, waiting.space, waiting.outcome, waiting.remedy
+        );
+    }
     if let Some(refused) = result.partners_refused {
         eprintln!(
             "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",
@@ -4113,7 +4340,8 @@ async fn warn_expiring(client: &SurfaceClient) {
         .filter(|partner| partner.contradicted)
     {
         eprintln!(
-            "The key-transparency log of the partner organization {} contradicted itself. Nobody of it is admitted any more: speak with its operator.",
+            "Partner {} ({}) signed conflicting key histories. Affected spaces have stopped. Keep working in your other spaces and contact your administrator to compare the signed checkpoints with the partner before trusting it again.",
+            partner.domain.as_deref().unwrap_or("no domain"),
             partner.org
         );
     }
@@ -4144,6 +4372,14 @@ async fn warn_expiring(client: &SurfaceClient) {
 fn emit_line(value: impl AsRef<str>) {
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{}", value.as_ref());
+}
+
+fn malformed_arguments(operation: OperationId, bytes: &[u8]) -> String {
+    let help = expected_arguments(operation);
+    match operation.spec().invalid_argument_path(bytes) {
+        Some(path) => format!("Check the argument at {path:?} (JSON Pointer). {help}"),
+        None => help,
+    }
 }
 
 /// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
@@ -4391,7 +4627,15 @@ fn apply_ingest_answer(
 ) -> Result<(), SurfaceError> {
     match answer {
         IngestAnswer::Refused(outcome) => {
-            *value = reported(operation, outcome, Some("custodian ingestion"));
+            let message = match outcome {
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::QL,
+                } => {
+                    "The value is too weak for the requested q_l or its existing ceiling is lower. Choose a stronger value or lower q_l."
+                }
+                _ => "custodian ingestion",
+            };
+            *value = reported(operation, outcome, Some(message));
         }
         IngestAnswer::Restored { custodian } => {
             let result = value
@@ -4483,60 +4727,77 @@ fn workspace_refusal(
     (daemon != Some(device)).then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
 }
 
-/// The client of the agent this session is. The hook sits in the user's settings and runs in
-/// every session; one that names no agent, by a credential, a name, an installation or an
-/// installed service, is nobody's here.
-async fn hook_client(cli: &Cli) -> Option<Result<SurfaceClient, (Outcome, String)>> {
-    if let Some(service) = cli.service.as_deref() {
-        return Some(
-            installed_service(service)
-                .map(|access| {
-                    SurfaceClient::new(
-                        &access.socket,
-                        access.server_uid,
-                        access.authorization.as_str().to_owned(),
-                    )
-                })
-                .map_err(|error| (error.outcome(), error.to_string())),
-        );
+async fn run_hook(cli: &Cli) -> Result<(), (Outcome, String)> {
+    let device = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::workspace::find(&cwd))
+        .map(|path| crate::workspace::load(&path))
+        .transpose()
+        .map_err(|outcome| (outcome, crate::workspace::NEW_DEVICE_HINT.to_owned()))?;
+    let Some(client) = hook_client(cli, device).await? else {
+        return Ok(());
+    };
+    crate::adapter::hook(&client, device)
+        .await
+        .map_err(|(outcome, reason)| (outcome, reason.to_owned()))
+}
+
+/// The same installed hook runs in every session. An installation locates a daemon,
+/// but only a name, a token or a workspace binding selects an agent.
+async fn hook_client(
+    cli: &Cli,
+    device: Option<rtk_types::DeviceId>,
+) -> Result<Option<SurfaceClient>, (Outcome, String)> {
+    let token = std::env::var_os("RTK_API_TOKEN").is_some();
+    if cli.agent.is_none() && !token && device.is_none() {
+        return Ok(None);
+    }
+    if let Some(service) = cli.service.as_deref()
+        && !token
+    {
+        let access =
+            installed_service(service).map_err(|error| (error.outcome(), error.to_string()))?;
+        return Ok(Some(SurfaceClient::new(
+            &access.socket,
+            access.server_uid,
+            access.authorization.as_str().to_owned(),
+        )));
     }
     let socket = cli
         .socket
         .clone()
         .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
-    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-    let client = match (
-        SurfaceClient::from_environment(&socket),
-        cli.agent.as_deref(),
-    ) {
-        (Err(error), _) => Err(error),
-        (Ok(Some(_)), Some(_)) => Err(SurfaceError::TwoAgents),
-        (Ok(Some(client)), None) => Ok(client),
-        (Ok(None), None) if cli.state_dir.is_none() => return None,
-        (Ok(None), agent) => {
-            let agent = agent.map(|name| crate::session::Agent {
-                name,
-                create: false,
-                ticket: None,
-            });
-            match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => crate::session::connect(&state, agent, None)
-                    .await
-                    .map(|(client, _)| client),
-                Err(error) => Err(error),
-            }
+    let refused = |error: SurfaceError| (error.outcome(), error.to_string());
+    if let Some(client) = SurfaceClient::from_environment(&socket).map_err(refused)? {
+        if cli.agent.is_some() {
+            return Err(refused(SurfaceError::TwoAgents));
         }
+        return Ok(Some(client));
+    }
+    let state = daemon_state_for_socket(&socket, cli.state_dir.as_deref(), cli.socket.is_some())
+        .map_err(refused)?;
+    let name = match (&cli.agent, device) {
+        (Some(name), _) => Some(name.clone()),
+        (None, Some(device)) if crate::workspace::daemon_device(&state) == Some(device) => None,
+        (None, Some(device)) => Some(
+            rtkd_core::api::agent_name_for_device(&state, device).ok_or_else(|| {
+                (
+                    Outcome::PolicyDenied,
+                    crate::workspace::OTHER_DEVICE_HINT.to_owned(),
+                )
+            })?,
+        ),
+        (None, None) => return Ok(None),
     };
-    let refused = workspace_refusal(
-        &socket,
-        cli.state_dir.as_deref(),
-        cli.agent.as_deref(),
-        explicit_socket,
-    );
-    Some(match refused {
-        Some((outcome, reason)) => Err((outcome, reason.to_owned())),
-        None => client.map_err(|error| (error.outcome(), error.to_string())),
-    })
+    let agent = name.as_deref().map(|name| crate::session::Agent {
+        name,
+        create: false,
+        ticket: None,
+    });
+    crate::session::connect(&state, agent, None)
+        .await
+        .map(|(client, _)| Some(client))
+        .map_err(refused)
 }
 
 /// Execute one `rtk` process invocation and return the documented exit code.
@@ -4641,9 +4902,13 @@ where
         ..
     } = &cli.command
     {
-        return match hook_client(&cli).await {
-            Some(client) => crate::adapter::hook(client).await,
-            None => 0,
+        // Status 2 would tell the harness to block the user's prompt.
+        return match run_hook(&cli).await {
+            Ok(()) => 0,
+            Err((outcome, reason)) => {
+                eprintln!("rtk inbox hook: {outcome}: {reason}");
+                1
+            }
         };
     }
     if let Command::Adapter {
@@ -4791,10 +5056,57 @@ where
         }
         registers_service = own && !args.no_service;
     }
+    let computer = match &cli.command {
+        Command::Computer { command } => Some(*command),
+        _ => None,
+    };
+    if computer.is_some() && (cli.json || cli.api_token_stdin || cli.agent.is_some()) {
+        let value = reported(
+            OperationId::Enroll,
+            Outcome::Malformed,
+            Some(
+                "This guided command uses the installation and reads handoffs from stdin. For automation use the invite, offer, approve and install steps of enroll.",
+            ),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
+    let joining = matches!(computer, Some(Computer::Join));
+    if joining {
+        let state = cli
+            .state_dir
+            .clone()
+            .unwrap_or_else(crate::default_state_dir);
+        if crate::workspace::daemon_device(&state).is_some() {
+            let value = reported(
+                OperationId::Enroll,
+                Outcome::PolicyDenied,
+                Some("This computer already has an identity. Run `rtk up` here to continue."),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        let connected = std::fs::read_to_string(state.join("daemon.toml"))
+            .ok()
+            .and_then(|text| rtkd_core::config::DaemonConfig::from_toml(&text).ok())
+            .is_some_and(|config| config.broker_endpoint().is_some());
+        if !connected || cli.socket.is_some() || cli.service.is_some() {
+            let value = reported(
+                OperationId::Enroll,
+                Outcome::NotAdmitted,
+                Some(
+                    "Use a fresh state directory on the new computer and run `rtk connect` for the same server first. Run this command there without a service or socket.",
+                ),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
     };
+    let agreed = matches!(&cli.command, Command::Join { link, .. } if link.accept_disclosure);
     let mut invocation = match invocation(cli.command) {
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
@@ -4809,6 +5121,11 @@ where
         }
     };
     let operation = invocation.operation;
+    if agreed && !accept_disclosure(&mut invocation) {
+        let value = reported(operation, Outcome::Malformed, Some("join arguments"));
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     let installed = match cli.service.as_deref().map(installed_service).transpose() {
         Ok(installed) => installed,
         Err(error) => {
@@ -4938,21 +5255,14 @@ where
         .clone()
         .or_else(|| daemon_state_for_socket(&socket, None, explicit_socket).ok());
     if let Some(deposit) = invocation.deposit.take()
-        && let Err((outcome, reason)) =
-            seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
+        && let Err(refusal) = seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
     {
-        let value = reported(operation, outcome, Some(&reason));
-        emit_line(render(&value, cli.json));
-        return response_exit_code(&value);
+        return refusal.emit(operation, cli.json);
     }
     if let Some(native) = invocation.native_open.take() {
         return match native_open(native, trusting.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
-            Err((outcome, reason)) => {
-                let value = reported(operation, outcome, Some(&reason));
-                emit_line(render(&value, cli.json));
-                response_exit_code(&value)
-            }
+            Err(refusal) => refusal.emit(operation, cli.json),
         };
     }
     let authorization = if let Some(installed) = &installed {
@@ -4988,7 +5298,9 @@ where
     let service_socket = socket.clone();
     let mut lease = None;
     let mut stop = None;
-    let client = if let Some(client) = configured {
+    let paste = operation == OperationId::Paste && !invocation.uploads.is_empty();
+    let mut shared_paste = None;
+    let mut client = if let Some(client) = configured {
         if cli.agent.is_some() {
             let error = SurfaceError::TwoAgents;
             let value = reported(operation, error.outcome(), Some(&error.to_string()));
@@ -5008,11 +5320,12 @@ where
         if let Some(crate::session::Decision::Consent(request)) = &mut invocation.decision {
             request.agent = agent.take().map(|agent| agent.name.to_owned());
         }
-        let start =
-            (cli.start_daemon || operation == OperationId::Up).then_some(crate::session::Start {
+        let start = (cli.start_daemon || joining || operation == OperationId::Up).then_some(
+            crate::session::Start {
                 share: false,
                 person,
-            });
+            },
+        );
         // Startup installs process-wide handlers even when we end up joining another
         // daemon. Listen across the handover so a signal there also ends the watch.
         if start.is_some() {
@@ -5026,7 +5339,13 @@ where
         }
         let connected =
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => crate::session::connect(&state, agent, start).await,
+                Ok(state) => {
+                    let result = crate::session::connect(&state, agent, start).await;
+                    if paste && matches!(result, Ok((_, None))) {
+                        shared_paste = Some((state, agent));
+                    }
+                    result
+                }
                 Err(error) => Err(error),
             };
         match connected {
@@ -5057,6 +5376,17 @@ where
             }
         }
     };
+    if joining && lease.is_none() {
+        let value = reported(
+            operation,
+            Outcome::PolicyDenied,
+            Some(
+                "The new computer needs a fresh installation. Stop its daemon first so this command can restart it after linking.",
+            ),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     if operation != OperationId::DaemonStatus {
         warn_expiring(&client).await;
     }
@@ -5109,7 +5439,7 @@ where
         if let Err(error) = result {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
             let reason = match error {
-                SurfaceError::Malformed => expected_arguments(operation),
+                SurfaceError::Malformed => malformed_arguments(operation, &invocation.arguments),
                 _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&reason));
@@ -5123,13 +5453,23 @@ where
     }
     // A deposit is answered once its receiver took it, which may take most of a minute (§13.5).
     let least = match operation {
-        OperationId::LinkPost => 70,
+        OperationId::LinkPost | OperationId::Paste => 70,
         // A device whose clock is a little off waits up to a minute for the other's.
         OperationId::Enroll => ENROLL_PATIENCE,
         OperationId::Up => rtkd_core::supervisor::START_PATIENCE.as_secs(),
         _ => 1,
     };
-    let call_timeout = Duration::from_secs(cli.timeout_seconds.max(least));
+    let call_timeout = crate::call_deadline(
+        operation,
+        Duration::from_secs(cli.timeout_seconds.max(least)),
+    );
+    if let Some(warning) = invocation
+        .invited
+        .as_ref()
+        .and_then(crate::invite_link::Told::warning)
+    {
+        eprintln!("{warning}");
+    }
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.
     for (index, upload) in invocation.uploads.iter().enumerate() {
@@ -5156,10 +5496,22 @@ where
                 Some(EnrollLink::AdmitDevice { .. } | EnrollLink::Approve { .. })
             )
         });
+    if paste && stop.is_none() {
+        stop = crate::Stop::listen().ok();
+    }
     let begun = std::time::Instant::now();
     let bodies = loop {
-        let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
         let call = async {
+            if paste {
+                return send_paste(
+                    &mut client,
+                    &invocation,
+                    call_timeout,
+                    shared_paste.as_ref(),
+                )
+                .await;
+            }
+            let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
             match operation {
                 OperationId::Up => crate::patiently("The installation is being set up", call).await,
                 OperationId::Enroll if links_device => {
@@ -5174,7 +5526,15 @@ where
         };
         let result = match await_with_daemon_shutdown(&mut stop, &mut lease, call).await {
             Ok(result) => result,
-            Err(()) => return 130,
+            Err(()) => {
+                if paste {
+                    eprintln!("{PASTE_UNFINISHED}");
+                    for upload in &invocation.uploads {
+                        crate::transfer::discard(&client, upload.id, Duration::from_secs(1)).await;
+                    }
+                }
+                return 130;
+            }
         };
         // One step of it met a limit of its own. What is done is kept, and the next call goes on.
         if operation == OperationId::Up
@@ -5201,6 +5561,34 @@ where
                 continue;
             }
         }
+        // Only the daemon knows whose link it is. It has sent nothing yet (§18.7).
+        if operation == OperationId::Join
+            && let Ok(body) = &result
+            && let Ok(value) = serde_json::from_slice::<Value>(body)
+            && value["reply"]["reason"] == rtk_sdk::GUEST_ROUTE
+        {
+            if !cli.json {
+                eprintln!("{}", rtk_sdk::GUEST_ROUTE);
+                let answer = tokio::task::spawn_blocking(confirm_join);
+                match await_with_daemon_shutdown(&mut stop, &mut lease, answer).await {
+                    Ok(Ok(true)) if accept_disclosure(&mut invocation) => continue,
+                    Ok(_) => {}
+                    Err(()) => {
+                        for upload in &invocation.uploads {
+                            let wait = Duration::from_secs(1);
+                            crate::transfer::discard(&client, upload.id, wait).await;
+                        }
+                        return 130;
+                    }
+                }
+            }
+            let reason = format!(
+                "{} To agree, run rtk join again with --accept-disclosure.",
+                rtk_sdk::GUEST_ROUTE
+            );
+            let value = reported(operation, Outcome::CeremonyRequired, Some(&reason));
+            break Ok(vec![value.to_string().into_bytes()]);
+        }
         break result.map(|body| vec![body]);
     };
     for staged in &invocation.uploads {
@@ -5211,7 +5599,13 @@ where
         Err(error) => {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
             let reason = match (&error, operation) {
-                (SurfaceError::Malformed, _) => expected_arguments(operation),
+                (SurfaceError::TimedOut, _) if paste => {
+                    format!("The paste was not confirmed in time. {PASTE_UNFINISHED}")
+                }
+                _ if paste => format!("{error}. {PASTE_UNFINISHED}"),
+                (SurfaceError::Malformed, _) => {
+                    malformed_arguments(operation, &invocation.arguments)
+                }
                 (SurfaceError::DaemonDied, _) => error.to_string(),
                 (_, OperationId::Up) => format!(
                     "{error}. The installation is not finished: `rtk up` goes on where it stopped"
@@ -5269,6 +5663,15 @@ where
                 return response_exit_code(&value);
             }
         };
+        if let Some(side) = computer
+            && value["reply"]["status"] == "completed"
+        {
+            let link = crate::computer::link(side, &client, call_timeout, &value);
+            value = match await_with_daemon_shutdown(&mut stop, &mut lease, link).await {
+                Ok(reply) => reply,
+                Err(()) => return 130,
+            };
+        }
         if matches!(
             operation,
             OperationId::SecretPut | OperationId::SecretRestore
@@ -5381,6 +5784,9 @@ where
                     }
                 }
                 Ok(None) => {}
+                Err(outcome) if paste => {
+                    value = reported(operation, outcome, Some(PASTE_UNFINISHED))
+                }
                 Err(outcome) => value = reported(operation, outcome, Some("link handoff")),
             }
         }
@@ -5397,10 +5803,12 @@ where
             submit_claim(&client, &mut value).await;
         }
         // An installed service is nobody's workspace: its identity lives in its own state.
-        if operation == OperationId::Enroll
+        let enrollment =
+            operation == OperationId::Enroll && value["reply"]["result"]["credential"].is_string();
+        let named_agent = operation == OperationId::Up && cli.agent.is_some();
+        if (enrollment || named_agent)
             && cli.service.is_none()
             && value["reply"]["status"] == "completed"
-            && value["reply"]["result"]["credential"].is_string()
             && let Ok(cwd) = std::env::current_dir()
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
                 value["reply"]["result"]["device"].clone(),
@@ -5413,10 +5821,54 @@ where
                 .as_str()
                 .unwrap_or_default();
             value["reply"]["result"]["note"] = format!(
-                "{told}{}The device is enrolled. This directory could not be bound to it, so name its state directory or socket when you work here.",
+                "{told}{}The device is enrolled. This directory could not be bound to it, so specify the agent and its installation when you work here.",
                 if told.is_empty() { "" } else { " " },
             )
             .into();
+        }
+        if let Some(side) = computer
+            && value["reply"]["status"] == "completed"
+        {
+            match side {
+                Computer::Add => {
+                    if let Some(note) = value["reply"]["result"]["note"].as_str() {
+                        eprintln!("{note}");
+                    }
+                    eprintln!("Copy the whole approval block, including the backslashes.");
+                    if let Some(approval) = value["reply"]["result"]["approval"].as_str() {
+                        emit_line(crate::computer::wrap_approval(approval));
+                        shown = true;
+                    }
+                }
+                Computer::Join => {
+                    shown = true;
+                    if let Some(initial) = lease.take() {
+                        eprintln!(
+                            "Linked. If interrupted, run `rtk daemon run` and `rtk up` here to continue."
+                        );
+                        initial.shutdown().await;
+                        let state = cli
+                            .state_dir
+                            .clone()
+                            .unwrap_or_else(crate::default_state_dir);
+                        let mut restarted = None;
+                        let notes =
+                            crate::computer::open_notes(&state, &mut restarted, call_timeout);
+                        let reply = await_with_daemon_shutdown(&mut stop, &mut lease, notes).await;
+                        lease = restarted;
+                        match reply {
+                            Ok(reply) => value = reply,
+                            Err(()) => {
+                                if let Some(lease) = lease {
+                                    lease.shutdown().await;
+                                }
+                                return 130;
+                            }
+                        }
+                        shown = value["reply"]["status"] == "completed";
+                    }
+                }
+            }
         }
         if registers_service && value["reply"]["status"] == "completed" {
             // The service takes the state over from the daemon this command started.
@@ -5477,9 +5929,18 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         Err(_) => None,
     };
 
+    const MANUAL: &str = "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints.";
     let carried = match answer {
-        Some(answer) => {
-            // No authority was reached, or this machine is connected to none.
+        Some(mut answer) => {
+            // Delivery is unknown. Keep both the timeout and the exact submitted claim.
+            if answer["reply"]["outcome"] == Outcome::TimedOut.to_string() {
+                answer["reply"]["result"] = serde_json::json!({
+                    "claim": claim,
+                    "next": format!("The authority may already have acted. Repeat the same command on this machine to resume, or complete enrollment by hand. {MANUAL}"),
+                });
+                *value = answer;
+                return;
+            }
             let unsent = ["target-unavailable", "policy-input-stale"]
                 .iter()
                 .any(|outcome| answer["reply"]["outcome"] == *outcome);
@@ -5501,7 +5962,7 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         Some(rtk_sdk::CLOCKS_APART) => "Set both clocks right, then repeat the same enrollment command on this machine.".into(),
         Some(rtk_sdk::DATED_AHEAD) => "Wait a minute, then repeat the same enrollment command on this machine.".into(),
         Some(rtkd_core::identity::ENROLL_TLS) => "Check the clock and server certificate, then repeat the same enrollment command on this machine.".into(),
-        _ => "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints. Or run the same command again when the organization's server is reachable.".into(),
+        _ => format!("{MANUAL} Or run the same command again when the organization's server is reachable."),
     });
 }
 
@@ -5600,6 +6061,10 @@ mod tests {
             .map(|line| line.contains(&delegate.to_string()))
             .collect();
         assert_eq!(named, [false, true], "{shown}");
+        assert!(shown.contains(&format!("{author} (delegate attribution unknown)")));
+        assert!(shown.contains(&format!(
+            "{author} (link creator names delegate {delegate})"
+        )));
     }
 
     #[test]
@@ -5732,6 +6197,15 @@ mod tests {
     }
 
     #[test]
+    fn explain_secret_continues_at_the_requested_sequence() {
+        let id = rtk_types::SecretHandleId::from_bytes([8; 16]);
+        assert!(
+            matches!(explain_target("secret",&format!("{id}@17")).unwrap(), ExplainTarget::SecretLedger {handle,after:17} if handle==id)
+        );
+        assert!(explain_target("secret", &format!("{id}@-1")).is_err());
+    }
+
+    #[test]
     fn typed_explain_supports_bound_and_link() {
         let bound = explain_invocation(&ExplainArgs {
             target: Some("bound".to_owned()),
@@ -5846,6 +6320,15 @@ mod tests {
         .unwrap();
         assert_eq!(value["reply"]["outcome"], "policy-denied");
         assert_eq!(response_exit_code(&value), 3);
+        apply_ingest_answer(
+            OperationId::SecretPut,
+            &mut value,
+            IngestAnswer::Refused(Outcome::BoundViolated {
+                parameter: rtk_types::Param::QL,
+            }),
+        )
+        .unwrap();
+        assert!(value.to_string().contains("too weak"));
     }
 
     #[test]

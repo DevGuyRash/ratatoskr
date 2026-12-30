@@ -42,6 +42,13 @@ const MAX_CONNECTIONS: usize = 64;
 /// Connections one confined delegate holds open at a time.
 const MAX_DOOR_CONNECTIONS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+/// Leave time for authority, cell registration and ledger publication around
+/// a veiled use. The gate learns the use class only after loading the policy.
+pub fn secret_deadline(id: OperationId) -> Option<Duration> {
+    matches!(id, OperationId::SecretUse | OperationId::Run)
+        .then_some(rtk_custodian::cells::VEILED_USE_WAIT + Duration::from_secs(30))
+}
+
 /// A round trip to the organization's authority and time for the two clocks to agree.
 pub const ENROLL_DEADLINE: Duration = Duration::from_secs(180);
 /// A timeout leaves enrollment resumable even if the authority acted.
@@ -284,7 +291,7 @@ async fn named(
             .name_own_agent(agent, name.to_owned())
             .await
     {
-        tracing::warn!(%agent, %error, "the name of an agent is not known to its person's endpoint");
+        rtk_env::log::failure(rtk_env::log::Step::Agent, &error.outcome());
     }
 }
 /// The local names of the agents of the installation in `state`, by the principal each one's own
@@ -292,18 +299,30 @@ async fn named(
 pub(crate) fn agent_names(
     state: &FsPath,
 ) -> std::collections::BTreeMap<rtk_types::PrincipalId, String> {
-    let Ok(agents) = std::fs::read_dir(state.join("agents")) else {
-        return Default::default();
-    };
-    agents
+    named_agents(state)
+        .map(|(public, name)| (public.identity.credential.statement.principal_id, name))
+        .collect()
+}
+
+/// The local name of the agent whose device a workspace refers to.
+pub fn agent_name_for_device(state: &FsPath, device: rtk_types::DeviceId) -> Option<String> {
+    named_agents(state).find_map(|(public, name)| {
+        (public.identity.certificate.statement.device == device).then_some(name)
+    })
+}
+
+fn named_agents(
+    state: &FsPath,
+) -> impl Iterator<Item = (crate::endpoint::PublicBootstrap, String)> {
+    std::fs::read_dir(state.join("agents"))
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|entry| {
             let name = agent_name(&entry.path()).filter(|name| !name.is_empty())?;
             let public = std::fs::read(entry.path().join("endpoint-bootstrap.rce")).ok()?;
-            let public: crate::endpoint::PublicBootstrap = rtk_codec::from_slice(&public).ok()?;
-            Some((public.identity.credential.statement.principal_id, name))
+            Some((rtk_codec::from_slice(&public).ok()?, name))
         })
-        .collect()
 }
 /// A local name is short, lower-case and free of anything a shell or a path would interpret.
 pub fn valid_agent_name(name: &str) -> bool {
@@ -356,7 +375,13 @@ impl AgentState {
         let name = match std::fs::read_to_string(directory.join(AGENT_NAME)) {
             Ok(name) => Some(name),
             Err(error) => {
-                tracing::warn!(directory = %directory.display(), %error, "the name of an agent cannot be read");
+                rtk_env::log::note!(
+                    Error,
+                    rtk_env::log::Step::Agent,
+                    "agent name could not be read",
+                    outcome = Outcome::Failed,
+                    development_detail = rtk_env::log::causes(&error)
+                );
                 None
             }
         };
@@ -377,13 +402,13 @@ impl AgentState {
                 if error.outcome() == Outcome::NotFound
                     && directory.join(UNFINISHED).try_exists().unwrap_or(false) =>
             {
-                tracing::info!(directory = %directory.display(), "making this agent stopped before it had an identity");
+                rtk_env::log::failure(rtk_env::log::Step::Agent, &Outcome::NotFound);
                 if let Some(name) = name.filter(|name| !name.is_empty()) {
                     self.unfinished.insert(name, directory.to_owned());
                 }
             }
             Err(error) => {
-                tracing::warn!(directory = %directory.display(), name = name.as_deref().unwrap_or("unknown"), outcome = %error.outcome(), reason = error.reason().unwrap_or_default(), "an agent of this installation cannot open and stays off");
+                rtk_env::log::failure(rtk_env::log::Step::Agent, &error.outcome());
                 self.closed
                     .push((name, directory.to_owned(), error.outcome()));
             }
@@ -430,7 +455,13 @@ impl AgentState {
 /// disk, the next start completes it again.
 fn finished(directory: &FsPath) {
     if let Err(error) = unmark(directory) {
-        tracing::warn!(directory = %directory.display(), %error, "a complete agent is still marked as unfinished");
+        rtk_env::log::note!(
+            Error,
+            rtk_env::log::Step::Agent,
+            "could not remove the agent marker",
+            outcome = Outcome::Failed,
+            development_detail = rtk_env::log::causes(&error)
+        );
     }
 }
 
@@ -487,8 +518,9 @@ impl AgentDirectory {
         }
     }
     pub(crate) async fn withdraw_run(&self, tokens: &TokenRegistry, token: TokenId) {
-        self.0.lock().await.runs.remove(&token);
+        // A request already dispatched must never see a live token without its run binding.
         revoke_agent_token(tokens, token);
+        self.0.lock().await.runs.remove(&token);
     }
     pub(crate) async fn run(&self, token: TokenId) -> Option<RunBinding> {
         self.0.lock().await.runs.get(&token).cloned()
@@ -502,6 +534,26 @@ impl AgentDirectory {
             .values()
             .map(|(_, endpoint, state_dir)| (endpoint.clone(), state_dir.clone()))
             .collect()
+    }
+    /// Rotation destroys the old key even for agents that failed to open.
+    pub(crate) async fn rotation_directories(
+        &self,
+    ) -> Result<Vec<(rtk_types::PrincipalId, PathBuf)>> {
+        let state = self.0.lock().await;
+        if let Some((_, directory, outcome)) = state.closed.first() {
+            return Err(Error::Explained {
+                outcome: outcome.clone(),
+                reason: format!(
+                    "Cannot rotate custody while agent {} is closed",
+                    directory.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            });
+        }
+        Ok(state
+            .agents
+            .iter()
+            .map(|(&principal, (_, _, path))| (principal, path.clone()))
+            .collect())
     }
     /// Re-open existing identities and their sealed credentials before accepting API calls.
     /// Directory names are validated IDs; no caller supplies a filesystem path.
@@ -536,6 +588,10 @@ impl AgentDirectory {
             rtk_env::failpoint!("agents.open")
                 .map_err(|_| Error::refused(Outcome::Failed, "agent identity directory"))?;
             state.reopen(tokens, &entry.path(), &installation).await;
+        }
+        crate::secret_state::clear_staging(state_dir);
+        for (_, _, path) in state.agents.values() {
+            crate::secret_state::clear_staging(path);
         }
         drop(state);
         Ok(directory)
@@ -577,9 +633,49 @@ impl AgentDirectory {
         }
         for agent in self.endpoints().await {
             if let Err(error) = agent.attach_with(&owner).await {
-                tracing::warn!(principal = %agent.principal(), outcome = %error.outcome(), "agent remains offline");
+                rtk_env::log::failure(rtk_env::log::Step::Attach, &error.outcome());
             }
         }
+    }
+    /// Give every agent without a broker session one as soon as the installation has its own, until
+    /// `stop`. An installation that starts while its broker cannot be reached gets its session
+    /// later, and nobody runs `rtk up` for its agents then.
+    pub async fn keep_attached(self, stop: CancellationToken) {
+        const SOON: std::time::Duration = std::time::Duration::from_secs(5);
+        let mut wait = SOON;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            // One that is refused, as a revoked one is, is not asked about every few seconds.
+            wait = match self.attach_waiting(&stop).await {
+                true => SOON,
+                false => (wait * 2).min(std::time::Duration::from_secs(60)),
+            };
+        }
+    }
+    /// One round of [`Self::keep_attached`]: `false` when an agent could not be attached.
+    async fn attach_waiting(&self, stop: &CancellationToken) -> bool {
+        let Some(owner) = self.0.lock().await.installation.clone() else {
+            return true;
+        };
+        if owner.sequencer().await.is_err() {
+            return true;
+        }
+        let mut attached = true;
+        for agent in self.endpoints().await {
+            if stop.is_cancelled() {
+                break;
+            }
+            if agent.sequencer().await.is_err()
+                && let Err(error) = agent.attach_with(&owner).await
+            {
+                rtk_env::log::failure(rtk_env::log::Step::Attach, &error.outcome());
+                attached = false;
+            }
+        }
+        attached
     }
     pub async fn shutdown(&self) {
         for agent in self.endpoints().await {
@@ -608,7 +704,7 @@ impl AgentDirectory {
                 .await;
             // An agent whose state cannot be written keeps what it has; the others go on.
             if let Err(error) = configured {
-                tracing::warn!(principal = %endpoint.principal(), outcome = %error.outcome(), "an agent keeps its earlier operational settings");
+                rtk_env::log::failure(rtk_env::log::Step::Agent, &error.outcome());
             }
         }
         Ok(())
@@ -620,7 +716,7 @@ impl AgentDirectory {
         };
         for endpoint in self.endpoints().await {
             if let Err(error) = crate::consent::apply(&endpoint, &founder, config).await {
-                tracing::warn!(principal = %endpoint.principal(), outcome = %error.outcome(), "an agent keeps its earlier consent until the next round");
+                rtk_env::log::failure(rtk_env::log::Step::Consent, &error.outcome());
             }
         }
         Ok(())
@@ -636,7 +732,7 @@ impl AgentDirectory {
         let mut failure = None;
         for endpoint in endpoints {
             if let Err(error) = endpoint.endpoint().maintain_disclosure_details().await {
-                tracing::error!(outcome = %error.outcome(), "managed disclosure retirement overdue");
+                rtk_env::log::failure(rtk_env::log::Step::Disclosure, &error.outcome());
                 failure = Some(crate::ops::domain(error));
             }
         }
@@ -655,7 +751,7 @@ impl AgentDirectory {
         let endpoints = self.endpoints().await;
         for endpoint in endpoints {
             if let Err(error) = endpoint.refresh_broker_operator_labels().await {
-                tracing::warn!(outcome = %error.outcome(), "managed endpoint operator statement read failed");
+                rtk_env::log::failure(rtk_env::log::Step::Operator, &error.outcome());
             }
         }
     }
@@ -829,7 +925,7 @@ impl AgentDirectory {
         if owner.sequencer().await.is_ok()
             && let Err(error) = endpoint.attach_with(&owner).await
         {
-            tracing::warn!(%principal, outcome = %error.outcome(), "agent remains offline");
+            rtk_env::log::failure(rtk_env::log::Step::Attach, &error.outcome());
         }
         Ok(MintedAgent {
             token,
@@ -1110,7 +1206,8 @@ async fn local_post_within(
     payload: zeroize::Zeroizing<Vec<u8>>,
     limit: usize,
 ) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
-    tokio::time::timeout(deadline, async {
+    rtk_env::log::observe(rtk_env::log::Step::Ipc, Some(deadline), async {
+        tokio::time::timeout(deadline, async {
         let socket = rtk_ipc::connect_stream(socket).await?;
         if rtk_ipc::peer_credentials(&socket)?.uid != uid {
             return Err(Error::denied("local API server uid"));
@@ -1118,7 +1215,7 @@ async fn local_post_within(
         let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
             .await
             .map_err(|_| Error::refused(Outcome::TargetUnavailable, "local API connection"))?;
-        let request = http::Request::builder()
+        let mut request = http::Request::builder()
             .method("POST")
             .uri(path)
             .header(header::HOST, "localhost")
@@ -1126,6 +1223,7 @@ async fn local_post_within(
             .header(header::CONTENT_TYPE, content_type)
             .body(Body::from(Bytes::from_owner(payload)))
             .map_err(|_| Error::malformed("local API request"))?;
+        rtk_api::local_header(request.headers_mut());
         let exchange = async {
             let response = sender.send_request(request).await.map_err(|_| {
                 Error::refused(Outcome::OutcomeUnknown { reason: None }, "local API reply")
@@ -1154,6 +1252,8 @@ async fn local_post_within(
     })
     .await
     .map_err(|_| Error::refused(Outcome::TimedOut, "local API deadline"))?
+    })
+    .await
 }
 
 /// Read a bounded body straight into one zeroizing allocation of the announced length (or of the
@@ -1232,7 +1332,7 @@ impl crate::ops::DispatchContext {
         }
     }
     /// Take a step of the installation's owner about the consent of its own principal or of one of
-    /// its agents (`rtk consent review`, `block`, `widen`, `allow-pull`). An agent's own token is refused: an
+    /// its agents (`rtk consent review`, `reset`, `block`, `widen`, `allow-pull`). An agent's own token is refused: an
     /// agent does not extend by itself what its person once allowed.
     pub async fn consent_step(
         &self,
@@ -1256,6 +1356,29 @@ impl crate::ops::DispatchContext {
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "agent name"))?,
         };
         match request.step {
+            Step::Reset { code } => {
+                let operation = rtk_api::OperationId::ConsentReplace;
+                match crate::consent::reset(&runtime, code.as_deref()).await? {
+                    crate::consent::Loosening::Shown(id, text) => {
+                        reported(operation, Outcome::CeremonyRequired, Some(id), Some(&text))
+                    }
+                    crate::consent::Loosening::Signed(signed) => {
+                        let input = rtk_api::dto::ControllerStatementRequest {
+                            statement: rtk_api::dto::Rce::new(&*signed)
+                                .map_err(crate::ops::domain)?,
+                        };
+                        let mut context = self.clone();
+                        context.endpoint = Some(runtime);
+                        crate::ops::dispatch_with_caller(
+                            Some(caller),
+                            operation,
+                            rtk_api::Request::ConsentReplace(input),
+                            Arc::new(context),
+                        )
+                        .await
+                    }
+                }
+            }
             Step::Review { code } => {
                 let operation = rtk_api::OperationId::ConsentReplace;
                 match crate::consent::review(&runtime, code.as_deref()).await? {
@@ -1273,10 +1396,11 @@ impl crate::ops::DispatchContext {
                     ),
                 }
             }
-            Step::Widen { space, value, code } => shell_consent(
-                crate::consent::widen(&runtime, space, value, code.as_deref()).await?,
-                crate::consent::WIDENED,
-            ),
+            Step::Widen { space, value, code } => {
+                let (shown, effect) =
+                    crate::consent::widen(&runtime, space, value, code.as_deref()).await?;
+                shell_consent(shown, effect)
+            }
             Step::AllowPull {
                 space,
                 sender,
@@ -1319,7 +1443,13 @@ impl crate::ops::DispatchContext {
             for principal in crate::ceremony::people(&decision) {
                 let is = runtime.endpoint().who(principal).await;
                 let is = is.map_err(crate::ops::domain)?;
-                who.push_str(&format!("Who this is about: {is}.\n"));
+                if who.is_empty() {
+                    who.push_str("Local hints only (not covered by the code). Verify the IDs independently.\n");
+                }
+                who.push_str(&format!("  {is}.\n"));
+            }
+            if !who.is_empty() {
+                who.push_str("\nDecision covered by the code:\n");
             }
             let text = format!("{who}{}Code: {code}", rendered.text);
             return reported(
@@ -1636,7 +1766,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 Some(_) = doors.join_next(), if !doors.is_empty() => {},
                 Some(door) = async { match &mut self.doors { Some(doors) => doors.recv().await, None => None } } => {
-                    doors.spawn(serve_door(door, self.shared.clone()));
+                    doors.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,serve_door(door, self.shared.clone())));
                 },
                 accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
@@ -1644,7 +1774,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                             let mut state = Connection::new(self.shared.clone(), None);
                             state.administrator = peer.uid == rtk_ipc::ADMINISTRATORS
                                 && self.shared.uid != rtk_ipc::ADMINISTRATORS;
-                            tasks.spawn(connection(socket, state));
+                            tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, state)));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1652,7 +1782,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection::new(self.shared.clone(), Some(guard)))); },
+                        Ok((socket, guard)) => { tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, Connection::new(self.shared.clone(), Some(guard))))); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 }
@@ -1703,7 +1833,7 @@ async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
                 Ok((socket, peer)) if door_peer(namespace_init, peer, address) == Some(rtk_ipc::current_user_id()) => {
                     let mut state = Connection::new(shared.clone(), None);
                     state.door = Some(live.clone());
-                    tasks.spawn(connection(socket, state));
+                    tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, state)));
                 }
                 Ok(_) => {}
                 Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1932,7 +2062,9 @@ async fn consent_step<E: ApiExecutor>(
         Err(status) => return status.into_response(),
     };
     let operation = match &request.step {
-        crate::consent::Step::Review { .. } => rtk_api::OperationId::ConsentReplace,
+        crate::consent::Step::Review { .. } | crate::consent::Step::Reset { .. } => {
+            rtk_api::OperationId::ConsentReplace
+        }
         crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
         crate::consent::Step::Widen { .. } => rtk_api::OperationId::DerivativeConsentPublish,
         crate::consent::Step::AllowPull { .. } => rtk_api::OperationId::ConsentLoosen,
@@ -2158,12 +2290,12 @@ pub(crate) fn reported_with_retry(
         "operation": operation, "schema": operation.spec().schema_id(),
         "reply": { "status": "reported", "outcome": outcome,
             "result": null, "proposal_id": proposal,
-            "retry_after": if outcome == Outcome::Overloaded { Some(retry.unwrap_or(rtk_types::DurationMs::from_millis(100))) } else { None },
+            "retry_after": retry.or_else(|| (outcome == Outcome::Overloaded).then(|| rtk_types::DurationMs::from_millis(100))),
             "reason": reason }
     });
     if let Err(error) = validate(operation, &value) {
         // The caller must learn of the refusal, and whoever reads the log of which one it was.
-        tracing::error!(target: "rtk_service", ?operation, %outcome, ?reason, "a refusal outside its operation's contract");
+        rtk_env::log::failure(rtk_env::log::Step::Api, &outcome);
         return Err(error);
     }
     Ok(value)
@@ -2225,18 +2357,44 @@ async fn execute<E: ApiExecutor>(
     let deadline = match id {
         rtk_api::OperationId::Up => crate::supervisor::START_PATIENCE,
         OperationId::Enroll => ENROLL_DEADLINE,
-        _ => REQUEST_DEADLINE,
+        _ => secret_deadline(id).unwrap_or(REQUEST_DEADLINE),
     };
+    let span = rtk_env::log::Span::begin(rtk_env::log::Step::Api, Some(deadline));
     let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.reason())?,
+        Ok(Err(error)) => reported_with_retry(
+            id,
+            error.outcome(),
+            error.proposal(),
+            error.reason(),
+            error.retry_after(),
+        )?,
         Err(_) if id == OperationId::Enroll => {
             reported(id, Outcome::TimedOut, None, Some(ENROLL_TIMEOUT))?
         }
+        // Both paste waits together can reach the outer deadline.
+        Err(_) if id == OperationId::Paste => reported(
+            id,
+            Outcome::TimedOut,
+            None,
+            Some(crate::ops::link::PASTE_TIMEOUT),
+        )?,
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;
+    let outcome = value["reply"]["outcome"]
+        .as_str()
+        .and_then(|v| v.parse::<Outcome>().ok());
+    if let Some(outcome) = &outcome {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Policy,
+            "operation returned a refusal",
+            outcome
+        );
+    }
+    span.finish(outcome.as_ref());
     Ok(value)
 }
 /// The delegate a request names, if it came the way that delegate's requests come. No page in a
@@ -2256,6 +2414,48 @@ fn delegate<E: ApiExecutor>(state: &Connection<E>, headers: &HeaderMap) -> Optio
 async fn operation<E: ApiExecutor>(
     State(state): State<Connection<E>>,
     Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    use rtk_env::log::{self, Context, Step, Story};
+    let story = request
+        .headers()
+        .get(rtk_api::LOCAL_STORY)
+        .and_then(|v| v.to_str().ok())
+        .and_then(Story::local);
+    let context = Context::incoming(story);
+    let context = match rtk_api::operation(&name) {
+        Ok(spec) => rtk_api::operation_context(spec.id, context),
+        Err(_) => context,
+    };
+    context
+        .scope(async {
+            let response = serve_operation(state, name, request).await;
+            let status = response.status();
+            if !status.is_success() {
+                let (step, outcome) = match status {
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                        (Step::Authentication, Outcome::PolicyDenied)
+                    }
+                    StatusCode::REQUEST_TIMEOUT => (Step::Deadline, Outcome::TimedOut),
+                    StatusCode::INTERNAL_SERVER_ERROR => (Step::Api, Outcome::Failed),
+                    _ => (Step::Api, Outcome::Malformed),
+                };
+                log::note!(
+                    Refused,
+                    step,
+                    "local API rejected the request",
+                    status = status.as_u16(),
+                    outcome
+                );
+            }
+            response
+        })
+        .await
+}
+
+async fn serve_operation<E: ApiExecutor>(
+    state: Connection<E>,
+    name: String,
     request: Request,
 ) -> Response {
     let invocation = match mcp::Invocation::take(&state, request.headers()).await {
@@ -2354,6 +2554,7 @@ async fn operation<E: ApiExecutor>(
     if !watch {
         return json_response(value);
     }
+    let context = rtk_env::log::Context::current();
     let events = stream::unfold(
         (state, changes, Some(value), bytes, asking, false),
         move |(state, mut changes, initial, arguments, asking, ended)| async move {
@@ -2390,7 +2591,7 @@ async fn operation<E: ApiExecutor>(
                             tokio::select! {
                                 _ = state.shared.shutdown.cancelled() => Ok(None),
                                 _ = &mut expiry => Ok(None),
-                                result = execute(&state, &asking, request) => result.map(|value| active().then_some(value)),
+                                result = context.scope(execute(&state, &asking, request)) => result.map(|value| active().then_some(value)),
                             }
                         } else {
                             Err(Error::malformed("SSE request contract"))

@@ -43,6 +43,24 @@ pub(super) async fn dispatch(
         (OperationId::Rehearse, Request::Rehearse(_)) => {
             unavailable(operation, "rehearsal harness is linked by the CLI surface")
         }
+        (OperationId::StateList, Request::StateList(input)) => {
+            let offset = super::thread::offset(&input)?;
+            let (rows, more) = context
+                .endpoint()?
+                .endpoint()
+                .followed_register_slice(input.space, offset, input.limit as usize)
+                .await
+                .map_err(domain)?;
+            let next_cursor = (more > 0).then(|| offset.saturating_add(rows.len()).to_string());
+            let items = rows
+                .into_iter()
+                .map(|row| rtk_api::dto::FollowedRegisterRef {
+                    space: row.space,
+                    register: row.register,
+                })
+                .collect();
+            crate::api::completed(operation, rtk_api::dto::Page { items, next_cursor })
+        }
         (OperationId::StateRead, Request::StateRead(input))
         | (OperationId::StateWatch, Request::StateWatch(input)) => {
             let endpoint = context.endpoint()?;
@@ -115,6 +133,21 @@ pub(super) async fn dispatch(
         }
         _ => unavailable(operation, "diagnostic operation mismatch"),
     }
+}
+
+/// Scope the observation to this read. An absent or unreachable custodian gives no evidence.
+pub(super) async fn diagnostic_endpoint(
+    context: &DispatchContext,
+    endpoint: &rtk_sdk::Endpoint,
+) -> rtk_sdk::Endpoint {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let mut quorum = None;
+    if let Some(peer) = &context.custodian
+        && let Ok(GateAnswer::VQuorum(holds)) = peer.gate(GateCall::VQuorum).await
+    {
+        quorum = Some(holds);
+    }
+    endpoint.with_v_quorum(quorum)
 }
 
 async fn preflight(
@@ -192,27 +225,35 @@ async fn preflight_endpoint(
         return unavailable(operation, "preflight action mismatch");
     };
     let runtime = context.endpoint()?;
-    let draft = super::message::draft(context, &runtime, send, true).await?;
+    let replay = || {
+        crate::api::reported(
+            operation,
+            Outcome::Unknown,
+            None,
+            Some("this retry reuses an existing submission. There is no new delivery to predict"),
+        )
+    };
+    let idempotency_key = send.idempotency_key;
+    let super::message::Submission::New(draft) =
+        super::message::draft(context, &runtime, send, true).await?
+    else {
+        return replay();
+    };
     let copying = !draft.copies.is_empty();
-    let Some((preview, evaluated)) = runtime
-        .endpoint()
+    let Some((preview, evaluated)) = diagnostic_endpoint(context, runtime.endpoint())
+        .await
         .preview_submission(
             draft.compose,
             draft.copies,
             super::message::MAX_ATTACHMENT_BYTES,
             draft.deadlines,
-            draft.idempotency_key,
+            idempotency_key,
             draft.intent,
         )
         .await
         .map_err(domain)?
     else {
-        return crate::api::reported(
-            operation,
-            Outcome::Unknown,
-            None,
-            Some("this retry reuses an existing submission whose final delivery is unknown"),
-        );
+        return replay();
     };
     let mut result = evaluated_preflight(&evaluated.report)?;
     if draft.has_attachments {
@@ -427,8 +468,13 @@ async fn explain(
             }
             crate::api::completed(operation, result)?
         }
-        rtk_api::dto::ExplainTarget::Secret(id) => {
-            let panel = secret_panel(context, *id).await?;
+        rtk_api::dto::ExplainTarget::Secret(id)
+        | rtk_api::dto::ExplainTarget::SecretLedger { handle: id, .. } => {
+            let after = match &input.target {
+                rtk_api::dto::ExplainTarget::SecretLedger { after, .. } => *after,
+                _ => 0,
+            };
+            let panel = secret_page(context, *id, after).await?;
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
                 serde_json::to_value(&panel).map_err(|_| Error::malformed("secret metadata"))?,
@@ -438,7 +484,7 @@ async fn explain(
                     rtk_secrets::custody::CarryMode::S2Contained => rtk_api::dto::SecretMode::Contained, rtk_secrets::custody::CarryMode::S3 => rtk_api::dto::SecretMode::Readable },
                 budget_mode: match panel.policy.budget.mode { rtk_secrets::budget::BudgetMode::None => rtk_api::dto::SecretBudgetMode::None, rtk_secrets::budget::BudgetMode::Partitioned => rtk_api::dto::SecretBudgetMode::Partitioned,
                     rtk_secrets::budget::BudgetMode::Sequenced => rtk_api::dto::SecretBudgetMode::Sequenced },
-                spending: panel.ledger.iter().filter(|entry| matches!(entry.statement.event, rtk_custodian::LedgerEvent::Use) && entry.statement.outcome.is_none()).count() as u64,
+                spending: panel.performed,
                 policy: "owner-signed use policy; structured metadata and signed use ledger are in detail".into(), uses: panel.ledger.iter().filter_map(|entry| entry.statement.use_class.map(|use_class| rtk_api::dto::SecretUseTrace {
                     attempt: entry.statement.attempt, use_class, at: entry.statement.at, outcome: entry.statement.outcome.clone(),
                 })).collect(), relays: vec![], creation_path: panel.creation, echo_records: vec![] });
@@ -540,7 +586,7 @@ async fn explain(
             }
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
-                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked, "undelivered": view.undelivered.iter().rev().take(128).map(|job| serde_json::json!({"state": job.state, "at": job.at})).collect::<Vec<_>>()}),
+                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked, "last_ping_possible_duplicates": view.last_ping_possible_duplicates, "undelivered": view.undelivered.iter().rev().take(128).map(|job| serde_json::json!({"state": job.state, "at": job.at})).collect::<Vec<_>>()}),
             );
             result
                 .unknown
@@ -584,6 +630,10 @@ async fn explain(
                 );
             }
             crate::api::completed(operation, result)?
+        }
+        rtk_api::dto::ExplainTarget::Bound(rtk_types::Param::VQuorum) => {
+            let observed = diagnostic_endpoint(context, endpoint).await;
+            explain_endpoint(operation, input.clone(), &observed, evidence).await?
         }
         _ => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
     };
@@ -882,28 +932,43 @@ pub(super) async fn secret_panel(
     context: &DispatchContext,
     handle: rtk_types::SecretHandleId,
 ) -> Result<rtk_custodian::lifecycle::Explanation> {
+    secret_page(context, handle, 0).await
+}
+
+async fn secret_page(
+    context: &DispatchContext,
+    handle: rtk_types::SecretHandleId,
+    after: u64,
+) -> Result<rtk_custodian::lifecycle::Explanation> {
+    held_page(context, handle, after)
+        .await?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "secret metadata"))
+}
+
+async fn held_page(
+    context: &DispatchContext,
+    handle: rtk_types::SecretHandleId,
+    after: u64,
+) -> Result<Option<rtk_custodian::lifecycle::Explanation>> {
     let runtime = context.endpoint()?;
     let custodian = context
         .custodian
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
     match custodian
-        .gate(rtk_custodian::protocol::GateCall::Explain { handle })
+        .gate(rtk_custodian::protocol::GateCall::ExplainPage { handle, after })
         .await?
     {
         rtk_custodian::protocol::GateAnswer::Explained(panel)
             if panel.policy.creator == runtime.principal()
-                || panel
-                    .policy
-                    .recipients
-                    .iter()
-                    .any(|recipient| recipient.principal == runtime.principal()) =>
+                || panel.held_for == runtime.principal() =>
         {
-            Ok(panel)
+            Ok(Some(panel))
         }
         rtk_custodian::protocol::GateAnswer::Explained(_) => {
             Err(Error::refused(Outcome::NotFound, "secret metadata access"))
         }
+        rtk_custodian::protocol::GateAnswer::Refused(Outcome::NotFound) => Ok(None),
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
             Err(Error::refused(outcome, "secret metadata"))
         }
@@ -983,6 +1048,7 @@ async fn explain_endpoint(
                     &endpoint.controller_set().await.map_err(domain)?,
                 )
                 .map_err(|_| Error::malformed("controller set"))?,
+                unread_consent: endpoint.unread_consent().await.map_err(domain)?,
                 pending: endpoint
                     .pending_controller_changes()
                     .await
@@ -999,6 +1065,9 @@ async fn explain_endpoint(
                 .find(|key| key.id().is_ok_and(|key| key == id.into()))
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "controller key"))?;
             result.key = Some(rtk_api::dto::KeyView {
+                forge_advisories: Vec::new(),
+                signer_disclosure: None,
+                fingerprint: None,
                 key: id,
                 material: rtk_api::dto::Rce::new(key)
                     .map_err(|_| Error::malformed("controller key"))?,
@@ -1013,6 +1082,8 @@ async fn explain_endpoint(
                     .collect::<Result<_>>()?,
                 revoked: false,
                 external_status_checked_at: None,
+                external_status_warning: None,
+                attestations: Vec::new(),
             });
         }
         let external_key = result.key.as_ref().is_some_and(|key| {
@@ -1147,14 +1218,19 @@ async fn explain_endpoint(
     if entry.status == HistoryStatus::Own
         && let Some(outcome) = endpoint.denial(message).await.map_err(domain)?
     {
+        let mut meaning = String::from(
+            "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names.",
+        );
+        meaning.push_str(match outcome {
+            Outcome::EpochStale => " That device was let into the space again and may have missed that somebody restricted or withdrew what was asked before, so it does not begin. Cancel the request, because somebody else may still take it, and submit it again with a new key.",
+            Outcome::OutcomeUnknown { .. } => " That device does not take the request up, for example because it was let into the space again, and whether anybody acted on it is not known. Do not submit it again: cancel it or wait for its deadline, and have a person confirm with `rtk reconcile` whether it was done.",
+            _ => "",
+        });
         denials.push(rtk_api::dto::DenialTrace {
-                retry_after: None,
+            retry_after: None,
             outcome,
             published_reason: None,
-            meaning: Some(
-                "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names."
-                    .into(),
-            ),
+            meaning: Some(meaning),
         });
     }
     let receipts = endpoint.receipts(message).await.map_err(domain)?;
@@ -1180,7 +1256,10 @@ async fn explain_endpoint(
             rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
             rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
             rtk_proto::ReceiptKind::InjectedIntoContext => rtk_api::dto::TraceStage::Injected,
-            rtk_proto::ReceiptKind::AcknowledgedByAgent => rtk_api::dto::TraceStage::Acknowledged,
+            rtk_proto::ReceiptKind::AcknowledgedByAgent
+            | rtk_proto::ReceiptKind::AcknowledgedByEndpoint => {
+                rtk_api::dto::TraceStage::Acknowledged
+            }
             _ => continue,
         };
         lifecycle.push(rtk_api::dto::TraceStep {
@@ -1260,6 +1339,11 @@ async fn explain_endpoint(
         rtk_api::dto::ExplainResult {
             unknown: {
                 let mut missing = Vec::new();
+                if let Some(lost) = trace.reports_missing_through {
+                    missing.push(format!(
+                        "delivery reports in this space are incomplete through report {lost}"
+                    ));
+                }
                 if trace.roles.is_none() {
                     missing.push("role version at sequencing".into());
                 }
@@ -1279,6 +1363,23 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                let queue_claims: Vec<_> = endpoint
+                    .signed_receipts(message)
+                    .await
+                    .map_err(domain)?
+                    .into_iter()
+                    .filter(|r| r.statement.queue_device().is_some())
+                    .collect();
+                if !queue_claims.is_empty() {
+                    detail["queue_deletions"] = serde_json::to_value(queue_claims)
+                        .map_err(|_| Error::malformed("queue deletions"))?;
+                }
+                if let Some(proof) = endpoint.view_tombstone(message).await.map_err(domain)? {
+                    detail["view_tombstone"] = serde_json::to_value(proof)
+                        .map_err(|_| Error::malformed("view tombstone"))?;
+                }
+                detail["sender_privacy"] =
+                    Value::String(rtk_policy::SENDER_PRIVACY_STATEMENT.into());
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
@@ -1444,7 +1545,7 @@ async fn external_key_metadata(
     }
     let mut result = metadata_result(rtk_api::dto::ExplainTarget::Key(id));
     result.detail = Some(
-        serde_json::json!({"properties":properties,"binding_acceptance_scope":"Signature, algorithm, OpenPGP and WebAuthn properties describe the verified binding accepted by the identity authority. Current role and revocation status are separate observations.","external_status_stale":status.as_ref().map(|s|s.stale)}),
+        serde_json::json!({"properties":properties,"role_binding_evidence":rtk_types::EvidenceStatus::Unreviewed,"binding_acceptance_scope":"Signature, algorithm, OpenPGP and WebAuthn properties describe the verified binding accepted by the identity authority. Current role and revocation status are separate observations.","external_status_stale":status.as_ref().map(|s|s.stale).or_else(||accepted.then_some(key.external_status_warning.is_some()))}),
     );
     if diagram {
         let roles = key
@@ -1462,9 +1563,14 @@ async fn external_key_metadata(
                 .map_err(domain)?,
         );
     }
+    let attestation_only = !key.attestations.is_empty()
+        && key
+            .attestations
+            .iter()
+            .all(|a| a.purpose == rtk_proto::BindingRole::IdentityAttestation.kt_name());
     let revoked = key.revoked;
     result.key = Some(key);
-    if !kt_live && !revoked {
+    if !kt_live && !revoked && !attestation_only {
         return serde_json::to_value(rtk_api::dto::Response{operation,schema:operation.spec().schema_id(),reply:rtk_api::dto::Reply::Reported{outcome:Outcome::PolicyInputStale,result:Some(result),proposal_id:None,retry_after:None,reason:Some("Fresh witnessed KT role evidence is unavailable; binding acceptance and monitor observations are shown separately (PRD §4.11).".into())}}).map(Some).map_err(|_|Error::malformed("key evidence response"));
     }
     crate::api::completed(operation, result).map(Some)
@@ -1795,6 +1901,7 @@ fn evaluated_preflight(
         unknown.push("future approval signatures and consumption".into());
     }
     Ok(rtk_api::dto::PreflightResult {
+        conditions: report.conditions.clone(),
         unknown,
         snapshot: rtk_api::dto::PolicySnapshotId(report.snapshot_id.0),
         cached_only: matches!(
@@ -1843,6 +1950,7 @@ fn evaluated_preflight(
         ceremony_required: report.effect.ceremony_required,
         unavailable,
         andons: Vec::new(),
+        absence_warning: None,
         space_creation: None,
         template_policy: None,
     })
@@ -1875,6 +1983,11 @@ async fn preflight_other(
             .map_err(domain)?;
         let mut editable = create.clone();
         editable.policy = preview.policy;
+        editable.keep_little = false;
+        editable.default_burn = preview.default_burn.map(|burn| BurnChoice {
+            triggers: burn.triggers.triggers().to_vec(),
+            hide_until_floor: burn.hide_until_floor,
+        });
         editable.retention = preview.retention;
         editable.required_capabilities = preview.group.required.into_iter().collect();
         editable.kt_max_staleness = preview.kt_max_staleness;
@@ -1888,12 +2001,16 @@ async fn preflight_other(
                 .map_err(|_| Error::malformed("template preview"))?,
         );
         let result = PreflightResult {
+            conditions: Default::default(),
             unknown: vec![],
             snapshot: PolicySnapshotId(snapshot),
             cached_only: true,
             advisory: true,
             label,
-            open_paths: vec![],
+            open_paths: rtk_sdk::archive_warning(&preview.group.history)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
             label_history: vec![],
             destinations: vec![],
             recipients: vec![],
@@ -1907,6 +2024,7 @@ async fn preflight_other(
             unavailable: vec![],
             andons: vec![],
             template_policy: editable.policy.clone(),
+            absence_warning: create.keep_little.then(|| KEEP_LITTLE_WARNING.to_owned()),
             space_creation: Some(editable),
         };
         return crate::api::completed(operation, result);
@@ -1922,6 +2040,7 @@ async fn preflight_other(
         .rights;
     let mut registration = None;
     let mut secrets = Vec::new();
+    let mut use_effect = None;
     let mut capability = None;
     let (op, args, kind) = match &input.action {
         PreflightAction::Link(link) => {
@@ -2007,7 +2126,7 @@ async fn preflight_other(
             )
         }
         PreflightAction::Webhook(webhook) => {
-            super::webhook::check_registration(webhook, &rights, endpoint)?;
+            super::webhook::check_registration(webhook, &rights, endpoint).await?;
             registration = Some(RegistrationPrediction {
                 level: None,
                 kind: Some(RegistrationKind::Webhook(webhook.kind.clone())),
@@ -2184,36 +2303,32 @@ async fn preflight_other(
             )
         }
         PreflightAction::SecretUse(secret) => {
-            let panel = secret_panel(context, secret.handle).await?;
-            let clause = panel
-                .policy
+            // The creator can preview an upload before activation, or a
+            // confirmed use before the first delivery to custody. A denied
+            // panel never falls through to the local policy.
+            let (policy, ended) = match held_page(context, secret.handle, 0).await? {
+                Some(panel) => (panel.policy, panel.revoked || panel.burned),
+                None => {
+                    let record = crate::bound_use::usable(context, secret.handle).await?;
+                    if record.space != secret.space || record.policy.creator != me {
+                        return Err(Error::refused(Outcome::NotFound, "secret metadata"));
+                    }
+                    (record.policy, false)
+                }
+            };
+            let clause = policy
                 .uses
                 .iter()
                 .find(|clause| clause.name == secret.use_name)
                 .ok_or_else(|| Error::refused(Outcome::PolicyDenied, "secret use policy"))?;
-            // What the use signs beside its typed parameters: a document or a request by digest, and
-            // a provider call's reservation.
-            let mut parameters = match secret.args.get("parameters") {
-                None => Default::default(),
-                Some(given) => rtk_custodian::adapter::typed_parameters(
-                    serde_json::from_value(given.clone())
-                        .map_err(|_| Error::malformed("secret use parameters"))?,
-                )
-                .map_err(domain)?,
-            };
-            for (given, signed) in [
-                ("content_base64", "content_sha256"),
-                ("request", "content_sha256"),
-                ("budget", "reservation_sha256"),
-            ] {
-                if secret.args.get(given).is_some() {
-                    parameters.insert(
-                        signed.into(),
-                        rtk_secrets::policy::Parameter::Text("0".repeat(64)),
-                    );
-                }
-            }
-            clause.validate_parameters(&parameters).map_err(domain)?;
+            use_effect = Some(clause.effect);
+            #[cfg(feature = "notify")]
+            let outcome = crate::secret_use::preview(secret, context)
+                .await
+                .err()
+                .map(|error| error.outcome());
+            #[cfg(not(feature = "notify"))]
+            let outcome = Some(Outcome::CapabilityAbsent);
             secrets.push(SecretPrediction {
                 principal: me,
                 mode: if matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }) {
@@ -2224,12 +2339,7 @@ async fn preflight_other(
                 use_class: Some(clause.class),
                 reveal_equivalent: clause.class
                     == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4),
-                outcome: if panel.revoked || panel.burned || panel.handle.expiry() <= endpoint.now()
-                {
-                    Some(Outcome::PolicyDenied)
-                } else {
-                    None
-                },
+                outcome: outcome.or_else(|| ended.then_some(Outcome::PolicyDenied)),
             });
             (
                 "secret.use".into(),
@@ -2258,6 +2368,7 @@ async fn preflight_other(
     } else {
         (kind, None)
     };
+    let endpoint = diagnostic_endpoint(context, endpoint).await;
     let evaluated = if let PreflightAction::Notify(notify) = &input.action {
         let platform = super::notify::notify_platform(notify.platform).ok_or_else(|| {
             Error::refused(Outcome::CapabilityAbsent, "notify platform milestone")
@@ -2315,6 +2426,17 @@ async fn preflight_other(
         registration.forbidding_rule = link.forbidden_reason.map(|rule| format!("{rule:?}"));
     }
     result.registration = registration;
+    if let Some(effect) = use_effect {
+        result.effect = effect;
+        result.unknown.push("Existing request results, live authority, custodian limits and budget reservations are checked at execution".into());
+        if secrets
+            .iter()
+            .any(|prediction| prediction.outcome == Some(Outcome::CeremonyRequired))
+        {
+            result.approval_required = true;
+            result.ceremony_required = true;
+        }
+    }
     result.secrets = secrets;
     crate::api::completed(operation, result)
 }
@@ -2374,11 +2496,9 @@ fn secret_item(
 ) -> Result<rtk_explain::explain::Item> {
     use rtk_explain::explain::*;
     let policy = &panel.policy;
-    let guarantee = |id| {
-        rtk_labels::guarantees::evaluate(id, &rtk_labels::Bounds::ok(), &Default::default(), None)
-            .map_err(domain)
-    };
-    let mut spent = std::collections::BTreeMap::new();
+    let mut facts = rtk_labels::guarantees::Observations::default();
+    facts.record_v_quorum(panel.v_quorum);
+    let guarantee = |id| facts.view(id, None).map_err(domain);
     let mut uses = Vec::new();
     let mut echoes = Vec::new();
     for signed in &panel.ledger {
@@ -2404,16 +2524,6 @@ fn secret_item(
             },
             _ => UseCharge::Uncounted,
         };
-        if let Some(stamp) = entry.stamp {
-            spent.insert(
-                rtk_codec::to_vec(&stamp).map_err(|_| Error::malformed("secret spend stamp"))?,
-                match stamp {
-                    rtk_secrets::budget::SpendStamp::Sequenced { uses, .. } => uses,
-                    rtk_secrets::budget::SpendStamp::Partitioned { .. } => 1,
-                    _ => 0,
-                },
-            );
-        }
         uses.push(SecretUse {
             at: entry.at,
             class,
@@ -2453,7 +2563,7 @@ fn secret_item(
                 rtk_secrets::budget::BudgetMode::Sequenced => SecretBudgetMode::Sequenced,
             },
             count: policy.budget.count,
-            spent: spent.values().copied().sum(),
+            spent: panel.spent,
             remaining_as_of: now,
             rates: vec![],
             aggregate_rate: None,

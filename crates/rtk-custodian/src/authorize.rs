@@ -44,7 +44,9 @@ impl HandleRecord {
                     .map(|relay| &relay.statement.child),
             );
             parents.flat_map(|parent| &parent.recipients).any(|r| {
-                r.custodian == relay.statement.source && is_revoked(r.principal.as_bytes())
+                r.custodian == relay.statement.source
+                    && (is_revoked(r.principal.as_bytes())
+                        || r.device.is_some_and(|id| is_revoked(id.as_bytes())))
             })
         });
         if is_revoked(policy.creator.as_bytes())

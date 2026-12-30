@@ -34,6 +34,7 @@ pub struct DelegateContext {
     bearer: bool,
     request: RequestId,
     pub(crate) typed_request: Option<RequestId>,
+    pub(crate) gateway_use: bool,
 }
 impl DelegateContext {
     pub fn new(
@@ -50,6 +51,7 @@ impl DelegateContext {
             bearer,
             request,
             typed_request: None,
+            gateway_use: false,
         }
     }
     pub fn principal(&self) -> PrincipalId {
@@ -144,6 +146,18 @@ pub(crate) fn hold(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     ctx.tx.put(REVOKED, principal.as_bytes(), &true)
 }
 impl DelegatedEndpoint {
+    /// Upper bound for a registration. Execution still needs current authorization.
+    pub async fn credential_expiry(&self, space: SpaceId) -> Result<rtk_types::Timestamp> {
+        self.endpoint
+            .run(move |ctx| {
+                let token = &ctx.delegate.as_ref().ok_or(Outcome::PolicyDenied)?.token;
+                let record = crate::space::load(ctx.tx, space)?;
+                let issuer = crate::capability::issuer(ctx, &record, token)?;
+                Ok(rtk_policy::capability_expiry(token, issuer.root)?)
+            })
+            .await
+    }
+
     pub async fn request(
         &self,
         id: RequestId,
@@ -377,6 +391,9 @@ pub(crate) fn authority_registry(ctx: &Ctx<'_>, op: &str) -> Result<rtk_policy::
 
 pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()> {
     let delegate = ctx.delegate.as_ref().ok_or(Outcome::PolicyDenied)?;
+    if delegate.bearer {
+        crate::withdrawal::require_named(ctx.tx, "reach.r1")?;
+    }
     if delegate.bearer && delegate.holder != ctx.inner.keys().verifying_key() {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -658,6 +675,14 @@ pub(crate) fn record(
             "delegate-request",
             &rtk_codec::to_vec(&(compose.space, request))?,
             &delegate.principal,
+        )?;
+    }
+    // Only the exact request our gate admitted gets own-operation consent.
+    if delegate.gateway_use && attribution.operation == "secret.use" {
+        ctx.tx.put(
+            "gateway-use",
+            &id.0,
+            &(delegate.principal, attribution.capability_digest),
         )?;
     }
     let signed = Signed::sign(attribution.clone(), ctx.inner.keys().signing())?;

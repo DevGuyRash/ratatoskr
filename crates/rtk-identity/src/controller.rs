@@ -12,7 +12,7 @@ use rtk_proto::{
 use rtk_types::{ControllerSeparation, DeviceId, DurationMs, Param, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::core::{DeviceSet, JournalPoint};
+use crate::core::{DeviceSet, JournalPoint, KeySince};
 use crate::error::IdentityError;
 use crate::handles::ExternalRoleBinding;
 use crate::org::{IdentityAuthorityKeyCertificate, OrgRoot};
@@ -96,7 +96,9 @@ pub fn statement_risk(statement: &rtk_proto::ControllerStatement) -> StatementRi
         ControllerStatementBody::ConsentNarrow(_)
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. } => StatementRisk::Routine,
-        ControllerStatementBody::ConsentLoosen(_)
+        ControllerStatementBody::ConsentSealed(_)
+        | ControllerStatementBody::ConsentReset { .. }
+        | ControllerStatementBody::ConsentLoosen(_)
         | ControllerStatementBody::ConsentReplace(_)
         | ControllerStatementBody::ControllerChange { .. }
         | ControllerStatementBody::DerivativeRelax { .. }
@@ -252,7 +254,7 @@ fn verify_controller_signature(
         signature,
         statement.statement.principal,
         statement.statement.statement_class(),
-        &statement.statement,
+        &*statement.statement.closed(),
         bindings,
         now,
         sequenced,
@@ -296,7 +298,9 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
     }
     match (key, signature) {
         (
-            KeyMaterial::Ed25519(key) | KeyMaterial::ExternalEd25519(key),
+            KeyMaterial::Ed25519(key)
+            | KeyMaterial::ExternalEd25519(key)
+            | KeyMaterial::CloudKms { key, .. },
             ControllerSignature::Ed25519(signature),
         ) => Ok(key.verify(class, value, signature).is_ok()),
         (KeyMaterial::Ssh(public), ControllerSignature::Sshsig(armored)) => {
@@ -495,7 +499,9 @@ pub fn apply_controller_change(
     let mut keys = set.keys().to_vec();
     match change {
         ControllerSetChange::AddKey(key) => {
-            if let KeyMaterial::Ed25519(candidate) | KeyMaterial::ExternalEd25519(candidate) = key
+            if let KeyMaterial::Ed25519(candidate)
+            | KeyMaterial::ExternalEd25519(candidate)
+            | KeyMaterial::CloudKms { key: candidate, .. } = key
                 && device_keys.iter().any(|device| device == candidate)
             {
                 return Err(IdentityError::PolicyDenied);
@@ -516,7 +522,9 @@ pub fn apply_controller_change(
             }
         }
         ControllerSetChange::ReplaceKey { old, new } => {
-            if let KeyMaterial::Ed25519(candidate) | KeyMaterial::ExternalEd25519(candidate) = new
+            if let KeyMaterial::Ed25519(candidate)
+            | KeyMaterial::ExternalEd25519(candidate)
+            | KeyMaterial::CloudKms { key: candidate, .. } = new
                 && device_keys.iter().any(|device| device == candidate)
             {
                 return Err(IdentityError::PolicyDenied);
@@ -656,7 +664,7 @@ fn has_authority_veto(
 /// signed by a device that was a member of the authenticated set where the veto was sequenced.
 /// Every candidate is checked, so a forged or late veto never masks a valid one, and a later
 /// removal of the vetoing device never takes the veto back.
-pub(crate) fn has_device_veto(
+fn has_device_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
     vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
@@ -664,24 +672,47 @@ pub(crate) fn has_device_veto(
     now: Timestamp,
     window: &Range<Timestamp>,
 ) -> bool {
-    vetoes.iter().any(|(signed, veto_at)| {
+    first_device_veto(principal, change_digest, vetoes, device_set, now, window).is_some()
+}
+
+/// Where the first of them is, as [`has_device_veto`] says.
+pub(crate) fn first_device_veto(
+    principal: PrincipalId,
+    change_digest: [u8; 32],
+    vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
+    device_set: &DeviceSet,
+    now: Timestamp,
+    window: &Range<Timestamp>,
+) -> Option<JournalPoint> {
+    let mut vetoes = vetoes.iter();
+    let first = vetoes.find(|(signed, veto_at)| {
         window.contains(&veto_at.at)
             && veto_at.at <= now
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
-            && device_set
-                .active_device_keys_at(*veto_at)
-                .any(|key| signed.verify(&key).is_ok())
-    })
+            && {
+                let keys: Vec<_> = device_set.active_device_keys_at(*veto_at).collect();
+                crate::known::verify_any(signed, &keys)
+            }
+    });
+    first.map(|(_, veto_at)| *veto_at)
 }
 
-/// Whether any of `vetoes` is an objection to the recovery `digest`, which the journal holds first
-/// at `announced` and which brought the device `recovered` (§4.6). Whoever was in the set
-/// immediately before may object until `window` ends, also once a device of that recovery removed
+/// How many signatures are checked to find out whether anybody objected to a recovery. An objection does
+/// not say whose it is, so each is checked with every key that could have signed it. Whoever may write to
+/// the journal could keep everybody busy with objections that nobody signed. After so many checks the
+/// recovery counts as objected to since the first of them: to ignore the rest would let whoever holds a
+/// stolen code drown the one objection that counts. Somebody with ten devices is that far after 800
+/// objections that none of them signed.
+pub(crate) const OBJECTION_CHECKS: usize = 8_192;
+
+/// Where the first of `vetoes` is, which are in journal order, that objects to the recovery `digest`. The
+/// journal holds that first at `announced`, and it brought the device `recovered` (§4.6). Whoever was in
+/// the set immediately before may object until `window` ends, also once a device of that recovery removed
 /// it: otherwise whoever holds a stolen code could silence everybody before they read of it. A
 /// device that was removed earlier has no voice, and neither has whom the recovery brought.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn has_objection(
+pub(crate) fn first_objection(
     principal: PrincipalId,
     digest: [u8; 32],
     vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
@@ -690,25 +721,54 @@ pub(crate) fn has_objection(
     recovered: DeviceId,
     now: Timestamp,
     window: &Range<Timestamp>,
-) -> bool {
-    vetoes.iter().any(|(signed, veto_at)| {
+) -> Option<JournalPoint> {
+    let named = vetoes.iter().filter(|(signed, veto_at)| {
         window.contains(&veto_at.at)
             && veto_at.at <= now
             && signed.statement.principal == principal
             && signed.statement.change == digest
-            && device_set
-                .members_before(announced)
-                .filter(|device| device_set.recovered_through(*device) != Some(recovered))
-                // With the key it had then, or one it rotated to until the journal held this. The
-                // broker takes an objection by the same rule (`rtk-broker` `identity.rs`).
-                .flat_map(|device| device_set.device_keys_between(device, announced, *veto_at))
-                .any(|key| signed.verify(&key).is_ok())
-    })
+    });
+    let mut named = named.peekable();
+    let first = named.peek()?.1;
+    let devices = device_set.members_before(announced);
+    let keys: Vec<_> = devices
+        .flat_map(|device| objects_with(device_set, device, announced, recovered))
+        .collect();
+    let mut checks = 0;
+    for (signed, veto_at) in named {
+        let keys = keys.iter().filter(|key| device_set.held_by(key, *veto_at));
+        let keys: Vec<_> = keys.map(|key| key.key).collect();
+        if crate::known::verify_any(signed, &keys) {
+            return Some(*veto_at);
+        }
+        checks += keys.len();
+        if checks > OBJECTION_CHECKS {
+            return Some(first);
+        }
+    }
+    None
+}
+
+/// The keys `device` can object with to the recovery that brought `recovered`, which the journal holds at
+/// `announced`: the one it had then, and each it rotated to until the journal held the objection. The
+/// broker takes an objection by the same rule (`rtk-broker` `identity.rs`).
+pub(crate) fn objects_with(
+    device_set: &DeviceSet,
+    device: DeviceId,
+    announced: JournalPoint,
+    recovered: DeviceId,
+) -> Vec<KeySince> {
+    if !device_set.member_before(device, announced)
+        || device_set.recovered_through(device) == Some(recovered)
+    {
+        return Vec::new();
+    }
+    device_set.keys_from(device, announced)
 }
 
 /// Whether any of `vetoes` is a veto of `change_digest` by the recovery signer in force where the
 /// veto was sequenced, inside `window`; a later rotation of the signer never takes it back.
-pub(crate) fn has_recovery_veto(
+fn has_recovery_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
     vetoes: &[(Signed<RecoveryControllerVeto>, JournalPoint)],
@@ -716,15 +776,29 @@ pub(crate) fn has_recovery_veto(
     now: Timestamp,
     window: &Range<Timestamp>,
 ) -> bool {
-    vetoes.iter().any(|(signed, veto_at)| {
+    first_recovery_veto(principal, change_digest, vetoes, device_set, now, window).is_some()
+}
+
+/// Where the first of them is, as [`has_recovery_veto`] says.
+pub(crate) fn first_recovery_veto(
+    principal: PrincipalId,
+    change_digest: [u8; 32],
+    vetoes: &[(Signed<RecoveryControllerVeto>, JournalPoint)],
+    device_set: &DeviceSet,
+    now: Timestamp,
+    window: &Range<Timestamp>,
+) -> Option<JournalPoint> {
+    let mut vetoes = vetoes.iter();
+    let first = vetoes.find(|(signed, veto_at)| {
         window.contains(&veto_at.at)
             && veto_at.at <= now
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
             && device_set
                 .recovery_key_at(*veto_at)
-                .is_some_and(|key| signed.verify(&key).is_ok())
-    })
+                .is_some_and(|key| crate::known::verify(signed, &key).is_ok())
+    });
+    first.map(|(_, veto_at)| *veto_at)
 }
 
 /// Evaluates a signed controller-set change under path 1 (threshold) or path 2 (one key plus

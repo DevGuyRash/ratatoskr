@@ -7,6 +7,7 @@
 //! manifests is `rtk-policy`'s; thresholds, objection windows and external-key verification are
 //! `rtk-identity`'s.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
@@ -328,6 +329,8 @@ pub enum BindingRole {
     /// (§4.11 "source authentication of signed inbound email", §17.6). It authorizes nothing else:
     /// no statement, no recovery, and nothing is encrypted to it.
     MailSigning,
+    /// A two-way identity statement only. Grants no authority (§4.11).
+    IdentityAttestation,
 }
 
 impl BindingRole {
@@ -338,6 +341,7 @@ impl BindingRole {
             Self::RecoverySigner => "recovery-signer",
             Self::MailEncryption => "mail-encryption",
             Self::MailSigning => "mail-signing",
+            Self::IdentityAttestation => "identity-attestation",
         }
     }
     /// The role a key-transparency attribute names, if it names one.
@@ -347,6 +351,7 @@ impl BindingRole {
             Self::RecoverySigner,
             Self::MailEncryption,
             Self::MailSigning,
+            Self::IdentityAttestation,
         ]
         .into_iter()
         .find(|role| role.kt_name() == name)
@@ -384,10 +389,25 @@ pub enum AskAnswer {
 pub enum ControllerStatementBody {
     /// `consent:narrow` signed by a controller.
     ConsentNarrow(ConsentManifest),
+    /// A `consent:loosen`, `consent:replace`, bridge opt-in or `derivative-relax`, as it is signed for
+    /// the journal: the other forms of these say to everybody what they change.
+    ConsentSealed(SealedConsent),
     /// `consent:loosen`; names its base version.
     ConsentLoosen(ConsentManifest),
     /// `consent:replace`.
     ConsentReplace(ConsentManifest),
+    /// The `consent:replace` of somebody who cannot name the version in force, because what an earlier
+    /// sealed statement says is known on none of their devices any more. It takes the place of every
+    /// consent statement journaled before it, whatever those say.
+    ConsentReset {
+        /// The digest of the last consent statement in the principal's identity journal, sealed or
+        /// not and whatever became of it; none where there is none. The reset counts only while that
+        /// is the last one.
+        follows: Option<[u8; 32]>,
+        /// What holds from then on. It names no base version, and its number is given by its place in
+        /// the journal.
+        manifest: ConsentManifest,
+    },
     /// `controller:change`.
     ControllerChange {
         /// The set version changed.
@@ -459,6 +479,172 @@ pub enum ControllerStatementBody {
     RoleBinding(RoleBinding),
 }
 
+/// What a sealed consent statement says, with the random bytes that keep anybody from guessing it
+/// from its commitment. It stays between the principal's own devices, its controllers and those who
+/// sign with them, and is part of neither the signed bytes nor any journal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "OpeningParts")]
+pub struct ConsentOpening {
+    salt: [u8; 32],
+    body: Box<ControllerStatementBody>,
+}
+
+#[derive(Deserialize)]
+struct OpeningParts {
+    salt: [u8; 32],
+    body: Box<ControllerStatementBody>,
+}
+
+impl TryFrom<OpeningParts> for ConsentOpening {
+    type Error = &'static str;
+
+    /// Nothing but what is sealed for its own sake: a change of the controllers that nobody else
+    /// could read, or one seal in another, is none.
+    fn try_from(OpeningParts { salt, body }: OpeningParts) -> Result<Self, Self::Error> {
+        if !body.is_readable_consent() {
+            return Err("sealed statement of another kind");
+        }
+        Ok(Self { salt, body })
+    }
+}
+
+impl ConsentOpening {
+    /// What it says.
+    pub fn body(&self) -> &ControllerStatementBody {
+        &self.body
+    }
+
+    /// The commitment that the controllers sign in its place.
+    pub fn commitment(&self) -> Result<[u8; 32], ProtoError> {
+        tagged_digest("ratatoskr.consent-commitment", self)
+    }
+}
+
+impl core::fmt::Debug for ConsentOpening {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConsentOpening").finish_non_exhaustive()
+    }
+}
+
+/// A consent statement as everybody may see it (§12.9, §3.3): that there is one, and nothing of what
+/// it says. Whoever holds the opening beside it can read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SealedParts")]
+pub struct SealedConsent {
+    commitment: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opening: Option<ConsentOpening>,
+}
+
+#[derive(Deserialize)]
+struct SealedParts {
+    commitment: [u8; 32],
+    #[serde(default)]
+    opening: Option<ConsentOpening>,
+}
+
+impl TryFrom<SealedParts> for SealedConsent {
+    type Error = &'static str;
+
+    fn try_from(parts: SealedParts) -> Result<Self, Self::Error> {
+        let mut sealed = Self {
+            commitment: parts.commitment,
+            opening: None,
+        };
+        if let Some(opening) = parts.opening
+            && !sealed.open(opening)
+        {
+            return Err("opening of another consent statement");
+        }
+        Ok(sealed)
+    }
+}
+
+impl SealedConsent {
+    /// What the controllers signed.
+    pub fn commitment(&self) -> [u8; 32] {
+        self.commitment
+    }
+
+    /// What it says, where that is known here.
+    pub fn opening(&self) -> Option<&ConsentOpening> {
+        self.opening.as_ref()
+    }
+
+    /// Put `opening` beside it, if it is the one that was committed to.
+    pub fn open(&mut self, opening: ConsentOpening) -> bool {
+        let fits = opening
+            .commitment()
+            .is_ok_and(|commitment| commitment == self.commitment);
+        if fits {
+            self.opening = Some(opening);
+        }
+        fits
+    }
+}
+
+impl ControllerStatementBody {
+    /// Whether this says in the clear what only the principal's own devices may know (§3.3): a version
+    /// of its manifest, an opt-in that becomes a rule of it, or what may be derived from a message of
+    /// a space that not everybody who reads the principal's journal is in. It is signed sealed
+    /// ([`Self::sealed`]) for the journal. Entries from before that hold it as it is.
+    pub fn is_readable_consent(&self) -> bool {
+        matches!(
+            self,
+            Self::ConsentLoosen(_)
+                | Self::ConsentReplace(_)
+                | Self::ConsentReset { .. }
+                | Self::BridgeOptIn { .. }
+                | Self::DerivativeRelax { .. }
+                | Self::DerivativeLoosen { .. }
+        )
+    }
+
+    /// Whether this may change what the principal accepts, as far as anybody can tell who does not
+    /// know what a sealed one says. What a [`Self::ConsentReset`] follows is one of these.
+    pub fn is_consent_change(&self) -> bool {
+        matches!(self, Self::ConsentSealed(_)) || self.is_readable_consent()
+    }
+
+    /// The form a controller signs for the journal: this, or for a readable consent the commitment to
+    /// it with its opening beside it.
+    pub fn sealed(self, rng: &mut dyn rtk_crypto::Rng) -> Result<Self, ProtoError> {
+        if !self.is_readable_consent() {
+            return Ok(self);
+        }
+        let mut salt = [0; 32];
+        rng.fill_bytes(&mut salt);
+        let opening = ConsentOpening {
+            salt,
+            body: Box::new(self),
+        };
+        Ok(Self::ConsentSealed(SealedConsent {
+            commitment: opening.commitment()?,
+            opening: Some(opening),
+        }))
+    }
+
+    /// What this says: the opening's body for a sealed consent whose opening is here, and itself for
+    /// everything else.
+    pub fn opened(&self) -> &Self {
+        match self {
+            Self::ConsentSealed(sealed) => sealed.opening().map_or(self, ConsentOpening::body),
+            _ => self,
+        }
+    }
+
+    /// The version of the manifest that a loosening, replacement or reset puts in force, where it can
+    /// be read here.
+    pub fn next_manifest(&self) -> Option<&ConsentManifest> {
+        match self.opened() {
+            Self::ConsentLoosen(next)
+            | Self::ConsentReplace(next)
+            | Self::ConsentReset { manifest: next, .. } => Some(next),
+            _ => None,
+        }
+    }
+}
+
 /// A controller statement: who it is for, what it says, and when it was signed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerStatement {
@@ -470,9 +656,30 @@ pub struct ControllerStatement {
     pub signed_at: Timestamp,
 }
 
+impl ControllerStatement {
+    /// This without the opening of a sealed consent: what is signed, digested and journaled.
+    pub fn closed(&self) -> Cow<'_, Self> {
+        match &self.body {
+            ControllerStatementBody::ConsentSealed(sealed) if sealed.opening.is_some() => {
+                Cow::Owned(Self {
+                    principal: self.principal,
+                    body: ControllerStatementBody::ConsentSealed(SealedConsent {
+                        commitment: sealed.commitment,
+                        opening: None,
+                    }),
+                    signed_at: self.signed_at,
+                })
+            }
+            _ => Cow::Borrowed(self),
+        }
+    }
+}
+
 impl Statement for ControllerStatement {
     fn statement_class(&self) -> StatementClass {
         match self.body {
+            ControllerStatementBody::ConsentSealed(_) => classes::CONTROLLER_CONSENT_SEALED,
+            ControllerStatementBody::ConsentReset { .. } => classes::CONTROLLER_CONSENT_RESET,
             ControllerStatementBody::ConsentNarrow(_) => classes::CONTROLLER_CONSENT_NARROW,
             ControllerStatementBody::ConsentLoosen(_) => classes::CONTROLLER_CONSENT_LOOSEN,
             ControllerStatementBody::ConsentReplace(_) => classes::CONTROLLER_CONSENT_REPLACE,
@@ -527,11 +734,20 @@ pub struct SignedControllerStatement {
 }
 
 impl SignedControllerStatement {
-    /// The exact bytes every controller signature covers: `RCE(tag) ‖ RCE(statement)`.
+    /// This without the opening of a sealed consent, as everybody may see it.
+    pub fn closed(&self) -> Self {
+        Self {
+            statement: self.statement.closed().into_owned(),
+            signatures: self.signatures.clone(),
+        }
+    }
+
+    /// The exact bytes every controller signature covers: `RCE(tag) ‖ RCE(statement)`, the statement
+    /// [closed](ControllerStatement::closed).
     pub fn signed_bytes(&self) -> Result<Vec<u8>, ProtoError> {
         Ok(rtk_crypto::signed_bytes(
             self.statement.statement_class(),
-            &self.statement,
+            &*self.statement.closed(),
         )?)
     }
 
@@ -553,7 +769,7 @@ impl SignedControllerStatement {
             let id = KeyMaterial::Ed25519(key.verifying_key()).id()?;
             signatures.push((
                 id,
-                ControllerSignature::Ed25519(key.sign(class, &statement)?),
+                ControllerSignature::Ed25519(key.sign(class, &*statement.closed())?),
             ));
         }
         Ok(SignedControllerStatement {
@@ -566,16 +782,17 @@ impl SignedControllerStatement {
     pub fn verify_ed25519(&self, key: &VerifyingKey) -> Result<bool, ProtoError> {
         let id = KeyMaterial::Ed25519(*key).id()?;
         let class = self.statement.statement_class();
+        let statement = self.statement.closed();
         Ok(self.signatures.iter().any(|(signer, signature)| {
             *signer == id
                 && matches!(signature, ControllerSignature::Ed25519(sig)
-                    if key.verify(class, &self.statement, sig).is_ok())
+                    if key.verify(class, &*statement, sig).is_ok())
         }))
     }
 
     /// The digest a veto names.
     pub fn digest(&self) -> Result<[u8; 32], ProtoError> {
-        tagged_digest("ratatoskr.controller-statement", self)
+        tagged_digest("ratatoskr.controller-statement", &self.closed())
     }
 }
 
@@ -601,5 +818,42 @@ impl core::fmt::Debug for BrokerConsentFilter {
             .field("principal", &self.manifest.principal)
             .field("version", &self.manifest.version)
             .finish_non_exhaustive()
+    }
+}
+
+/// A device requests reissue of its current version (§25 F3). No manifest crosses the broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentRenewal {
+    /// Subject and requesting device.
+    pub principal: PrincipalId,
+    /// Active device of the agent.
+    pub device: DeviceId,
+    /// The local version the service signature must replace.
+    pub base_version: u64,
+    /// Date of the requested controller signature.
+    pub at: Timestamp,
+}
+
+impl Statement for ConsentRenewal {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.consent-renewal", KeyClass::Device)
+    }
+}
+
+/// Authority receipt for a routine approval (§25 F3). Both ends reconstruct the signed
+/// statement independently, from the reviewed rules and the rules still in force respectively.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentReissue {
+    /// Exact requested version, device and signing time.
+    pub request: ConsentRenewal,
+    /// Security owner's original review time, unchanged by reissue.
+    pub reviewed_at: Timestamp,
+    /// Approval service signature over the reconstructed replacement.
+    pub signatures: Vec<(ControllerKeyId, ControllerSignature)>,
+}
+
+impl Statement for ConsentReissue {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.consent-reissue", KeyClass::IdentityAuthority)
     }
 }

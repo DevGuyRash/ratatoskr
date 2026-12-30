@@ -5,6 +5,8 @@
 //! an included message and on the loss of the creator's authority.
 
 mod common;
+#[path = "common/sqlite_rows.rs"]
+mod sqlite_rows;
 #[path = "common/world.rs"]
 mod world;
 
@@ -102,6 +104,21 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
         endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    // Both a successful fence without issuance and an unrelated control
+    // precede collection. Neither is a grant.
+    let scope = rtk_proto::Scope::Space(space);
+    let mut chain = rtk_retention::audit::AuditLog::new(scope);
+    let issued: Vec<_> = world
+        .broker
+        .audit_records(scope, 1)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| chain.apply(r, &world.broker.verifying_key()).unwrap())
+        .filter(|e| e.kind == rtk_retention::audit::AuditKind::GrantIssued)
+        .collect();
+    assert_eq!(issued.len(), 1);
+    assert_eq!(issued[0].actor, Some(world.alice.device));
     world
         .primary
         .advance_generation(
@@ -148,6 +165,18 @@ async fn space_with_message_of(
     endpoint.publish_space(&world.client, space).await.unwrap();
     world.client.register_endpoint_state().await.unwrap();
     world.client.flush();
+    let message = snapshot_source(world, space, text).await;
+    // The author publishes that a snapshot of its messages is allowed (§12.9).
+    let consent = endpoint
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    world.client.wait_accepted(consent, WAIT).await.unwrap();
+    (space, message)
+}
+
+async fn snapshot_source(world: &World, space: SpaceId, text: &str) -> MessageRef {
+    let endpoint = &world.alice.endpoint;
     let info = endpoint.space_info(space).await.unwrap();
     let mut compose = rtk_sdk::Compose::new(
         space,
@@ -161,21 +190,7 @@ async fn space_with_message_of(
     compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
     let outbox = endpoint.send(compose).await.unwrap();
     world.client.wait_accepted(outbox, WAIT).await.unwrap();
-    // The author publishes that a snapshot of its messages is allowed (§12.9).
-    let consent = endpoint
-        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
-        .await
-        .unwrap();
-    world.client.wait_accepted(consent, WAIT).await.unwrap();
-    let message = endpoint
-        .history(space)
-        .await
-        .unwrap()
-        .into_iter()
-        .rfind(|entry| entry.kind == rtk_types::Kind::Text)
-        .expect("the message was accepted")
-        .message;
-    (space, message)
+    endpoint.sent_ref(outbox).await.unwrap()
 }
 
 fn view(space: SpaceId, messages: Vec<MessageRef>, level: LinkLevel, world: &World) -> LinkCreate {
@@ -339,6 +354,29 @@ async fn a_snapshot_names_the_delegate_that_wrote_a_message_for_its_author() {
     };
     assert_eq!(shown.author, world.alice.principal);
     assert_eq!(shown.on_behalf_of, Some(delegate));
+    #[cfg(feature = "surface")]
+    {
+        let view = endpoint.snapshot_view(shown.clone()).unwrap();
+        assert_eq!(view.on_behalf_of, Some(delegate));
+        assert_eq!(
+            view.copy_attribution,
+            Some(rtk_api::dto::CopyAttribution::LinkCreator)
+        );
+        assert_eq!(view.trust, rtk_api::dto::TrustFloorView::External);
+
+        // A creator can leave out the name even on this same delegated message.
+        let mut omitted = snapshot;
+        omitted.messages[0].on_behalf_of = None;
+        let decoded = Snapshot::decode(&omitted.encode().unwrap()).unwrap();
+        let view = endpoint
+            .snapshot_view(decoded.messages.into_iter().next().unwrap())
+            .unwrap();
+        assert_eq!(view.on_behalf_of, None);
+        assert_eq!(
+            view.copy_attribution,
+            Some(rtk_api::dto::CopyAttribution::Unknown)
+        );
+    }
     shutdown(world).await;
 }
 
@@ -410,6 +448,10 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     let opened = linkbox::decrypt(&boxed, &OpenUrl::parse(&url).unwrap().fragment, None).unwrap();
     let certificate = endpoint.identity().await.unwrap().certificate.statement;
     let opened = opened.verify(&certificate, prepared.link).unwrap();
+    assert_eq!(
+        opened.provenance.statement.view_kind,
+        Some(linkbox::ViewKind::Snapshot)
+    );
     let snapshot = Snapshot::decode(&opened.content).unwrap();
     assert_eq!(snapshot.messages.len(), 1);
     assert!(
@@ -485,10 +527,80 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
     assert_eq!(world.state(&made).await, State::Live);
     let boxed = world.fetch(&made.url, true).await.unwrap();
     let content = world.open(&made, &boxed, None).await.unwrap();
-    assert!(Snapshot::is_snapshot(&content));
+    assert_eq!(Snapshot::decode(&content).unwrap().messages.len(), 1);
     assert_eq!(world.state(&made).await, State::Consumed);
     let second = world.fetch(&made.url, true).await.unwrap_err();
     assert_eq!(second.outcome(), Outcome::NotFound);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_reader_can_open_a_snapshot_and_redeem_one_exactly_once() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    for mode in [
+        rtk_links::RetrievalMode::Repeatable,
+        rtk_links::RetrievalMode::Once,
+    ] {
+        let made = made(&world, LinkLevel::L1, mode, None).await;
+        let once = mode == rtk_links::RetrievalMode::Once;
+        let snapshot = endpoint
+            .open_snapshot(&made.url, None, once, &world.holder())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].message, made.message);
+        if once {
+            let error = endpoint
+                .open_snapshot(&made.url, None, true, &world.holder())
+                .await
+                .unwrap_err();
+            assert_eq!(error.outcome(), Outcome::NotFound);
+        }
+    }
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_link_can_still_be_ended() {
+    let world = world().await;
+    let made = made(
+        &world,
+        LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        None,
+    )
+    .await;
+    let endpoint = &world.alice.endpoint;
+    let id: rtk_types::CapabilityId = "link.l1".parse().unwrap();
+    endpoint
+        .withdraw_capability(
+            rtk_proto::Signed::sign(
+                rtk_policy::CapabilityWithdrawal {
+                    capability: id.clone(),
+                    withdrawn_at: world.pki.now(),
+                    reason: "withdrawn".into(),
+                },
+                &world.pki.release,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(endpoint.link_credential(made.prepared.link).await, Err(error)
+        if error.outcome() == Outcome::CapabilityWithdrawn { id })
+    );
+    // A new session no longer offers L1. Revocation still checks the owner.
+    world.client.stop().await.unwrap();
+    let client = connect(&world, &world.alice);
+    client.connected(WAIT).await.unwrap();
+    client
+        .revoke_link(made.space, made.prepared.link)
+        .await
+        .unwrap();
+    assert!(!world.serving(&made).await);
+    client.close().await;
     shutdown(world).await;
 }
 
@@ -511,13 +623,71 @@ async fn an_l2_link_opens_only_with_its_passphrase() {
         .open(&made, &boxed, Some("correct horse battery staple"))
         .await
         .unwrap();
-    assert!(Snapshot::is_snapshot(&content));
+    assert_eq!(Snapshot::decode(&content).unwrap().messages.len(), 1);
     // The passphrase is gone from the creator once the link is revoked.
     world
         .client
         .revoke_link(made.space, made.prepared.link)
         .await
         .unwrap();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_link_declarations_preserve_certainty_only_while_sources_agree() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    let (space, first) = space_with_message(&world, "first source").await;
+    let second = snapshot_source(&world, space, "second source").await;
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= second.seq
+    })
+    .await;
+    let input = view(space, vec![first, second], LinkLevel::L1, &world);
+    let prepared = endpoint
+        .prepare_link(input, world.origin(), None)
+        .await
+        .unwrap();
+    let original = world
+        .client
+        .create_link(prepared.link)
+        .await
+        .unwrap()
+        .summary
+        .declaration;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let repeat = async |declaration: &rtk_links::machine::Declaration| {
+        let control = rtk_proto::Payload::Control(declaration.control_message().unwrap());
+        let sent = endpoint
+            .send(rtk_sdk::Compose::new(space, thread, control))
+            .await
+            .unwrap();
+        let seq = world.client.wait_accepted(sent, WAIT).await.unwrap();
+        common::eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+
+    repeat(&original).await;
+    for message in [first, second] {
+        let answer = endpoint.message_disclosures(message).await.unwrap();
+        assert_eq!(answer.declared.len(), 1);
+        assert!(answer.summary().contains("Link holders who acquired"));
+    }
+
+    let mut changed = original.clone();
+    changed.scope = rtk_proto::ApprovalScope::Resolved(Vec::new());
+    // Replaying the first version after the conflict cannot settle it either.
+    for declaration in [&changed, &original] {
+        repeat(declaration).await;
+        for message in [first, second] {
+            let answer = endpoint.message_disclosures(message).await.unwrap();
+            assert!(answer.declared.is_empty());
+            assert!(answer.summary().contains("source selection is unavailable"));
+            assert!(!answer.summary().contains("Link holders who acquired"));
+        }
+    }
     shutdown(world).await;
 }
 
@@ -586,6 +756,31 @@ async fn a_message_its_author_did_not_allow_is_skipped_and_the_snapshot_says_so(
         "the snapshot says what it skipped"
     );
     assert_eq!(made.created.summary.declaration.skipped, vec![withheld]);
+    shutdown(world).await;
+}
+
+/// A control names no ceiling although the space's ends it, so no snapshot holds one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_takes_no_control() {
+    let world = world().await;
+    let (space, message) = space_with_message(&world, "beside a control").await;
+    let endpoint = &world.alice.endpoint;
+    let allows = rtk_proto::DerivativeValue::Allow;
+    let control = endpoint.publish_derivative_consent(space, allows).await;
+    let control = control.unwrap();
+    let seq = world.client.wait_accepted(control, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let control = endpoint.sent_ref(control).await.unwrap();
+    let prepare = async |messages| {
+        let input = view(space, messages, LinkLevel::L1, &world);
+        endpoint.prepare_link(input, world.origin(), None).await
+    };
+    prepare(vec![message]).await.unwrap();
+    let refused = prepare(vec![message, control]).await;
+    assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
     shutdown(world).await;
 }
 
@@ -2676,7 +2871,19 @@ async fn a_controller_can_withdraw_each_class_without_losing_the_listing() {
         ),
     ] {
         clock.advance(DurationMs::from_hours(1));
-        world.client.edit_listing(edit).await.unwrap();
+        // The hour ends the session as well, and with it an answer on its way. An edit sets what
+        // it names, so it can be given again.
+        let edited = async {
+            loop {
+                match world.client.edit_listing(edit.clone()).await {
+                    Err(rtk_sdk::SdkError::Outcome(
+                        Outcome::OutcomeUnknown { .. } | Outcome::TargetUnavailable,
+                    )) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    answered => break answered,
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, edited).await.unwrap().unwrap();
         let response = world
             .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
             .await;
@@ -2811,7 +3018,12 @@ async fn strangers_complete_a_join_request() {
         .prepare_join_request_with_key(space, request, key, note.into())
         .await
         .unwrap();
-    carol.endpoint.queue_join_submission(sealed).await.unwrap();
+    let earliest = world.pki.now();
+    carol
+        .endpoint
+        .queue_join_submission(sealed.clone())
+        .await
+        .unwrap();
     let drive = async || {
         carol.endpoint.drive_pending_joins(&c).await.unwrap();
         alice.drive_pending_joins(&world.client).await.unwrap();
@@ -2829,6 +3041,59 @@ async fn strangers_complete_a_join_request() {
     assert_eq!(waiting[0].kind, PrincipalKind::Human);
     assert_eq!(waiting[0].key_custody, rtk_types::KeyCustody::PrincipalHeld);
     assert_eq!(waiting[0].note, note);
+    assert_eq!(waiting[0].space, space);
+    let latest = world.pki.now();
+    // The pending register contains this exact sealed submission and a 14-day deadline.
+    use rtk_types::{DeviceId, PrincipalId, Timestamp};
+    use std::collections::BTreeMap;
+    #[derive(serde::Serialize, serde::Deserialize)]
+    enum Phase {
+        AwaitApproval,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Pending {
+        requester: PrincipalId,
+        requester_device: Option<DeviceId>,
+        approver: Option<PrincipalId>,
+        approver_device: Option<DeviceId>,
+        expires: Timestamp,
+        phase: Phase,
+        responses: BTreeMap<DeviceId, Vec<u8>>,
+        handoffs: BTreeMap<DeviceId, (PrincipalId, Vec<u8>)>,
+        sealed: Vec<u8>,
+        readmission: bool,
+    }
+    use rtk_testkit::canary::{Canary, CanaryScanner};
+    let scanner = CanaryScanner::new([Canary::new(note).unwrap()]).unwrap();
+    let mut matched = false;
+    for store in ["primary.db", "authority.db", "evidence.db"] {
+        let mut rows = 0;
+        sqlite_rows::inspect(&world._dir.path().join(store), |table, row| {
+            rows += 1;
+            for value in &row {
+                assert!(scanner.scan(value).is_empty(), "note in {store}.{table}");
+            }
+            if table == "registers"
+                && row[0].as_slice() == space.as_bytes()
+                && let Ok(pending) = rtk_codec::from_slice::<Pending>(&row[2])
+                && pending.sealed == sealed
+            {
+                assert_eq!(pending.requester, carol.principal);
+                assert_eq!(pending.requester_device, Some(carol.device));
+                let ttl = DurationMs::from_days(14);
+                assert!(
+                    (earliest.saturating_add(ttl)..=latest.saturating_add(ttl))
+                        .contains(&pending.expires)
+                );
+                matched = true;
+            }
+        });
+        assert!(rows > 0, "no rows in {store}");
+    }
+    assert!(
+        matched,
+        "the pending request was stored in the listed space"
+    );
     assert_eq!(
         alice.space_info(space).await.unwrap().members,
         [world.alice.principal].into(),
@@ -3676,6 +3941,64 @@ async fn community_only_lists_after_the_signed_join_key_is_available() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_first_policy_is_not_a_queued_handle() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    // A local space whose publication has not reached the broker.
+    let space = endpoint
+        .create_space(world.pki.template(SpaceTemplate::Paste), SpaceKind::Group)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        world.client.ensure_admission_key(space),
+    )
+    .await
+    .expect("bounded wait");
+    let outcome = result.unwrap_err().outcome();
+    shutdown(world).await;
+    assert_eq!(outcome, Outcome::TimedOut);
+}
+
+/// §13.9: the daemon looks after admission keys every other second, whatever else goes on. Wherever
+/// that falls while somebody makes the first handle of a space, both work on one key, and the handle
+/// names the one that the space's card shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handle_made_during_the_upkeep_of_the_admission_key_names_the_only_key() {
+    for moment in 0..16 {
+        let world = world().await;
+        let endpoint = &world.alice.endpoint;
+        let space = bare_space_of(&world, SpaceTemplate::Paste).await;
+        let mut changes = endpoint.changes();
+        let upkeep = async {
+            // Each step of the making changes something, and then something else falls in between.
+            for _ in 0..moment {
+                let change = changes.changed();
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), change).await;
+            }
+            // What it cannot do now it does at its next turn.
+            let _ = endpoint.maintain_admission_keys(&world.client).await;
+        };
+        let handle = async {
+            world.client.ensure_admission_key(space).await?;
+            let input = handle_input(space, &world);
+            let prepared = endpoint.prepare_link(input, world.origin(), None).await?;
+            world.client.create_link(prepared.link).await
+        };
+        let ((), created) = tokio::join!(upkeep, handle);
+        let created = created.unwrap_or_else(|error| panic!("after {moment} changes: {error}"));
+        let key = endpoint.admission_public_key(space).await.unwrap();
+        assert_eq!(created.summary.declaration.admission_key, Some(key.public));
+        assert_eq!(
+            key.generation,
+            rtk_types::Generation(1),
+            "one key is enough"
+        );
+        shutdown(world).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_and_never_a_box() {
     let world = world().await;
     // A handle exists only while its space is unlisted or listed (§13.9).
@@ -3859,10 +4182,13 @@ mod shortener {
         key: &'static str,
         /// Answer a create with another alias, as a hostile or broken shortener would.
         wrong_alias: bool,
+        shared: bool,
         /// Lose every create's answer after the shortener acted.
         lose_answer: bool,
         creates: Mutex<u32>,
         deletes: Mutex<u32>,
+        /// A DELETE with no answer, followed by a refusal before sending its retry.
+        refuse_repeat: bool,
     }
 
     impl Custody {
@@ -3895,7 +4221,21 @@ mod shortener {
             expires: Timestamp,
             permit: &EffectPermit,
         ) -> Result<Finish, CallResult> {
-            let clause = self.clause(name);
+            let mut clause = self.clause(name);
+            let mut params = params;
+            if self.shared {
+                let origin = rtk_net::Origin::parse(&self.origin).unwrap();
+                if !rtk_links::shortener::listed(&self.network, &origin).await {
+                    return Err(CallResult::NotSent);
+                }
+                clause.parameters.insert(
+                    "hosting".into(),
+                    rtk_secrets::policy::ParameterRule::Enumeration(
+                        ["shared-operator".into()].into(),
+                    ),
+                );
+                params.insert("hosting".into(), Parameter::Text("shared-operator".into()));
+            }
             let input = PlanInput {
                 model_reservation: None,
                 operation: Adapter.manifest().operation(name).unwrap(),
@@ -4025,7 +4365,22 @@ mod shortener {
                     body: ShortReleased { short_url: url }.body().unwrap(),
                 })
             } else {
-                *self.deletes.lock().unwrap() += 1;
+                let attempt = {
+                    let mut deletes = self.deletes.lock().unwrap();
+                    *deletes += 1;
+                    *deletes
+                };
+                if self.refuse_repeat {
+                    let response = ExternalResponse {
+                        status: None,
+                        body: Vec::new(),
+                    };
+                    return if attempt == 1 {
+                        CallResult::Ambiguous(response)
+                    } else {
+                        CallResult::Refused(response)
+                    };
+                }
                 let args: UnshortenArgs = rtk_codec::from_slice(args).unwrap();
                 let params = BTreeMap::from([
                     (
@@ -4130,10 +4485,12 @@ mod shortener {
                 caller: self.world.alice.principal,
                 now: self.world.pki.now(),
                 key: "author-one",
+                shared: false,
                 wrong_alias,
                 lose_answer,
                 creates: Mutex::new(0),
                 deletes: Mutex::new(0),
+                refuse_repeat: false,
             }
         }
 
@@ -4193,9 +4550,118 @@ mod shortener {
         }
     }
 
+    #[test]
+    fn a_refused_delete_retry_keeps_the_original_request_open() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, refused_delete_retry);
+    }
+
+    async fn refused_delete_retry() {
+        let shop = Shop::start().await;
+        let mut custody = shop.custody(false, false);
+        custody.refuse_repeat = true;
+        let client = &shop.world.client;
+        let created = shop.created(shop.input(LinkLevel::L1)).await;
+        let link = created.summary.declaration.link;
+        let short = client.shorten_link(link, &custody).await.unwrap();
+        client.revoke_link(shop.space, link).await.unwrap();
+
+        // The real lookup still sees the old destination. A pre-call refusal of
+        // the repeat cannot say whether the first deletion reached the server.
+        let error = client.unshorten_link(link, &custody).await.unwrap_err();
+        assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None });
+        assert_eq!(*custody.deletes.lock().unwrap(), 2);
+        let endpoint = &shop.world.alice.endpoint;
+        let open = endpoint.open_shortenings().await.unwrap();
+        let [call] = open.as_slice() else {
+            panic!("expected one pending deletion, got {open:?}");
+        };
+        assert_eq!(call.deletes.as_ref(), Some(&short));
+        assert_eq!(
+            rtk_sdk::EffectRunner::new(endpoint.clone())
+                .attempts(shop.space, call.request)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(!endpoint.keep_settled_shortening(call).await.unwrap());
+        assert_eq!(endpoint.open_shortenings().await.unwrap(), open);
+        shutdown(shop.world).await;
+    }
+
+    #[test]
+    fn a_short_url_is_removed_after_the_shortener_was_away_past_the_deadline() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, away_past_deadline);
+    }
+
+    async fn away_past_deadline() {
+        let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+        let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+        let member = Member::enroll(&pki, 977, PrincipalKind::Human).await;
+        let world = connect_world(pki, member).await;
+        let (space, message) = space_with_message(&world, "shorten me").await;
+        let fake = ShortenerFake::start(&world.ca, world.pki.now()).await;
+        let shop = Shop {
+            world,
+            fake,
+            space,
+            message,
+        };
+        let mut custody = shop.custody(false, false);
+        custody.shared = true;
+        shop.fake.set_version("4.5.0");
+        let client = &shop.world.client;
+        let created = shop.created(shop.input(LinkLevel::L1)).await;
+        let link = created.summary.declaration.link;
+        let short = client.shorten_link(link, &custody).await.unwrap();
+        client.revoke_link(space, link).await.unwrap();
+        shop.fake.set_version("unlisted");
+        assert_eq!(
+            client
+                .unshorten_link(link, &custody)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetUnavailable
+        );
+        assert_eq!(*custody.deletes.lock().unwrap(), 0);
+
+        clock.advance(DurationMs::from_mins(11));
+        // Refresh the test authority as well as the service after the outage.
+        let endpoint = &shop.world.alice.endpoint;
+        endpoint.apply_feeds(shop.world.pki.feeds(2)).await.unwrap();
+        shop.fake
+            .set_version(rtk_links::shortener::SHARED_VERSIONS[0]);
+        client.unshorten_link(link, &custody).await.unwrap();
+        assert_eq!(*custody.deletes.lock().unwrap(), 1);
+        assert_eq!(
+            custody
+                .network
+                .send(
+                    rtk_net::HttpRequest::new(
+                        http::Method::GET,
+                        Destination::parse(short.as_str()).unwrap(),
+                        Zeroizing::new(Vec::new())
+                    ),
+                    Limits::default(),
+                    rtk_net::SendProgress::default()
+                )
+                .await
+                .unwrap()
+                .status,
+            404
+        );
+        assert_eq!(endpoint.link_short_url(link).await.unwrap(), None);
+        shutdown(shop.world).await;
+    }
+
     /// §23.3 NG-06. A browser may keep the final URL even after the shortener removes its alias.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_cached_shortener_destination_cannot_serve_a_burned_snapshot() {
+    #[test]
+    fn a_cached_shortener_destination_cannot_serve_a_burned_snapshot() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, cached_destination);
+    }
+
+    async fn cached_destination() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         let created = shop.created(shop.input(LinkLevel::L1)).await;
@@ -4249,8 +4715,12 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
+    #[test]
+    fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, revocation);
+    }
+
+    async fn revocation() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         let created = shop.created(shop.input(LinkLevel::L1)).await;
@@ -4270,7 +4740,10 @@ mod shortener {
         assert_eq!(alice.link_short_url(link).await.unwrap(), None);
 
         // The endpoint shortens the live link through its custodian, once.
-        let custody = shop.custody(false, false);
+        let mut custody = shop.custody(false, false);
+        let version = "4.5.0";
+        shop.fake.set_version(version);
+        custody.shared = true;
         let short = shop
             .world
             .client
@@ -4326,6 +4799,7 @@ mod shortener {
             Outcome::PolicyDenied
         );
         assert!(alice.links_to_unshorten().await.unwrap().is_empty());
+        shop.fake.set_version("unlisted");
         shop.world
             .client
             .revoke_link(shop.space, link)
@@ -4339,6 +4813,24 @@ mod shortener {
             404
         );
         assert_eq!(alice.links_to_unshorten().await.unwrap(), vec![link]);
+        {
+            let before = shop.fake.authenticated_requests();
+            assert_eq!(
+                shop.world
+                    .client
+                    .unshorten_link(link, &custody)
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::TargetUnavailable
+            );
+            assert_eq!(shop.fake.authenticated_requests(), before);
+            assert_eq!(
+                shop.row(&custody, short.as_str()).await["longUrl"],
+                created.summary.public_url.as_str()
+            );
+            shop.fake.set_version(version);
+        }
         shop.world
             .client
             .unshorten_link(link, &custody)
@@ -4359,8 +4851,12 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_ambiguous_shortening_is_outcome_unknown_and_the_link_stays_valid() {
+    #[test]
+    fn an_ambiguous_shortening_is_outcome_unknown_and_the_link_stays_valid() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, ambiguous_creation);
+    }
+
+    async fn ambiguous_creation() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         for (wrong_alias, lose_answer) in [(true, false), (false, true)] {
@@ -4400,8 +4896,12 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tickets_other_levels_and_malformed_shorteners_are_refused_before_anything_exists() {
+    #[test]
+    fn tickets_other_levels_and_malformed_shorteners_are_refused_before_anything_exists() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, refused_shorteners);
+    }
+
+    async fn refused_shorteners() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         let prepare = |input: LinkCreate| {

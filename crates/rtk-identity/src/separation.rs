@@ -297,6 +297,12 @@ impl Statement for DeviceCustodian {
 /// root and reads no journal: a custodian that must not take the word of its endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedDevice {
+    /// Authority-certified role (§17.5). Older names cannot receive a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<rtk_proto::PrincipalKind>,
+    /// The whole set, including thresholds, as the authority saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_set: Option<ControllerSet>,
     /// The principal.
     pub principal: PrincipalId,
     /// Its device.
@@ -651,6 +657,7 @@ fn needs_a_person(key: &KeyMaterial) -> bool {
         }
         KeyMaterial::Ed25519(_)
         | KeyMaterial::ExternalEd25519(_)
+        | KeyMaterial::CloudKms { .. }
         | KeyMaterial::OpenPgp { .. }
         | KeyMaterial::X509 { .. } => false,
     }

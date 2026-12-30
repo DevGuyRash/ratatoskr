@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use xtask::ci::{ALL_FEATURES_PACKAGES, Part, Share};
 use xtask::{
-    ci, claims, deps, evidence, forbid_unsafe, inventory, layouts, license, minimal, notices,
-    package, provenance, reproduce, results, sans_io, secrets, supply, tiers, workspace,
+    ci, claims, contracts, deps, evidence, forbid_unsafe, inventory, layouts, license, minimal,
+    notices, package, provenance, reproduce, results, sans_io, secrets, supply, tiers, workspace,
 };
 
 const USAGE: &str = "usage: cargo xtask <command>
@@ -42,6 +42,7 @@ commands:
   ci <part>       run one of them; its results go to xtask-results in the target directory
   ci verdict <results-dir>
            judge the results of all of them, one directory for each
+  logging  refuse direct subscribers and new raw events, inventory development details
   tiers    crate tier order (docs/ARCHITECTURE.md §2)
   unsafe   #![forbid(unsafe_code)] in every crate except rtk-ffi
   deps     every [workspace.dependencies] entry has a complete docs/DEPENDENCIES.md
@@ -49,6 +50,7 @@ commands:
            they use set default-features = false
   secrets  no tracked file holds a secret-shaped literal (token formats hosted
            scanners flag, PEM private keys)
+  contracts [commit]  check operation revisions against main or a specified commit
   layouts  what the last release stored or signed is still read: no type changed its encoding
   minimal  rtkd --no-default-features builds and carries no optional surface";
 
@@ -64,6 +66,7 @@ fn main() -> ExitCode {
             (name, None, None) => run_part(name),
             _ => Err(USAGE.to_owned()),
         },
+        (Some("logging"), None) => check_logging(),
         (Some("tiers"), None) => check_tiers(),
         (Some("unsafe"), None) => check_unsafe(),
         (Some("deps"), None) => check_deps(),
@@ -72,6 +75,7 @@ fn main() -> ExitCode {
         (Some("license"), None) => check_license(),
         (Some("dco"), Some(baseline)) if args.next().is_none() => check_dco(&baseline),
         (Some("sans-io"), None) => check_sans_io(),
+        (Some("contracts"), base) if args.next().is_none() => check_contracts(base.as_deref()),
         (Some("layouts"), None) => check_layouts(),
         (Some("auditable"), None) => auditable(&package::programs()).map(|_| ()),
         (Some("run-program"), Some(names)) => run_program(names.as_ref(), args),
@@ -184,9 +188,10 @@ fn run(part: Part, results: &std::path::Path) -> Step {
 
 /// Every gate runs, so that one report has all that is wrong.
 fn gates() -> Step {
-    let gates: [fn() -> Step; 16] = [
+    let gates: [fn() -> Step; 18] = [
         || cargo(&["fmt", "--all", "--", "--check"]),
         check_tiers,
+        check_logging,
         check_unsafe,
         check_deps,
         check_secrets,
@@ -194,6 +199,7 @@ fn gates() -> Step {
         check_dco_ci,
         check_sans_io,
         check_layouts,
+        || check_contracts(None),
         check_src,
         check_minimal_identity,
         || supply::tools(&supply::cargo_path(), &workspace::root()),
@@ -295,6 +301,12 @@ fn conclude(parts: &[Part], results: &std::path::Path, failures: Vec<String>) ->
             .collect::<Vec<_>>()
             .join("\n")
     });
+    let agents = format!(
+        "workspace-tests;{}-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+    let judged = evidence::reach::publish_after(results, &agents, judged);
     let mut binaries = Vec::new();
     for program in package::programs() {
         let binary = results.join("binaries").join(program.file_name());
@@ -339,6 +351,10 @@ fn fresh_results_dir() -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     Ok(dir)
+}
+
+fn check_logging() -> Step {
+    report("logging", xtask::logging::check(&workspace::root())?)
 }
 
 fn check_tiers() -> Step {
@@ -410,6 +426,18 @@ fn check_dco_ci() -> Step {
 
 fn check_sans_io() -> Step {
     report("sans-io", sans_io::check(&workspace::packages()?)?)
+}
+
+fn check_contracts(base: Option<&str>) -> Step {
+    let default = if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        "refs/remotes/origin/main"
+    } else {
+        "refs/heads/main"
+    };
+    report(
+        "contracts",
+        contracts::check(&workspace::root(), base.unwrap_or(default))?,
+    )
 }
 
 fn check_layouts() -> Step {

@@ -29,6 +29,6 @@ pub mod tickets;
 pub mod urls;
 pub mod wire;
 
-pub use error::{Error, Result};
+pub use error::{Error, LINK_MISSING, Result};
 pub use rtk_policy::{GatewayDeclaration, LinkVerb, RetrievalMode};
 pub use rtk_types::{LinkId, LinkLevel};

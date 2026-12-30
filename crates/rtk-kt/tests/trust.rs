@@ -865,6 +865,7 @@ fn operator_statement(configs: Vec<GatewayKeyConfig>) -> SignedOperatorStatement
             roles: [OperatorRole::Gateway, OperatorRole::ObliviousRelay]
                 .into_iter()
                 .collect(),
+            encryption_layer: None,
             at_rest_encryption: "volume encryption".into(),
             backup_retention_ms: Some(DurationMs::from_days(7).as_millis()),
             legal_demand_policy: "publish permitted requests".into(),
@@ -1519,6 +1520,7 @@ fn view(seed: u8, epoch: u64, position: u64, authenticator: u8) -> ComparisonArt
     ComparisonArtifacts {
         checkpoint: rtk_proto::Signed::sign(
             rtk_proto::Checkpoint {
+                readmission: None,
                 space: rtk_types::SpaceId::from_bytes([1; 16]),
                 position: rtk_types::Seq(position),
                 chain_heads: vec![],
@@ -1543,6 +1545,7 @@ fn authenticated_comparisons_are_epoch_aligned_sticky_and_attributed_only_by_evi
             &device(10),
             b,
             &device(11),
+            &signer(60, KeyClass::Broker).verifying_key(),
             &witness_policy(),
             &log_key().public_key(),
             "release.test/log",
@@ -1624,6 +1627,70 @@ fn authenticated_comparisons_are_epoch_aligned_sticky_and_attributed_only_by_evi
 }
 
 #[test]
+fn a_disputed_return_needs_the_sequencers_evidence_for_this_device_space_and_time() {
+    use rtk_proto::{DeliveryAnnotation, Signed};
+    use rtk_types::{Generation, HeaderDigest, Seq, SpaceId, WakeLevel};
+    let broker = signer(60, KeyClass::Broker);
+    let annotation = DeliveryAnnotation {
+        wake_window: None,
+        readmitted: None,
+        claim_exhausted: false,
+        space: SpaceId::from_bytes([1; 16]),
+        seq: Seq(5),
+        generation: Generation(3),
+        delivered_at: now(),
+        wake_granted: WakeLevel::None,
+        header_digest: HeaderDigest::from_bytes([1; 32]),
+        epoch: 1,
+        franking_tag: rtk_crypto::FrankingTag([0; 32]),
+    };
+    // A device cannot obtain a dispute by naming a different device's return,
+    // a different space, a later admission or a different sequencer.
+    let member = device(10);
+    let first = view(10, 2, 5, 1);
+    let check = |receipt| {
+        let mut second = view(10, 2, 5, 2);
+        second.checkpoint.statement.readmission = Some(Box::new(receipt));
+        second.checkpoint =
+            Signed::sign(second.checkpoint.statement, &signer(10, KeyClass::Device)).unwrap();
+        compare_views(
+            &VerificationState::Unchecked,
+            &first,
+            &member,
+            &second,
+            &member,
+            &broker.verifying_key(),
+            &witness_policy(),
+            &log_key().public_key(),
+            "release.test/log",
+            now(),
+            DurationMs::from_hours(1),
+        )
+    };
+    let admitted = DeliveryAnnotation {
+        readmitted: Some(member.device),
+        ..annotation
+    };
+    let valid = Signed::sign(admitted.clone(), &broker).unwrap();
+    let VerificationState::Contradicted { evidence } = check(valid).unwrap() else {
+        panic!("conflict across admissions");
+    };
+    assert_eq!(evidence.attributed_party(), None);
+    for change in 0..5 {
+        let mut wrong = admitted.clone();
+        match change {
+            0 => wrong.readmitted = None,
+            1 => wrong.readmitted = Some(device(11).device),
+            2 => wrong.space = SpaceId::from_bytes([2; 16]),
+            3 => wrong.seq = Seq(6),
+            _ => wrong.epoch = 2,
+        }
+        assert!(check(Signed::sign(wrong, &broker).unwrap()).is_err());
+    }
+    assert!(check(Signed::sign(admitted, &signer(61, KeyClass::Broker)).unwrap()).is_err());
+}
+
+#[test]
 fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     use rtk_proto::{
         CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, DeliveryAnnotation,
@@ -1633,6 +1700,8 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
         wake_window: None,
+        readmitted: None,
+        claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),
         generation: Generation(3),
@@ -1664,6 +1733,7 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     );
     let mut again = left.statement.clone();
     again.wake_granted = WakeLevel::Normal;
+    again.wake_window = Some((now(), DurationMs::from_secs(60)));
     again.generation = Generation(4);
     let mut redated = again.clone();
     redated.delivered_at = now().saturating_add(DurationMs::from_mins(1));
@@ -1676,6 +1746,24 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
         ContradictionEvidence::broker_sequences(&left, &redated, &broker.verifying_key()).is_ok(),
         "another time for the same header is another history"
     );
+    for (says, change) in [
+        (
+            "that this Add lets a device back in",
+            (|item: &mut DeliveryAnnotation| item.readmitted = Some(device(11).device))
+                as fn(&mut DeliveryAnnotation),
+        ),
+        ("that nobody is left to claim the request", |item| {
+            item.claim_exhausted = true
+        }),
+    ] {
+        let mut other = left.statement.clone();
+        change(&mut other);
+        let other = Signed::sign(other, &broker).unwrap();
+        assert!(
+            ContradictionEvidence::broker_sequences(&left, &other, &broker.verifying_key()).is_ok(),
+            "only one of the two says {says}"
+        );
+    }
     let mut forged = right.clone();
     forged.statement.seq = Seq(4);
     assert!(
@@ -1762,6 +1850,7 @@ fn same_device_checkpoint_equivocation_identifies_the_member_and_requires_ceremo
             &member,
             right,
             right_device,
+            &signer(60, KeyClass::Broker).verifying_key(),
             &witness_policy(),
             &log_key().public_key(),
             "release.test/log",
@@ -1878,12 +1967,13 @@ fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
         hash: EntryHash([9; 32]),
     };
     let (checkpoint, proof) = logged(
-        encode_journal_head(&head).unwrap(),
+        encode_journal_head(JournalKind::Authority, &head).unwrap(),
         "release.test/log",
         now(),
         &[1, 2],
     );
     let witnessed = WitnessedJournalHead {
+        kind: JournalKind::Authority,
         journal_head: head,
         checkpoint,
         kt_index: 0,
@@ -1897,6 +1987,7 @@ fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
     let read: WitnessedJournalHead = rtk_codec::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let check = |record: &WitnessedJournalHead, current: &JournalHead| {
         check_journal_mirror(
+            JournalKind::Authority,
             record,
             current,
             &witness_policy(),
@@ -1906,6 +1997,20 @@ fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
         )
     };
     check(&read, &head).unwrap();
+    let mut relabelled = read.clone();
+    relabelled.kind = JournalKind::Evidence;
+    assert!(
+        check_journal_mirror(
+            JournalKind::Evidence,
+            &relabelled,
+            &head,
+            &witness_policy(),
+            "release.test/log",
+            &log_key().public_key(),
+            now(),
+        )
+        .is_err()
+    );
     check(
         &read,
         &JournalHead {

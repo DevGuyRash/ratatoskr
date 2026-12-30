@@ -207,6 +207,39 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
         "WASM-compatible role registry must authenticate its own stream"
     );
     context.ready()?;
+    let rendezvous = Arc::new(tokio::sync::Barrier::new(4));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let issuer = Arc::new(tokio::sync::Notify::new());
+    let mut workers = tokio::task::JoinSet::new();
+    for mut stream in context.platforms {
+        let issuer = issuer.clone();
+        let release = release.clone();
+        let done = done.clone();
+        let barrier = rendezvous.clone();
+        workers.spawn(async move {
+            while let Ok(frame) = stream.recv().await {
+                if frame == b"end" {
+                    issuer.notify_one();
+                }
+                if frame == b"outside" {
+                    release.notified().await;
+                }
+                if frame.starts_with(b"hold") {
+                    barrier.wait().await;
+                }
+                if frame == b"hold-a" {
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if frame == b"after-a" && !done.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if stream.send(&frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
     loop {
         // Cancellation discards the role's application stream, so partial frames are not reused.
         let command = tokio::select! {_=context.cancellation.cancelled()=>return Ok(()),r=context.channel.recv()=>r?};
@@ -219,10 +252,19 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
             }
             b"crash" => std::process::exit(23),
             b"clean-exit" => return Ok(()),
+            b"issuer" => {
+                issuer.notified().await;
+                context.channel.send(b"issued").await?;
+            }
+            b"cancel" => {
+                release.notify_one();
+                context.channel.send(b"cancelled").await?;
+            }
             b"slow" => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 context.channel.send(b"completed").await?;
             }
+            b"hung" => std::thread::park(),
             b"wait-for-stop" => {
                 context.cancellation.cancelled().await;
                 return Ok(());
@@ -293,6 +335,40 @@ async fn supervisor_lifecycle() {
         custodian.call(b"application-frame".to_vec()).await.unwrap(),
         b"application-frame"
     );
+    // Four different targets must reach the same child before any can reply. A
+    // second frame for the first target cannot pass it while it waits there.
+    let mut pending = futures::stream::FuturesUnordered::new();
+    use futures::StreamExt;
+    for (id, frame) in [
+        (1, "hold-a"),
+        (1, "after-a"),
+        (2, "hold-b"),
+        (3, "hold-c"),
+        (4, "hold-d"),
+    ] {
+        let mut reply = Box::pin(custodian.platform_call([id; 32], frame.as_bytes().to_vec()));
+        if id != 4 {
+            assert!(futures::poll!(&mut reply).is_pending());
+        }
+        pending.push(reply);
+    }
+    let mut seen = Vec::new();
+    while let Some(answer) = pending.next().await {
+        let answer = answer.unwrap();
+        seen.push(answer);
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            b"after-a".to_vec(),
+            b"hold-a".to_vec(),
+            b"hold-b".to_vec(),
+            b"hold-c".to_vec(),
+            b"hold-d".to_vec()
+        ]
+    );
+    drop(pending);
     for incarnation in 1..=2 {
         assert_eq!(
             custodian
@@ -430,22 +506,70 @@ async fn supervisor_deadlines_and_start_failures_are_visible() {
         SupervisorPlan::user(std::env::current_exe().unwrap()),
         RestartPolicy {
             max_restarts: 0,
-            call_timeout: Duration::from_millis(20),
+            call_timeout: Duration::from_millis(250),
             ..Default::default()
         },
         Arc::new(rtk_env::SystemClock),
     )
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
-    role.wait_running().await.unwrap();
+    let running = role.wait_running().await.unwrap();
+    let unknown = Outcome::OutcomeUnknown { reason: None };
     assert_eq!(
-        role.call(b"slow".to_vec())
+        role.platform_call([1; 32], b"outside".to_vec())
             .await
             .unwrap_err()
-            .outcome()
-            .to_string(),
-        "timed-out (state unknown)"
+            .outcome(),
+        unknown
     );
+    // Even after the caller's deadline the external service has not
+    // answered. Another destination and the control channel still work.
+    assert_eq!(
+        role.platform_call([2; 32], b"other".to_vec())
+            .await
+            .unwrap(),
+        b"other"
+    );
+    let mut queued = Box::pin(role.platform_call([1; 32], b"queued".to_vec()));
+    assert!(futures::poll!(&mut queued).is_pending());
+    for _ in 0..8 {
+        let overload = tokio::time::timeout(
+            Duration::from_millis(150),
+            role.platform_call([1; 32], b"extra".to_vec()),
+        )
+        .await
+        .expect("a slow key filled the queue");
+        assert_eq!(overload.unwrap_err().outcome(), Outcome::Overloaded);
+    }
+    assert_eq!(
+        role.platform_call([3; 32], b"fast".to_vec()).await.unwrap(),
+        b"fast"
+    );
+    let mut issuing = Box::pin(role.call(b"issuer".to_vec()));
+    assert!(futures::poll!(&mut issuing).is_pending());
+    assert_eq!(role.end_call(b"end".to_vec()).await.unwrap(), b"end");
+    assert_eq!(issuing.await.unwrap(), b"issued");
+    assert_eq!(queued.await.unwrap_err().outcome(), unknown);
+    assert_eq!(role.call(b"cancel".to_vec()).await.unwrap(), b"cancelled");
+    loop {
+        match role.platform_call([1; 32], b"next".to_vec()).await {
+            Err(error) if error.outcome() == Outcome::Overloaded => tokio::task::yield_now().await,
+            result => {
+                assert_eq!(result.unwrap(), b"next");
+                break;
+            }
+        }
+    }
+    assert_eq!(role.state(), running);
+
+    // A child that never answers is still reaped.
+    assert_eq!(
+        role.call(b"hung".to_vec()).await.unwrap_err().outcome(),
+        unknown
+    );
+    while role.state() == running {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         role.wait_running().await.unwrap_err().outcome(),
         Outcome::TimedOut
@@ -567,6 +691,14 @@ fn kernel_confinement() {
     gate.write_all(b"q").unwrap();
     assert!(child.wait().unwrap().success());
     assert_eq!(child.evidence().unwrap_err().outcome(), Outcome::Failed);
+    // The private root itself lies below this workspace.
+    let mut request = SandboxRequest::new("/usr/bin/true");
+    request.workspace = Some(std::env::temp_dir());
+    let (_gate, inside) = UnixStream::pair().unwrap();
+    let mut child = launcher
+        .launch(request, inside)
+        .expect("temporary directory workspace");
+    assert!(child.wait().unwrap().success());
     // A setup failure never starts the target. Missing binaries are a definite I/O error before
     // any sandbox is claimed, while unavailable kernel layers use capability-absent.
     let (unused, gate) = UnixStream::pair().unwrap();

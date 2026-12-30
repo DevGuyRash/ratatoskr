@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-type KeySet = BTreeMap<String, rsa::RsaPublicKey>;
+type KeySet = BTreeMap<String, rsa::PublicKey>;
 const MAX_KEYS_BYTES: usize = 2 * 1024 * 1024;
 const ISSUER: &str = "https://api.botframework.com";
 
@@ -148,9 +148,10 @@ fn parse(jwks: &[u8]) -> Result<KeySet> {
         if !(256..=1024).contains(&n.len()) || n[0] == 0 || e.len() > 8 {
             continue;
         }
-        if let Ok(key) = rsa::RsaPublicKey::new(
-            rsa::BigUint::from_bytes_be(&n),
-            rsa::BigUint::from_bytes_be(&e),
+        if let Ok(key) = rsa::PublicKey::new_with_size_limits(
+            rsa::BoxedUint::from_be_slice_vartime(&n),
+            rsa::BoxedUint::from_be_slice_vartime(&e),
+            1024..=4096,
         ) {
             keys.insert(kid.to_owned(), key);
         }
@@ -208,12 +209,7 @@ impl TeamsKeys {
         })
     }
 
-    async fn key(
-        &self,
-        kid: &str,
-        now: Timestamp,
-        pool: &ComputePool,
-    ) -> Result<rsa::RsaPublicKey> {
+    async fn key(&self, kid: &str, now: Timestamp, pool: &ComputePool) -> Result<rsa::PublicKey> {
         let lookup = |keys: &KeySet| {
             keys.get(kid)
                 .cloned()

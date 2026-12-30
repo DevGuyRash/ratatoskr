@@ -210,6 +210,50 @@ impl Leases {
             .copied()
     }
 
+    /// Filter a bounded set of pending scopes before fetching their payloads. This
+    /// only schedules work. A writer still needs the lease and both storage fences.
+    pub(crate) async fn available(
+        &self,
+        scopes: std::collections::BTreeSet<Scope>,
+    ) -> BrokerResult<std::collections::BTreeSet<Scope>> {
+        match &self.backend {
+            Backend::Single => Ok(scopes),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres { pool, clock, .. } => {
+                let encoded = scopes
+                    .iter()
+                    .copied()
+                    .map(scope_bytes)
+                    .collect::<BrokerResult<Vec<_>>>()?;
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+                let rows = client.query(
+                    "SELECT scope FROM broker_leases WHERE scope = ANY($1) AND holder <> $2 AND expires_at > $3",
+                    &[&encoded, &self.holder.as_bytes().as_slice(), &to_i64(clock.now().as_millis())?],
+                ).await.map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+                let mut available = scopes;
+                for row in rows {
+                    let scope: Scope = rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0))?;
+                    available.remove(&scope);
+                }
+                Ok(available)
+            }
+            #[cfg(feature = "raft")]
+            Backend::Raft {
+                coordinator, clock, ..
+            } => {
+                coordinator
+                    .get()
+                    .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?
+                    .storage
+                    .available(scopes, self.holder, clock.now())
+                    .await
+            }
+        }
+    }
+
     /// Acquire `scope` at a generation above `fenced`, the highest generation its stores have
     /// fenced. The caller then advances every store's fence to the returned lease.
     pub async fn acquire(&self, scope: Scope, fenced: Generation) -> BrokerResult<SequencerLease> {
@@ -440,6 +484,14 @@ impl Leases {
             Backend::Postgres { ttl, .. } => {
                 Some(DurationMs::from_millis((ttl.as_millis() / 3).max(1)))
             }
+        }
+    }
+
+    /// A stopped or failed actor cannot retire its successor's generation.
+    pub(crate) fn release_if_held(&self, scope: Scope, lease: SequencerLease) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.get(&scope) == Some(&lease) {
+            held.remove(&scope);
         }
     }
 

@@ -97,6 +97,9 @@ impl CreateRequest {
                 request.record.credential_hash
             },
         )?;
+        if let Some(kind) = request.record.view_kind {
+            expected.set_view_kind(kind)?;
+        }
         if factor {
             expected.0.credential_hash = request.record.credential_hash;
         }
@@ -171,6 +174,11 @@ pub struct ConsumeTicket {
     pub redemption: crate::ticket::Redemption,
     pub expiry: Timestamp,
     pub declaration_digest: [u8; 32],
+    /// Which reservation of the redemption is meant. A join's redemption is reserved once. An
+    /// enrolling device may reserve the same one again when the earlier reservation is over, and a
+    /// late copy of this request must not take that.
+    #[serde(default, skip_serializing_if = "rtk_proto::compat::is_zero")]
+    pub turn: u64,
 }
 impl Statement for ConsumeTicket {
     fn statement_class(&self) -> StatementClass {
@@ -181,6 +189,7 @@ impl crate::ticket::TicketGrant {
     pub fn consumption_request(
         &self,
         device: DeviceId,
+        turn: u64,
         signer: &SigningKey,
     ) -> Result<Signed<ConsumeTicket>> {
         Ok(Signed::sign(
@@ -190,6 +199,7 @@ impl crate::ticket::TicketGrant {
                 redemption: self.redemption.clone(),
                 expiry: self.expiry,
                 declaration_digest: self.declaration_digest,
+                turn,
             },
             signer,
         )?)

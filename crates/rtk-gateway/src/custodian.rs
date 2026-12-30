@@ -1,5 +1,5 @@
-//! B2's separate custodian process. Startup seeds travel once through an inherited pipe;
-//! the gateway gets only public conformance and a per-client IPC credential, never values.
+//! Gateway custody (PRD §17.5, B2). The local child receives startup seeds over an
+//! inherited pipe. Remote custody uses the pinned, mutually authenticated use API.
 use crate::{Error, Result};
 use rtk_sdk::services::{
     crypto::{self, ComputePool, KeyStore},
@@ -17,22 +17,257 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 #[derive(Clone)]
-pub struct CustodianClient {
-    socket: PathBuf,
-    token: Arc<ipc::ClientToken>,
+pub struct CustodianClient(Peer);
+
+#[derive(Clone)]
+enum Peer {
+    Local {
+        socket: PathBuf,
+        token: Arc<ipc::ClientToken>,
+    },
+    Separate(Arc<Separate>),
 }
+
+enum Transport {
+    Remote(Box<custodian::remote::RemoteClient>),
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    Installed(PathBuf),
+}
+struct Publication {
+    identity: custodian::protocol::CustodianIdentity,
+    digest: Option<[u8; 32]>,
+    issued: u64,
+    applied: u64,
+}
+
+impl Publication {
+    fn new(identity: custodian::protocol::CustodianIdentity) -> Self {
+        Self {
+            identity,
+            digest: None,
+            issued: 0,
+            applied: 0,
+        }
+    }
+
+    fn begin(&mut self) -> (u64, Option<[u8; 32]>) {
+        self.issued += 1;
+        (self.issued, self.digest)
+    }
+
+    // An observation can arrive after a later withdrawal or a repair of the very same digest.
+    fn update(&mut self, observation: u64, digest: Option<[u8; 32]>) {
+        if observation >= self.applied {
+            self.applied = observation;
+            self.digest = digest;
+        }
+    }
+}
+
+struct Separate {
+    client: Transport,
+    published: std::sync::Mutex<Publication>,
+}
+impl Separate {
+    fn class(&self) -> CustodianClass {
+        match &self.client {
+            Transport::Remote(_) => CustodianClass::Sc1,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Transport::Installed(_) => CustodianClass::Sc2,
+        }
+    }
+
+    async fn exchange(
+        &self,
+        call: custodian::protocol::GateCall,
+        digest: Option<[u8; 32]>,
+    ) -> Result<(
+        custodian::protocol::GateAnswer,
+        Option<[u8; 32]>,
+        custodian::protocol::CustodianIdentity,
+    )> {
+        match &self.client {
+            Transport::Remote(client) => {
+                let (answer, seen) = client
+                    .call(call, digest)
+                    .await
+                    .map_err(|e| Error::new(e.outcome, e.reason))?;
+                Ok((answer, seen.accepted_digest().ok(), seen.identity))
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Transport::Installed(state) => {
+                let reply =
+                    rtk_sdk::secret_driver::installed::exchange(state, digest, call).await?;
+                Ok((reply.answer, reply.verified, reply.identity))
+            }
+        }
+    }
+
+    fn standing(&self) -> std::sync::MutexGuard<'_, Publication> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+pub(crate) fn verified_digest(
+    identity: &custodian::protocol::CustodianIdentity,
+    answer: custodian::protocol::GateAnswer,
+    accepted: Option<[u8; 32]>,
+) -> Result<[u8; 32]> {
+    let custodian::protocol::GateAnswer::Conformance(statement) = answer else {
+        return Err(Outcome::Malformed.into());
+    };
+    let checked = statement
+        .verify(&identity.statement_key)
+        .map_err(|e| Error::from(e.outcome()))?;
+    let digest = checked.digest().map_err(|e| Error::from(e.outcome()))?;
+    if checked.custodian_key != identity.custodian_key
+        || accepted.is_some_and(|seen| seen != digest)
+    {
+        return Err(Outcome::SignatureInvalid.into());
+    }
+    Ok(digest)
+}
+
 impl CustodianClient {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) async fn installed(state: &Path) -> Result<Self> {
+        let reply = rtk_sdk::secret_driver::installed::exchange(
+            state,
+            None,
+            custodian::protocol::GateCall::Conformance,
+        )
+        .await?;
+        Ok(Self(Peer::Separate(Arc::new(Separate {
+            client: Transport::Installed(state.to_owned()),
+            published: std::sync::Mutex::new(Publication::new(reply.identity)),
+        }))))
+    }
+
+    pub fn remote(config: &custodian::RemoteConfig) -> Result<Self> {
+        let (client, identity) = config.open().map_err(|e| Error::new(e.outcome, e.reason))?;
+        Ok(Self(Peer::Separate(Arc::new(Separate {
+            client: Transport::Remote(Box::new(client)),
+            published: std::sync::Mutex::new(Publication::new(identity)),
+        }))))
+    }
+
+    pub(crate) fn identity(&self) -> Option<custodian::protocol::CustodianIdentity> {
+        match &self.0 {
+            Peer::Separate(remote) => {
+                let state = remote.standing();
+                state.digest.map(|_| state.identity.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The class the member inventory may state. A configured machine alone earns nothing.
+    pub fn class(&self) -> CustodianClass {
+        match &self.0 {
+            Peer::Separate(remote) if remote.standing().digest.is_some() => remote.class(),
+            _ => CustodianClass::Sc3,
+        }
+    }
+
+    /// Journal the device certificate for the organization's authority to publish.
+    /// A changed statement or failed refresh withdraws the old class immediately.
+    pub async fn refresh(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        broker: &rtk_sdk::BrokerClient,
+    ) -> Result<()> {
+        let Peer::Separate(remote) = &self.0 else {
+            return Ok(());
+        };
+        let (observation, _) = remote.standing().begin();
+        let checked = Self::publication(remote, observation, endpoint, broker).await;
+        remote
+            .standing()
+            .update(observation, checked.as_ref().ok().copied().flatten());
+        checked.map(drop)
+    }
+
+    async fn publication(
+        remote: &Separate,
+        observation: u64,
+        endpoint: &rtk_sdk::Endpoint,
+        broker: &rtk_sdk::BrokerClient,
+    ) -> Result<Option<[u8; 32]>> {
+        let (answer, accepted, identity) = remote
+            .exchange(custodian::protocol::GateCall::Conformance, None)
+            .await?;
+        let digest = verified_digest(&identity, answer, accepted)?;
+        // Never carry a superseded statement through the publication wait.
+        {
+            let mut standing = remote.standing();
+            if observation < standing.applied {
+                return Ok(None);
+            }
+            let pinned = &standing.identity;
+            if identity.statement_key != pinned.statement_key
+                || (identity.custodian_key != pinned.custodian_key
+                    && !identity.earlier.contains(&pinned.custodian_key))
+            {
+                return Err(Outcome::Fenced.into());
+            }
+            if *pinned != identity || standing.digest != accepted {
+                standing.identity = identity.clone();
+                standing.update(observation, None);
+            }
+        }
+        let class = if accepted.is_some() {
+            remote.class()
+        } else {
+            CustodianClass::Sc3
+        };
+        endpoint
+            .certify_custodian(
+                identity.custodian_key,
+                identity.statement_key,
+                identity.earlier.clone(),
+                class,
+                digest,
+            )
+            .await?;
+        endpoint.state_custodian(broker).await?;
+        if endpoint.custodian_in_log(broker).await? {
+            Ok(accepted)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub async fn call(
         &self,
         call: &custodian::protocol::GateCall,
     ) -> Result<custodian::protocol::GateAnswer> {
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            custodian::serve::gate(&self.socket, &self.token, call),
-        )
-        .await
-        .map_err(|_| Error::from(Outcome::TargetUnavailable))?
-        .map_err(|e| Error::from(e.outcome()))
+        match &self.0 {
+            Peer::Local { socket, token } => tokio::time::timeout(
+                Duration::from_secs(30),
+                custodian::serve::gate(socket, token, call),
+            )
+            .await
+            .map_err(|_| Error::from(Outcome::TargetUnavailable))?
+            .map_err(|e| Error::from(e.outcome())),
+            Peer::Separate(remote) => {
+                let (observation, digest) = remote.standing().begin();
+                if call.needs_class() && digest.is_none() {
+                    return Err(Outcome::UnsupportedForRecipient.into());
+                }
+                let response = remote.exchange(call.clone(), digest).await;
+                if digest.is_some()
+                    && !matches!(&response, Ok((answer, seen, identity)) if *seen == digest && *identity == remote.standing().identity
+                    && !matches!(answer, custodian::protocol::GateAnswer::Refused(Outcome::UnsupportedForRecipient)))
+                {
+                    // It speaks for the evidence it was sent with, not for what a refresh
+                    // established meanwhile.
+                    remote.standing().update(observation, None);
+                }
+                response.map(|(answer, _, _)| answer)
+            }
+        }
     }
     pub async fn conformance(
         &self,
@@ -68,6 +303,7 @@ impl CustodianProcess {
         #[cfg(windows)]
         command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
         let mut child = command
+            .envs(rtk_sdk::services::env::log::child_env())
             .arg("custodian")
             .arg(state)
             .arg(principal.to_string())
@@ -82,10 +318,10 @@ impl CustodianProcess {
                     "custodian process did not start",
                 )
             })?;
-        let client = CustodianClient {
+        let client = CustodianClient(Peer::Local {
             socket: state.join("use.sock"),
             token: Arc::new(token),
-        };
+        });
         let mut stdin = child.stdin.take().ok_or(Outcome::TargetUnavailable)?;
         if stdin.write_all(seed.as_slice()).await.is_err() {
             let _ = child.kill().await;
@@ -287,7 +523,8 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
     };
     let service = custodian::Custodian::open(custodian::CustodianConfig {
         deployment_keys: None,
-        verifier: None,
+        verifier: custodian::verifier::Installation::load(&state, pool.clone(), clock.clone())
+            .map_err(|e| Error::from(e.outcome()))?,
         store: custodian::StoreConfig::Sqlite(state.join("custodian.db")),
         key_store: keys,
         clock,
@@ -301,6 +538,9 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
     })
     .await
     .map_err(|e| Error::from(e.outcome()))?;
+    // This separate process has no independent broker provision. It
+    // provides conformance, never authority to use on a gateway timestamp.
+    service.stand_apart();
     #[cfg(unix)]
     for name in ["ingest.sock", "use.sock"] {
         let path = state.join(name);
@@ -330,7 +570,7 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
 
 // The owned inherited pipe reports EOF even when the gateway
 // is killed and cannot run Drop. No background stdin reader can outlive shutdown.
-async fn parent_closed() {
+pub(crate) async fn parent_closed() {
     #[cfg(windows)]
     let mut pipe = tokio::io::stdin();
     #[cfg(unix)]
@@ -340,4 +580,13 @@ async fn parent_closed() {
     };
     let mut byte = [0u8; 1];
     let _ = pipe.read(&mut byte).await;
+}
+
+impl rtk_sdk::secret_driver::Gate for CustodianClient {
+    async fn ask(
+        &self,
+        call: custodian::protocol::GateCall,
+    ) -> rtk_sdk::Result<custodian::protocol::GateAnswer> {
+        self.call(&call).await.map_err(|error| error.outcome.into())
+    }
 }

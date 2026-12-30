@@ -1,4 +1,6 @@
 //! Native release acceptance and record-log persistence (PRD §7.8, §19).
+#[path = "support/review.rs"]
+mod review;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_kt::*;
 use rtk_types::{DurationMs, Timestamp};
@@ -412,6 +414,37 @@ fn unique_publications_survive_reopen_and_corrupt_record_positions_return_storag
     assert_eq!(log.head().size, 0);
 }
 
+fn review_for(
+    previous: &ReleaseTrust,
+    seed: u8,
+    signers: &[u8],
+    at: Timestamp,
+) -> CuratedPoolMember {
+    let log_key = if previous.log_key == note_key(20, NoteRole::Log).public_key() {
+        20
+    } else {
+        21
+    };
+    let log = RecordLog::open(previous.origin.clone(), MemoryStore::new()).unwrap();
+    let history = [
+        witnessed(
+            &log,
+            log_key,
+            &[seed],
+            at.checked_sub(DurationMs::from_days(30)).unwrap(),
+        ),
+        witnessed(&log, log_key, &[seed], at),
+    ];
+    review::reviewed(
+        declaration(seed),
+        &history,
+        signer(seed + 100, KeyClass::Broker),
+        signers
+            .iter()
+            .map(|seed| signer(*seed, KeyClass::ReleaseSigner)),
+    )
+}
+
 /// A change of trust, logged as the last entry of `log`.
 fn change(
     log: &mut RecordLog<MemoryStore>,
@@ -424,6 +457,15 @@ fn change(
         .append(TrustChange::leaf(previous, next).unwrap())
         .unwrap();
     TrustChange {
+        reviews: [2, 4, 5]
+            .into_iter()
+            .filter(|seed| {
+                let record = declaration(*seed);
+                next.witnesses.witnesses.contains(&record)
+                    && !previous.witnesses.witnesses.contains(&record)
+            })
+            .map(|seed| review_for(previous, seed, signers, at))
+            .collect(),
         signatures: signers
             .iter()
             .map(|seed| {
@@ -459,7 +501,7 @@ fn after_theft() -> ReleaseTrust {
 fn a_trust_is_replaced_by_its_signers_and_witnesses_and_by_no_single_key() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("release.db");
-    let now = Timestamp::from_millis(1_000_000);
+    let now = Timestamp::from_millis(DurationMs::from_days(31).as_millis());
     let (first, second) = (trust(), after_theft());
     let mut stolen = RecordLog::open(first.origin.clone(), MemoryStore::new()).unwrap();
     let mut channel = ReleaseChannel::open(&path, first.clone()).unwrap();
@@ -528,6 +570,21 @@ fn a_trust_is_replaced_by_its_signers_and_witnesses_and_by_no_single_key() {
     let mut log = new_log();
     let theft = change(&mut log, (21, &[1, 2]), &[10, 11], steps, now);
     let mut channel = ReleaseChannel::reopen(&path).unwrap().unwrap();
+    let mut incomplete = theft.clone();
+    incomplete.reviews.clear();
+    assert_eq!(
+        channel.change_trust(&incomplete, year),
+        Err(KtError::WitnessListInvalid)
+    );
+    incomplete
+        .reviews
+        .push(review_for(&first, 4, &[10, 11], later));
+    assert_eq!(
+        channel.change_trust(&incomplete, year),
+        Err(KtError::WitnessListInvalid),
+        "30 days completed after the change cannot qualify a witness retroactively"
+    );
+    assert_eq!(channel.trust(), &first);
     assert!(channel.change_trust(&theft, year).unwrap());
     assert!(!channel.change_trust(&theft, year).unwrap());
     drop(channel);
@@ -588,6 +645,13 @@ fn a_trust_is_replaced_by_its_signers_and_witnesses_and_by_no_single_key() {
     )
     .unwrap();
     let replaced = change(&mut log, next_log, &[10, 11], (&second, &third), year);
+    let mut missing = replaced.clone();
+    missing.reviews.clear();
+    assert_eq!(
+        channel.change_trust(&missing, year),
+        Err(KtError::WitnessListInvalid)
+    );
+    assert_eq!(channel.trust(), &second);
     assert!(channel.change_trust(&replaced, year).unwrap());
     let seen = same.checkpoint.head().clone();
     let last_list: (u8, &[u8]) = (21, &[4, 5]);
@@ -621,7 +685,14 @@ fn a_removed_signer_does_not_change_the_trust() {
     let mut channel =
         ReleaseChannel::open(directory.path().join("release.db"), first.clone()).unwrap();
     channel.rotate(&remaining, &rotation).unwrap();
-    let now = Timestamp::from_millis(1_000_000);
+    let now = Timestamp::from_millis(DurationMs::from_days(31).as_millis());
+    let mut log = RecordLog::open(second.origin.clone(), MemoryStore::new()).unwrap();
+    let mut stale_review = change(&mut log, (21, &[1, 2]), &[11, 12], (&first, &second), now);
+    stale_review.reviews = vec![review_for(&first, 4, &[10, 11], now)];
+    assert_eq!(
+        channel.change_trust(&stale_review, now),
+        Err(KtError::WitnessListInvalid)
+    );
     let mut signed_by = |signers: &[u8]| {
         let mut log = RecordLog::open(second.origin.clone(), MemoryStore::new()).unwrap();
         let change = change(&mut log, (21, &[1, 2]), signers, (&first, &second), now);

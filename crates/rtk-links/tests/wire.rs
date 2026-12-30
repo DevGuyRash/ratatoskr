@@ -67,6 +67,7 @@ fn public_wire_records_match_compatibility_vectors() {
             created_at: NOW,
             source_label: ConfidentialityLabel::Sealed,
             level: LinkLevel::L2,
+            view_kind: None,
             content_digest: rtk_crypto::sha256(b"compatibility fixture"),
         },
         &signer(),
@@ -77,6 +78,7 @@ fn public_wire_records_match_compatibility_vectors() {
         creator(),
         device(),
         Some(KeyPackageRef([17; 32])),
+        NOW,
         &signer(),
     )
     .unwrap();
@@ -114,7 +116,7 @@ fn public_wire_records_match_compatibility_vectors() {
         [
             "e2ed8f140ca4cc85e8bfcfc44e3c6742d7884315fce274b95d2e8f8e05be7fee",
             "3595c4f0825392d045fa37165621a0d7775ab5c6669e041081869e25ddfc0374",
-            "3a13908becd2976e7ee9b4bf526ee39183b8f5d42c8c2e7bfba363c43e67f0ad",
+            "be5ffbb77efe3b9a12a8716938f3fab9e7b4fa3b0c8f29483f038239aadb2213",
             "ff774ee4d673c0cfa3ef03f51a0c7a3cd1af83adf421bf22627be8a0a7432575",
             "4e8bb66d49b9851843d551c484e4f20a9a82e10b1e0e19e8264395ff5411ed34",
             "f77211083f6e2a5e999cb59162a1b375aa9fc7e624240c46d50380a5f0bb511a",
@@ -139,6 +141,7 @@ fn a_record_stored_with_a_reservation_is_still_read() {
         creator(),
         device(),
         Some(KeyPackageRef([17; 32])),
+        NOW,
         &signer(),
     )
     .unwrap()
@@ -246,6 +249,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
         creator(),
         device(),
         Some(KeyPackageRef([17; 32])),
+        NOW,
         &signer(),
     )
     .unwrap()
@@ -257,6 +261,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
             redemption,
             expiry: NOW.saturating_add(DurationMs::from_hours(1)),
             declaration_digest: [18; 32],
+            turn: 0,
         },
         &signer(),
     )
@@ -385,7 +390,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
         actual.map(|(_, digest)| digest),
         [
             "18827bf12e29bb65c050c3c92af521035cd545009e188ac5c009e3d4d9e6237f",
-            "ede9d7c0373e4134c8cd07dd4211d6d541b152f8f61bffdb995d99ce1e705666",
+            "69c7700eff0606f910fa03cbbd0fa0f076b3e362596f5738bbfc7a57368e4b75",
             "e68401f2ac6c86f1de193aba51c2c9161373cfb9e5dc9075f06c550a31e4ebf1",
             "7df4aa826a459c427db20c17491c119b1ed1582276b63be262bfcef047b274a3",
             "84541c99f8a599207b29a0683b144cda62ebfad986dcec75a43241017eba15b7",

@@ -158,6 +158,7 @@ impl Hook {
             rtk_proto::ReceiptKind::WebhookDelivered,
             rtk_proto::ReceiptSubject::Ping {
                 registration: evidence.registration,
+                possible_duplicates: Some(evidence.possible_duplicates),
                 event: evidence.event.as_str().to_owned(),
             },
             rtk_proto::Issuer::Broker(broker),
@@ -464,21 +465,54 @@ where
     }
 }
 
+async fn indexed<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Index>
+where
+    P: PrimaryStore,
+{
+    Ok(shared
+        .journals
+        .primary
+        .read_register(space, index())
+        .await?
+        .as_deref()
+        .map(wire::decode)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// Like removal, cleanup requires membership and ownership even if the right to
+/// register has lapsed. The index can still contain journaled removals.
+pub(crate) async fn own_pings<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+) -> BrokerResult<wire::OwnPingsResult>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_not_fail_closed()?;
+    let authority = authority(shared);
+    let mut registrations = Vec::new();
+    for (id, (owner, until)) in indexed(shared, space).await? {
+        if owner == caller.principal
+            && shared.now() < until
+            && authority.registration_removed(space, id).await?.is_none()
+        {
+            registrations.push(id);
+        }
+    }
+    Ok(wire::OwnPingsResult { registrations })
+}
+
 pub(crate) async fn recover<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if let Some(bytes) = shared
-        .journals
-        .primary
-        .read_register(space, index())
-        .await?
-    {
-        for (id, (_, until)) in wire::decode::<Index>(&bytes)? {
-            if shared.now() < until {
-                activate(shared, space, id);
-            }
+    for (id, (_, until)) in indexed(shared, space).await? {
+        if shared.now() < until {
+            activate(shared, space, id);
         }
     }
     Ok(())

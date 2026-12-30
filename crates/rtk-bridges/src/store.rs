@@ -139,6 +139,15 @@ impl BridgeStore {
             for origin in &origins {
                 put(tx, origin, &at)?;
             }
+            // A join announcement belongs to its pair. Other statements, in
+            // particular a choice prompt, must never select a conversation.
+            if message.seq.0 != 0
+                || message == crate::dialogue::joined_statement(message.space, registration)?
+            {
+                for part in post.split(' ') {
+                    put(tx, &crate::routing::post_key(registration, part)?, &true)?;
+                }
+            }
             put(tx, &counted, &(files as u64))?;
             put(tx, &source, &(post, at))
         })

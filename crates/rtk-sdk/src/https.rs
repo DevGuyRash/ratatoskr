@@ -108,7 +108,7 @@ impl Previous {
         self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// A WebSocket upgrade alone establishes no device session. Before sending
+    /// A hello alone establishes no device session on either binding. Before sending
     /// the device proof, use the fresh, verified broker challenge as the clock.
     /// If ready was lost, the signed proof still caps the broker's lifetime.
     pub(crate) fn require_expired(&self) -> Result<(), TransportError> {
@@ -174,6 +174,7 @@ impl Fallback {
         ws: Destination,
         limits: Limits,
         exporter: &mut [u8; 32],
+        unclosed: Option<Previous>,
     ) -> Result<(Self, Previous)> {
         let destination = WssConnector::https_destination(&ws)?;
         let base = destination.origin().as_str().to_owned();
@@ -182,10 +183,12 @@ impl Fallback {
             .connect_https(destination, limits, SendProgress::default())
             .await?;
         prove.export_keying_material(exporter, crate::EXPORTER_LABEL, None)?;
-        let previous = Previous {
+        // Keep the old cleanup key across failed hellos and early challenges.
+        // Only the verified expiry check before prove clears this shared slot.
+        let previous = unclosed.unwrap_or_else(|| Previous {
             base,
             auth: Arc::default(),
-        };
+        });
         let probe = network.clone();
         let upgrade = Box::pin(async move {
             loop {
@@ -234,7 +237,13 @@ impl Fallback {
             *slot = Some(auth);
         }
         let base = &self.previous.base;
-        let auth = self.previous.auth();
+        // A hello belongs to the new connection, even while the slot holds
+        // the previous session for cleanup.
+        let auth = if frame.is::<rtk_proto::ClientHello>() {
+            None
+        } else {
+            self.previous.auth()
+        };
         let response = if SessionBatch::is(&frame) {
             let signed = SessionBatch::open(&frame)?;
             let auth = auth.ok_or(TransportError::Closed)?;

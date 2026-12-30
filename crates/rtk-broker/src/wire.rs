@@ -103,6 +103,9 @@ pub mod ops {
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
     pub const BURN: &str = "authority.burn";
+    pub const CHECK_PROJECTION: &str = "authority.check-projection";
+    pub const REMOVE_PROJECTION_FILES: &str = "authority.remove-projection-files";
+    pub const PROJECTION_BURN: &str = "authority.projection-burn";
     /// [`RevokeSubmit`](super::RevokeSubmit).
     pub const REVOKE: &str = "authority.revoke";
     /// [`PrincipalStatusSubmit`](super::PrincipalStatusSubmit).
@@ -166,6 +169,8 @@ pub mod ops {
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
+    pub const OWN_PINGS: &str = "authority.own-pings";
+    pub const OWN_PINGS_RESULT: &str = "authority.own-pings-result";
     pub const PING_HOOK: &str = "authority.ping-hook";
     pub const PING_HOOK_STATUS: &str = "authority.ping-hook-status";
     pub const INGEST_HOOK: &str = "authority.ingest-hook";
@@ -248,6 +253,9 @@ pub enum Report {
 /// A page of the reports kept for the calling device; empty when none is left.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptReports {
+    /// Highest report number evicted without acknowledgment. Never advances on an ACK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_through: Option<u64>,
     /// The space.
     pub space: SpaceId,
     /// The reports, oldest first.
@@ -267,6 +275,10 @@ pub struct SpaceCreate {
     pub epoch: u64,
     /// The starting policy (generation 1).
     pub policy: SpacePolicy,
+    /// How long the space keeps what is said in it (§8.3). A client that does not say it leaves that
+    /// to what each message names, until somebody publishes a policy with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<rtk_types::RetentionClass>,
 }
 
 /// The space exists; the creator may send.
@@ -435,6 +447,58 @@ impl PartialEq for NoticeDeliver {
 impl Eq for NoticeDeliver {}
 
 impl NoticeDeliver {
+    /// Recover the signed position only for an unfamiliar top-level notice (§15.2).
+    /// RCE is not self-describing. In both supported envelopes the notice comes
+    /// first and the fixed-schema annotation follows it. Never skip an unknown
+    /// field inside a known notice or an envelope carrying a burn proof.
+    pub fn unknown_position(frame: &rtk_proto::Frame) -> Option<SignedAnnotation> {
+        if !frame.is::<Self>() {
+            return None;
+        }
+        let mut body = frame.body.as_slice();
+        let count = rtk_codec::read_uvarint(&mut body).ok()?;
+        if rtk_codec::read_bytes(&mut body).ok()? != b"notice" {
+            return None;
+        }
+        let body = match count {
+            2 => body,
+            3 => body.strip_suffix(b"\x0aburn_proof\x00")?,
+            _ => return None,
+        };
+        let mut payload = body;
+        rtk_codec::read_bytes(&mut payload).ok()?;
+        let tag = &body[..body.len() - payload.len()];
+        if !matches!(
+            rtk_codec::from_slice::<Notice>(tag),
+            Err(rtk_codec::Error::UnknownVariant(_))
+        ) {
+            return None;
+        }
+        // Even with maximal varints the signed annotation fits in 512 bytes.
+        // Check the canonical suffix, then bind every opaque byte before it
+        // to the digest signed by the sequencer. No scan over a large payload.
+        const KEY: &[u8] = b"\x0aannotation";
+        let start = body.len().saturating_sub(512 + KEY.len()).max(tag.len());
+        for (offset, key) in body[start..].windows(KEY.len()).enumerate() {
+            if key != KEY {
+                continue;
+            }
+            let boundary = start + offset;
+            let Ok(annotation) =
+                rtk_codec::from_slice::<SignedAnnotation>(&body[boundary + KEY.len()..])
+            else {
+                continue;
+            };
+            let mut input = Vec::new();
+            rtk_codec::write_bytes(&mut input, b"ratatoskr.broker.notice");
+            input.extend_from_slice(&body[..boundary]);
+            return (annotation.statement.header_digest
+                == HeaderDigest::from_bytes(rtk_crypto::sha256(&input)))
+            .then_some(annotation);
+        }
+        None
+    }
+
     /// Construct a notice in the proof-capable wire schema (§8.5–§8.6).
     pub fn new(
         annotation: SignedAnnotation,
@@ -556,6 +620,8 @@ pub enum Notice {
         #[serde(with = "serde_bytes")]
         sealed: Vec<u8>,
     },
+    /// The space sequencer's statement of a committed secret end (§7.11, §18.6).
+    SecretRevoked(crate::endpoint_feeds::RevokedSecret),
 }
 
 impl Notice {
@@ -567,11 +633,11 @@ impl Notice {
         )?))
     }
 
-    /// Notices delivered first in catch-up (burns and policy changes, §15.2).
+    /// Notices delivered first in catch-up (burns, secret ends and policy changes, §15.2).
     pub fn is_authority(&self) -> bool {
         matches!(
             self,
-            Notice::Policy(_) | Notice::Floor { .. } | Notice::Burn(_)
+            Notice::Policy(_) | Notice::Floor { .. } | Notice::Burn(_) | Notice::SecretRevoked(_)
         )
     }
 }
@@ -797,6 +863,34 @@ pub struct Accepted {
     pub data: Option<Vec<u8>>,
 }
 
+/// Possession of the exact original references permits only this one-bit
+/// question. No destination name or source header crosses the boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckProjection {
+    pub sources: Vec<MessageRef>,
+    pub salt: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionStatus {
+    pub end: Signed<rtk_proto::ProjectionEnd>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionBurn {
+    pub target: MessageRef,
+    pub end: rtk_proto::ProjectionProof,
+}
+
+/// The actual burned header and the opening of its signed file selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveProjectionFiles {
+    pub opening: [u8; 16],
+    pub header: SignedHeader,
+    pub seq: Seq,
+    pub hashes: Vec<[u8; 32]>,
+}
+
 /// An explicit burn by a holder of `burn` (§8.4): the signed request names the message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BurnSubmit {
@@ -829,8 +923,8 @@ pub struct MemberRevoke {
     pub access: AuthorityAccess,
     /// That principal's credential, which tells other brokers whose member it was.
     pub credential: Signed<rtk_proto::PrincipalCredential>,
-    /// The revocation of exactly that principal.
-    pub revocation: RevokeSubmit,
+    /// The decision the members of its spaces act on, committed with the revocation.
+    pub expulsion: Signed<rtk_identity::Expulsion>,
 }
 
 /// The removal of a device by another one of its principal (§4.6, §4.7). Answered with
@@ -860,31 +954,7 @@ pub enum RemovalGround {
     RecoveryCode,
 }
 
-/// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
-/// An enrollment-link issuer records `probationary = true` before releasing the credential;
-/// only a later authority-signed version may end that probation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrincipalStatus {
-    /// The principal whose enrollment this describes.
-    pub principal: PrincipalId,
-    /// Its issuing org.
-    pub org: OrgId,
-    /// Monotonically increasing status version, starting at one.
-    pub version: u64,
-    /// Whether principal-level probation is in force.
-    pub probationary: bool,
-    /// Authority issuance time.
-    pub issued_at: Timestamp,
-}
-
-impl rtk_proto::Statement for PrincipalStatus {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.broker.principal-status",
-            rtk_crypto::KeyClass::IdentityAuthority,
-        )
-    }
-}
+pub use rtk_identity::PrincipalStatus;
 
 /// Authority-signed enrollment status, transportable through any authenticated session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1166,6 +1236,12 @@ pub struct IntroductionCards {
 pub enum IntroductionStep {
     /// The sender's invitation.
     Introduce(serde_bytes::ByteBuf),
+    /// Retry with an existing shared roster the recipient's broker can check (§12.9).
+    /// The proposed space stays sealed.
+    FromMember {
+        shared_space: SpaceId,
+        sealed: serde_bytes::ByteBuf,
+    },
     /// The recipient's answer. A later answer replaces it until the sender admits one.
     Answer(serde_bytes::ByteBuf),
     /// The recipient's refusal of the Welcome it was sent: it takes no part in the join, and asks
@@ -1400,6 +1476,18 @@ pub struct PingHookStatus {
 frame_body!(PingHook, AUTHORITY_CAP, ops::PING_HOOK);
 frame_body!(PingHookStatus, AUTHORITY_CAP, ops::PING_HOOK_STATUS);
 
+/// §17.3, §23.4. Find the caller's outstanding ping registrations for removal.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OwnPings {
+    pub space: SpaceId,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OwnPingsResult {
+    pub registrations: Vec<rtk_types::RegistrationId>,
+}
+frame_body!(OwnPings, AUTHORITY_CAP, ops::OWN_PINGS);
+frame_body!(OwnPingsResult, AUTHORITY_CAP, ops::OWN_PINGS_RESULT);
+
 /// §17.3, I-2. An ingest registration this broker terminates and verifies for its registrant's
 /// device, which seals what it is handed on the broker's word alone.
 #[derive(Clone, Serialize, Deserialize)]
@@ -1615,6 +1703,18 @@ frame_body!(
     ops::APPROVAL_CONSUMPTION_STATUS
 );
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
+frame_body!(CheckProjection, AUTHORITY_CAP, ops::CHECK_PROJECTION);
+frame_body!(
+    ProjectionStatus,
+    AUTHORITY_CAP,
+    "authority.projection-status"
+);
+frame_body!(ProjectionBurn, AUTHORITY_CAP, ops::PROJECTION_BURN);
+frame_body!(
+    RemoveProjectionFiles,
+    AUTHORITY_CAP,
+    ops::REMOVE_PROJECTION_FILES
+);
 frame_body!(IdentitySubmit, AUTHORITY_CAP, ops::IDENTITY_SUBMIT);
 frame_body!(IdentityReceipt, AUTHORITY_CAP, ops::IDENTITY_RECEIPT);
 frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);
@@ -1724,29 +1824,7 @@ pub struct AuthorityAccess {
     pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
 }
 
-/// Where and when the principal's sequencer journaled an identity event. The objection window
-/// of a statement starts at `sequenced_at`, never at a signer's timestamp (§4.11, §12.9).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdentitySequenced {
-    /// The principal whose journal holds the event.
-    pub principal: PrincipalId,
-    /// The event's position in that journal.
-    pub position: u64,
-    /// The event's journal deduplication digest
-    /// ([`AuthorityEvent::dedup_key`](rtk_proto::AuthorityEvent::dedup_key)).
-    pub event: [u8; 32],
-    /// The sequencer's time for the position.
-    pub sequenced_at: Timestamp,
-}
-
-impl rtk_proto::Statement for IdentitySequenced {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.broker.identity-sequenced",
-            rtk_crypto::KeyClass::Broker,
-        )
-    }
-}
+pub use rtk_identity::IdentitySequenced;
 
 /// The broker-signed receipt of a journaled identity event; a retry of the same event returns
 /// the receipt of its first commit.
@@ -1896,6 +1974,10 @@ impl<'de> Deserialize<'de> for IdentityLog {
 /// does not hold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityLogProgress {
+    /// Sequencer time before reading the page. Only a dated, signed end
+    /// of the log establishes that the objection window has elapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<Timestamp>,
     /// The principal whose journal it is.
     pub principal: PrincipalId,
     /// The position the page reads after.
@@ -2172,6 +2254,9 @@ pub enum LogRecord {
 /// A sequenced application message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageRecord {
+    /// The coordinator's decision on this decline, retained for catch-up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claim_exhausted: bool,
     /// The sender-signed header.
     pub header: SignedHeader,
     /// The MLS ciphertext, or the clear message, as it was sent.
@@ -2355,6 +2440,16 @@ impl LogRecord {
     }
 }
 
+/// The single-device replacement committed by an inviter for a returning device (§4.6).
+pub fn readmitted_device(
+    adds: &[Signed<DeviceCertificate>],
+    removes: &[DeviceId],
+) -> Option<DeviceId> {
+    let [added] = adds else { return None };
+    let device = added.statement.device;
+    removes.contains(&device).then_some(device)
+}
+
 /// What the broker signs annotations and receipts with.
 pub(crate) struct Signer<'a> {
     pub(crate) broker: BrokerId,
@@ -2423,7 +2518,13 @@ impl Signer<'_> {
                 seq,
             },
         );
+        let readmitted = match record {
+            LogRecord::Commit(c) => readmitted_device(&c.adds, &c.removes),
+            _ => None,
+        };
         let annotation = DeliveryAnnotation {
+            readmitted,
+            claim_exhausted: matches!(record,LogRecord::Message(message) if message.claim_exhausted),
             space,
             seq,
             generation,
@@ -2537,7 +2638,20 @@ impl<'de> Deserialize<'de> for RosterEntry {
     }
 }
 
+pub(crate) enum MemberKey {
+    Current,
+    CurrentOrPrevious,
+}
+
 impl RosterEntry {
+    /// After lookup by device ID, match the principal and the key admitted here (§4.1, §4.5).
+    pub(crate) fn matches_caller(&self, caller: &crate::Caller, key: MemberKey) -> bool {
+        self.principal == caller.principal
+            && (self.key() == caller.key
+                || matches!(key, MemberKey::CurrentOrPrevious)
+                    && self.rotated_from == Some(caller.key))
+    }
+
     /// The device's key.
     pub fn key(&self) -> rtk_crypto::VerifyingKey {
         self.certificate.statement.device_key
@@ -2560,8 +2674,8 @@ pub struct Roster {
     pub epoch: u64,
     /// Member devices.
     pub members: BTreeMap<DeviceId, RosterEntry>,
-    /// The latest stay of devices that were removed, so that one that was away can still read up to
-    /// its removal and learn of it. A roster without any keeps the shape stored before.
+    /// The ended stays of devices, so that one that was away can still read up to its removal and
+    /// learn of it. A roster without any keeps the shape stored before.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub departed: BTreeMap<DeviceId, Departure>,
 }
@@ -2585,30 +2699,84 @@ impl<'de> Deserialize<'de> for Roster {
     }
 }
 
-/// A stay in a space that a commit ended.
+/// The latest stay of a device that a commit ended, and those before it that it may not have read to
+/// their end: it has to learn of each, and in their order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Departure {
     /// The device as the roster held it.
     pub entry: RosterEntry,
     /// The position of the commit that removed it, the last item it may read.
     pub until: Seq,
+    /// Its unread stays before that, oldest first, at most [`MAX_UNREAD`]. One may stand for
+    /// several, each of which began with the commit that ended the one before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Stay>,
 }
+
+/// From where to where a device was in a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stay {
+    /// The position of the commit that added it.
+    pub joined_at: Seq,
+    /// The position of the commit that removed it.
+    pub until: Seq,
+}
+
+impl Departure {
+    /// Every stay it remembers, oldest first.
+    pub(crate) fn stays(&self) -> impl Iterator<Item = Stay> + '_ {
+        let latest = Stay {
+            joined_at: self.entry.joined_at,
+            until: self.until,
+        };
+        self.earlier.iter().copied().chain([latest])
+    }
+}
+
+/// How many unread stays before the latest a space remembers of one device. Each of them took a request
+/// of that device's own, and a device that is away makes none. So more take one that asks and never gets
+/// a Welcome. Then the latest two of which one began with the commit that ended the other are kept as
+/// one: whoever reads them tells them apart by that commit. A Welcome that comes late may begin any of
+/// them. One is left out only where the device was no member for a time between any two of them.
+const MAX_UNREAD: usize = 64;
 
 /// How many departures a roster names, latest first. The others stand in registers of their own.
 const MAX_DEPARTED: usize = 256;
 
-/// Where a space keeps the latest stay of a device that its roster has no more room for.
+/// Where a space keeps the departure of a device that its roster has no more room for.
 pub(crate) fn departure_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("departure", device.as_bytes())
 }
 
 impl Roster {
-    /// The commit at `seq` removes `device`. Returns the departure the roster has no more room for,
-    /// which its caller stores under [`departure_key`].
-    pub fn remove(&mut self, device: DeviceId, seq: Seq) -> Option<(DeviceId, Departure)> {
+    /// The commit at `seq` removes `device`, which has read the space up to `read` and whose departure
+    /// `before` stands in a register, if the roster names none. Returns the departure the roster has no
+    /// more room for, which its caller stores under [`departure_key`].
+    pub fn remove(
+        &mut self,
+        device: DeviceId,
+        seq: Seq,
+        before: Option<Departure>,
+        read: Seq,
+    ) -> Option<(DeviceId, Departure)> {
         let entry = self.members.remove(&device)?;
-        self.departed
-            .insert(device, Departure { entry, until: seq });
+        let before = self.departed.remove(&device).or(before);
+        let mut earlier: Vec<Stay> = before.iter().flat_map(Departure::stays).collect();
+        earlier.retain(|stay| stay.until > read);
+        if earlier.len() > MAX_UNREAD
+            && let Some(at) = earlier
+                .windows(2)
+                .rposition(|two| two[0].until == two[1].joined_at)
+        {
+            earlier[at].until = earlier.remove(at + 1).until;
+        }
+        earlier.truncate(MAX_UNREAD);
+        let left = Departure {
+            entry,
+            until: seq,
+            earlier,
+        };
+        self.departed.insert(device, left);
         if self.departed.len() <= MAX_DEPARTED {
             return None;
         }
@@ -2697,9 +2865,11 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
             )
         }
         LogRecord::Commit(c) => {
-            if c.adds
-                .iter()
-                .any(|cert| cert.statement.device == recipient.device)
+            // A device whose leaf it replaces (§4.6) reads the commit: its old leaf has to judge it.
+            if !c.removes.contains(&recipient.device)
+                && c.adds
+                    .iter()
+                    .any(|cert| cert.statement.device == recipient.device)
             {
                 ViewClass::Welcome
             } else {

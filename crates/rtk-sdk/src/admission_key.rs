@@ -343,9 +343,13 @@ pub(crate) fn current_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Ad
 
 /// The next admission-key step for one space (§13.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    /// Nothing to do, or waiting for another holder or a queued control.
+pub(crate) enum Step {
+    /// Nothing to do, or waiting for another holder.
     Idle,
+    /// Nothing but the card, which waits for the broker's notice of what it holds of the space.
+    Unheard,
+    /// Wait until this endpoint applied the control it queued for the step before.
+    Applied(OutboxId),
     /// Publish this device's receiving key.
     Receiver,
     /// Share a new key with exactly the current holders' devices.
@@ -361,23 +365,25 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
     }
     let me = ctx.principal()?;
     let visibility = record.policy.policy.discoverability;
-    let Some(broker) = ctx
+    // Only the card depends on it. Who joined after the last notice hears none until the broker's
+    // policy changes again, and the others wait for that device's receiving key meanwhile.
+    let broker = ctx
         .tx
-        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
-    else {
-        return Ok(Step::Idle);
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
+    let nothing = match broker {
+        Some(_) => Step::Idle,
+        None => Step::Unheard,
     };
-    let publisher = crate::join::may_publish(&broker, visibility, me);
+    let published = broker.filter(|broker| crate::join::may_publish(broker, visibility, me));
     if visibility == rtk_types::Discoverability::Private {
-        return Ok(if publisher && broker.card.is_some() {
-            Step::Card
-        } else {
-            Step::Idle
+        return Ok(match published {
+            Some(broker) if broker.card.is_some() => Step::Card,
+            _ => nothing,
         });
     }
     let holder = holds(ctx, &record, me);
-    if !holder && !publisher {
-        return Ok(Step::Idle);
+    if !holder && published.is_none() {
+        return Ok(nothing);
     }
     // One control at a time: the next step is decided on the state that control produces, once
     // this endpoint has applied it.
@@ -388,10 +394,10 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
             crate::outbox::EntryState::Failed(_) => false,
         })
     {
-        return Ok(Step::Idle);
+        return Ok(Step::Applied(id));
     }
     if let Some(key) = current_key(ctx, space)? {
-        if publisher
+        if let Some(broker) = &published
             && (broker.visibility != visibility
                 || match &broker.card {
                     Some(card) => !crate::join::card_current(ctx, card, &record, &key)?,
@@ -400,7 +406,9 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         {
             return Ok(Step::Card);
         }
-    } else if publisher && broker.card.is_some() && ctx.tx.exists(KEY, space.as_bytes())? {
+    } else if published.is_some_and(|broker| broker.card.is_some())
+        && ctx.tx.exists(KEY, space.as_bytes())?
+    {
         // Withdraw the old key even if this publisher lost the last admission right. One that
         // joined after the key was shared has not read it, and cannot tell that it is old.
         return Ok(Step::Card);
@@ -418,7 +426,7 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         }
         return Ok(Step::Rotate);
     }
-    Ok(Step::Idle)
+    Ok(nothing)
 }
 
 impl Endpoint {
@@ -443,14 +451,19 @@ impl Endpoint {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Take the next step for `space`, and return which it was. One caller at a time: whoever needs
+    /// the key now and the periodic upkeep would otherwise each make their own.
     pub(crate) async fn maintain_admission_key(
         &self,
         client: &crate::BrokerClient,
         space: SpaceId,
-    ) -> Result<()> {
-        match self.run(move |ctx| step(ctx, space)).await? {
-            Step::Idle => Ok(()),
-            Step::Card => self.publish_managed_policy(client, space).await,
+    ) -> Result<Step> {
+        let turn = crate::endpoint::shared_lock(&self.inner.admission_locks, space);
+        let _turn = turn.lock().await;
+        let next = self.run(move |ctx| step(ctx, space)).await?;
+        match next {
+            Step::Idle | Step::Unheard | Step::Applied(_) => {}
+            Step::Card => self.publish_managed_policy(client, space).await?,
             step => {
                 self.run_changed(move |ctx| {
                     // Decided again inside the writing transaction.
@@ -465,9 +478,9 @@ impl Endpoint {
                 })
                 .await?;
                 client.flush();
-                Ok(())
             }
         }
+        Ok(next)
     }
 
     /// A newly admitted holder publishes this once before another holder can rotate to it.

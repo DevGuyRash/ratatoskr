@@ -19,7 +19,7 @@ pub(crate) type LocalAuthority = Authority<SqlitePrimaryStore, SqliteJournalStor
 pub(crate) async fn open(
     runtime: &EndpointRuntime,
     state_dir: &Path,
-) -> Result<(Arc<LocalAuthority>, Option<Arc<SigningKey>>)> {
+) -> Result<Arc<LocalAuthority>> {
     if state_dir.join("remote-broker.rce").try_exists()? {
         return Err(Error::refused(
             Outcome::TargetUnavailable,
@@ -36,14 +36,13 @@ pub(crate) async fn open(
         .map_err(domain)?
         .authority;
     let mut open = runtime.identity_authority.lock().await;
-    if let Some((authority, controller)) = open.as_ref()
+    if let Some(authority) = open.as_ref()
         && authority.configuration().authority == certificate
     {
-        return Ok((authority.clone(), controller.clone()));
+        return Ok(authority.clone());
     }
     *open = None;
-    let (authority, controller) = open_local(runtime, state_dir).await?;
-    let opened = (Arc::new(authority), controller.map(Arc::new));
+    let opened = Arc::new(open_local(runtime, state_dir).await?);
     *open = Some(opened.clone());
     Ok(opened)
 }
@@ -147,10 +146,7 @@ fn under_root(
     Ok(next)
 }
 
-async fn open_local(
-    runtime: &EndpointRuntime,
-    state_dir: &Path,
-) -> Result<(LocalAuthority, Option<SigningKey>)> {
+async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<LocalAuthority> {
     let directory = state_dir.join("identity-authority");
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let keys = runtime.identity_keys()?;
@@ -161,11 +157,14 @@ async fn open_local(
     // Absent once the principal's controllers are on another device: the authority is configured
     // and has adopted the principal by then.
     let [working, recovery] = crate::second_device::CONTROLLER_KEYS;
-    let controller = keys.signing_key(working).map_err(domain)?;
     let operator = || {
-        controller
-            .as_ref()
-            .ok_or_else(|| Error::denied("local authority controller"))
+        runtime
+            .identity_keys()?
+            .signing_key(working)
+            .map_err(domain)?
+            .ok_or_else(|| {
+                Error::refused(Outcome::SeparationRequired, "local authority controller")
+            })
     };
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
     let org = identity.credential.statement.org;
@@ -315,63 +314,47 @@ async fn open_local(
             .identity_facts(runtime.principal())
             .await
             .map_err(domain)?;
-        // Each device a code admitted, with the rotation that spent the code.
-        let recoveries = facts
-            .chain
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.certificate.statement.admitted_by,
-                    rtk_proto::Admitter::RecoverySigner(_)
-                )
-            })
-            .zip(&facts.recovery_changes)
-            .map(|(entry, change)| rtk_authority::Recovery {
-                signer: entry.signer,
-                certificate: entry.certificate.clone(),
-                rotation: change.rotation.clone(),
-                device_signature: change.device_signature,
-                announcement: None,
-                controllers: None,
-            })
-            .collect::<Vec<_>>();
+        let record = PrincipalRecord {
+            authority_certificate: identity.authority,
+            enrollment: rtk_authority::EnrollmentResult {
+                credential: identity.credential,
+                certificate: identity.certificate,
+                admitted_by_label: None,
+            },
+            recovery_key: facts.recovery_key,
+            recovery_binding: facts.recovery_binding,
+            recoveries: Vec::new(),
+            revoked: false,
+            revoked_devices: Default::default(),
+            reissued_from: None,
+            high_risk_withheld_until: None,
+            proofs: facts
+                .chain
+                .iter()
+                .skip(1)
+                .map(|entry| (entry.certificate.statement.device, entry.proof.clone()))
+                .collect(),
+            devices: facts
+                .chain
+                .into_iter()
+                .map(|entry| entry.certificate)
+                .collect(),
+        };
         authority
-            .adopt_principal(command(
-                &authority,
-                operator()?,
-                PrincipalRecord {
-                    authority_certificate: identity.authority,
-                    enrollment: rtk_authority::EnrollmentResult {
-                        credential: identity.credential,
-                        certificate: identity.certificate,
-                        admitted_by_label: None,
-                    },
-                    recovery_key: recoveries
-                        .last()
-                        .map(|recovery| recovery.rotation.statement.new_key)
-                        .or(facts.recovery_key),
-                    recovery_binding: facts.recovery_binding,
-                    recoveries,
-                    revoked: false,
-                    revoked_devices: Default::default(),
-                    reissued_from: None,
-                    high_risk_withheld_until: None,
-                    devices: facts
-                        .chain
-                        .into_iter()
-                        .map(|entry| entry.certificate)
-                        .collect(),
-                },
+            .adopt_with_codes(command(
+                authority.configuration().org,
+                &operator()?,
+                (record, facts.recovery_changes),
                 runtime.endpoint().now(),
             )?)
             .await
             .map_err(domain)?;
     }
-    Ok((authority, controller))
+    Ok(authority)
 }
 
-fn command<T: serde::Serialize>(
-    authority: &LocalAuthority,
+pub(crate) fn command<T: serde::Serialize>(
+    org: rtk_types::OrgId,
     signer: &SigningKey,
     action: T,
     now: rtk_types::Timestamp,
@@ -380,7 +363,7 @@ fn command<T: serde::Serialize>(
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
     Signed::sign(
         OperatorCommand {
-            org: authority.configuration().org,
+            org,
             signer: signer.verifying_key(),
             nonce,
             issued_at: now,
@@ -390,6 +373,25 @@ fn command<T: serde::Serialize>(
         signer,
     )
     .map_err(domain)
+}
+
+/// A rename and its optional forward are separate decisions. Read the set and the key
+/// for each signature, so no private copy survives the wait for the authority.
+async fn sign_handle(
+    runtime: &EndpointRuntime,
+    request: &impl Statement,
+) -> Result<(rtk_crypto::VerifyingKey, rtk_crypto::Signature)> {
+    let set = runtime.endpoint().controller_set().await.map_err(domain)?;
+    let controller = runtime.controller_for(&set)?.ok_or_else(|| {
+        Error::refused(
+            Outcome::SeparationRequired,
+            "this machine cannot sign the handle request with a current controller key",
+        )
+    })?;
+    let signature = controller
+        .sign(request.statement_class(), request)
+        .map_err(domain)?;
+    Ok((controller.verifying_key(), signature))
 }
 
 pub(crate) async fn handle(
@@ -418,25 +420,7 @@ pub(crate) async fn handle(
             "organization identity authority",
         ));
     }
-    let (authority, controller) = open(runtime, state_dir).await?;
-    let controller = controller.ok_or_else(|| {
-        Error::refused(
-            Outcome::SeparationRequired,
-            "this principal's controllers are on another device, and a handle needs their signature",
-        )
-    })?;
-    let controllers = runtime
-        .endpoint()
-        .principal_controller_set(principal)
-        .await
-        .map_err(domain)?;
-    if controllers.use_threshold() != 1
-        || !controllers
-            .keys()
-            .contains(&rtk_proto::KeyMaterial::Ed25519(controller.verifying_key()))
-    {
-        return Err(Error::denied("available handle controller"));
-    }
+    let authority = open(runtime, state_dir).await?;
     if let Some(ref from) = from {
         match authority
             .resolve_handle(principal, from)
@@ -462,11 +446,9 @@ pub(crate) async fn handle(
             .now()
             .saturating_add(DurationMs::from_mins(5)),
     };
-    let signature = controller
-        .sign(request.statement_class(), &request)
-        .map_err(domain)?;
+    let signature = sign_handle(runtime, &request).await?;
     let event = authority
-        .request_handle(request, vec![(controller.verifying_key(), signature)])
+        .request_handle(request, vec![signature])
         .await
         .map_err(domain)?;
     if let (Some(old_handle), Some(until)) = (from, forward_until) {
@@ -480,11 +462,9 @@ pub(crate) async fn handle(
             },
             issued_at: runtime.endpoint().now(),
         };
-        let signature = controller
-            .sign(forward.statement_class(), &forward)
-            .map_err(domain)?;
+        let signature = sign_handle(runtime, &forward).await?;
         authority
-            .publish_forward(forward, vec![(controller.verifying_key(), signature)])
+            .publish_forward(forward, vec![signature])
             .await
             .map_err(domain)?;
     }
@@ -555,75 +535,46 @@ pub(crate) async fn revoke(
     let _one = runtime.removals.lock().await;
     let signed = runtime.endpoint().sign_device_removal(device).await;
     let removal = unless_refused(runtime, device, signed).await?;
-    // Where somebody else's broker holds the journal, that is the one place it is recorded.
-    let authority = match state_dir.join("remote-broker.rce").try_exists()? {
-        true => None,
-        false => Some(open(runtime, state_dir).await?.0),
-    };
-    let known = match &authority {
-        None => true,
-        Some(authority) => authority
-            .principal(runtime.principal())
-            .await
-            .map_err(domain)?
-            .revoked_devices
-            .contains(&device),
-    };
-    let event = match &authority {
-        Some(authority) if !known => authority
-            .remove_device(runtime.device(), removal.clone())
-            .await
-            .map_err(domain)?,
-        _ => {
-            let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)
-                .map_err(domain)?;
-            let mut id = [0; 16];
-            id.copy_from_slice(&digest[..16]);
-            rtk_proto::AuthorityEvent::Revocation {
-                id: rtk_proto::RevocationId::from_bytes(id),
-                target: rtk_proto::RevocationTarget::Device {
-                    principal: runtime.principal(),
-                    device,
-                },
-                // The broker takes a request of now, and the removal may be dated later.
-                at: removal.statement.removed_at.min(runtime.endpoint().now()),
-                compromised_since: None,
-            }
-        }
-    };
-    let rtk_proto::AuthorityEvent::Revocation {
-        id,
-        target,
-        compromised_since,
-        ..
-    } = event
-    else {
-        return Err(Error::malformed("device authority event"));
-    };
     let client = runtime.sequencer().await?;
-    let mut record = rtk_identity::RevocationRecord {
-        id,
-        target,
-        // When it is asked for, not when the removal was signed: the first attempt may have found
-        // no broker, and one that arrives much later is refused as a replay.
-        sequenced_at: runtime.endpoint().now(),
-        compromised_since,
-        journal_position: None,
-    };
+    let mut record = runtime
+        .endpoint()
+        .device_revocation_request(&removal)
+        .map_err(domain)?;
     let published = runtime
         .endpoint()
         .publish_device_revocation(&client, &record)
         .await;
     let acknowledged = unless_refused(runtime, device, published).await?;
     rtk_env::failpoint!("device.removal.revoked").map_err(domain)?;
-    // Asked again, it is the same removal, however far the journal has come since.
-    let applied = runtime.endpoint().removal_position(device).await;
-    let position = match (applied.map_err(domain)?, &authority) {
-        (Some(applied), _) => applied.0,
-        (None, Some(authority)) => authority.journal_head().await.map_err(domain)?.position,
-        (None, None) => acknowledged.position,
-    };
-    record.journal_position = Some(rtk_types::Seq(position));
+    let position = runtime
+        .endpoint()
+        .removal_position(device)
+        .await
+        .map_err(domain)?
+        .unwrap_or(rtk_types::Seq(acknowledged.position));
+    record.journal_position = Some(position);
+
+    // The broker commits for local and remote installations alike. Mirror the result in
+    // the private handle authority only for a device it actually certified or adopted.
+    // A later admission belongs to the principal journal alone.
+    if !state_dir.join("remote-broker.rce").try_exists()? {
+        let authority = open(runtime, state_dir).await?;
+        let held = authority
+            .principal(runtime.principal())
+            .await
+            .map_err(domain)?;
+        if !held.revoked_devices.contains(&device)
+            && held
+                .devices
+                .iter()
+                .any(|entry| entry.statement.device == device)
+        {
+            authority
+                .remove_device(runtime.device(), removal.clone())
+                .await
+                .map_err(domain)?;
+        }
+    }
     let spaces = runtime
         .endpoint()
         .apply_device_removal(removal, record)
@@ -639,7 +590,7 @@ pub(crate) async fn revoke(
     let taken = runtime.endpoint().take_out_revoked(&client, leaving).await;
     let committed = rtk_api::dto::Committed {
         generation: Generation(1),
-        seq: taken.at.unwrap_or(rtk_types::Seq(position)),
+        seq: taken.at.unwrap_or(position),
     };
     Ok((committed, taken.left))
 }

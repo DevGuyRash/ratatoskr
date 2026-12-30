@@ -91,6 +91,11 @@ impl SealedSpendLog {
     pub fn policy_digest(&self) -> [u8; 32] {
         self.policy
     }
+    /// The shared balance through the last authenticated position, including reservations
+    /// that have not resulted in a completed local use.
+    pub fn remaining(&self) -> u64 {
+        self.register.remaining()
+    }
     pub fn through(&self) -> Seq {
         self.through
     }

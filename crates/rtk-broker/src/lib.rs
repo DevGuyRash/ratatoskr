@@ -88,9 +88,12 @@ mod limits;
 mod links;
 mod member_hook;
 pub mod metadata;
+pub mod mirror;
 pub mod mls;
 mod object_store;
+mod operator;
 mod org_root;
+mod partner_return;
 mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;
@@ -114,14 +117,17 @@ mod session;
 mod sink;
 mod space;
 mod tenure;
+mod unproven;
 pub mod wire;
 
 pub use broker::{Broker, BrokerBuilder, OperatorInclusion};
 pub use config::BrokerConfig;
 pub use context::Caller;
+/// Device identifiers are local to the enrolling principal (§4.4).
+pub type DeviceAddress = (rtk_types::PrincipalId, rtk_types::DeviceId);
 pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
-pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
+pub use journal::{RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
 pub use keys::{BrokerKeys, export_journal_key};
 pub use kt::{KtLog, logged_principals};
 pub use launch::{
@@ -131,6 +137,7 @@ pub use launch::{
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
 pub use object_store::object_store_credentials;
+pub use operator::OperatorRelease;
 pub use peer_trust::{LogSource, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
@@ -141,7 +148,7 @@ pub use router::{
     AddressClass, Authority, AuthorityChange, CommittedAuthority, DeviceCodeReply,
     DeviceCodeService, Expelled, Followed, FrameService, FrameSink, JournalPage, LinkAnswer,
     LinkRequest, LinkResponse, LinkService, Listing, News, Pending, Router, SecretRevocations,
-    ServiceRequest,
+    ServiceRequest, TransparencyQuery,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
 pub use session::{hold_refusal, refusal, refusal_floor};
@@ -149,6 +156,10 @@ pub use sink::SinkSession;
 pub use wire::TrustAnchor;
 
 pub mod request_control;
+
+/// Maximum public enrollment request including the first-device ceremony
+/// and WebAuthn assertion (§4.2). The broker, relay and native client agree.
+pub const ENROLLMENT_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Flush using the writing handle. Windows cannot flush a read-only file.
 async fn publish_bytes(

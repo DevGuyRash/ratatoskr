@@ -1,6 +1,11 @@
 //! PRD §23.4. Pin the control vocabulary to the identifier negotiated by SDK spaces.
 //! Read declarations before cfg expansion so a feature build cannot escape the check.
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    fs,
+    path::Path,
+};
 use syn::{Expr, Item, Lit};
 
 fn inventory(dir: &Path, names: &mut BTreeSet<String>) {
@@ -9,7 +14,7 @@ fn inventory(dir: &Path, names: &mut BTreeSet<String>) {
         if path.is_dir() {
             inventory(&path, names);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
-            let file = syn::parse_file(&fs::read_to_string(&path).unwrap()).unwrap();
+            let file = syn::parse_file(&fs::read_to_string(path).unwrap()).unwrap();
             for item in file.items {
                 match item {
                     Item::Enum(e) if e.ident == "ControlPayload" || e.ident == "AndonControl" => {
@@ -17,28 +22,18 @@ fn inventory(dir: &Path, names: &mut BTreeSet<String>) {
                             names.insert(format!("{}::{}", e.ident, variant.ident));
                         }
                     }
-                    Item::Const(c) => {
-                        let name = c.ident.to_string();
-                        if name.ends_with("CONTROL")
-                            || matches!(
-                                name.as_str(),
-                                "LINK_CREATED"
-                                    | "REATTEST"
-                                    | "INGEST_DECLARED"
-                                    | "EXTENSION_TARGET"
-                                    | "ATTACHMENT"
-                                    | "DETACHED"
-                            )
-                            || (path.ends_with("secret_consent.rs")
-                                && matches!(name.as_str(), "OFFER" | "ANSWER"))
-                        {
-                            let Expr::Lit(value) = *c.expr else {
-                                panic!("declare {name} as a literal")
-                            };
-                            if let Lit::Str(value) = value.lit {
-                                names.insert(value.value());
-                            }
-                        }
+                    Item::Const(c) if c.ident.to_string().ends_with("CONTROL") => {
+                        let Expr::Lit(value) = *c.expr else {
+                            panic!("declare {} as a literal", c.ident)
+                        };
+                        let Lit::Str(value) = value.lit else {
+                            panic!("declare {} as a string", c.ident)
+                        };
+                        assert!(
+                            names.insert(value.value()),
+                            "duplicate control {}",
+                            value.value()
+                        );
                     }
                     _ => {}
                 }
@@ -57,8 +52,32 @@ fn new_controls_need_new_negotiated_semantics() {
     for owner in ["rtk-sdk", "rtk-delivery", "rtk-proto"] {
         inventory(&root.join(owner).join("src"), &mut names);
     }
-    let mut golden = include_str!("controls.txt").lines();
-    assert_eq!(golden.next(), Some(rtk_types::capabilities::SPACE_CONTROLS));
+    let fixture = include_str!("controls.txt");
+    let mut golden = fixture.lines();
+    let id = rtk_types::capabilities::SPACE_CONTROLS;
+    assert_eq!(golden.next(), Some(id));
+    let mut pins = BTreeMap::new();
+    for line in include_str!("controls.sha256").lines() {
+        let (key, digest) = line.split_once(' ').unwrap();
+        assert!(
+            rtk_types::capabilities::lookup(key).is_some(),
+            "keep the definition of {key} even after withdrawal"
+        );
+        assert!(
+            pins.insert(key, digest).is_none(),
+            "duplicate binding for {key}"
+        );
+    }
+    let digest = rtk_crypto::sha256(fixture.as_bytes());
+    let mut hex = String::new();
+    for byte in digest {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    assert_eq!(
+        pins.get(id).copied(),
+        Some(hex.as_str()),
+        "pin a fresh identifier for a new inventory"
+    );
     assert_eq!(
         names,
         golden.map(str::to_owned).collect(),

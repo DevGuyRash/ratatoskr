@@ -145,6 +145,9 @@ impl Destination {
             DestinationKind::CredentialProxy => {
                 format!("org proxy \"{}\"", escaped_text(&self.name))
             }
+            DestinationKind::Delegate { class } => {
+                format!("{} ({class})", escaped_text(&self.name))
+            }
             _ => escaped_text(&self.name),
         }
     }

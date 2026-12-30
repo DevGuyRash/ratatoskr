@@ -687,6 +687,11 @@ async fn what_came_before_stays_the_members() {
     s.settled().await;
     says("in time").await;
     for reader in [&s.bob, &s.carol] {
+        world::vouched_as(reader, space, "in time", world::MEMBERS_WORD).await;
+        s.client_of(reader)
+            .confirm_bridge_messages(space)
+            .await
+            .unwrap();
         world::vouched_as(reader, space, "in time", &bridges).await;
         world::vouched_as(reader, space, "too early", world::MEMBERS_WORD).await;
     }
@@ -707,6 +712,11 @@ async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
         };
         says("in time").await;
         for reader in [&s.bob, &s.carol] {
+            world::vouched_as(reader, space, "in time", world::MEMBERS_WORD).await;
+            s.client_of(reader)
+                .confirm_bridge_messages(space)
+                .await
+                .unwrap();
             world::vouched_as(reader, space, "in time", &bridges).await;
         }
         let records = if of_device {
@@ -726,6 +736,10 @@ async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
         }
         says("too late").await;
         for (reader, client) in [(&s.bob, &s.b), (&s.carol, &s.c)] {
+            // Even before the periodic journal replay, the new claim gets no credit.
+            world::vouched_as(reader, space, "too late", world::MEMBERS_WORD).await;
+            client.confirm_bridge_messages(space).await.unwrap();
+            world::vouched_as(reader, space, "too late", world::MEMBERS_WORD).await;
             reader
                 .endpoint
                 .sync_member_identities(client)
@@ -746,6 +760,37 @@ async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
         }
     }
 }
+/// Only the authority journal knows of this end. A status read cannot supply an MLS
+/// removal proof or a trustworthy time to change an earlier attribution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_only_detachment_withholds_new_claims_without_rewriting_history() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    let reader = &s.bob;
+    let space = s.space;
+    let bridges = world::bridges_word(s.platform);
+    world::seals_as_bridge(&s.member, &s.m, space, s.platform, "earlier").await;
+    world::vouched_as(reader, space, "earlier", world::MEMBERS_WORD).await;
+    s.b.confirm_bridge_messages(space).await.unwrap();
+    world::vouched_as(reader, space, "earlier", &bridges).await;
+    attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
+        .await
+        .unwrap();
+    world::seals_as_bridge(&s.member, &s.m, space, s.platform, "later").await;
+    world::vouched_as(reader, space, "later", world::MEMBERS_WORD).await;
+    s.b.confirm_bridge_messages(space).await.unwrap();
+    world::vouched_as(reader, space, "later", world::MEMBERS_WORD).await;
+    world::vouched_as(reader, space, "earlier", &bridges).await;
+    assert!(
+        !reader
+            .endpoint
+            .is_departing(space, s.member.principal)
+            .await
+            .unwrap()
+    );
+}
+
 /// Bob's endpoint has lost what it knew of Alice, so it cannot tell whether she is revoked. What he
 /// writes then opts in to no platform, and the bridge she attached opens no conversation with him.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -767,6 +812,8 @@ async fn who_cannot_judge_the_attacher_opts_in_to_nothing() {
         std::collections::BTreeSet::from([s.platform.name().to_owned()])
     );
     pair(1).await.unwrap();
+    // Stop the driver before a second SQLite handle edits the fixture and checkpoints it.
+    s.b.stop().await.unwrap();
 
     rtk_store::EndpointStore::open(&s.bob.db)
         .unwrap()
@@ -804,9 +851,17 @@ async fn device_removal(s: &Scenario) -> Vec<rtk_identity::IdentityRecord> {
         device: s.alice.device,
         removed_at: now,
     };
+    let certificate = rtk_proto::Signed::sign(
+        second,
+        &rtk_crypto::KeyStore::signing_key(&*s.alice.keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     vec![
         IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
-            certificate: s.alice.endpoint.certify_device(second).await.unwrap(),
+            proof: rtk_identity::DeviceProof::direct(&certificate, &key).unwrap(),
+            certificate,
             signer: s.alice.endpoint.device_key(),
         }),
         IdentityRecord::DeviceSet(DeviceSetChange::Removed {
@@ -819,6 +874,7 @@ async fn device_removal(s: &Scenario) -> Vec<rtk_identity::IdentityRecord> {
 fn expulsion(s: &Scenario) -> rtk_identity::IdentityRecord {
     let pki = &s.world.pki;
     let expulsion = rtk_identity::Expulsion {
+        device: None,
         principal: s.alice.principal,
         org: pki.org,
         at: pki.now(),
@@ -873,4 +929,96 @@ async fn a_withdrawn_opt_in_does_not_wait_for_a_growth() {
         changes.proposal.is_some(),
         "Bob still has the growth to confirm"
     );
+}
+
+/// The bridge joins after the approval. It must learn where the approving device holds
+/// its controller before judging separation, even before periodic maintenance (§17.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adoption_reads_the_approvers_standing_before_the_first_maintenance_round() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let who = s.bob.principal;
+    // Fill more than one authority page with events filtered out of identity reads.
+    let start = s.world.pki.now();
+    for i in 0..300 {
+        let submit = rtk_broker::wire::QuietHoursSubmit {
+            at: start.saturating_add(DurationMs::from_millis(i)),
+            hours: None,
+            tighten: false,
+        };
+        let _: rtk_broker::wire::AuthorityAck = s.b.request(&submit, sdk::WAIT).await.unwrap();
+    }
+    let standing = s
+        .bob
+        .endpoint
+        .standing_for(
+            who,
+            rtk_identity::HostMark::new(who, Some(b"phone"), None),
+            vec![sdk::controller_key(who)],
+        )
+        .await
+        .unwrap();
+    // Only the sequencer knows. Do not deliver it through another member.
+    let submit = rtk_broker::wire::IdentitySubmit {
+        event: rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceStanding(
+            standing,
+        ))
+        .to_authority()
+        .unwrap(),
+        authority: None,
+    };
+    let _: rtk_broker::wire::IdentityReceipt = s.b.request(&submit, sdk::WAIT).await.unwrap();
+    let knows = async || {
+        s.member
+            .endpoint
+            .controller_custody(who, s.bob.device)
+            .await
+            .unwrap()
+            .iter()
+            .any(|key| key.basis == rtk_identity::CustodyBasis::OwnDevice)
+    };
+    assert!(!knows().await);
+    let registration = s.adopted().await;
+    assert!(knows().await, "adoption skipped the approver's journal");
+
+    s.says(&s.carol, &s.c, "no consent").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!((report.posted, report.withheld), (0, 1), "{report:?}");
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "agreed").await;
+    s.bridge.mirror_pass(&registration).await.unwrap();
+    assert!(!s.texts().concat().contains("no consent"));
+    assert!(s.texts().iter().any(|text| text == "agreed"));
+}
+
+/// Approval is committed at announcement (§6.9). After the approver leaves, the
+/// broker no longer lets the bridge refresh their journal through this space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adoption_after_the_approver_left_uses_the_evidence_already_held() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let bridge = &s.member.endpoint;
+    sdk::eventually(bridge, || async {
+        !bridge.bridge_attachments(s.space).await.unwrap().is_empty()
+    })
+    .await;
+    bridge.sync_member_identities(&s.m).await.unwrap();
+    let removal = s
+        .alice
+        .endpoint
+        .remove_device(s.space, s.bob.device)
+        .await
+        .unwrap();
+    s.a.wait_accepted(removal, sdk::WAIT).await.unwrap();
+    sdk::eventually(bridge, || async {
+        !bridge
+            .space_info(s.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&s.bob.principal)
+    })
+    .await;
+    assert_eq!(bridge.bridge_attachments(s.space).await.unwrap().len(), 1);
+    assert_eq!(s.bridge.adopt().await.unwrap(), [Adoption::Adopted(s.id)]);
 }

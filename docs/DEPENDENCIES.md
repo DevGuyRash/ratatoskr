@@ -104,7 +104,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `tracing`
 
 - **Version · license:** 0.1.44 · `MIT`
-- **Why:** structured logging and spans everywhere (architecture §3.1 rule 7), with secret-bearing types kept out of fields by construction.
+- **Why:** legacy instrumentation awaiting migration in `xtask/logging-legacy.txt`. The shipped programs install no general field subscriber. Architecture §3.1 rule 7 uses a closed event schema in `rtk-env`, existing `serde_json` and a bounded standard-library channel.
 - **Alternatives considered:** `log` (no spans or structured fields); `slog` (smaller ecosystem around tokio).
 - **Attack surface:** privileged position — none directly; the risk is what callers log, which the secret types' missing `Debug`/`Display` prevents; unsafe/native — 7 `unsafe` sites, `tracing-attributes` proc macro; reachable code — event dispatch only; publishers — 9 crates beneath it; maintenance — active; ownership — tokio-rs organization.
 - **Features:** `default-features = false`; `std`. `rtk-custodian`, `rtk-broker`, `rtk-sdk`, `rtkd-core` and `rtkd` use event and span macros, so the `attributes` default and its `tracing-attributes` proc macro are not built. The daemon records only typed outcomes when an authenticated operator-statement refresh fails.
@@ -112,10 +112,10 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `tracing-subscriber`
 
 - **Version · license:** 0.3.23 · `MIT`
-- **Why:** the broker's plain-text log output and `RUST_LOG`-style filtering.
+- **Why:** test-only observation of legacy tracing events while those sites are migrated.
 - **Alternatives considered:** a first-party subscriber (rejected: filtering and formatting are not a few lines); `env_logger` (no spans).
 - **Attack surface:** privileged position — parses the log filter from the environment or configuration (operator-controlled, not remote input); unsafe/native — 27 `unsafe` sites; reachable code — formatting and filter matching (`matchers`/`regex` for `env-filter`); publishers — 32 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `std`, `fmt`, `env-filter` with default features off. The broker retains `RUST_LOG`-style filtering without ANSI colors or a `log` bridge.
+- **Features:** `std`, `fmt`, `env-filter` with default features off. Shipped diagnostics ignore `RUST_LOG`.
 
 ## MLS and the cryptographic stack
 
@@ -247,10 +247,18 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `rand_core`
 
 - **Version · license:** 0.6.4 · `MIT OR Apache-2.0`
-- **Why:** the `CryptoRngCore` trait behind `rtk-crypto::Rng` (injected randomness, architecture §3.1 rule 5), `rtk-ipc`'s client-token minting and `rtk-net`'s optional OHTTP gateway-seed generation, which take the same injected `&mut dyn CryptoRngCore`, and `OsRng` through `getrandom` at the edges; the version the MLS provider and dalek crates use.
+- **Why:** the `CryptoRngCore` trait behind `rtk-crypto::Rng` (injected randomness, architecture §3.1 rule 5), `rtk-ipc`'s client-token minting and `rtk-net`'s optional OHTTP gateway-seed generation, which take the same injected `&mut dyn CryptoRngCore`, and `OsRng` through `getrandom` at the edges.
 - **Alternatives considered:** `rand` (larger; only the core traits and the OS source are needed).
 - **Attack surface:** privileged position — the source of all key material at the edges; unsafe/native — 2 `unsafe` sites; `getrandom` calls the OS; reachable code — small; publishers — 3 crates beneath it; maintenance — active (0.6 is the previous generation, kept for OpenMLS compatibility); ownership — rust-random organization.
 - **Features:** `default-features = false`; `getrandom` (the OS generator behind `OsRng`).
+
+### `rand_core_10`
+
+- **Version · license:** `rand_core` 0.10.1 · `MIT OR Apache-2.0`
+- **Why:** rPGP 0.23 and RSA 0.10 require the 0.10 random generator traits. The implementations in `rtk-crypto` forward requests to the existing injected stream.
+- **Alternatives considered:** replacing the workspace generator would break the 0.6 trait contracts of existing callers.
+- **Attack surface:** Rust Random project traits over the existing generator. No new entropy source or native backend.
+- **Features:** defaults disabled. No extra features.
 
 ### `rand_chacha`
 
@@ -282,10 +290,11 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `pgp`
 
-- **Version · license:** 0.21.0 · `MIT OR Apache-2.0`
-- **Why:** in-process OpenPGP (§22.6 A-13, LIC-4) for relay-sealed email, signed replies and role-binding verification (`rtk-bridges` feature `openpgp`, `rtk-crypto` verification). `rtk-identity` enables its default `openpgp` feature explicitly at the package boundary; workspace consumers disable defaults and opt in through `rtk-sdk/openpgp` or `rtk-authority/openpgp`; the shipped `rtkd` enables `rtkd/openpgp` by default so its authority role polls OpenPGP status sources, and `rtkd --no-default-features` carries no `pgp`. With the feature disabled, OpenPGP input returns `capability-absent` and native identity remains available. `rtk-identity` uses `rtk-crypto`’s OpenPGP wrapper for bounded parsing, key/subkey revocation verification and monotone certificate metadata (§4.11); packet handling stays behind `rtk-crypto`’s `openpgp` feature. `rtk-authority` also enables it only through `openpgp` to verify self-authenticating primary/subkey revocation signatures and their compromise timestamps; the crypto wrapper's signing-key check deliberately does not distinguish revocation from other invalidity. This reuses the adopted packet verifier and adds no version or algorithm implementation. The `rtk-custodian` decryption adapter (`adapter-decrypt`) accepts integrity-protected messages only, and only a key block whose every key is X25519 or Ed25519; relay-sealed mail is encrypted only to X25519 subkeys and RSA ones of at least 3072 bits (see the advisory review below). While it parses a secret key, `pgp` writes its bytes to `log` at debug level; no program of ours receives `log` records (`tracing-log` is not in the graph), and that must stay so.
+- **Version · license:** 0.23.1 · `MIT OR Apache-2.0`
+- **Pre-release dependencies accepted for this upgrade.** Moving OpenPGP to the patched `rsa` 0.10.0 brings in `ed448-goldilocks` 0.14.0-pre.15, `x448` 0.14.0-pre.12 and `sha1-checked` 0.11.0-rc.0 through `pgp`. We accept these locked versions to remove the vulnerable RSA dependency. Review stable replacements on the next OpenPGP update. The signing and recipient algorithm lists are unchanged.
+- **Why:** in-process OpenPGP (§22.6 A-13, LIC-4) for relay-sealed email, signed replies and role-binding verification (`rtk-bridges` feature `openpgp`, `rtk-crypto` verification). `rtk-identity` enables its default `openpgp` feature explicitly at the package boundary; workspace consumers disable defaults and opt in through `rtk-sdk/openpgp` or `rtk-authority/openpgp`; the shipped `rtkd` enables `rtkd/openpgp` by default so its authority role polls OpenPGP status sources, and `rtkd --no-default-features` carries no `pgp`. With the feature disabled, OpenPGP input returns `capability-absent` and native identity remains available. `rtk-identity` uses `rtk-crypto`’s OpenPGP wrapper for bounded parsing, key/subkey revocation verification and monotone certificate metadata (§4.11); packet handling stays behind `rtk-crypto`’s `openpgp` feature. `rtk-authority` also enables it only through `openpgp` to verify self-authenticating primary/subkey revocation signatures and their compromise timestamps; the crypto wrapper's signing-key check deliberately does not distinguish revocation from other invalidity. This reuses the adopted packet verifier and adds no version or algorithm implementation. The `rtk-custodian` decryption adapter (`adapter-decrypt`) accepts integrity-protected messages only, and only a key block whose every key is X25519 or Ed25519; relay-sealed mail is encrypted only to X25519 subkeys and RSA ones of at least 3072 bits.
 - **Alternatives considered:** Sequoia (LGPL-2.0+, excluded by §22.1 for static linking); talking to GnuPG as a separate program (kept as the only way GnuPG is ever used).
-- **Attack surface:** privileged position — parses OpenPGP packets from email (fully untrusted) and holds signing keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — the packet parser and every supported algorithm; publishers — 150 crates beneath it; maintenance — active, with independent audits in its history; ownership — rPGP project (Delta Chat/chatmail maintainers).
+- **Attack surface:** privileged position — parses OpenPGP packets from email (fully untrusted) and processes decryption keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — the packet parser and every supported algorithm; publishers — transitive RustCrypto dependencies; maintenance — active, with independent audits in its history; ownership — rPGP project (Delta Chat/chatmail maintainers).
 - **Features:** none: `default-features = false` drops `bzip2` (see the policy notes).
 
 ### `ssh-key`
@@ -323,21 +332,21 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `rsa`
 
-- **Version · license:** 0.9.10 · `MIT OR Apache-2.0`
-- **Why:** `rtk-crypto`'s `openpgp` feature reads an OpenPGP RSA key's modulus size (`PublicKeyParts`) to enforce the §4.11 allowed list (RSA of at least 3072 bits). The key object comes from `pgp`, which already depends on this exact crate, so the entry adds no crate to the tree; it only names the trait.
+- **Version · license:** 0.10.0 · `MIT OR Apache-2.0`
+- **Why:** `rtk-crypto`'s `openpgp` feature reads an OpenPGP RSA key's modulus size (`PublicKeyParts`) to enforce the §4.11 allowed list (RSA of at least 3072 bits). The Teams bridge also imports public keys and verifies Bot Framework RS256 signatures.
 - **Alternatives considered:** parsing the modulus length out of the re-serialized key packet's MPI header (works, but depends on wire layout instead of a typed accessor); refusing RSA keys outright (would refuse most existing OpenPGP controller keys).
-- **Attack surface:** privileged position — none of its own beyond what `pgp` already exercises (signature verification over untrusted keys and signatures); only the modulus-size accessor is called directly; unsafe/native — no `unsafe` sites; reachable code — the RSA public-key operations `pgp` uses: signature verification, and encryption of a relay-sealed mail's session key to an RSA subkey; publishers — RustCrypto; maintenance — active (0.9 line; RUSTSEC-2023-0071, the Marvin timing leak, concerns RSA private-key operations, which Ratatoskr never performs with this crate, and has no patched release, so `deny.toml` records it as an exception); ownership — RustCrypto organization.
-- **Features:** `default-features = false`; nothing else is enabled by `rtk-crypto` (`pgp` enables what it needs).
+- **Attack surface:** public keys and signatures supplied by peers, Teams key documents and tokens, and relay-sealed session key encryption. RustCrypto maintains this crate. Version 0.10 replaces the old private-key implementation. Ratatoskr uses only public operations in production.
+- **Features:** defaults disabled. The Teams bridge and rPGP enable `pkcs1v15`.
 
 ## Advisory review: RUSTSEC-2026-0387 and RUSTSEC-2026-0620
 
-Reviewed 2026-12-23 against the locked graph, from the sources of the locked versions. Both advisories name a version this graph carries; neither has a fix that can be taken without moving the whole cryptographic stack (docs/FOLLOWUPS.md, "Integration and evidence").
+The remaining affected paths were reviewed on 2026-12-23. The OpenPGP upgrade removes its dependency on the affected integer implementation. Both advisories still apply to other locked packages.
 
 ### Findings on RUSTSEC-2026-0387 (`crypto-bigint` before 0.7.6)
 
-The advisory is about secret integers: the compiler can turn subtraction, zero counting, division and Montgomery multiplication into code that branches on their operands. The other locked version, 0.7.10, is patched and serves the newer curve crates (under `ohttp`'s `hpke` and `biscuit-auth`); 0.5.5 is not. Only `cx448` and `elliptic-curve` 0.13 depend on 0.5.5, and what brings those in is `pgp`, `opaque-ke` (with `voprf`), `passkey-auth`, and `hpke-rs-rust-crypto` with `openmls_rust_crypto`.
+The advisory is about secret integers: the compiler can turn subtraction, zero counting, division and Montgomery multiplication into code that branches on their operands. The other locked version, 0.7.12, is patched and serves the newer curve crates (under `ohttp`'s `hpke` and `biscuit-auth`); 0.5.5 is not. Only `elliptic-curve` 0.13 depends on 0.5.5, through the paths below. OpenPGP and RSA use 0.7.12.
 
-What each curve does with it: X448 and Ed448 (`cx448`) run every field multiplication and subtraction through it, so each step of a secret scalar multiplication does. The NIST curves and secp256k1 (`p256`, `p384`, `p521`, `k256` 0.13) have field multiplication of their own; they use its subtraction to check that a private or random scalar is in range each time one is loaded or drawn, to decode coordinates, and in scalar reduction and subtraction. Curve25519 (`curve25519-dalek`) does not use it.
+The NIST curves and secp256k1 (`p256`, `p384`, `k256` 0.13) have field multiplication of their own; they use its subtraction to check that a private or random scalar is in range each time one is loaded or drawn, to decode coordinates, and in scalar reduction and subtraction. Curve25519 (`curve25519-dalek`) does not use it.
 
 | Path | What runs on 0.5.5 | On which value | Secret? | Who could time it |
 |---|---|---|---|---|
@@ -345,19 +354,8 @@ What each curve does with it: X448 and Ed448 (`cx448`) run every field multiplic
 | Passkeys (`rtk_crypto::webauthn`) | P-256 ECDSA verification (`passkey-auth` `finish_authentication`; registration and attestation are not called) | Public key, signature, hash of the authenticator and client data | No | |
 | SSH keys (`ssh-key` 0.6) | Nothing. `ecdsa` without `p256`, `p384` or `p521` only decodes bytes, and only Ed25519 keys are used to verify or sign | | | |
 | OPAQUE (`opaque-ke`, `voprf`) | Nothing. Both groups are Ristretto255; from `elliptic-curve` it takes only the hash expansion of `hash2curve`, which does no integer arithmetic. The generic implementation over the NIST curves is never instantiated | | | |
-| OpenPGP verification (controller keys, revocations, signed mail) | ECDSA on P-256, P-384, P-521 and secp256k1 and Ed448 verification. Certificates are parsed and their self-signatures checked before the allowed list is applied, so every algorithm `pgp` verifies is reachable | Public keys, signatures, hash of the signed text | No key material. The hash is of a message that the signer and, for mail, its providers have | |
-| Relay-sealed mail (`rtk_bridges::email::protect`) | Before this review: ephemeral key generation and ECDH to a P-256, P-384, P-521 or X448 subkey. Now nothing: such a subkey is `policy-denied` | The message's ephemeral scalar and shared secret, one use each | Yes, before | Another process on the bridge host; a mail provider only through when mail is sent |
-| Custodian `openpgp-decrypt` (feature `adapter-decrypt`) | Before this review: parsing and ECDH with a P-256, P-384, P-521 or X448 key, and parsing of an ECDSA or Ed448 primary key. Now nothing: every key of the block must be X25519 or Ed25519, decided from the public halves before a secret is parsed, else `decrypt-failed` | The long-term private scalar | Yes, before | Whoever holds the use: it chooses the ciphertext, may repeat it, and sees when the answer comes |
 
-Nothing we ship signs with OpenPGP or generates an OpenPGP key.
-
-By program: `rtk-broker`, `rtk-gateway`, `rtk-mcp` and `rtk-calls` do not contain `pgp`; they reach 0.5.5 only through the MLS provider's crates and, in `rtk-mcp`, `passkey-auth`. `rtk` contains `pgp` through the rehearsal, which encrypts synthetic text to the Curve25519 test certificate in this repository. `rtkd` with its default features has every row except the custodian's. The all-features build has every row.
-
-So with those two paths closed, 0.5.5 computes only on public values in every configuration above. This was established by reading the calls, not by measuring; no timing test was run.
-
-RSA is outside this advisory: relay-sealed mail still encrypts to RSA subkeys of at least 3072 bits, with `rsa`'s own big integers (`num-bigint-dig`), and no RSA private key is used or parsed.
-
-**What would make this false:** a new dependant of these crates; an MLS or HPKE suite other than X25519; passkey registration or attestation with a key of ours; a feature `p256`, `p384` or `p521` on `ssh-key` 0.6; another OPAQUE group; widening `check_encryption` in `rtk-crypto` or `curve25519_only` in `rtk-custodian`; OpenPGP signing or decryption anywhere else. `cargo deny check bans` fails when a crate starts to depend on any package on these paths, up to the crates of ours that choose the algorithm, and on another affected version, pre-releases included (`[bans].deny` in `deny.toml`, checked by `xtask/tests/deny.rs`). It does not see a new call inside a crate that is already listed. The tests `mail_is_encrypted_only_to_keys_on_the_encryption_list` and `openpgp_decryption_uses_only_curve25519_secrets` hold the two refusals. The other conditions, and new calls, are for review.
+**What would make this false:** a new dependant of these crates; an MLS or HPKE suite other than X25519; passkey registration or attestation with a key of ours; a feature `p256`, `p384` or `p521` on `ssh-key` 0.6; another OPAQUE group. `cargo deny check bans` fails when a crate starts to depend on any package on these paths, up to the crates of ours that choose the algorithm, and on another affected version, pre-releases included (`[bans].deny` in `deny.toml`, checked by `xtask/tests/deny.rs`). It does not see a new call inside a crate that is already listed. The other conditions, and new calls, are for review.
 
 ### Findings on RUSTSEC-2026-0620 (`curve25519-dalek` 1.1.0 to 5.0.0)
 
@@ -404,7 +402,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 - **Why:** the async runtime for every I/O edge (§22.6 A-05, ED-14): one task per connection, one actor per space, bounded channels, processes and signals.
 - **Alternatives considered:** `async-std` (discontinued); `smol` (smaller ecosystem for hyper/axum/tokio-postgres).
 - **Attack surface:** privileged position — owns sockets, files, child processes and signals; unsafe/native — 1,035 `unsafe` sites (I/O drivers, schedulers, `mio`, `libc`); reachable code — the network and process I/O paths; publishers — 13 crates beneath it; maintenance — very active, security policy and fast releases; ownership — tokio-rs organization.
-- **Features:** `default-features = false` (its defaults are empty); `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process`; `test-util` in `rtk-net`'s dev-dependencies and the dev-only `rtk-testkit` for controlled-time tests with real I/O. `rtk-net` runs its connection futures under the caller's task and spawns no detached connection tasks. `rtk-store` uses it for bounded shard and session channels, asynchronous responses and bounded WAL-reader work; `rtk-store-pg` uses it directly only in tests.
+- **Features:** `default-features = false` (its defaults are empty); `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process`; `test-util` in `rtk-net`'s dev-dependencies and the dev-only `rtk-testkit` for controlled-time tests with real I/O. `rtk-net` runs its connection futures under the caller's task and spawns no detached connection tasks. `rtk-store` uses it for bounded shard and session channels, asynchronous responses and bounded WAL-reader work; `rtk-store-pg` uses its timer to keep a transaction alive during journal I/O.
 
 ### `tokio-util`
 
@@ -693,10 +691,10 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `rustix`
 
-- **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian; first-party code forbids unsafe code.
+- **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian. The sandbox also uses `open` and `statx` to check the mount ID of a pinned directory or file before changing its mount flags.
 - **Alternatives considered:** `nix` exposes received raw descriptors that require unsafe ownership conversion; a separate forwarding proxy would duplicate the custodian sidecar and its lifecycle.
 - **Attack surface:** Unix ancillary-message parsing and descriptor ownership, bounded to one loopback listener on authenticated local channels; upstream wraps OS calls and owns the unsafe implementation. Existing transitive version 1.1.5 is reused.
-- **Features:** `default-features = false`; `std`, `net`; Linux only in `rtkd-core`.
+- **Features:** `default-features = false` with `std`, `net` and `fs` on Linux in `rtkd-core`.
 
 ### `nix`
 
@@ -837,7 +835,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 - **Alternatives considered:** PostgreSQL lease rows alone do not provide the specified broker-majority behavior; a local Raft implementation would duplicate a security-critical adopted protocol.
 - **Attack surface:** parses authenticated cluster RPCs, owns election/replication tasks and touches durable metadata. Broker admission bounds client writes, RPC sizes and snapshot offsets; outbound connections use rtk-net and pinned mutual TLS. The upstream dependency tree includes serialization, Tokio and command-configuration helpers; the broker does not expose an unauthenticated administrative API. No independent review status is claimed.
 - **Features:** `default-features = false`, `serde`, `storage-v2`; optional through rtk-broker's `raft` feature, absent from its minimal build.
-- **Version convergence:** OpenRaft 0.9.25 requires `derive_more` 1.0, which pins `derive_more-impl` exactly to 1.0.0; the adopted `pgp` 0.21 requires `derive_more` 2. Cargo cannot unify those upstream major-version requirements. `deny.toml` records only the exact older pair (`derive_more@1.0.0`, `derive_more-impl@1.0.0`), so additional versions still fail the duplicate-version policy.
+- **Version convergence:** OpenRaft 0.9.25 requires `derive_more` 1.0, which pins `derive_more-impl` exactly to 1.0.0; the adopted `pgp` 0.23 requires `derive_more` 2. Cargo cannot unify those upstream major-version requirements. `deny.toml` records only the exact older pair (`derive_more@1.0.0`, `derive_more-impl@1.0.0`), so additional versions still fail the duplicate-version policy.
 
 ### `vt100`
 
@@ -1023,3 +1021,7 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Alternatives considered:** No encoder was locked. An external encoder requires users to install a platform-specific executable. A raster image library adds unnecessary dependencies for a two-color grid.
 - **Attack surface:** privileged position — local CLI export, sees only encoded transport parts. Unsafe/native — forbids unsafe Rust, no build script or native code. Reachable code — byte-mode encoding with at least medium error correction, no decoding. Publishers — zero crates beneath it. Maintenance and ownership — Project Nayuki, latest published Rust release April 2022, infrequent releases, small standalone implementation. The 1.8.0 archive matches the registry checksum.
 - **Features:** defaults disabled, no optional features. The Linux integration test uses rsvg-convert and zbarimg as independent programs. Neither ships with the CLI.
+
+### Linux remote custodian unlock (§7.11, §17.5)
+
+The optional PKCS#11 and Secret Service sources run the system OpenSC `/usr/bin/pkcs11-tool` and libsecret `/usr/bin/secret-tool` directly on the custodian's machine. Using the installed clients keeps native token modules and session-bus code outside the Rust process. Trust the installed tools, the operator-selected module and the custodian's account and session. Only startup uses these clients. Their replies are bounded and their diagnostics discarded. The PKCS#11 client reads the PIN on standard input, requires a terminal for the prompt (`nix` feature `term`) and writes the MAC into a private FIFO. SoftHSM and GNOME Keyring implement the two interfaces in the Linux guest tests.

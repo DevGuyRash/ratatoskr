@@ -21,7 +21,13 @@ pub fn crash_command(executable: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::new(executable)
 }
 
+/// The folder for the programs built with their default features, in the profile directory.
+const ORDINARY: &str = "ordinary";
+
 /// Builds binary `bin` of workspace package `package` and returns its path.
+///
+/// Every program asked for this way lies in one folder under its own name, so each finds the
+/// others beside itself as in an installation.
 ///
 /// The build uses `Cargo.lock` as it is (`--locked`) and the same Cargo profile, target
 /// directory and target triple as the running test executable (derived from
@@ -38,13 +44,34 @@ pub fn bin_path(package: &str, bin: &str) -> PathBuf {
     bin_path_with_features(package, bin, &[])
 }
 
-/// Build a real binary with the explicitly requested optional backend features. The feature
-/// set is part of the cache key and the saved executable name, so concurrent fixtures cannot
+/// Build a real binary with the explicitly requested optional backend features. Cargo puts every
+/// build of a program at one path, whatever its features. So each is saved at a place of its own,
+/// also the one without extra features, and a later build with others leaves it as it was. The
+/// feature set is part of the cache key and of that place, so concurrent fixtures cannot
 /// silently reuse a binary built for a different deployment. The saved executable is replaced
 /// atomically, so another test process may be running it while this one saves it again.
 pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> PathBuf {
+    build(package, bin, features, true)
+}
+
+/// For cases that specifically verify the ordinary executable.
+pub fn ordinary_bin(package: &str, bin: &str) -> PathBuf {
+    build(package, bin, &[], false)
+}
+
+fn build(package: &str, bin: &str, features: &[&str], development: bool) -> PathBuf {
     static BUILT: Mutex<BTreeMap<(String, String, String), PathBuf>> = Mutex::new(BTreeMap::new());
+    let root = test_root();
     let mut features = features.to_vec();
+    let defaults = features.is_empty();
+    let development = development
+        && matches!(
+            package,
+            "rtkd" | "rtk-cli" | "rtk-broker" | "rtk-mcp" | "rtk-gateway" | "rtk-calls"
+        );
+    if development {
+        features.push("dev-logs");
+    }
     features.sort_unstable();
     features.dedup();
     let features = features.join(",");
@@ -105,36 +132,80 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let path = layout
-        .profile_dir
-        .join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let built = layout.profile_dir.join(format!("{bin}{suffix}"));
     assert!(
-        path.is_file(),
+        built.is_file(),
         "cargo built {package}/{bin} but {} does not exist",
-        path.display()
+        built.display()
     );
-    let path = if features.is_empty() {
-        path
+    let saved = if defaults {
+        let ordinary = root.join(if development { ORDINARY } else { "plain" });
+        std::fs::create_dir_all(&ordinary)
+            .unwrap_or_else(|e| panic!("cannot create {}: {e}", ordinary.display()));
+        ordinary.join(format!("{bin}{suffix}"))
     } else {
-        let saved = layout.profile_dir.join(format!(
-            "{bin}-{}{}",
-            features.replace(',', "-"),
-            std::env::consts::EXE_SUFFIX
-        ));
-        save_executable(&path, &saved);
-        saved
+        let features = features.replace([',', '/'], "-");
+        root.join(format!("{bin}-{features}{suffix}"))
     };
+    save_executable(&built, &saved);
     BUILT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(key, path.clone());
-    path
+        .insert(key, saved.clone());
+    saved
+}
+
+/// One private capture directory per harness process, outside disposable fixture state.
+/// A command that clears its environment still finds it beside its saved test binary.
+fn test_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = tempfile::Builder::new()
+            .prefix("rtk-test-run-")
+            .tempdir_in(Layout::of_current_exe().profile_dir)
+            .expect("test binary directory")
+            .keep();
+        let logs = root.join("diagnostics");
+        (rtk_crypto::log::PRIVATE.directory)(&logs).expect("private test diagnostics");
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            previous(info);
+            print_tails(&logs);
+        }));
+        root
+    })
+}
+
+pub fn test_logs() -> PathBuf {
+    test_root().join("diagnostics")
+}
+
+fn print_tails(logs: &Path) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "Ratatoskr process logs: {}", logs.display());
+    let Ok(rows) = rtk_crypto::log::read(rtk_crypto::log::PRIVATE, logs, Default::default()) else {
+        return;
+    };
+    let mut by_process = BTreeMap::new();
+    for row in &rows {
+        by_process
+            .entry(row["pid"].as_u64())
+            .or_insert_with(Vec::new)
+            .push(row);
+    }
+    for rows in by_process.values() {
+        for row in &rows[rows.len().saturating_sub(5)..] {
+            let _ = writeln!(stderr, "{row}");
+        }
+    }
 }
 
 /// Publish `built` under the name `saved` without ever opening for writing a file that a process
 /// may execute.
 ///
-/// Every test process saves the same feature build under the same name, and processes that
+/// Every test process saves the same build under the same name, and processes that
 /// saved it earlier may be running it, or about to exec it, while another saves it again. The
 /// build lock serializes the saves, not the executions. Copying over `saved` in place fails with
 /// ETXTBSY ("Text file busy") while any process runs it, and makes a concurrent exec fail or see
@@ -170,7 +241,7 @@ fn save_executable(built: &Path, saved: &Path) {
         });
     if let Err(e) = made {
         let _ = std::fs::remove_file(&staged);
-        panic!("save feature-specific executable {}: {e}", saved.display());
+        panic!("save executable {}: {e}", saved.display());
     }
 }
 

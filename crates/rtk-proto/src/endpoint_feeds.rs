@@ -1,0 +1,153 @@
+//! Signed authority-feed pages and their common verification (§3.9, §7.11, §8.5, §19).
+use crate::{BurnNotice, EntryHash, FeedHead, KtTreeHead, Scope, Signed, Statement};
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, Seq, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+/// One authority-journal scope that an endpoint has applied through `position`, with an opaque
+/// broker-keyed entry anchor in `hash`. A scope without a cursor is read from its first entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedCursor {
+    pub scope: Scope,
+    pub position: u64,
+    pub hash: EntryHash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedQuery {
+    pub nonce: [u8; 32],
+    pub device: DeviceId,
+    pub spaces: Vec<SpaceId>,
+    /// The endpoint's durable cursors, one per scope at most, positions above zero.
+    pub cursors: Vec<FeedCursor>,
+}
+impl Statement for FeedQuery {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.authority-feed-query", KeyClass::Device)
+    }
+}
+
+/// Wire-compatible with the SDK's existing feed document. Values are never feed data.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AuthorityFeeds {
+    pub revocation_head: Option<(FeedHead, Timestamp)>,
+    pub revoked_tokens: Vec<Vec<u8>>,
+    pub burn_head: Option<(FeedHead, Timestamp)>,
+    pub tombstones: Vec<Signed<crate::Tombstone>>,
+    pub kt_head: Option<KtTreeHead>,
+    pub kt_at: Option<Timestamp>,
+}
+impl Statement for AuthorityFeeds {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.authority-feeds/2", KeyClass::Broker)
+    }
+}
+/// A revocation of a secret as the authority journal holds it. The broker does not know whose
+/// secret it is, so it says who asked: a holder counts it only from the creator its policy
+/// names, in the space the secret was created in (§7.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RevokedSecret {
+    pub space: SpaceId,
+    pub handle: SecretHandleId,
+    /// The principal whose verified credential the request carried.
+    pub issuer: rtk_types::PrincipalId,
+    /// Only the generations up to this one ended; none means the secret, for good.
+    pub through: Option<Generation>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct FeedSnapshot {
+    pub nonce: [u8; 32],
+    pub device: DeviceId,
+    pub spaces: Vec<SpaceId>,
+    /// The query's cursors this snapshot continues from.
+    pub after: Vec<FeedCursor>,
+    /// Where each scope was read through; the endpoint persists them as its next cursors.
+    pub cursors: Vec<FeedCursor>,
+    /// Signed heads, present only when every scope was read through its head. A partial
+    /// snapshot claims no freshness: the endpoint persists its cursors and asks again.
+    pub feeds: Option<Signed<AuthorityFeeds>>,
+    /// Secret revocations journaled after the cursors.
+    pub revoked_secrets: Vec<RevokedSecret>,
+    /// Burn-feed notices journaled in the queried spaces after the cursors (§8.5).
+    pub burns: Vec<BurnNotice>,
+    /// The last sequenced positions in query order, omitting spaces closed by restore.
+    /// Each position is read after the time the signed
+    /// heads carry: who has applied the log up to there has missed no removal and no rotation
+    /// sequenced by that time (§3.9, §4.7).
+    pub logs: Vec<(SpaceId, Seq)>,
+}
+impl Statement for FeedSnapshot {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.authority-feed-snapshot", KeyClass::Broker)
+    }
+}
+
+/// Verify against the reader's own challenge and committed prefix. Only the
+/// signed heads on a complete page attest freshness. Persist entries and
+/// cursors together, after checking that no intervening read won.
+pub fn verified<'a>(
+    snapshot: &'a Signed<FeedSnapshot>,
+    query: &FeedQuery,
+    sequencer: &VerifyingKey,
+) -> Result<&'a FeedSnapshot, Outcome> {
+    let snapshot = snapshot
+        .verify(sequencer)
+        .map_err(|_| Outcome::SignatureInvalid)?;
+    if snapshot.device != query.device
+        || snapshot.nonce != query.nonce
+        || snapshot.spaces != query.spaces
+        || snapshot.after != query.cursors
+    {
+        return Err(Outcome::SignatureInvalid);
+    }
+    let mut scopes = std::collections::BTreeSet::new();
+    for cursor in &snapshot.cursors {
+        if matches!(cursor.scope,Scope::Space(id) if !query.spaces.contains(&id))
+            || cursor.position == 0
+            || !scopes.insert(cursor.scope)
+        {
+            return Err(Outcome::SignatureInvalid);
+        }
+    }
+    // Each scope's journal only grows, and what was applied of it stays (§19). This is judged for
+    // each scope: the signed head covers whichever spaces were asked about, so it is lower after
+    // this device left one, and another one at the same position after it joined one instead.
+    for old in &query.cursors {
+        let new = snapshot.cursors.iter().find(|new| new.scope == old.scope);
+        if new.is_none_or(|new| new.position < old.position) {
+            return Err(Outcome::PolicyInputStale);
+        }
+        if new.is_some_and(|new| new.position == old.position && new.hash != old.hash) {
+            return Err(Outcome::PolicyDenied);
+        }
+    }
+
+    if snapshot
+        .revoked_secrets
+        .iter()
+        .any(|r| !query.spaces.contains(&r.space))
+        || snapshot
+            .burns
+            .iter()
+            .any(|b| !query.spaces.contains(&b.space))
+    {
+        return Err(Outcome::SignatureInvalid);
+    }
+    if let Some(signed) = &snapshot.feeds {
+        signed
+            .verify(sequencer)
+            .map_err(|_| Outcome::SignatureInvalid)?;
+        // A missing length gives no credit for reading a log to its end.
+        // Each supplied length must name a distinct space in query order.
+        let mut remaining = query.spaces.iter();
+        let mut seen = std::collections::BTreeSet::new();
+        for (space, _) in &snapshot.logs {
+            if !seen.insert(space) || !remaining.any(|asked| asked == space) {
+                return Err(Outcome::SignatureInvalid);
+            }
+        }
+    } else if snapshot.cursors == query.cursors {
+        return Err(Outcome::PolicyInputStale);
+    }
+    Ok(snapshot)
+}

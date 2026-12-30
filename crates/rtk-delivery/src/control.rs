@@ -29,8 +29,22 @@ pub struct ForceCloseRecord {
     pub unknown_attempts: BTreeSet<AttemptId>,
     pub at: Timestamp,
 }
+/// What this endpoint can establish about its own paid calls (§14.3).
+/// A request reaching Stopped or CleanedUp is not a provider acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GenerationStop {
+    /// Cancellation closed admission before dispatch.
+    Stopped,
+    /// The provider may have accepted work. Usage alone cannot establish when it stopped.
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cancellation {
+    /// Local observation on safety.get only. Absent without a local reservation record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_generation: Option<GenerationStop>,
     request: RequestId,
     state: CancellationState,
     cleanup: Vec<CleanupStep>,
@@ -41,6 +55,7 @@ impl Cancellation {
     pub fn new(request: RequestId, cleanup: Vec<CleanupStep>) -> Self {
         Self {
             request,
+            local_generation: None,
             state: CancellationState::Requested,
             cleanup,
             unknown_attempts: BTreeSet::new(),
@@ -170,11 +185,14 @@ pub struct CancellationTree {
     cancellations: BTreeMap<RequestId, Cancellation>,
 }
 impl CancellationTree {
+    /// The root and all descendants together (§14.4).
+    pub const MAX_REQUESTS: usize = 65_536;
+
     /// Restore an active, independently stored request subtree (§14.4, §15.3).
     pub fn from_rows(
         rows: Vec<(RequestId, Option<RequestId>, Option<Cancellation>)>,
     ) -> Result<Self> {
-        if rows.len() > 65_536 {
+        if rows.len() > Self::MAX_REQUESTS {
             return Err(Outcome::Overloaded.into());
         }
         let mut tree = Self::default();
@@ -219,7 +237,7 @@ impl CancellationTree {
     /// by `retire`. `RequestBook::insert` supplies this check for the in-memory request projection.
     /// Admission and this update must commit in the same transaction.
     pub fn add(&mut self, id: RequestId, parent: Option<RequestId>) -> Result<()> {
-        if self.parents.len() >= 65_536 {
+        if self.parents.len() >= Self::MAX_REQUESTS {
             return Err(Outcome::Overloaded.into());
         }
         if self.parents.contains_key(&id) || parent == Some(id) {

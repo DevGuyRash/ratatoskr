@@ -11,12 +11,13 @@ use rtk_labels::{
     inventory::{DestinationKind, PlaintextInventory},
     labels::LabelInputs,
 };
-use rtk_types::{ClientClass, ConfidentialityLabel, KeyCustody};
+use rtk_types::{ClientClass, ConfidentialityLabel};
 
 pub(crate) fn facts(
     ctx: &Ctx<'_>,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
     policy: &SpacePolicy,
+    history: &rtk_mls::HistoryPolicy,
     input: &LabelInputs,
     inventory: &PlaintextInventory,
 ) -> Result<ConfigFacts> {
@@ -33,24 +34,49 @@ pub(crate) fn facts(
         .or(identity.credential.statement.controller_set.as_ref());
     let mut facts = ConfigFacts {
         host_confidential: decision.label == ConfidentialityLabel::HostConfidential,
-        admission_host_independent: input.admission == rtk_labels::labels::AdmissionPolicy::HostIndependent,
-        present_host_satisfiable_member: input.roster.iter().any(|m|m.admission.host_satisfiable()),
-        host_trusting_device: input.roster.iter().any(|m|m.certificate.client_class == ClientClass::HostTrusting),
-        host_operated_plaintext: input.plaintext_services.iter().any(|s|s.placement.host_operated(&input.host_parties)),
+        admission_host_independent: input.admission
+            == rtk_labels::labels::AdmissionPolicy::HostIndependent,
+        present_host_satisfiable_member: input
+            .roster
+            .iter()
+            .any(|m| m.admission.host_satisfiable()),
+        host_trusting_device: input
+            .roster
+            .iter()
+            .any(|m| m.certificate.client_class == ClientClass::HostTrusting),
+        host_operated_plaintext: input
+            .plaintext_services
+            .iter()
+            .any(|s| s.placement.host_operated(&input.host_parties)),
         witnesses_independent: input.kt.independent_witnesses >= input.kt.required_witnesses,
         bound_violated: !decision.unavailable_bounds.is_empty(),
         bound_parameter: decision.unavailable_bounds.first().copied(),
         kt_stale: !input.kt.fresh(ctx.now),
         release_signer_host: input.operator.declares_release_signer,
-        enrollment_service_host: input.operator.declares_enrollment_service || input.roster.iter().any(|m|m.admission.enrollment_host_operated),
-        escrow_key_host: input.roster.iter().any(|m|matches!(&m.certificate.key_custody,KeyCustody::OperatedBy(p) if input.host_parties.contains(p))),
-        member_declaration_missing: inventory.members.iter().any(|m|m.freshness != rtk_labels::inventory::DeclarationFreshness::Current),
-        live_join_link_without_approval: input.join_links.iter().any(|p|ctx.now < p.expires_at && !p.approve_on_redeem),
-        embedded_sequencer_without_witnesses: input.member_embedded_sequencer && input.kt.independent_witnesses == 0,
-        bridged_pair: matches!(policy.kind,crate::SpaceKind::BridgedPair{..}),
-        one_key_controller: set.is_some_and(|s|s.keys().len()==1),
+        enrollment_service_host: input.operator.declares_enrollment_service
+            || input
+                .roster
+                .iter()
+                .any(|m| m.admission.enrollment_host_operated),
+        escrow_key_host: input.roster.iter().any(|m| {
+            crate::space_archive::operator(history, &m.certificate)
+                .is_some_and(|party| input.host_parties.contains(party))
+        }),
+        member_declaration_missing: inventory
+            .members
+            .iter()
+            .any(|m| m.freshness != rtk_labels::inventory::DeclarationFreshness::Current),
+        live_join_link_without_approval: input
+            .join_links
+            .iter()
+            .any(|p| ctx.now < p.expires_at && !p.approve_on_redeem),
+        embedded_sequencer_without_witnesses: input.member_embedded_sequencer
+            && input.kt.independent_witnesses == 0,
+        bridged_pair: matches!(policy.kind, crate::SpaceKind::BridgedPair { .. }),
+        one_key_controller: set.is_some_and(|s| s.keys().len() == 1),
         one_key_takeover_label_shown: true,
-        no_ceremony_channel: identity.credential.statement.kind == rtk_proto::PrincipalKind::Human && !crate::conformance::release_verified(ctx.tx)?,
+        no_ceremony_channel: identity.credential.statement.kind == rtk_proto::PrincipalKind::Human
+            && !crate::conformance::release_verified(ctx.tx)?,
         retention_floor: Some(policy.retention_floor),
         infinite_retention_ceiling: policy.retention_ceiling.is_none(),
         ..Default::default()
@@ -102,7 +128,14 @@ pub(crate) fn report(
     inventory: &PlaintextInventory,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<rtk_labels::CombinationReport> {
-    let facts = facts(ctx, declarations, &record.policy, input, inventory)?;
+    let facts = facts(
+        ctx,
+        declarations,
+        &record.policy,
+        &record.group.history,
+        input,
+        inventory,
+    )?;
     #[cfg(feature = "calls")]
     let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     Ok(rtk_labels::combinations::validate(&facts))

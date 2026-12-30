@@ -51,8 +51,9 @@ pub(crate) fn note(directory: &Path, generation: Generation) -> BrokerResult<()>
 
 /// Refuse unless the state in `directory` took the journal's last generation, `journaled`.
 pub(crate) fn require_last(directory: &Path, journaled: Generation) -> BrokerResult<()> {
-    match taken(directory)? {
-        Some(taken) if taken < journaled => Err(BrokerError::Config(format!(
+    // Only a journal at genesis needs no local evidence of ownership.
+    match taken(directory)?.unwrap_or(Generation(0)) {
+        taken if taken < journaled => Err(BrokerError::Config(format!(
             "the journals of this server went on without it (generation {}, and this state took {}). \
              Either another server took its place, from a backup, or this state was itself put back \
              from an older copy. Two servers would act for one organization, so this one does not \
@@ -139,7 +140,12 @@ pub(crate) fn watch<P, J>(
             };
             // An outage says nothing about who goes on.
             let Ok(head) = head else { continue };
-            if let Err(error) = require_last(&owner.state_directory, head.generation) {
+            // A restored copy may have no generation file, or an older one.
+            // While it waits for its first quorum it still needs the same
+            // explicit takeover that claim permits at startup.
+            if (begun || !restored)
+                && let Err(error) = require_last(&owner.state_directory, head.generation)
+            {
                 tracing::error!(%error, "this broker accepts nothing any more");
                 owner.journals.close(Outcome::Fenced);
                 sessions.end_all(&owner);

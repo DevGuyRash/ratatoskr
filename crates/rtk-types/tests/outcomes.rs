@@ -50,6 +50,7 @@ const PRD_OUTCOMES: &[&str] = &[
     "wake-denied: recipient-policy",
     "wake-downgraded: rate-limit",
     "secret-use-denied: outside adapter",
+    "secret-use-denied: rate-limit",
     // Other sections.
     "bundle-stale",
     "offline-stale",

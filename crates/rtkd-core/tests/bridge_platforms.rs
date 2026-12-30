@@ -442,6 +442,38 @@ impl Running {
             .contains("via mirror bridge")
         })
         .await;
+        // Publishing a standing opt-in waits for the same audience review as a message.
+        for member in [&base.alice, &base.bob, &base.carol] {
+            world::catch_up(member, base.space, &base.alice).await;
+            #[cfg(target_os = "linux")]
+            if member.device == base.bob.device
+                && let Some(person) = &person
+            {
+                let thread = member
+                    .endpoint
+                    .space_info(base.space)
+                    .await
+                    .unwrap()
+                    .main_thread;
+                let error = member
+                    .endpoint
+                    .send_text(base.space, thread, "not sent before review".into())
+                    .await
+                    .unwrap_err();
+                let rtk_sdk::SdkError::CeremonyRequired(proposal) = error else {
+                    panic!("{error}")
+                };
+                let shown = member.endpoint.proposal(proposal).await.unwrap().text;
+                assert!(
+                    shown.contains("bridge-opt-in")
+                        && shown.contains(&view.registration.to_string()),
+                    "{shown}"
+                );
+                person.confirms(&bob, proposal).await;
+                continue;
+            }
+            world::review_destinations(member, base.space).await;
+        }
         awaited("Bob's opt-in at the bridge", || async {
             base.member
                 .endpoint
@@ -1416,17 +1448,31 @@ async fn github() {
     r.shows("still here").await;
     vouched(&r).await;
     // Someone who joins now never saw the attachment announced, and is handed it with the space.
-    let (late, _late_client) = r.base.late_member(r.base.space).await;
+    let (late, late_client) = r.base.late_member(r.base.space).await;
     let signed = serde_json::json!({"MemberVerified": {"principal": r.base.bob.principal}});
     let told = said_as(&r, &r.base.member, &r.base.m, "github", "43", &signed).await;
     assert!(told.starts_with("member-verified"), "{told}");
-    world::vouched_as(&late, r.base.space, "pay the invoice", &told).await;
+    checked_as(&late, &late_client, r.base.space, "pay the invoice", &told).await;
     r.detach().await;
     r.bridge_is_out().await;
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");
     assert_eq!(late.deliver(&r.ca, &r.url).await, 503);
     r.close().await;
+}
+
+/// What the external message that says `text` is told as once its `reader`, who has no daemon to do
+/// it, has checked who sent it. Until then it carries the word of the member that sealed it alone.
+async fn checked_as(
+    reader: &sdk::Member,
+    client: &rtk_sdk::BrokerClient,
+    space: SpaceId,
+    text: &str,
+    expected: &str,
+) {
+    world::vouched_as(reader, space, text, world::MEMBERS_WORD).await;
+    client.confirm_bridge_messages(space).await.unwrap();
+    world::vouched_as(reader, space, text, expected).await;
 }
 
 /// What a member's daemon lists as attached.
@@ -1488,9 +1534,9 @@ async fn later_member() {
     assert_eq!(listed(&daemon).await, [r.view.registration]);
     world::seals_as_bridge(&base.member, &base.m, space, base.platform, "from outside").await;
     let bridges = world::bridges_word(base.platform);
-    for reader in [&dora, &base.carol] {
-        world::vouched_as(reader, space, "from outside", &bridges).await;
-    }
+    // Dora's daemon checks the bridge's claim by itself.
+    world::vouched_as(&dora, space, "from outside", &bridges).await;
+    checked_as(&base.carol, &base.c, space, "from outside", &bridges).await;
     worker.shutdown().await;
     daemon.close().await;
     r.close().await;
@@ -2122,6 +2168,33 @@ async fn writes(daemon: &Daemon, space: SpaceId, text: &str) {
     );
 }
 
+async fn bobs_pair(r: &Running) -> SpaceId {
+    world::until(&r.base.bob.endpoint, || async {
+        for space in r.base.bob.endpoint.spaces().await.ok()? {
+            let info = r.base.bob.endpoint.space_info(space).await.ok()?;
+            if matches!(info.kind, rtk_sdk::SpaceKind::BridgedPair { .. }) {
+                return Some(space);
+            }
+        }
+        None
+    })
+    .await
+}
+
+async fn pair_hears(endpoint: &rtk_sdk::Endpoint, space: SpaceId, text: &str) -> bool {
+    for row in endpoint.history(space).await.unwrap() {
+        if let Ok(view) = endpoint.visible_message(row.message).await
+            && let rtk_proto::Payload::External(data) = view.payload
+            && serde_json::from_slice::<serde_json::Value>(&data.content).unwrap()["text"] == text
+        {
+            return true;
+        }
+    }
+    false
+}
+
+const CHOOSE: &str = "Start your message with “to name@org” to choose a conversation.";
+
 /// A person texts the bridge's number to talk to Bob: a bridged pair opens, and what the two say
 /// goes only between them, while the bridge's other conversation goes on (PRD §17.6 "Start
 /// talking").
@@ -2169,30 +2242,13 @@ async fn start_talking() {
     })
     .await;
     // Bob's own consent answers through his daemon's worker, and he joins the pair.
-    let pair = world::until(&r.base.bob.endpoint, || async {
-        for space in r.base.bob.endpoint.spaces().await.ok()? {
-            let info = r.base.bob.endpoint.space_info(space).await.ok()?;
-            if matches!(info.kind, rtk_sdk::SpaceKind::BridgedPair { .. }) {
-                return Some(space);
-            }
-        }
-        None
-    })
-    .await;
+    let pair = bobs_pair(&r).await;
     let hello = r
         .fake
         .text_message(&r.url, "TALK2", caller, "is this Bob?", &[], seconds());
     assert_eq!(r.delivers(&hello).await, 200);
-    awaited("Bob to hear the caller in their own space", || async {
-        for row in r.base.bob.endpoint.history(pair).await.unwrap_or_default() {
-            if let Ok(view) = r.base.bob.endpoint.bridge_message(row.message).await
-                && let rtk_proto::Payload::External(external) = view.payload
-                && String::from_utf8_lossy(&external.content).contains("is this Bob?")
-            {
-                return true;
-            }
-        }
-        false
+    awaited("Bob to hear the caller in their own space", || {
+        pair_hears(&r.base.bob.endpoint, pair, "is this Bob?")
     })
     .await;
     // Bob opted in to every bridge of this operator there, so his plain answer reaches the caller.
@@ -2237,7 +2293,7 @@ async fn start_talking() {
     carol.narrow_consent(pki, vec![asks], &kept).await;
     let carols = Daemon::start_for(&r.base, carol, r.base.c.clone()).await;
     let carols_worker = BridgeWorker::start(carols.context.clone());
-    let other = "+15550100066";
+    let other = caller;
     let ask = format!("talk {}", world::CAROL_HANDLE);
     let ask = r
         .fake
@@ -2281,7 +2337,37 @@ async fn start_talking() {
     })
     .await;
     writes(&carols, theirs, "Carol here").await;
-    awaited("the other caller to read it", texted(other, "Carol here")).await;
+    awaited("the same caller to read it", texted(other, "Carol here")).await;
+    // Both pairs are open on this number. Refuse before queuing any text.
+    let ambiguous = r.fake.text_message(
+        &r.url,
+        "TALK4",
+        caller,
+        "which conversation?",
+        &[],
+        seconds(),
+    );
+    assert_eq!(r.delivers(&ambiguous).await, 200);
+    awaited("a private choice prompt", texted(caller, CHOOSE)).await;
+    assert!(
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.to == caller && post.text == CHOOSE)
+    );
+    let chosen = r.fake.text_message(
+        &r.url,
+        "TALK5",
+        caller,
+        &format!("to {robert} just for you"),
+        &[],
+        seconds(),
+    );
+    assert_eq!(r.delivers(&chosen).await, 200);
+    awaited("the named counterpart to hear the reply", || {
+        pair_hears(&r.base.bob.endpoint, pair, "just for you")
+    })
+    .await;
     // She takes it back, and what she writes afterwards does not reach the phone.
     let version = completed(
         carols
@@ -2334,6 +2420,10 @@ async fn start_talking() {
         .text_message(&r.url, "MSG1", PHONE, "still me", &[], seconds());
     assert_eq!(r.delivers(&there).await, 200);
     r.hears("still me").await;
+    for space in [pair, theirs] {
+        assert!(!pair_hears(&r.base.member.endpoint, space, "which conversation?").await);
+    }
+    assert!(!pair_hears(&r.base.member.endpoint, theirs, "just for you").await);
     r.close().await;
 }
 
@@ -2632,6 +2722,54 @@ async fn matrix() {
             .any(|post| post.to == asked && post.text.contains("Bridged conversation"))
     })
     .await;
+    let pair = bobs_pair(&r).await;
+    writes(&r.bob, pair, "a question for you").await;
+    awaited("Bob's question in the private room", || async {
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.to == asked && post.text == "a question for you")
+    })
+    .await;
+    let root = r
+        .fake
+        .posts()
+        .into_iter()
+        .find(|post| post.to == asked && post.text == "a question for you")
+        .unwrap();
+    r.fake
+        .matrix_says(&asked, dan, &format!("talk {}", world::CAROL_HANDLE));
+    awaited("a second conversation in the same room", || async {
+        r.fake
+            .posts()
+            .iter()
+            .filter(|post| post.to == asked && post.text.contains("Bridged conversation"))
+            .count()
+            == 2
+    })
+    .await;
+    r.fake.matrix_says(&asked, dan, "no recipient");
+    awaited("a choice before sending", || async {
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.to == asked && post.text == CHOOSE)
+    })
+    .await;
+    r.fake.matrix_event(
+        &asked,
+        dan,
+        "m.room.message",
+        serde_json::json!({
+            "msgtype": "m.text", "body": "my answer",
+            "m.relates_to": {"m.in_reply_to": {"event_id": root.id}}
+        }),
+    );
+    awaited("the reply to reach Bob", || {
+        pair_hears(&r.base.bob.endpoint, pair, "my answer")
+    })
+    .await;
+    assert!(!pair_hears(&r.base.bob.endpoint, pair, "no recipient").await);
     // The same words in the shared room are only words.
     r.fake
         .matrix_says(room, dan, &format!("talk {}", world::BOB_HANDLE));
@@ -2829,6 +2967,8 @@ fn another_registration_posts_while_one_notice_waits_at_the_gate() {
             add.target = target.into();
             completed(bob.call::<ops::NotifyAdd>(&add).await.reply);
         }
+        world::catch_up(&base.alice, base.space, &base.bob).await;
+        world::review_destinations(&base.alice, base.space).await;
         let message = base.says(&base.alice, &base.a, "both channels").await;
         sdk::eventually(&base.bob.endpoint, || async {
             base.bob.endpoint.message_facts(message).await.is_ok()
@@ -2877,6 +3017,14 @@ async fn notices(terms: &'static Terms) {
         add: request,
         _state,
     } = notice_setup(terms).await;
+    let admission = Arc::new(rtk_env::MemorySink::new());
+    assert!(
+        bob.context
+            .endpoint()
+            .unwrap()
+            .endpoint()
+            .trace_decisions(admission.clone())
+    );
     let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
     let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
         sender_alias,
@@ -2935,6 +3083,8 @@ async fn notices(terms: &'static Terms) {
     world::acknowledge_pending(&base.bob, base.space).await;
     // Not opted in: a notice says that something happened, and not who did it.
     let plain = completed(bob.call::<ops::NotifyAdd>(&add(false)).await.reply);
+    world::catch_up(&base.alice, base.space, &base.bob).await;
+    world::review_destinations(&base.alice, base.space).await;
     tells(&base.alice, &base.a, "the words themselves").await;
     let notices = || -> Vec<serde_json::Value> {
         fake.posts()
@@ -2956,6 +3106,13 @@ async fn notices(terms: &'static Terms) {
         trace.notices.len() == 1 && trace.notices == trace.deliveries
     })
     .await;
+    assert!(
+        admission
+            .take()
+            .iter()
+            .any(|row| row.machine == "runtime.bridge.live"
+                && row.decision == rtk_codec::to_vec(&true).unwrap())
+    );
     let first = &notices()[0];
     assert_eq!(first["event"], "new-message");
     assert_eq!(first["space_alias"], "work");
@@ -2970,6 +3127,10 @@ async fn notices(terms: &'static Terms) {
     );
     // Opted in: Bob's own name for Alice, and none for Carol, whom he has not named.
     let _ = completed(bob.call::<ops::NotifyAdd>(&add(true)).await.reply);
+    for human in [&base.alice, &base.carol] {
+        world::catch_up(human, base.space, &base.bob).await;
+        world::review_destinations(human, base.space).await;
+    }
     let before = notices().len();
     // The provider limits the first try; the notice is sent later, once.
     fake.fail_next(Fault::RateLimited);
@@ -3037,6 +3198,8 @@ async fn notices(terms: &'static Terms) {
     .await;
     let before = pending();
     world::acknowledge_pending(&base.alice, base.space).await;
+    world::catch_up(&base.alice, base.space, &base.bob).await;
+    world::review_destinations(&base.alice, base.space).await;
     asks(&base.alice, &base.a).await;
     let seen = notices().len();
     tells(&base.alice, &base.a, "after the words of no bridge").await;
@@ -3611,4 +3774,58 @@ mod person {
         assert!(stands("opted in once more", None).await);
         r.close().await;
     }
+}
+
+#[test]
+fn twilio_hosts_only_the_untimed_sibling_of_a_timed_picture() {
+    world::on_large_stack(timed_picture);
+}
+
+async fn timed_picture() {
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let r = Running::start_on(Arc::new(clock.clone()), &TWILIO, false).await;
+    r.bob_says("ready").await;
+    r.shows("ready").await;
+    let mut compose = r
+        .bob_composes(
+            "two pictures",
+            &[
+                ("short.png", "image/png", b"temporary"),
+                ("long.png", "image/png", b"lasting"),
+            ],
+        )
+        .await;
+    let bob = &r.base.bob.endpoint;
+    let until = bob
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(2));
+    let file = compose
+        .attachments
+        .remove(0)
+        .expire_at(until, &r.base.b)
+        .await
+        .unwrap();
+    compose.attachments.insert(0, file);
+    let sent = bob.send(compose).await.unwrap();
+    r.base.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    let message = bob.sent_ref(sent).await.unwrap();
+    r.shows("two pictures").await;
+    let post = r.fake.posts().last().unwrap().clone();
+    assert_eq!(post.files, 1);
+    assert!(post.text.contains("open it in a native client"));
+    awaited("the untimed picture", || async {
+        !r.fake.fetched().is_empty()
+    })
+    .await;
+    let got = r.fake.fetched()[0].clone();
+    assert_eq!(got.bytes, b"lasting");
+    assert_eq!(r.kept_files(), 1);
+    r.base
+        .pass_time(&clock, rtk_types::DurationMs::from_mins(3))
+        .await;
+    assert!(bob.bridge_message(message).await.is_ok());
+    assert_eq!(r.fake.fetch(&got.url).await.bytes, b"lasting");
+    assert_eq!(r.kept_files(), 1);
+    r.close().await;
 }

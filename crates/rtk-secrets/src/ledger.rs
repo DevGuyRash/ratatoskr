@@ -165,6 +165,10 @@ impl LeakageLedger {
     pub fn recovery_probability(&self) -> f64 {
         2f64.powf(self.spent_bits() - self.h as f64).min(1.0)
     }
+    /// Even a zero-bit slice is an existing allocation during reconciliation.
+    pub fn has_slices(&self) -> bool {
+        !self.slices.is_empty()
+    }
     pub fn has_open_reservations(&self) -> bool {
         !self.reservations.is_empty()
     }

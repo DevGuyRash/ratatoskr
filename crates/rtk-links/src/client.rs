@@ -4,6 +4,37 @@ use rtk_net::{HttpRequest, Limits, Network, SendProgress};
 use rtk_types::Outcome;
 use zeroize::Zeroizing;
 
+/// A message reader only accepts a sealed snapshot. On POST also send the selector as
+/// the body so a broker unaware of this request cannot mistake it for an empty redemption.
+pub const SNAPSHOT_BOX: &str = "application/vnd.ratatoskr.snapshot+age";
+
+pub async fn fetch_snapshot_box(
+    network: &Network,
+    url: &mut OpenUrl,
+    redeem: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
+    fetch_box_with(network, url, redeem, |mut request, limits| async move {
+        request.headers.insert(
+            http::header::ACCEPT,
+            http::HeaderValue::from_static(SNAPSHOT_BOX),
+        );
+        if redeem {
+            request.body.extend_from_slice(SNAPSHOT_BOX.as_bytes());
+        }
+        let response = network
+            .send(request, limits, SendProgress::default())
+            .await?;
+        if response.status == http::StatusCode::NOT_ACCEPTABLE {
+            return Err(Error::new(
+                Outcome::TargetMismatch,
+                "link does not hold messages",
+            ));
+        }
+        Ok(response)
+    })
+    .await
+}
+
 /// Fetch a box, retaining the original fragment on the caller's device. A shortener is
 /// resolved by a non-consuming GET, then an explicitly requested POST goes to the pinned
 /// broker. No redirect can replay a POST, forward credentials, or replace the fragment.
@@ -49,7 +80,7 @@ where
     let request = HttpRequest::new(method, url.destination().clone(), Zeroizing::new(vec![]));
     let response = fetch(request, limits).await?;
     if response.status == http::StatusCode::NOT_FOUND {
-        return Err(Error::hidden());
+        return Err(Error::new(Outcome::NotFound, crate::LINK_MISSING));
     }
     if !response.status.is_success() {
         return Err(Error::new(Outcome::Failed, "box fetch refused"));
@@ -72,7 +103,7 @@ pub async fn redeem_ticket(
         .send(request, Limits::default(), SendProgress::default())
         .await?;
     if response.status == http::StatusCode::NOT_FOUND {
-        return Err(Error::hidden());
+        return Err(Error::new(Outcome::NotFound, crate::LINK_MISSING));
     }
     if !response.status.is_success() {
         return Err(Error::new(Outcome::Failed, "ticket redemption refused"));

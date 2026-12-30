@@ -359,21 +359,23 @@ fn grant(
     let (binding, attestation) = binding_attestation(principal, &record.authorization, evidence)?;
     let staleness = rtk_types::defaults::KT_MAX_STALENESS;
     let mut built = match &binding.key {
-        KeyMaterial::ExternalEd25519(key) => ExternalRoleBinding::new_verified_ed25519(
-            principal,
-            binding.role,
-            attestation,
-            &record.set,
-            earlier,
-            &record.authorization,
-            key,
-            record.installed_at,
-            Some(at),
-            record.kt_head_at,
-            staleness,
-            evidence.external_key_expiry,
-            verifier,
-        )?,
+        KeyMaterial::ExternalEd25519(key) | KeyMaterial::CloudKms { key, .. } => {
+            ExternalRoleBinding::new_verified_ed25519(
+                principal,
+                binding.role,
+                attestation,
+                &record.set,
+                earlier,
+                &record.authorization,
+                key,
+                record.installed_at,
+                Some(at),
+                record.kt_head_at,
+                staleness,
+                evidence.external_key_expiry,
+                verifier,
+            )?
+        }
         KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } | KeyMaterial::X509 { .. } => {
             let certificate = openpgp_certificate(evidence)?;
             let openpgp = match (&certificate, &binding.key) {
@@ -945,13 +947,13 @@ pub(crate) fn suspect_actions(
                 proposal: crate::identity_journal::proposal_id(&record.digest),
                 sequenced_at: record.sequenced_at,
                 compromised_since,
-                remedy: match record.statement.statement.body {
+                remedy: match record.statement.statement.body.opened() {
                     ControllerStatementBody::ControllerChange { .. } => {
                         SuspectRemedy::RevertControllerSet
                     }
-                    ControllerStatementBody::ConsentLoosen(_)
-                    | ControllerStatementBody::ConsentReplace(_)
-                    | ControllerStatementBody::BridgeOptIn { .. } => SuspectRemedy::NarrowAuthority,
+                    ControllerStatementBody::DerivativeRelax { .. }
+                    | ControllerStatementBody::DerivativeLoosen { .. } => SuspectRemedy::Quarantine,
+                    body if body.is_consent_change() => SuspectRemedy::NarrowAuthority,
                     _ => SuspectRemedy::Quarantine,
                 },
             })
@@ -1000,14 +1002,15 @@ pub(crate) fn replaced_manifests(ctx: &Ctx<'_>) -> Result<Vec<ConsentManifest>> 
 pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()> {
     let mut since: Option<Timestamp> = None;
     for record in &state.statements {
+        let body = record.statement.statement.body.opened();
         if record.state == StatementState::Suspect
-            && matches!(
-                record.statement.statement.body,
-                ControllerStatementBody::ConsentLoosen(_)
-                    | ControllerStatementBody::ConsentReplace(_)
-                    | ControllerStatementBody::BridgeOptIn { .. }
+            && body.is_consent_change()
+            && !matches!(
+                body,
+                ControllerStatementBody::DerivativeRelax { .. }
+                    | ControllerStatementBody::DerivativeLoosen { .. }
             )
-            && ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+            && crate::identity_journal::applied_here(ctx, record)?
             && !ctx.tx.exists(kind::SUSPECT_REVERTED, &record.digest)?
         {
             since = Some(since.map_or(record.sequenced_at, |at| at.min(record.sequenced_at)));
@@ -1070,26 +1073,49 @@ fn binding_record(
     let kt_head_at = crate::facts::marks(ctx.tx)?
         .kt_at
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let (records, histories) = stored(ctx, principal)?;
+    checked_record(
+        principal,
+        statement,
+        evidence,
+        set,
+        at,
+        authorized,
+        granted,
+        kt_head_at,
+        &records,
+        &histories,
+        ctx.inner.webauthn(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checked_record(
+    principal: PrincipalId,
+    statement: &SignedControllerStatement,
+    evidence: BindingEvidence,
+    set: ControllerSet,
+    at: Timestamp,
+    authorized: Option<rtk_identity::JournalPoint>,
+    granted: Option<rtk_identity::JournalPoint>,
+    kt_head_at: Timestamp,
+    records: &[([u8; 32], BindingRecord)],
+    histories: &[History],
+    verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
+) -> Result<([u8; 32], BindingRecord)> {
     let ControllerStatementBody::RoleBinding(requested) = &statement.statement.body else {
         return Err(Outcome::Malformed.into());
     };
     // Decided where the journal holds the statement, against the bindings as the journal's
     // earlier steps left them there.
     let point = authorized.unwrap_or(at.into());
-    let (records, histories) = stored(ctx, principal)?;
     if let Some((id, record)) = records.iter().find(|(_, record)| {
         record.authorization == *statement
             || (record.renewals.iter()).any(|renewal| renewal.authorization == *statement)
     }) {
         return Ok((*id, record.clone()));
     }
-    let state = rebuild(
-        principal,
-        &records,
-        &histories,
-        Some(point),
-        ctx.inner.webauthn(),
-    );
+    let state = rebuild(principal, records, histories, Some(point), verifier);
     // The key's latest binding there, renewed when it holds the role the statement names.
     let current = (records.iter().zip(&state).enumerate())
         .filter_map(|(index, ((id, record), binding))| Some((index, id, record, binding.as_ref()?)))
@@ -1116,7 +1142,7 @@ fn binding_record(
             &renewal,
             point,
             &others,
-            ctx.inner.webauthn(),
+            verifier,
         )?;
         let mut existing = existing.clone();
         existing.renewals.push(renewal);
@@ -1134,8 +1160,156 @@ fn binding_record(
         granted: granted.filter(|granted| Some(*granted) != authorized),
     };
     let earlier: Vec<_> = state.into_iter().flatten().collect();
-    let binding = grant(principal, &record, point, &earlier, ctx.inner.webauthn())?;
+    let binding = grant(principal, &record, point, &earlier, verifier)?;
     Ok((binding.binding_id()?, record))
+}
+
+fn binding_decision(
+    state: &IdentityState,
+    digest: [u8; 32],
+) -> Result<(
+    ControllerSet,
+    Timestamp,
+    rtk_identity::JournalPoint,
+    rtk_identity::JournalPoint,
+)> {
+    let (authorized, applied_at) = state
+        .statements
+        .iter()
+        .find_map(|record| match record.state {
+            StatementState::Applied { at } if record.digest == digest => Some((
+                rtk_identity::JournalPoint {
+                    at: record.sequenced_at,
+                    position: record.position,
+                },
+                at,
+            )),
+            _ => None,
+        })
+        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+    // Applied at once, the binding is decided and in force where the journal holds the
+    // statement; after an objection window, from the window's end (§12.9).
+    let decided = if applied_at > authorized.at {
+        rtk_identity::JournalPoint::first_at(applied_at)
+    } else {
+        authorized
+    };
+    // Verify against the set in force there, ties of time decided by journal position.
+    let set = state
+        .history
+        .iter()
+        .filter(|version| version.point <= decided)
+        .max_by_key(|version| version.point)
+        .map(|version| version.set.clone())
+        .or_else(|| state.controller_set.clone())
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    Ok((set, applied_at, authorized, decided))
+}
+
+/// Replay the complete journal at the service holding the current log (§4.11, §12.9).
+/// Grants require the same evidence and effective controller set as at an endpoint.
+/// Replaying after each accepted grant lets that key decide the next statement.
+/// Keep verified revocations across replays, including their compromise ranges.
+pub fn replay_authority(
+    entries: &[rtk_identity::JournaledIdentity],
+    context: &rtk_identity::IdentityContext<'_>,
+    now: Timestamp,
+) -> Result<IdentityState> {
+    let mut records = Records::new();
+    let mut installed = std::collections::BTreeSet::new();
+    let mut recorded = Vec::new();
+    loop {
+        let (ordered_records, histories) = ordered(records, entries)?;
+        records = ordered_records;
+        let bindings: Vec<_> = rebuild(context.owner, &records, &histories, None, context.verifier)
+            .into_iter()
+            .flatten()
+            .collect();
+        let suspect = compromised(&records);
+        let state = rtk_identity::replay_identity(
+            entries,
+            &rtk_identity::IdentityContext {
+                bindings: &bindings,
+                suspect: &suspect,
+                recorded: &recorded,
+                ..*context
+            },
+            now,
+        )?;
+        let mut changed = false;
+        for revocation in &state.revocations {
+            if !matches!(revocation.state, RevocationState::Authorized)
+                || recorded.contains(&revocation.position)
+            {
+                continue;
+            }
+            if let Some((_, held)) = records
+                .iter_mut()
+                .find(|(id, _)| *id == revocation.revocation.binding)
+            {
+                held.revocations.push(RevocationRecord {
+                    proof: revocation.proof.clone(),
+                    statement: revocation.revocation.clone(),
+                    at: revocation.sequenced_at,
+                    position: Some(revocation.position),
+                });
+                recorded.push(revocation.position);
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+        for grant in &state.statements {
+            if !matches!(
+                grant.statement.statement.body,
+                ControllerStatementBody::RoleBinding(_)
+            ) || !matches!(grant.state, StatementState::Applied { .. })
+                || !installed.insert(grant.digest)
+            {
+                continue;
+            }
+            let evidence = entries.iter().find_map(|entry| match &entry.event {
+                rtk_identity::IdentityEvent::Record(
+                    rtk_identity::IdentityRecord::BindingEvidence {
+                        principal,
+                        statement,
+                        evidence,
+                    },
+                ) if *principal == context.owner
+                    && *statement == grant.digest
+                    && entry.position < grant.position =>
+                {
+                    Some(evidence.clone())
+                }
+                _ => None,
+            });
+            let Some(evidence) = evidence else { continue };
+            let (set, _, authorized, decided) = binding_decision(&state, grant.digest)?;
+            let Ok((id, record)) = checked_record(
+                context.owner,
+                &grant.statement,
+                evidence,
+                set,
+                now,
+                Some(authorized),
+                Some(decided),
+                context.kt_head_at,
+                &records,
+                &histories,
+                context.verifier,
+            ) else {
+                continue;
+            };
+            records.retain(|(key, _)| *key != id);
+            records.push((id, record));
+            changed = true;
+            break;
+        }
+        if !changed {
+            return Ok(state);
+        }
+    }
 }
 
 /// Install (or renew) the binding a `RoleBinding` statement authorized, once it took effect,
@@ -1171,36 +1345,7 @@ pub(crate) fn install_authorized(
             .ok_or(SdkError::Outcome(Outcome::NotFound))?,
     };
     let state = crate::identity_journal::state_of(ctx, principal)?;
-    let (authorized, applied_at) = state
-        .statements
-        .iter()
-        .find_map(|record| match record.state {
-            StatementState::Applied { at } if record.digest == digest => Some((
-                rtk_identity::JournalPoint {
-                    at: record.sequenced_at,
-                    position: record.position,
-                },
-                at,
-            )),
-            _ => None,
-        })
-        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-    // Applied at once, the binding is decided and in force where the journal holds the
-    // statement; after an objection window, from the window's end (§12.9).
-    let decided = if applied_at > authorized.at {
-        rtk_identity::JournalPoint::first_at(applied_at)
-    } else {
-        authorized
-    };
-    // Verify against the set in force there, ties of time decided by journal position.
-    let set = state
-        .history
-        .iter()
-        .filter(|version| version.point <= decided)
-        .max_by_key(|version| version.point)
-        .map(|version| version.set.clone())
-        .or(state.controller_set)
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let (set, applied_at, authorized, decided) = binding_decision(&state, digest)?;
     let (id, record) = binding_record(
         ctx,
         principal,

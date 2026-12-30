@@ -273,3 +273,56 @@ async fn cancelling_after_append_releases_the_scope_for_atomic_multi_page_replay
         );
     }
 }
+
+/// Until it runs its own program, a process being started holds copies of every open file,
+/// and with them their locks. A finished commit must not stay reserved that long: the next one
+/// in the same scope would be refused, or wait on a clock.
+#[cfg(unix)]
+#[test]
+fn processes_starting_meanwhile_do_not_keep_a_finished_commit_reserved() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
+    let journal = SqliteJournalStore::in_memory().unwrap();
+    let scope = Scope::Deployment;
+    let lease = lease(1);
+    let commits = async {
+        journal
+            .advance_generation(scope, lease.generation, lease.holder)
+            .await?;
+        for index in 0..2000_u32 {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&index.to_be_bytes());
+            commit_journal_first(
+                &primary,
+                &journal,
+                JournalKind::Authority,
+                lease,
+                (scope, DedupKey(key), vec![1]),
+                |_| Box::pin(async { Ok(()) }),
+                &apply,
+            )
+            .await?;
+        }
+        StoreResult::Ok(())
+    };
+    let done = AtomicBool::new(false);
+    let result = std::thread::scope(|threads| {
+        for _ in 0..4 {
+            threads.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let status = std::process::Command::new("true").status().unwrap();
+                    assert!(status.success());
+                }
+            });
+        }
+        let result = runtime.block_on(commits);
+        done.store(true, Ordering::Relaxed);
+        result
+    });
+    result.unwrap();
+}

@@ -208,17 +208,16 @@ pub struct Unconfined {
     pub cc: ClassReport<ControllerSeparation>,
 }
 
+/// PRD §12.6. A hook does not confer confinement on the rest of an agent.
+pub const X1_SCOPE: &str = "Enforcement covers mediated paths only. Secrets are used only on those paths. A hook can gate specific tools, leaving other tools and the declared unmediated paths outside its control.";
+
 pub fn unconfined(platform: Platform, install: InstallType) -> Unconfined {
     Unconfined {
         row: PLATFORM_TABLE
             .iter()
             .find(|r| r.platform == platform && r.install == install),
         sc: reported(CustodianClass::Sc3, "secret custody: none", "none"),
-        x: reported(
-            EnforcementClass::X1,
-            "mediated paths only; other paths are unmediated",
-            "local-api-gate",
-        ),
+        x: reported(EnforcementClass::X1, X1_SCOPE, "local-api-gate"),
         cc: reported(
             ControllerSeparation::Cc3,
             "controller separation: none",

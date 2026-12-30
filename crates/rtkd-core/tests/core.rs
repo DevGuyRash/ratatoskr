@@ -405,6 +405,13 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
     ] {
         let host = HostProbe::unsupported(platform);
         let report = classify(&host, ClassContext::default());
+        let projected = rtkd_core::platform::class_report(&report, false).unwrap();
+        assert!(
+            serde_json::to_value(projected).unwrap()["x2_unavailable"]
+                .as_str()
+                .unwrap()
+                .contains(construction)
+        );
         let guidance = report.s2_guidance.unwrap();
         assert!(guidance.contains("rtk install --system"));
         assert!(guidance.contains("rtkd remote-custodian"));
@@ -532,6 +539,55 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         ] {
             assert!(text.contains(&expected), "{expected} in {text}");
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn gateway_has_a_distinct_pair_of_accounts_and_its_own_link() {
+    let request = SystemInstallRequest {
+        executable: "/opt/ratatoskr/rtkd".into(),
+        services: [Service::Endpoint, Service::parse("gateway").unwrap()].into(),
+        cells: false,
+    };
+    let units = SystemInstall::systemd(&request).unwrap();
+    let read = |name: &str| {
+        units
+            .files
+            .iter()
+            .find(|file| file.relative_path.ends_with(name))
+            .unwrap()
+            .text
+            .as_str()
+    };
+    let gateway = read("rtkd-gateway.service");
+    let custodian = read("rtkd-custodian-gateway.service");
+    assert!(gateway.contains("User=rtk-gateway\n"));
+    assert!(!gateway.contains("gateway.api"));
+    assert!(gateway.contains("Requires=rtkd-custodian-gateway.service"));
+    assert!(custodian.contains("User=rtk-gateway-custodian\n"));
+    assert!(custodian.contains("StateDirectory=rtk-gateway-custodian/gateway\n"));
+    for unit in [gateway, custodian] {
+        assert!(unit.contains("credentials/gateway.link"));
+        assert!(!unit.contains("credentials/endpoint."));
+    }
+    let launch = SystemInstall::launchd(&request).unwrap();
+    for (name, user) in [
+        ("rtkd-gateway", "rtk-gateway"),
+        ("rtkd-custodian-gateway", "rtk-gateway-custodian"),
+    ] {
+        let file = launch
+            .files
+            .iter()
+            .find(|f| {
+                f.relative_path
+                    .ends_with(format!("org.ratatoskr.{name}.plist"))
+            })
+            .unwrap();
+        assert!(
+            file.text
+                .contains(&format!("<key>UserName</key><string>{user}</string>"))
+        );
     }
 }
 
@@ -669,6 +725,7 @@ fn a_system_installation_requires_root_before_mutation() {
         release: Some("/dev/null".into()),
         conformance: None,
         cell_init: None,
+        gateway: None,
         release_trust: None,
         bridges: Default::default(),
         networks: Default::default(),

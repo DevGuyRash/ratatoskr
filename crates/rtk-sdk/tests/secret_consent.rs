@@ -5,7 +5,7 @@ mod common;
 use common::{Member, OffClock, WAIT, eventually, introduce, system_pki};
 use rtk_kt::{KtAttribute, KtEntry};
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{PrincipalKind, Signed};
+use rtk_proto::{ControlPayload, Payload, PrincipalKind, Signed};
 use rtk_sdk::{BrokerClient, Endpoint, JoinDecision, OfferedSecret, SecretConsent, SpaceKind};
 use rtk_types::{
     CustodianClass, DurationMs, EnforcementClass, Generation, HasOutcome, MraClass, Outcome,
@@ -55,6 +55,10 @@ async fn space_with(
 
 fn secret(creator: &Member, id: u8, generation: u64, class: MraClass) -> OfferedSecret {
     OfferedSecret {
+        carried_from: None,
+        transfer: None,
+        authority: None,
+        custodians: Default::default(),
         creator: creator.principal,
         nonce: [id; 32],
         handle: rtk_proto::secret_handle_id(creator.principal, &[id; 32]).unwrap(),
@@ -104,6 +108,21 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
         .await
         .unwrap();
     assert_eq!(given.refusal, None);
+    let proof = given
+        .acceptance
+        .as_ref()
+        .unwrap()
+        .verify(&agent.endpoint.device_key())
+        .unwrap();
+    assert_eq!(
+        (proof.recipient, proof.device, proof.space),
+        (agent.principal, agent.device, space)
+    );
+    assert_eq!(
+        (proof.creator, proof.handle, proof.generation),
+        (creator.principal, offered.handle, offered.generation)
+    );
+    assert_eq!(proof.uses, offered.uses);
 
     // The recipient answers nothing from here on.
     agents.close().await;
@@ -143,6 +162,90 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
 /// The recipient's manifest decides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recipient_refuses_by_its_own_rule() {
+    recipient_refuses(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_cannot_authorize_a_fresh_secret_offer() {
+    recipient_refuses(true).await;
+}
+
+/// An answer held from before counts no more, even if its recipient cannot be asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_ends_an_acceptance_already_held() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7221, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7222, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    for client in [&creators, &agents] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &creator, &creators, &[&agent]).await;
+    let offered = secret(&creator, 11, 1, MraClass::Mra1);
+    let given = ask(&creators, space, &agent, offered.clone(), WAIT).await;
+    assert!(given.unwrap().acceptance.is_some());
+    agents.close().await;
+    creator.withdraw_manifest(&pki).await;
+    assert_eq!(
+        ask(&creators, space, &agent, offered, SILENCE).await,
+        Err(Outcome::CapabilityWithdrawn {
+            id: "consent.manifest".parse().unwrap()
+        })
+    );
+    creators.close().await;
+}
+
+/// A signed acceptance that still waits in the outbox does not leave after the withdrawal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_stops_a_queued_acceptance() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7231, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7232, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    for client in [&creators, &agents] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &creator, &creators, &[&agent]).await;
+    agents.close().await;
+    let offered = secret(&creator, 12, 1, MraClass::Mra1);
+    assert_eq!(
+        ask(&creators, space, &agent, offered.clone(), SILENCE).await,
+        Err(Outcome::PolicyInputStale),
+        "the offer waits for the agent"
+    );
+    // Close the asker too: every refused send from here on is the agent's.
+    creators.close().await;
+    let before = broker.send_attempts();
+    broker.overload_for(100, rtk_types::DurationMs::from_secs(5));
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    agents.connected(WAIT).await.unwrap();
+    eventually(&agent.endpoint, || async {
+        broker.send_attempts() > before
+    })
+    .await;
+    agent.withdraw_manifest(&pki).await;
+    broker.overload_sends(0, false);
+    // The statement of the withdrawal follows the answer in the agent's outbox.
+    let accepted = broker.accepted();
+    eventually(&agent.endpoint, || async { broker.accepted() > accepted }).await;
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    creators.connected(WAIT).await.unwrap();
+    assert_eq!(
+        ask(&creators, space, &agent, offered, SILENCE).await,
+        Err(Outcome::PolicyInputStale),
+        "no acceptance arrived"
+    );
+    creators.close().await;
+    agents.close().await;
+}
+
+async fn recipient_refuses(withdraw: bool) {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
     let creator = Member::enroll(&pki, 7211, PrincipalKind::Human).await;
@@ -161,7 +264,11 @@ async fn a_recipient_refuses_by_its_own_rule() {
             .refusal
     };
     assert_eq!(answer(secret(&creator, 1, 3, MraClass::Mra1)).await, None);
-    common::refuse_secrets(&pki, &agent).await;
+    if withdraw {
+        agent.withdraw_manifest(&pki).await;
+    } else {
+        common::refuse_secrets(&pki, &agent).await;
+    }
     assert_eq!(
         answer(secret(&creator, 4, 1, MraClass::Mra1)).await,
         Some(Outcome::DeclinedByRecipientPolicy)
@@ -218,6 +325,86 @@ async fn nobody_takes_or_blocks_another_creators_handle() {
     for client in [creators, agents, firsts, rivals] {
         client.close().await;
     }
+}
+
+/// What the asker puts on the wire, and what comes back.
+#[derive(serde::Serialize)]
+struct Offer {
+    to: std::collections::BTreeSet<PrincipalId>,
+    secret: OfferedSecret,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Answer {
+    sender: PrincipalId,
+    secret: [u8; 32],
+    refusal: Option<Outcome>,
+    acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
+}
+
+/// A recipient signs for a gift from a space it is not in only under the alias made of that gift,
+/// whatever space the asker names (§7.11 S1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gift_from_outside_is_accepted_only_under_its_alias() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7261, PrincipalKind::Human).await;
+    let user = Member::enroll(&pki, 7262, PrincipalKind::Human).await;
+    introduce(&creator, &user).await;
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let users = BrokerClient::start(user.endpoint.clone(), broker.connector());
+    creators.connected(WAIT).await.unwrap();
+    users.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &creator, &creators, &user).await;
+    let offered = secret(&creator, 9, 2, MraClass::Mra1);
+    let scope = |generation| rtk_proto::secret_scope(offered.handle, Generation(generation));
+    let alias = scope(2).unwrap();
+    for (named, refusal) in [
+        (space, Some(Outcome::PolicyDenied)),
+        (scope(1).unwrap(), Some(Outcome::PolicyDenied)),
+        (alias, None),
+    ] {
+        // This program asks for no other, so the offer is posted as a changed one would.
+        let offer = Offer {
+            to: [user.principal].into(),
+            secret: OfferedSecret {
+                carried_from: Some(named),
+                ..offered.clone()
+            },
+        };
+        let control = Payload::Control(ControlPayload::Domain {
+            name: "rtk.secret.offer/2".into(),
+            body: rtk_codec::to_vec(&offer).unwrap(),
+        });
+        let thread = creator
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .main_thread;
+        let compose = rtk_sdk::Compose::new(space, thread, control);
+        let sent = creator.endpoint.send(compose).await.unwrap();
+        let asked = creators.wait_accepted(sent, WAIT).await.unwrap();
+        let answer = async || {
+            for row in creator.endpoint.history(space).await.unwrap() {
+                if row.message.seq > asked
+                    && let Ok(body) = creator.endpoint.body(row.message).await
+                    && let Payload::Control(ControlPayload::Domain { name, body }) = body.payload
+                    && name == "rtk.secret.offer-answer/2"
+                {
+                    return Some(rtk_codec::from_slice::<Answer>(&body).unwrap());
+                }
+            }
+            None
+        };
+        eventually(&creator.endpoint, || async { answer().await.is_some() }).await;
+        let answer = answer().await.unwrap();
+        assert_eq!(answer.sender, creator.principal);
+        assert_eq!(answer.refusal, refusal);
+        let signed = answer.acceptance.map(|signed| signed.statement.space);
+        assert_eq!(signed, refusal.is_none().then_some(alias));
+    }
+    creators.close().await;
+    users.close().await;
 }
 
 /// Sealing needs a member with a published custodian, proven at a fresh head; the strongest is
@@ -286,6 +473,14 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         Err(Outcome::PolicyInputStale),
         "so far only the log says so"
     );
+    let statement = async |key| {
+        creator
+            .endpoint
+            .custodian_statement_key(agent.principal, key, None)
+            .await
+            .map_err(|e| e.outcome())
+    };
+    assert_eq!(statement(key).await, Err(Outcome::PolicyInputStale));
     // The device signs for its custodian in its principal's journal, and tells its spaces.
     let device_key = rtk_crypto::KeyStore::signing_key(&*agent.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
@@ -319,6 +514,38 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         recipient(agent.principal).await.is_ok()
     })
     .await;
+    assert_eq!(statement(key).await, Ok(agent.endpoint.device_key()));
+    let mut offer = secret(&creator, 11, 1, MraClass::Mra1);
+    offer.custodians.insert(agent.device, key);
+    let consent = ask(&creators, space, &agent, offer, WAIT)
+        .await
+        .unwrap()
+        .acceptance
+        .unwrap();
+    assert_eq!(
+        consent
+            .verify(&agent.endpoint.device_key())
+            .unwrap()
+            .custodian_key,
+        Some(key)
+    );
+    let mut changed = entry.clone();
+    let predecessor = rtk_crypto::X25519Public::from_bytes([7; 32]);
+    for attribute in &mut changed.attributes {
+        if let KtAttribute::CustodianConformance { earlier, .. } = attribute {
+            earlier.push(predecessor);
+        }
+    }
+    publish(&creator.endpoint, changed).await;
+    assert_eq!(statement(predecessor).await, Err(Outcome::PolicyInputStale));
+    let mut changed = entry.clone();
+    for attribute in &mut changed.attributes {
+        if let KtAttribute::CustodianConformance { statement_key, .. } = attribute {
+            *statement_key = creator.endpoint.device_key();
+        }
+    }
+    publish(&creator.endpoint, changed).await;
+    assert_eq!(statement(key).await, Err(Outcome::PolicyInputStale));
     // SEC-7.6-LOG-NAMES-A-KEY: whoever runs the log puts a key of theirs beside the genuine device.
     let theirs = rtk_crypto::X25519Public::from_bytes([6; 32]);
     let mut forged = entry.clone();

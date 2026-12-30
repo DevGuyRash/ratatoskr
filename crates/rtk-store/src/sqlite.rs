@@ -75,7 +75,7 @@ impl Database {
             None => Connection::open_in_memory(),
         }
         .map_err(error)?;
-        Self::from_connection(path, connection, migrate)
+        Self::from_connection(path, connection, migrate, None)
     }
     pub fn open_existing(
         path: &Path,
@@ -83,21 +83,35 @@ impl Database {
     ) -> StoreResult<Self> {
         let connection =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
-        Self::from_connection(Some(path), connection, migrate)
+        Self::from_connection(Some(path), connection, migrate, None)
     }
+    /// §5.1. Compare before any writer can run. A newer record survives until the caller
+    /// has durably declared a restore and allowed the first new transaction.
+    pub fn open_observed(
+        path: &Path,
+        migrate: fn(&Connection) -> StoreResult<()>,
+        record: &Path,
+    ) -> StoreResult<(Self, bool)> {
+        let connection = Connection::open(path).map_err(error)?;
+        let progress = Progress::load(record).map_err(|error| record_error(record, error))?;
+        let current = version(&connection)?;
+        let older = current < progress.seen;
+        if current > progress.seen {
+            progress
+                .publish(current)
+                .map_err(|error| record_error(record, error))?;
+        }
+        let database = Self::from_connection(Some(path), connection, migrate, Some(progress))?;
+        Ok((database, older))
+    }
+
     fn from_connection(
         path: Option<&Path>,
         connection: Connection,
         migrate: fn(&Connection) -> StoreResult<()>,
+        progress: Option<Progress>,
     ) -> StoreResult<Self> {
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
-            )
-            .map_err(error)?;
-        connection
-            .busy_timeout(Duration::from_secs(5))
-            .map_err(error)?;
+        configure(&connection)?;
         migrate(&connection)?;
         let mut owner = Owner {
             sender: None,
@@ -116,6 +130,7 @@ impl Database {
                 owner.threads.push(
                     std::thread::Builder::new()
                         .name("rtk-sqlite-reader".into())
+                        .stack_size(rtk_env::STACK)
                         .spawn(move || {
                             loop {
                                 // Only dequeue under the lock. WAL reads run concurrently.
@@ -134,7 +149,8 @@ impl Database {
         let (sender, receiver) = mpsc::channel(CAPACITY);
         let thread = std::thread::Builder::new()
             .name("rtk-sqlite-writer".into())
-            .spawn(move || writer(connection, receiver))
+            .stack_size(rtk_env::STACK)
+            .spawn(move || writer(connection, receiver, progress))
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         owner.sender = Some(sender);
         owner.threads.push(thread);
@@ -199,30 +215,37 @@ impl Database {
         isolated: bool,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
-        let (reply, mut response) = mpsc::channel(1);
-        let abort_reply = reply.clone();
-        self.submit(Work {
-            scope,
-            weight: 1,
-            isolated,
-            run: Box::new(move |db| {
-                let result = operation(db);
-                Completed {
-                    success: result.is_ok(),
-                    finish: Box::new(move |committed| {
-                        let _ = reply
-                            .try_send(result.and_then(|value| committed.result().map(|()| value)));
+        rtk_env::log::transaction(
+            async {
+                let (reply, mut response) = mpsc::channel(1);
+                let abort_reply = reply.clone();
+                let diagnostics = rtk_env::log::Context::current();
+                self.submit(Work {
+                    scope,
+                    weight: 1,
+                    isolated,
+                    run: Box::new(move |db| {
+                        let result = diagnostics.enter(|| operation(db));
+                        Completed {
+                            success: result.is_ok(),
+                            finish: Box::new(move |committed| {
+                                let _ = reply.try_send(
+                                    result.and_then(|value| committed.result().map(|()| value)),
+                                );
+                            }),
+                        }
                     }),
-                }
-            }),
-            abort: Box::new(move || {
-                let _ = abort_reply.try_send(Err(StoreError::Backend(
-                    "SQLite transaction rolled back before commit".into(),
-                )));
-            }),
-        })
-        .await?;
-        response.recv().await.ok_or(StoreError::CommitUnknown)?
+                    abort: Box::new(move || {
+                        let _ = abort_reply.try_send(Err(StoreError::Backend(
+                            "SQLite transaction rolled back before commit".into(),
+                        )));
+                    }),
+                })
+                .await?;
+                response.recv().await.ok_or(StoreError::CommitUnknown)?
+            }
+            .await,
+        )
     }
 
     pub async fn read<T: Send + 'static>(
@@ -364,40 +387,170 @@ impl Session {
         &mut self,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
-        // Move the channel into this future. Cancellation closes it and rolls the
-        // session back even if the caller retains the transaction object.
-        let sender = self
-            .sender
-            .take()
-            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?;
-        let (reply, response) = oneshot::channel();
-        sender
-            .send(Command::Call(Box::new(move |db| {
-                let result = operation(db);
-                let valid = result.is_ok();
-                reply.send(result).is_ok() && valid
-            })))
-            .await
-            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
-        let result = response.await.map_err(|_| {
-            StoreError::Backend("SQLite transaction response lost before commit".into())
-        })??;
-        self.sender = Some(sender);
-        Ok(result)
+        rtk_env::log::transaction(
+            async {
+                // Move the channel into this future. Cancellation closes it and rolls the
+                // session back even if the caller retains the transaction object.
+                let sender = self
+                    .sender
+                    .take()
+                    .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?;
+                let (reply, response) = oneshot::channel();
+                sender
+                    .send(Command::Call(Box::new(move |db| {
+                        let result = operation(db);
+                        let valid = result.is_ok();
+                        reply.send(result).is_ok() && valid
+                    })))
+                    .await
+                    .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
+                let result = response.await.map_err(|_| {
+                    StoreError::Backend("SQLite transaction response lost before commit".into())
+                })??;
+                self.sender = Some(sender);
+                Ok(result)
+            }
+            .await,
+        )
     }
     pub async fn commit(mut self) -> StoreResult<()> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .take()
-            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?
-            .send(Command::Commit(reply))
-            .await
-            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
-        response.await.map_err(|_| StoreError::CommitUnknown)?
+        rtk_env::log::transaction(
+            async {
+                let (reply, response) = oneshot::channel();
+                self.sender
+                    .take()
+                    .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?
+                    .send(Command::Commit(reply))
+                    .await
+                    .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
+                response.await.map_err(|_| StoreError::CommitUnknown)?
+            }
+            .await,
+        )
     }
 }
 
-fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
+fn configure(connection: &Connection) -> StoreResult<()> {
+    connection
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA secure_delete=ON;")
+        .map_err(error)?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(error)
+}
+
+fn version(db: &Connection) -> StoreResult<i64> {
+    if !db.table_exists(None, "rtk_local_progress").map_err(error)? {
+        db.execute_batch("BEGIN IMMEDIATE;
+            CREATE TABLE rtk_local_progress(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
+            INSERT INTO rtk_local_progress VALUES(1,0); COMMIT;").map_err(error)?;
+    }
+    db.query_row(
+        "SELECT version FROM rtk_local_progress WHERE id=1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(error)
+}
+
+/// §5.1. The separate record has one row and one writer. A WAL commit normally
+/// needs one extra sync per changed group, without replacing a directory entry.
+/// Never attach this database to the data transaction. A power cut between commits
+/// can leave the observation behind (caught up on open), never ahead of durable data.
+struct Progress {
+    record: Connection,
+    seen: i64,
+}
+
+fn record_error(path: &Path, error: StoreError) -> StoreError {
+    StoreError::Progress {
+        path: path.to_owned(),
+        reason: error.to_string(),
+    }
+}
+
+impl Progress {
+    fn load(path: &Path) -> StoreResult<Self> {
+        let file = match rtk_crypto::private_fs::open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                rtk_crypto::private_fs::create(path)
+            }
+            result => result,
+        }
+        .map_err(|e| StoreError::Backend(format!("embedded broker progress: {e}")))?;
+        drop(file);
+        let record = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(error)?;
+        configure(&record)?;
+        let seen = version(&record)?;
+        Ok(Self { record, seen })
+    }
+
+    fn publish(&self, version: i64) -> StoreResult<()> {
+        rtk_env::failpoint!("sqlite.progress_sync")
+            .map_err(|_| StoreError::Backend(std::io::ErrorKind::StorageFull.to_string()))?;
+        self.record
+            .execute(
+                "UPDATE rtk_local_progress SET version=max(version,?1) WHERE id=1",
+                [version],
+            )
+            .map_err(error)?;
+        Ok(())
+    }
+}
+
+/// §19. Carry readable observations into a writable fallback without touching the
+/// read-only source. The caller holds the broker identity lock. SQLite needs a
+/// writable directory to recover a WAL left by a crash, so recover a private copy.
+pub fn inherit_progress(source: &Path, destination: &Path) -> StoreResult<()> {
+    let io_error = |e: std::io::Error| {
+        StoreError::Backend(format!(
+            "{} to {}: {e}",
+            source.display(),
+            destination.display()
+        ))
+    };
+    let scratch = tempfile::tempdir_in(destination).map_err(io_error)?;
+    for entry in std::fs::read_dir(source).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(matches!(name, "primary" | "authority" | "evidence")
+            || name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        for suffix in ["", "-wal"] {
+            let file = format!("{name}{suffix}");
+            let mut input = match rtk_crypto::private_fs::open(source.join(&file)) {
+                Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                other => other.map_err(io_error)?,
+            };
+            let mut output =
+                rtk_crypto::private_fs::create(scratch.path().join(file)).map_err(io_error)?;
+            std::io::copy(&mut input, &mut output).map_err(io_error)?;
+        }
+        let prior = Progress::load(&scratch.path().join(name))
+            .map_err(|error| record_error(&source.join(name), error))?;
+        let target = destination.join(name);
+        let current = Progress::load(&target).map_err(|error| record_error(&target, error))?;
+        if prior.seen > current.seen {
+            current
+                .publish(prior.seen)
+                .map_err(|error| record_error(&target, error))?;
+        }
+    }
+    Ok(())
+}
+
+fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>, progress: Option<Progress>) {
+    // Keep an unpublished commit through a retry that makes no changes (e.g. dedup).
+    let mut unpublished: Option<(&Progress, i64)> = None;
     let mut queues: BTreeMap<Scope, VecDeque<Work>> = BTreeMap::new();
     let mut rotation = VecDeque::new();
     while let Some(first) = receiver.blocking_recv() {
@@ -409,7 +562,17 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
             enqueue(work, &mut queues, &mut rotation);
         }
         while !rotation.is_empty() {
-            let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            // Publish the preceding group before allowing even an isolated writer to run.
+            let ready = unpublished.take().is_none_or(|(record, version)| {
+                if record.publish(version).is_err() {
+                    unpublished = Some((record, version));
+                    return false;
+                }
+                true
+            });
+            let Some(Ok(tx)) =
+                ready.then(|| db.transaction_with_behavior(TransactionBehavior::Immediate))
+            else {
                 for queue in queues.values_mut() {
                     for work in queue.drain(..) {
                         (work.abort)();
@@ -419,6 +582,7 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                 rotation.clear();
                 break;
             };
+            let before = tx.total_changes();
             let mut finished = Vec::new();
             let mut count = 0;
             let mut healthy = true;
@@ -469,16 +633,37 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                     break;
                 }
             }
+            let mut observation = None;
+            if healthy
+                && let Some(record) = &progress
+                && tx.total_changes() != before
+            {
+                // After a restore start above the previous high-water mark, even when this
+                // database was missing altogether. Overflow fails the transaction.
+                match tx.query_row(
+                    "UPDATE rtk_local_progress SET version=max(version,?1)+1 WHERE id=1 RETURNING version",
+                    [record.seen], |row| row.get::<_, i64>(0),
+                ) {
+                    Ok(version) => observation = Some((record, version)),
+                    Err(_) => healthy = false,
+                }
+            }
             let committed =
                 if !healthy || rtk_env::failpoint!("sqlite.before_group_commit").is_err() {
                     drop(tx); // No COMMIT was sent.
                     CommitStatus::RolledBack
-                } else if tx.commit().is_err()
-                    || rtk_env::failpoint!("sqlite.after_group_commit").is_err()
-                {
+                } else if tx.commit().is_err() {
                     CommitStatus::Unknown
                 } else {
-                    CommitStatus::Committed
+                    unpublished =
+                        observation.filter(|(record, version)| record.publish(*version).is_err());
+                    if unpublished.is_some()
+                        || rtk_env::failpoint!("sqlite.after_group_commit").is_err()
+                    {
+                        CommitStatus::Unknown
+                    } else {
+                        CommitStatus::Committed
+                    }
                 };
             for finish in finished {
                 finish(committed);
@@ -498,4 +683,17 @@ fn enqueue(
 }
 pub(crate) fn error(error: rusqlite::Error) -> StoreError {
     StoreError::Backend(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sqlite_requests_drive_flushes() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        super::configure(&db).unwrap();
+        assert!(
+            db.query_row("PRAGMA fullfsync", [], |row| row.get::<_, bool>(0))
+                .unwrap()
+        );
+    }
 }

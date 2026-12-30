@@ -80,6 +80,7 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         join_request_retention: "none".into(),
         call_metadata_retention: "none".into(),
         roles: [OperatorRole::Custodian].into(),
+        encryption_layer: None,
         at_rest_encryption: "volume encryption".into(),
         backup_retention_ms: None,
         legal_demand_policy: "published policy".into(),
@@ -115,6 +116,7 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
             .operator_changes
             .is_empty()
     );
+    let original = first.statement.clone();
     alice.endpoint.monitor_operator(first).await.unwrap();
     let facts = alice
         .endpoint
@@ -123,7 +125,7 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         .unwrap()
         .operator_statements
         .join(" ");
-    assert!(facts.contains("encryption at rest: volume encryption"));
+    assert!(facts.contains(r#"encryption layer unknown, method "volume encryption""#));
     assert!(facts.contains("backup retention after deletion: unknown"));
     assert!(
         alice
@@ -135,15 +137,8 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
             .contains("operator statement: host operates Custodian")
     );
     alice.reopen(&pki).await;
-    assert_eq!(
-        alice
-            .endpoint
-            .transparency_status()
-            .await
-            .unwrap()
-            .operator_changes,
-        vec![original_digest]
-    );
+    let first_status = alice.endpoint.transparency_status().await.unwrap();
+    assert_eq!(first_status.operator_changes.len(), 1);
     statement.roles.clear();
     statement.jurisdiction = "new logged jurisdiction".into();
     let changed = observe(
@@ -178,6 +173,77 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         "removing a declaration cannot remove the retained adverse label input"
     );
 
+    let dated = pki
+        .now()
+        .checked_sub(rtk_types::DurationMs::from_secs(30))
+        .unwrap();
+    let mut returned = observe(
+        &mut log,
+        original,
+        Some(changed.inclusion.checkpoint.head()),
+        dated,
+    );
+    alice
+        .endpoint
+        .monitor_operator(returned.clone())
+        .await
+        .unwrap();
+    returned.consistency.clear();
+    returned.inclusion.checkpoint = witnessed(&log, &common::release::log_key(), pki.now());
+    alice
+        .endpoint
+        .monitor_operator(returned.clone())
+        .await
+        .unwrap();
+    let before = alice.endpoint.transparency_status().await.unwrap();
+    assert_eq!(before.operator_changes.len(), 3);
+    // A new proof of the old leaf under the new head is not a return to those terms.
+    let mut replay = returned;
+    replay.statement = changed.statement.clone();
+    replay.inclusion.log_index = 1;
+    replay.inclusion.inclusion_proof = log.inclusion(1).unwrap();
+    replay.consistency.clear();
+    assert!(alice.endpoint.monitor_operator(replay).await.is_err());
+
+    alice.endpoint.monitoring_unavailable().await.unwrap();
+    alice.reopen(&pki).await;
+    let after = alice.endpoint.transparency_status().await.unwrap();
+    assert_eq!(after.operator_changes, before.operator_changes);
+    let events = serde_json::to_value(after.operator_changes).unwrap();
+    for (i, event) in events.as_array().unwrap().iter().enumerate() {
+        assert_eq!(event["log_index"], i);
+    }
+    assert_eq!(events[0]["digest"], serde_json::json!(original_digest));
+    assert_eq!(events[2]["digest"], events[0]["digest"]);
+    assert_eq!(
+        events[1]["statement"]["jurisdiction"],
+        "new logged jurisdiction"
+    );
+    assert_eq!(events[2]["statement"]["jurisdiction"], "test jurisdiction");
+    assert_eq!(events[2]["witnessed_by"], dated.as_millis() / 1000 * 1000);
+    assert!(events[2]["observed_at"].as_u64().unwrap() > dated.as_millis());
+    let label = alice.endpoint.space_info(space).await.unwrap().label_text;
+    assert_eq!(
+        label
+            .matches("https://broker.example/v1/operator-statement")
+            .count(),
+        1
+    );
+    let facts = alice
+        .endpoint
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .operator_statements;
+    let changes: Vec<_> = facts
+        .iter()
+        .filter(|line| line.contains("Verified operator statement"))
+        .collect();
+    assert_eq!(changes.len(), 3);
+    assert!(changes[1].contains("new logged jurisdiction"));
+    assert!(changes[2].contains("test jurisdiction"));
+    assert!(changes[2].contains(&(dated.as_millis() / 1000 * 1000).to_string()));
+
     // The monitor still has the installer's original pin when the updater changes logs.
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("release.db");
@@ -194,6 +260,7 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         .append(rtk_kt::TrustChange::leaf(&previous, &next).unwrap())
         .unwrap();
     let change = rtk_kt::TrustChange {
+        reviews: vec![],
         signatures: [80, 81]
             .into_iter()
             .map(|seed| {
@@ -270,6 +337,9 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         .await
         .unwrap()
         .operator_changes;
-    assert_eq!(changes.len(), 3);
-    assert_eq!(changes.last(), Some(&digest));
+    assert_eq!(changes.len(), 4);
+    assert_eq!(
+        serde_json::to_value(changes).unwrap()[3]["digest"],
+        serde_json::json!(digest)
+    );
 }

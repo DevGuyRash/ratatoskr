@@ -8,19 +8,23 @@
 //! 2. On the agent's machine, [`request`] makes the daemon's client key.
 //! 3. On the custodian's machine, [`admit`] admits that key and answers with the custodian's
 //!    address and keys. A custodian serves one daemon.
-//! 4. On the agent's machine, [`connect`] configures the daemon with them.
+//! 4. The infrastructure authority uses [`endorse`] after checking physical control.
+//! 5. The custodian operator uses [`place`] and [`trust`] to install the declaration and pins.
+//! 6. On the agent's machine, [`connect`] configures the daemon from the approved answer.
 //!
 //! [`serve`] then answers the use API and nothing else: a value reaches this custodian only
 //! sealed to its key, as an import from another device (§7.11). The class it states is SC-1. It
 //! is in force only while the release signers' record covers this build, the daemon has read the
-//! statement's digest in its principal's KT entry, and the daemon runs on another machine. A
-//! virtual machine that the agent's machine runs cannot be told from a separate one: whoever
-//! controls the host controls it, and its operator must not call it separate.
+//! statement's digest in its principal's KT entry, and the daemon runs on another machine.
+//! A separate infrastructure authority signs the physical control declaration. This evidence
+//! is declared, never a hardware attestation.
+mod key_source;
 use super::{Opened, REMOTE, domain, open_role, recorded};
 use crate::{
     Error, Result,
     second_device::{parse, print, read, text},
 };
+pub use key_source::KeySource;
 use rtk_custodian::protocol::CustodianIdentity;
 use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
 use rtk_sdk::installation::ConformanceRecord;
@@ -48,6 +52,7 @@ const CONFORMANCE: &str = "conformance.rce";
 /// Where the custodian is served, as its operator set it up.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Host {
+    key_source: KeySource,
     url: String,
     addresses: Vec<IpAddr>,
     listen: SocketAddr,
@@ -64,6 +69,8 @@ struct Request {
 /// What a daemon needs to reach the custodian and to know that it did.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Grant {
+    pair: rtk_custodian::Placement,
+    ownership: Option<rtk_custodian::Ownership>,
     url: String,
     addresses: Vec<IpAddr>,
     #[serde(with = "serde_bytes")]
@@ -166,6 +173,7 @@ pub async fn init(
     listen: Option<SocketAddr>,
     release_trust: Option<&Path>,
     conformance: Option<&Path>,
+    key_source: KeySource,
 ) -> Result<()> {
     let files = directory(state);
     if state.join("endpoint.db").try_exists()? {
@@ -173,8 +181,27 @@ pub async fn init(
             "this directory belongs to a daemon; give the custodian its own, on another machine",
         ));
     }
+    rtk_ipc::ensure_secure_socket_dir(state)?;
+    rtk_ipc::ensure_secure_socket_dir(&files)?;
+    let setup = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(files.join("init.lock"))?;
+    setup
+        .try_lock()
+        .map_err(|_| Error::denied("another custodian setup is running"))?;
     if files.join(HOST).try_exists()? {
         return Err(Error::denied("this custodian is already set up"));
+    }
+    let store = state.join("custodian");
+    let pending = store.join(super::RESTORE_FILE);
+    let restoring = files.join("restoring.rce");
+    let resume = restoring.try_exists()?;
+    if store.try_exists()? && !resume && !pending.try_exists()? {
+        return Err(Error::denied(
+            "give this custodian a new directory without another key store",
+        ));
     }
     let destination = rtk_net::Destination::parse(url).map_err(domain)?;
     if destination.protocol() != rtk_net::Protocol::Https
@@ -183,13 +210,86 @@ pub async fn init(
     {
         return Err(Error::malformed("the custodian's https URL and addresses"));
     }
+    // The token challenge includes the TLS authority. Keep it across every retry,
+    // including a crash after adoption removes restore.rce but before host.rce exists.
+    let expected = if resume {
+        let (original, source, key): (String, String, [u8; 32]) =
+            load(&restoring, "pending custodian setup")?;
+        if original != url || source != key_source.name() {
+            return Err(Error::denied(
+                "repeat init with the original URL and key source",
+            ));
+        }
+        Some(key)
+    } else {
+        issue_server_keys(&files, url)?;
+        if pending.try_exists()? {
+            let backup: rtk_custodian::backup::RestoredCustody =
+                load(&pending, "restored custody backup")?;
+            let key = backup.custodian().to_bytes();
+            write(
+                &restoring,
+                &rtk_codec::to_vec(&(url, key_source.name(), key)).map_err(domain)?,
+            )?;
+            Some(key)
+        } else {
+            None
+        }
+    };
+    keep_records(&files, release_trust, conformance)?;
+    if expected.is_some() && !store.join("keys.rce").try_exists()? {
+        return Err(Error::denied("the restored custodian key store is missing"));
+    }
+    let mut external = key_source.unlock(&files).await?;
+    if expected.is_some()
+        && let Some(secret) = external.take()
+    {
+        external = Some(
+            super::pool()?
+                .submit(move || move_store(&store, secret))
+                .map_err(domain)?
+                .await
+                .map_err(domain)??,
+        );
+    }
+    let opened = open(state, external, CancellationToken::new()).await?;
+    if expected.is_some_and(|key| key != opened.info.identity.custodian_key.to_bytes()) {
+        return Err(Error::denied(
+            "the store does not match the restored custodian",
+        ));
+    }
+    let host = Host {
+        key_source,
+        url: url.to_owned(),
+        listen: listen.unwrap_or_else(|| {
+            // Not every platform takes IPv4 connections on the IPv6 wildcard.
+            let every = if addresses.iter().any(IpAddr::is_ipv6) {
+                IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED)
+            };
+            SocketAddr::new(every, destination.port())
+        }),
+        addresses,
+        identity: opened.info.identity,
+    };
+    // Last: without it nothing here counts as set up.
+    write(
+        &files.join(HOST),
+        &rtk_codec::to_vec(&host).map_err(domain)?,
+    )?;
+    if expected.is_some() {
+        std::fs::remove_file(restoring)?;
+    }
+    status(state)
+}
+
+fn issue_server_keys(files: &Path, url: &str) -> Result<()> {
     let name = url::Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .ok_or_else(|| Error::malformed("the custodian's host name"))?;
     let name = name.trim_matches(['[', ']']).to_owned();
-    rtk_ipc::ensure_secure_socket_dir(state)?;
-    keep_records(&files, release_trust, conformance)?;
 
     // The authority signs these two server keys and is then gone: another server key means
     // connecting the daemon again.
@@ -210,29 +310,29 @@ pub async fn init(
             &Zeroizing::new(key.serialize_der()),
         )?;
     }
-    write(&files.join(AUTHORITY), authority_certificate.der())?;
+    write(&files.join(AUTHORITY), authority_certificate.der())
+}
 
-    let opened = open(state, CancellationToken::new()).await?;
-    let host = Host {
-        url: url.to_owned(),
-        listen: listen.unwrap_or_else(|| {
-            // Not every platform takes IPv4 connections on the IPv6 wildcard.
-            let every = if addresses.iter().any(IpAddr::is_ipv6) {
-                IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED)
-            } else {
-                IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED)
-            };
-            SocketAddr::new(every, destination.port())
-        }),
-        addresses,
-        identity: opened.info.identity,
-    };
-    // Last: without it nothing here counts as set up.
-    write(
-        &files.join(HOST),
-        &rtk_codec::to_vec(&host).map_err(domain)?,
-    )?;
-    status(state)
+// The key file is atomically replaced before retiring the staging key. If both
+// files survived a crash, confirm the new unlock before removing machine.key.
+fn move_store(store: &Path, secret: rtk_crypto::Passphrase) -> Result<rtk_crypto::Passphrase> {
+    use rtk_crypto::{FileKeyStore, KeyStoreError, MachineId, MachineKey, Unlock};
+    let local = store.join("machine.key");
+    if local.try_exists()? {
+        let file = store.join("keys.rce");
+        let machine = MachineId::detect().map_err(domain)?;
+        let key = MachineKey::load_or_create(&local).map_err(domain)?;
+        match FileKeyStore::open(&file, Unlock::MachineKey(&key), &machine) {
+            Ok(keys) => keys.rewrap(Unlock::Passphrase(&secret)).map_err(domain)?,
+            Err(KeyStoreError::UnlockFailed) => {
+                FileKeyStore::open(&file, Unlock::Passphrase(&secret), &machine).map_err(domain)?;
+            }
+            Err(error) => return Err(domain(error)),
+        }
+        std::fs::remove_file(local)?;
+        rtk_crypto::private_fs::sync_directory(store)?;
+    }
+    Ok(secret)
 }
 
 /// On the custodian's machine, after an update of the program or where [`init`] had none: take the
@@ -267,6 +367,11 @@ pub fn status(state: &Path) -> Result<()> {
     let record = record(&files, digest);
     print(&serde_json::json!({
         "url": host.url,
+        "key_source": host.key_source.name(),
+        "basis": "declared",
+        "key_protection": "The running custodian holds decrypted keys. No hardware attestation. SC-1 requires a separate machine accessible only through the use API.",
+        "physical_control_verified": false,
+        "signed_controllers": placement(&files).ok().map(|p|p.controllers),
         "custodian_key": data_encoding::HEXLOWER.encode(&host.identity.custodian_key.to_bytes()),
         "statement_key": data_encoding::HEXLOWER.encode(&host.identity.statement_key.to_bytes()),
         "daemon_admitted": files.join(CLIENT).try_exists()?,
@@ -285,14 +390,72 @@ fn record(files: &Path, build: [u8; 32]) -> Result<ConformanceRecord> {
     record
         .check(REMOTE, build, &trust.signers)
         .map_err(|_| Error::absent("the conformance record does not cover this build"))?;
+    placement(files)?;
     Ok(record)
 }
 
-async fn open(state: &Path, restart: CancellationToken) -> Result<Opened> {
+fn pair(files: &Path, host: &Host) -> Result<rtk_custodian::Placement> {
+    let gate = pin(&std::fs::read(files.join(CLIENT))?)?;
+    rtk_custodian::Placement::here(gate.0, host.identity.statement_key).map_err(domain)
+}
+fn placement(files: &Path) -> Result<rtk_custodian::Ownership> {
+    let proof: rtk_custodian::Ownership = load(&files.join("ownership.rce"), "physical control")
+        .map_err(|_| Error::absent("no independent physical control declaration"))?;
+    let host = load(&files.join(HOST), "remote custodian")?;
+    proof
+        .check(&proof.owner, &pair(files, &host)?)
+        .map_err(domain)?;
+    Ok(proof)
+}
+
+fn verify_owner(
+    proof: &rtk_custodian::Ownership,
+    owner: &str,
+    pair: &rtk_custodian::Placement,
+) -> Result<()> {
+    if owner != data_encoding::HEXLOWER.encode(&proof.owner.to_bytes()) {
+        return Err(Error::denied(
+            "compare the independent infrastructure authority key",
+        ));
+    }
+    proof.check(&proof.owner, pair).map_err(domain)
+}
+
+/// Run only at the independent infrastructure desk, after inspecting the actual host owners.
+pub async fn endorse(state: &Path, typed: &str, controllers: [String; 2]) -> Result<()> {
+    let proposal: Grant = carried(typed, "the admitted pair").await?;
+    let store = super::key_store(&state.join("infrastructure"))?;
+    let key =
+        crate::endpoint::signing_key(store.as_ref(), "placement", rtk_crypto::KeyClass::OrgRoot)?;
+    let proof = rtk_custodian::Ownership::sign(proposal.pair, controllers, &key).map_err(domain)?;
+    print(
+        &serde_json::json!({"owner":data_encoding::HEXLOWER.encode(&proof.owner.to_bytes()),
+        "handover":text(&proof)?, "declared":proof.controllers, "physical_control_verified":false}),
+    )
+}
+
+pub async fn place(state: &Path, owner: &str) -> Result<()> {
+    let files = directory(state);
+    let host = load(&files.join(HOST), "remote custodian")?;
+    let proof: rtk_custodian::Ownership = parse(&read().await?, "physical control")?;
+    verify_owner(&proof, owner, &pair(&files, &host)?)?;
+    write(
+        &files.join("ownership.rce"),
+        &rtk_codec::to_vec(&proof).map_err(domain)?,
+    )?;
+    grant(&files, host, Some(proof))
+}
+
+async fn open(
+    state: &Path,
+    external: Option<rtk_crypto::Passphrase>,
+    restart: CancellationToken,
+) -> Result<Opened> {
     let files = directory(state);
     open_role(
         state,
         Some(rtk_custodian::CellBackend::Unavailable),
+        external,
         move |build| recorded(record(&files, build), CustodianClass::Sc1, REMOTE, build),
         restart,
     )
@@ -329,7 +492,18 @@ pub async fn admit(state: &Path, typed: &str) -> Result<()> {
     let request: Request = carried(typed, "the daemon's request").await?;
     pin(&request.certificate)?;
     write(&files.join(CLIENT), &request.certificate)?;
+    grant(&files, host, None)
+}
+
+fn grant(files: &Path, host: Host, ownership: Option<rtk_custodian::Ownership>) -> Result<()> {
+    let next = if ownership.is_some() {
+        "restart serve and carry this to connect with the independent authority key"
+    } else {
+        "carry this proposal to the independent infrastructure authority for endorse"
+    };
     let grant = Grant {
+        pair: pair(files, &host)?,
+        ownership,
         url: host.url,
         addresses: host.addresses,
         authority: std::fs::read(files.join(AUTHORITY))?,
@@ -339,15 +513,12 @@ pub async fn admit(state: &Path, typed: &str) -> Result<()> {
             .collect::<Result<_>>()?,
         identity: host.identity,
     };
-    show(
-        &grant,
-        "start `rtkd remote-custodian serve`, again if it runs: until then a daemon admitted before keeps its access. Then run `rtkd remote-custodian connect` with this on the daemon's machine",
-    )
+    show(&grant, next)
 }
 
 /// On the agent's machine: configure this daemon with the custodian whose answer is on standard
 /// input. The daemon uses it from its next start, and no longer runs a custodian of its own.
-pub async fn connect(state: &Path, typed: &str) -> Result<()> {
+pub async fn connect(state: &Path, typed: &str, owner: Option<&str>) -> Result<()> {
     let files = directory(state);
     if !files.join(CLIENT_KEY).try_exists()? {
         return Err(Error::refused(
@@ -356,10 +527,28 @@ pub async fn connect(state: &Path, typed: &str) -> Result<()> {
         ));
     }
     let grant: Grant = carried(typed, "the custodian's answer").await?;
+    let ownership = match (grant.ownership, owner) {
+        (Some(proof), Some(owner)) => {
+            verify_owner(&proof, owner, &grant.pair)?;
+            if proof.pair.statement_key != grant.identity.statement_key
+                || proof.pair.gate != pin(&std::fs::read(files.join(CLIENT))?)?.0
+            {
+                return Err(Error::denied("another custodian or daemon"));
+            }
+            Some(proof.encode().map_err(domain)?)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Error::denied(
+                "both the infrastructure authority and its declaration are needed",
+            ));
+        }
+    };
     write(&files.join(AUTHORITY), &grant.authority)?;
     let path = |name: &str| std::path::absolute(files.join(name));
     let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
     let custodian = crate::config::RemoteCustodian {
+        ownership,
         endpoint: grant.url,
         addresses: grant.addresses,
         ca: path(AUTHORITY)?,
@@ -411,6 +600,120 @@ pub async fn connect(state: &Path, typed: &str) -> Result<()> {
     }))
 }
 
+/// Install only from the custodian console. The gate has no operation to replace these pins.
+pub fn trust(state: &Path, connection: &Path, fingerprint: &str) -> Result<()> {
+    let files = directory(state);
+    load::<Host>(&files.join(HOST), "remote custodian")?;
+    let pins = crate::connection::read(connection)?;
+    if !pins.matches(fingerprint).map_err(domain)? {
+        return Err(Error::denied("organization and log fingerprint"));
+    }
+    crate::connection::recipient_pins(&pins.broker, pins.kt.clone())?;
+    write(
+        &files.join("recipients.toml"),
+        pins.to_toml().map_err(domain)?.as_bytes(),
+    )?;
+    print(
+        &serde_json::json!({"fingerprint":pins.fingerprint().map_err(domain)?,"restart_required":true}),
+    )
+}
+
+/// Replace the entire list, including with a signed empty list.
+pub fn partners(state: &Path, file: &Path) -> Result<()> {
+    let files = directory(state);
+    let pins = crate::connection::read(&files.join("recipients.toml"))?;
+    let bytes = crate::partners::read(file)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "partner list"))?;
+    let list = crate::partners::decode(&bytes)?;
+    crate::partners::verify_custodian_list(&pins.broker, &list)?;
+    write(&files.join(crate::partners::FILE), &bytes)?;
+    print(&serde_json::json!({"partners":list.statement.partners.len(),"restart_required":true}))
+}
+
+/// The recovery key is public. Compare its name on the separate deciding device.
+pub fn backup_key(state: &Path, file: &Path, name: &str) -> Result<()> {
+    let files = directory(state);
+    load::<Host>(&files.join(HOST), "remote custodian")?;
+    let binding = crate::recovery::printed_backup_key(&std::fs::read(file)?)?;
+    let key = binding.statement.key;
+    if name != crate::recovery::backup_key_name(&key) {
+        return Err(Error::denied("recovery key name"));
+    }
+    write(
+        &files.join("backup-key.rce"),
+        &rtk_codec::to_vec(&key).map_err(domain)?,
+    )?;
+    print(&serde_json::json!({"recovery_key_name":name,"restart_required":true}))
+}
+
+/// Only a fresh installation can adopt a backup. The key file is the owner-only
+/// single-backup key produced by recovery open-backup on the deciding machine.
+pub fn restore(state: &Path, backup: &Path, key_file: &Path) -> Result<()> {
+    use std::io::Read;
+    rtk_ipc::ensure_secure_socket_dir(state)?;
+    if std::fs::read_dir(state)?.next().is_some() {
+        return Err(Error::denied(
+            "restore requires an empty state directory before init",
+        ));
+    }
+    let backup = crate::recovery::custody_file(backup)?;
+    let mut file = rtk_crypto::private_fs::open(key_file)?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    file.read_exact(seed.as_mut())?;
+    if file.read(&mut [0u8; 1])? != 0 {
+        return Err(Error::malformed("backup key size"));
+    }
+    // A crash before rename leaves no live key store. After rename init uses the normal
+    // crash-safe restore path before any host keys or daemon admission are published.
+    let pending = tempfile::tempdir_in(state)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(pending.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    rtk_crypto::private_fs::restrict_empty_directory(pending.path())?;
+    #[cfg(windows)]
+    let keys = super::key_store_under(
+        pending.path(),
+        rtk_crypto::MachineKey::load_or_create_protected,
+        None,
+    )?;
+    #[cfg(not(windows))]
+    let keys = super::key_store(pending.path())?;
+    let restored = rtk_custodian::backup::RestoredCustody::open(
+        &backup,
+        &seed,
+        keys.as_ref(),
+        &mut rand_core::OsRng,
+    )
+    .map_err(domain)?;
+    drop(keys);
+    write(
+        &pending.path().join(super::RESTORE_FILE),
+        &rtk_codec::to_vec(&restored).map_err(domain)?,
+    )?;
+    std::fs::rename(pending.path(), state.join("custodian"))?;
+    rtk_crypto::private_fs::sync_directory(state)?;
+    print(
+        &serde_json::json!({"pending":data_encoding::HEXLOWER.encode(&restored.custodian().to_bytes()),"next":"run remote-custodian init and pair again"}),
+    )
+}
+
+/// Stop the service first. Forget the admitted client and its deployment approval.
+pub fn disconnect(state: &Path) -> Result<()> {
+    let files = directory(state);
+    load::<Host>(&files.join(HOST), "remote custodian")?;
+    for file in [CLIENT, "ownership.rce"] {
+        match std::fs::remove_file(files.join(file)) {
+            Ok(()) => rtk_crypto::private_fs::sync_directory(&files)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    status(state)
+}
+
 /// Serve the custodian's use API until `stop`.
 pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     let files = directory(state);
@@ -433,18 +736,66 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     });
     let server = identity(&active.0, &active.1)?;
     let cancellation = CancellationToken::new();
-    let Opened { custodian, .. } = open(state, cancellation.clone()).await?;
+    if !state.join("custodian/keys.rce").try_exists()? {
+        return Err(Error::denied(
+            "the remote custodian's key store is missing. Restore its original state",
+        ));
+    }
+    let Opened {
+        custodian, info, ..
+    } = open(
+        state,
+        host.key_source.unlock(&files).await?,
+        cancellation.clone(),
+    )
+    .await?;
+    if info.identity.statement_key != host.identity.statement_key {
+        return Err(Error::denied(
+            "the store does not belong to this remote custodian",
+        ));
+    }
+    let path = files.join("recipients.toml");
+    if path.try_exists()? {
+        let pins = crate::connection::read(&path)?;
+        let state = files.clone();
+        crate::partners::pin_at_start(
+            &custodian,
+            &pins.broker,
+            move || crate::partners::installed(&state),
+            cancellation.clone(),
+        )?;
+        custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
+    }
+    let key = files.join("backup-key.rce");
+    if key.try_exists()? {
+        custodian
+            .pin_remote_backup(load(&key, "backup key")?)
+            .map_err(domain)?;
+    }
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
     tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");
     let monitor = custodian.run_authority_monitor(cancellation.cancelled());
-    let served = rtk_custodian::remote::serve_remote(
+    let served = rtk_custodian::remote::serve_managed(
         custodian.clone(),
         listener,
         server,
-        TrustRoots::Private(vec![client.clone().into()]),
-        vec![pin(&client)?],
+        (
+            TrustRoots::Private(vec![client.clone().into()]),
+            vec![pin(&client)?],
+        ),
         crate::second_device::host_mark,
+        move |identity| {
+            if identity.statement_key != host.identity.statement_key {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            let current = Host {
+                identity,
+                ..host.clone()
+            };
+            write(&files.join(HOST), &rtk_codec::to_vec(&current)?)
+                .map_err(|e| rtk_custodian::Error::from(e.outcome()))
+        },
         stop,
     );
     let result = tokio::select! {

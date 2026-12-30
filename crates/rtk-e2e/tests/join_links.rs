@@ -77,6 +77,8 @@ async fn team(host: &Daemon) -> SpaceId {
             discoverability: Discoverability::Private,
             required_capabilities: vec![],
             required_proven: Vec::new(),
+            keep_little: false,
+            default_burn: None,
             retention: None,
             policy: None,
             profile: CryptoProfile::Standard,
@@ -282,7 +284,7 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
 async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (mut daemons, _broker, remote) = strangers(&env, &["", "", ""]).await;
-    let late = daemons.remove(2);
+    let mut late = daemons.remove(2);
     let guest = daemons.remove(1);
     let mut host = daemons.remove(0);
     let key = device_key(&mut host).await;
@@ -317,18 +319,26 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
         assert!(told.contains(said), "{said}: {told}");
     }
 
-    let redeem = |daemon: &Daemon| {
-        let file = daemon.state.path().join("captures/url");
+    let redeem_at = |daemon: &Daemon, name: &str, url: &str| {
+        let file = daemon.state.path().join("captures").join(name);
         support::private(&file, url.as_bytes());
         format!("@{}", file.display())
     };
-    let joining = rtk(&guest, &["join", &redeem(&guest)]).await;
+    let redeem = |daemon: &Daemon| redeem_at(daemon, "url", &url);
+    // A person is asked nothing either about a link of their own server.
+    let (status, joining) = guest.cli_human(&["join", &redeem(&guest)]).await;
+    assert!(status.success(), "{joining}");
     let waiting = until("the redeemer reaches the creator", async || {
         let view = rtk(&host, &["link", "get", &link]).await;
         view["join"]["redeemers"].get(0).cloned()
     })
     .await;
-    assert_eq!(waiting["code"], joining["code"], "both sides show one code");
+    let code = waiting["code"].as_str().unwrap();
+    assert!(
+        joining.contains(code),
+        "both sides show one code: {joining}"
+    );
+    assert!(!joining.contains("partner link"), "{joining}");
     confirm(&host, &key, people[0], &waiting).await;
     until("the guest is in the space", async || {
         let found = guest
@@ -356,6 +366,40 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
     // The link admits one: whoever holds the URL afterwards is refused.
     let (status, refused) = late.cli(&["join", &redeem(&late)], None).await;
     assert!(!status.success(), "{refused}");
+
+    // Somebody thinks better of it while the creator decides, and stays out whatever that says.
+    let (status, told) = host.cli_human(&["invite", &id, "--link"]).await;
+    assert!(status.success(), "{told}");
+    let other = told
+        .split_once("rtk link get ")
+        .and_then(|(_, rest)| rest.split('`').next())
+        .unwrap();
+    let joining = redeem_at(&late, "second-url", told.lines().next().unwrap());
+    let joining = rtk(&late, &["join", &joining]).await;
+    let waiting = until("the second redeemer reaches the creator", async || {
+        let view = rtk(&host, &["link", "get", other]).await;
+        view["join"]["redeemers"].get(0).cloned()
+    })
+    .await;
+    let mut asked = json!({"space": space, "request": joining["request"]});
+    let seen = rtk(&late, &["request", "get", "--args", &asked.to_string()]).await;
+    assert_eq!(seen["status"]["state"], "submitted");
+    asked["reason"] = json!("changed my mind");
+    let ended = rtk(&late, &["request", "cancel", "--args", &asked.to_string()]).await;
+    assert_eq!(ended["outcome"], "not-admitted");
+    confirm(&host, &key, people[0], &waiting).await;
+    until("the creator said yes", async || {
+        let view = rtk(&host, &["link", "get", other]).await;
+        (view["join"]["redeemers"] == json!([])).then_some(())
+    })
+    .await;
+    late.restart().await;
+    rtk(&late, &["up", "--broker", &remote]).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let found = late.call::<ops::SpaceGet>(&SpaceRequest { space }).await;
+    assert!(!matches!(found.reply, Reply::Completed { .. }), "{found:?}");
+    let view = rtk(&host, &["link", "get", other]).await;
+    assert_eq!(view["join"]["guests"], json!([]));
 
     rtk(&host, &["link", "revoke", &link, "--remove-guests"]).await;
     until("the guest is out", async || {
@@ -437,7 +481,8 @@ async fn enrolled(machine: &mut Daemon, at: &str) -> rtk_proto::PrincipalCredent
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (mut daemons, _broker, remote) = strangers(&env, &[""]).await;
+    let rates = "[rate]\norg_multiplier = 1\nprobationary_divisor = 4\nlink_creations = { count = 4, per_ms = 3600000 }";
+    let (mut daemons, _broker, remote) = provisioned::strangers_with_rates(&env, rates).await;
     let mut host = daemons.remove(0);
     let key = device_key(&mut host).await;
     let up = UpRequest {
@@ -476,6 +521,26 @@ async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
         !members.contains(&credential.principal_id.to_string()),
         "{members}"
     );
+
+    // §13.3: the enrollment link spent one of four org slots. The new principal
+    // has one slot of its own. A refusal must leave the other two for the host.
+    for (who, text, allowed) in [
+        (&machine, "first paste", true),
+        (&machine, "above probation", false),
+        (&host, "third link", true),
+        (&host, "fourth link", true),
+        (&host, "above org limit", false),
+    ] {
+        let (status, reply) = who.cli(&["paste"], Some(text.as_bytes())).await;
+        let reply = &reply["reply"];
+        assert_eq!(status.success(), allowed, "{text}: {}", reply["outcome"]);
+        if allowed {
+            assert!(reply["result"]["share_url"].is_string());
+        } else {
+            assert_eq!(reply["outcome"], "overloaded", "{text}");
+            assert!(reply["result"]["share_url"].is_null());
+        }
+    }
 }
 
 /// A link for a person: their first device names its keys in a ceremony on the new machine, they

@@ -4,6 +4,9 @@ rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 
 [env]
 RUST_BACKTRACE = "1"
+# `rtk_env::STACK`, which every shipped program gives its threads. Test threads and tokio's workers
+# in tests have 2 MiB unless told, too little for a deep operation in an unoptimized build.
+RUST_MIN_STACK = "8388608"
 
 # Several agents build in parallel worktrees; cap jobs per build so they share the 24 cores.
 [build]

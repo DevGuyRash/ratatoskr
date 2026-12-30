@@ -11,6 +11,9 @@ use rtk_types::*;
 use std::{collections::BTreeSet, sync::Mutex};
 use zeroize::Zeroizing;
 
+fn reserved(answer: rtk_links::Result<tickets::Reservation>) -> bool {
+    answer.is_ok_and(|held| matches!(held.answer, tickets::TicketAnswer::Reserved { .. }))
+}
 fn rates() -> RateDecision {
     RateDecision {
         caller: true,
@@ -498,6 +501,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
             request.certificate.statement.principal,
             request.certificate.statement.device,
             Some(request.key_package_ref),
+            NOW,
             &fresh,
         )
         .unwrap();
@@ -872,6 +876,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 created_at: NOW,
                 source_label: ConfidentialityLabel::Sealed,
                 level: LinkLevel::L2,
+                view_kind: None,
                 content_digest: [0; 32],
             },
             b"admission instructions",
@@ -929,6 +934,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             request.certificate.statement.principal,
             request.certificate.statement.device,
             (verb == LinkVerb::JoinGuest).then_some(request.key_package_ref),
+            NOW,
             &key,
         )
         .unwrap();
@@ -960,13 +966,11 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             PrincipalId::from_bytes([50; 16]),
             DeviceId::from_bytes([51; 16]),
             proof.statement.key_package.map(|_| KeyPackageRef([52; 32])),
+            NOW,
             &other_key,
         )
         .unwrap();
-        assert_eq!(
-            reserve(&credential, &other, &claim).await.unwrap(),
-            tickets::TicketAnswer::Reserved
-        );
+        assert!(reserved(reserve(&credential, &other, &claim).await));
         assert_eq!(
             reserve(&credential, &proof, &claim)
                 .await
@@ -979,11 +983,13 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             store.waiting_tickets(device(), None).await.unwrap()[0].redemption,
             other
         );
-        // One nobody decided about is let go: the use is free, and the device may come again.
+        // One nobody decided about is let go: the use is free, and the device may come again. To a
+        // join it comes with another KeyPackage.
         let mut refuse = tickets::TicketRefuse {
             bar: false,
             space: space(),
             redemption: other.statement.clone(),
+            turn: 0,
         };
         assert!(
             store
@@ -992,20 +998,15 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 .is_err()
         );
         store.refuse_ticket(&refuse, device()).await.unwrap();
-        assert_eq!(
-            reserve(&credential, &other, &claim).await.unwrap(),
-            tickets::TicketAnswer::Reserved
-        );
+        let again = reserve(&credential, &other, &claim).await;
+        assert_eq!(reserved(again), verb == LinkVerb::Enroll);
         refuse.bar = true;
         store.refuse_ticket(&refuse, device()).await.unwrap();
         store.refuse_ticket(&refuse, device()).await.unwrap();
         assert!(reserve(&credential, &other, &claim).await.is_err());
         // A lost answer is fetched again with the same bytes.
         for _ in 0..2 {
-            assert_eq!(
-                reserve(&credential, &proof, &claim).await.unwrap(),
-                tickets::TicketAnswer::Reserved
-            );
+            assert!(reserved(reserve(&credential, &proof, &claim).await));
         }
         let waiting = store.waiting_tickets(device(), None).await.unwrap();
         assert_eq!(waiting.len(), 1);
@@ -1161,7 +1162,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             assert!(grant.probationary);
             grant
         };
-        let consume = grant.consumption_request(device(), &signer()).unwrap();
+        let consume = grant.consumption_request(device(), 0, &signer()).unwrap();
         let reply = (verb == LinkVerb::Enroll).then(|| b"approval".to_vec());
         let finish = |consume: Signed<wire::ConsumeTicket>, reply: Option<Vec<u8>>| {
             store.consume_ticket(
@@ -1258,7 +1259,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         }
         // Only the redeemer's own bytes are answered now, and with what the creator left for it.
         assert_eq!(
-            reserve(&credential, &proof, &claim).await.unwrap(),
+            reserve(&credential, &proof, &claim).await.unwrap().answer,
             tickets::TicketAnswer::Consumed { reply }
         );
         assert!(reserve(&credential, &other, &claim).await.is_err());
@@ -1284,6 +1285,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             created_at: NOW,
             source_label: ConfidentialityLabel::Sealed,
             level: LinkLevel::L1,
+            view_kind: None,
             content_digest: [0; 32],
         },
         b"",
@@ -1305,6 +1307,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             PrincipalId::from_bytes([n; 16]),
             DeviceId::from_bytes([n; 16]),
             Some(KeyPackageRef([n; 32])),
+            NOW,
             &key,
         )
         .unwrap();

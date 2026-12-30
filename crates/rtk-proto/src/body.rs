@@ -69,6 +69,8 @@ pub struct SealedBody {
     pub franking_key: FrankingKey,
     /// The author's per-message derivative restriction (§12.9).
     pub derivative_policy: DerivativePolicy,
+    /// A named bridge is the only exception to the cross-post refusal (§12.9).
+    pub bridge_only: bool,
     /// For a request with an E2 or E3 operation: the random 256-bit `effect_key` (§10.3).
     pub effect_key: Option<EffectKey>,
 }
@@ -105,6 +107,7 @@ impl SealedBody {
             attachments: Vec::new(),
             franking_key,
             derivative_policy: DerivativePolicy::default(),
+            bridge_only: false,
             effect_key: None,
         }
     }
@@ -371,6 +374,10 @@ pub struct ResultPayload {
     /// to preserve the original sealed result encoding.
     #[serde(skip_serializing_if = "crate::compat::is_zero")]
     pub possible_duplicates: u64,
+    /// It was done, and whoever closed the request does not hold what it returned, or may not pass
+    /// it on (§10.2). `output` is then empty and says nothing. Omitted where it does not apply.
+    #[serde(skip_serializing_if = "crate::compat::is_unset")]
+    pub output_unavailable: bool,
     /// The output, RCE-encoded per the operation.
     #[serde(with = "serde_bytes")]
     pub output: Vec<u8>,
@@ -385,14 +392,25 @@ impl<'de> Deserialize<'de> for ResultPayload {
             status: ResultStatus,
             #[serde(default)]
             possible_duplicates: crate::compat::Newer<u64>,
+            #[serde(default)]
+            output_unavailable: crate::compat::Newer<bool>,
             #[serde(with = "serde_bytes")]
             output: Vec<u8>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
+        let output_unavailable = fields.output_unavailable.0;
+        if output_unavailable
+            && (fields.status != ResultStatus::Completed || !fields.output.is_empty())
+        {
+            return Err(serde::de::Error::custom(
+                "only a completed result without output lacks its answer",
+            ));
+        }
         Ok(Self {
             request: fields.request,
             status: fields.status,
             possible_duplicates: fields.possible_duplicates.0,
+            output_unavailable,
             output: fields.output,
         })
     }
@@ -575,6 +593,13 @@ pub struct SecretEnvelope {
     pub custodian_key: X25519Public,
     /// The HPKE envelope of the value.
     pub envelope: HpkeEnvelope,
+}
+
+impl SecretEnvelope {
+    /// Identity of this exact original seal through any transport-key changes (§4.5).
+    pub fn delivery_id(&self) -> Result<[u8; 32], ProtoError> {
+        crate::tagged_digest("ratatoskr.secret.delivery", self)
+    }
 }
 
 /// `secret` (§7.11): the handle with its display fields, the envelopes, and the creator-signed
@@ -821,14 +846,21 @@ struct WireBodyRef<'a> {
     attachments: Vec<WireAttachmentRef<'a>>,
     franking_key: KeyRef<'a>,
     derivative_policy: &'a DerivativePolicy,
+    bridge_only: bool,
     effect_key: Option<KeyRef<'a>>,
 }
 
 impl Serialize for WireBodyRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields =
-            serializer.serialize_struct("SealedBody", if self.legacy { 10 } else { 11 })?;
+        let mut fields = serializer.serialize_struct(
+            "SealedBody",
+            if self.legacy {
+                10
+            } else {
+                11 + usize::from(self.bridge_only)
+            },
+        )?;
         if !self.legacy {
             fields.serialize_field("lineage", self.lineage)?;
         }
@@ -841,6 +873,9 @@ impl Serialize for WireBodyRef<'_> {
         fields.serialize_field("attachments", &self.attachments)?;
         fields.serialize_field("franking_key", &self.franking_key)?;
         fields.serialize_field("derivative_policy", self.derivative_policy)?;
+        if self.bridge_only {
+            fields.serialize_field("bridge_only", &true)?;
+        }
         fields.serialize_field("effect_key", &self.effect_key)?;
         fields.end()
     }
@@ -850,6 +885,7 @@ impl<'a> WireBodyRef<'a> {
     fn of(body: &'a SealedBody) -> Self {
         WireBodyRef {
             legacy: body.legacy_encoding
+                && !body.bridge_only
                 && body.lineage.derived_from.is_empty()
                 && body.lineage.trust_floor
                     == if matches!(body.payload, Payload::External(_)) {
@@ -878,6 +914,7 @@ impl<'a> WireBodyRef<'a> {
                 .collect(),
             franking_key: KeyRef(body.franking_key.expose_secret()),
             derivative_policy: &body.derivative_policy,
+            bridge_only: body.bridge_only,
             effect_key: body.effect_key.as_ref().map(|k| KeyRef(k.expose_secret())),
         }
     }
@@ -895,6 +932,8 @@ struct WireBody {
     attachments: Vec<WireAttachment>,
     franking_key: KeyBytes,
     derivative_policy: DerivativePolicy,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bridge_only: bool,
     effect_key: Option<KeyBytes>,
 }
 
@@ -935,6 +974,7 @@ impl WireBodyV1 {
             attachments: self.attachments,
             franking_key: self.franking_key,
             derivative_policy: self.derivative_policy,
+            bridge_only: false,
             effect_key: self.effect_key,
         }
         .into_body();
@@ -970,6 +1010,7 @@ impl WireBody {
                 .collect(),
             franking_key: FrankingKey::from_bytes(self.franking_key.take()),
             derivative_policy: self.derivative_policy,
+            bridge_only: self.bridge_only,
             effect_key: self.effect_key.map(|k| EffectKey::from_bytes(k.take())),
         }
     }

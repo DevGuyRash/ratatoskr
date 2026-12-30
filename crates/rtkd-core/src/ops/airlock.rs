@@ -19,6 +19,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 AirlockView {
+                    unsupported: sdk.unsupported_invitations().await.map_err(domain)?,
                     held: held
                         .into_iter()
                         .map(|item| AirlockItemView {
@@ -30,6 +31,8 @@ pub(super) async fn dispatch(
                             direct: item.direct,
                             name: item.name,
                             label: item.label,
+                            archive_warning: rtk_sdk::archive_warning(&item.history)
+                                .map(str::to_owned),
                             history: super::space::history_choice(&item.history),
                             without_separation: item.without_separation,
                             confidentiality: item.confidentiality,
@@ -67,9 +70,12 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
     }
 }
 
-/// What the sender of an invitation is told of the devices that it added to the space and that are
-/// not known to have joined.
+pub(super) const MISMATCH: &str = "The identity or signature on the introduction does not fit the verified records. Check the person's ID and home organization before trying again.";
+
 fn notice(sent: &SentIntroduction) -> Option<String> {
+    if sent.status == IntroductionStatus::Ended(Outcome::SignatureInvalid) {
+        return Some(MISMATCH.into());
+    }
     let remove = |device| {
         format!(
             "`rtk space remove {} {} --device {device}`",

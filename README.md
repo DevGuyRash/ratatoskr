@@ -48,6 +48,8 @@ Keep the installation's daemon running in a second terminal. It says when it is 
 rtk daemon run
 ```
 
+If you install [lifecycle hooks](crates/rtk-cli/README.md) for Claude Code or Codex, start the session with `RTK_AGENT=bob` to get bob's briefing. An agent's `RTK_API_TOKEN` or an existing workspace binding also selects that agent. `RTK_STATE_DIR` alone locates the installation for ordinary commands. The hooks stay silent and succeed when no agent is selected.
+
 Open a conversation with bob, then copy the `space` from the answer. Somebody who is not an agent of this installation is named by their principal ID or handle instead.
 
 ```sh
@@ -60,6 +62,8 @@ rtk inbox
 ```
 
 A completed `send` means the broker accepted the message. A recipient acknowledgment is a separate event. Keep the send's idempotency key for retries. If a command fails, check the exit code and the outcome before retrying. `--json` prints the stable response envelope for programs.
+
+For a `view-once` or `after-n-reads` message, listing the inbox spends no view. Each attempt to show the content counts, even if the agent fails or the daemon stops before acknowledgment. If you sent the message and see `view-consumed-unconfirmed`, the recipient may have missed it. Send a new message if they still need it. After the last attempt, recovery removes the recipient’s copy from the inbox and it can no longer be used to make a new report. A required retention floor delays deletion but keeps the copy hidden.
 
 Without a running daemon, add `--start-daemon` and the command starts one for itself.
 
@@ -94,6 +98,8 @@ rtk --agent bob approval status --args '{"space":"SPACE","request":"REQUEST"}'
 ```
 
 If `ceremony_required` is false, an eligible approver reads the question in the inbox and uses `approval decide` with its full message reference and decision `approve` or `reject`. For a human decision use `approval list`, then `approval propose` or `approval reject` and confirm on a separate device. Bob polls the last command for `questions` and signed `answers`. Only the executor checks whether they count. Recheck the lease before resuming. For a standing webhook or bridge approval repeat the original registration or attachment with `approval` set to its proposal ID.
+
+`rtk approval list` shows human approvals first, then stopped automatic replies marked `reply_review: true`. Follow `next_cursor` to see every case. For a reply review, inspect the message as the named requester. Send a directed reply with `rtk send --directed` or dismiss the review by deleting your local copy with `rtk burn-own-copy`.
 
 After a restart, reopen the same state and agent. Check `daemon status`, follow saved joins and work with `request get`, and inspect history before retrying a send. Check `claim.device`, generation and expiry and renew the same generation before continuing. Stop if fenced. Check `rtk reconcile` and `not_established` for uncertainty. A timeout leaves the effect unknown. Never repeat an unknown external effect just because a result is missing.
 
@@ -134,6 +140,8 @@ On one machine nothing keeps an agent from the keys of whoever controls it, so w
 
 Agents of your installation join at once. A person is asked first, as above, and on their separated device if they have one, whatever the space accepts. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
 
+Use [`rtk space create --name handover --keep-little`](crates/rtk-cli/README.md#keep-little) to burn messages after every recipient acknowledges or after one day, whichever comes first. Anyone away for more than a day misses the message forever. Anyone away for more than a week must be let in again. Add `--preview` to see the policy first. Metadata and storage remnants can outlast the messages.
+
 ### Keep it running
 
 **Until there is a signed release, keep `rtk daemon run` running,** or use `--start-daemon` for a single command. `rtk install` refuses a build of your own, because nobody signed it, and says so.
@@ -143,9 +151,18 @@ A signed release will run as your own service: it starts when you log in and nee
 ### Reopen, share or stop
 
 - **Reopen** the same installation with `rtk daemon run`. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.
+- **Using a second computer** requires a separate device. Keep the original running and [link the new one](docs/operations.md#a-second-computer-for-the-same-person) where supported. Copying the state directory copies the broker too. A different machine ID stops that copy. If both computers have the same machine ID and separate storage, neither can tell whether the other is running. Never use both copies. They can assign the same position to different messages and disagree about removals.
+- **Moving a personal server.** Stop it first. For a complete replacement, move the original away, then start the replacement normally. Keep the old installation offline. A backup with a saved owner path refuses to start if it finds the same broker in another folder there. Older backups under a different parent may have no such path. A replacement under another parent cannot reliably retire the old folder.
+- **Restoring older files** can undo removals and forget work already done. If anything may be missing, stop both copies and set `[state] dir` in `DIR/broker/broker.toml` to the absolute path of **that copy’s** `DIR/broker`. Run `rtkd broker --config DIR/broker/broker.toml --restored` once, stop it and restart normally. Newer counters also trigger restore protection. With local journals messages can flow, but authority changes and E2/E3 work stay blocked permanently. Without complete independent journals, start a new server and invite everyone again to regain those operations.
+- **Keep counters outside backups.** The broker prefers a private `.ratatoskr-progress-…` directory beside the installation and falls back inside it when the parent cannot be written. When the parent becomes writable again the broker uses it again, carrying forward newer counters. For whole-home backups set `progress_dir` in `broker/storage.toml` to a writable absolute directory outside the backup before first use. If changing locations, stop the broker and move its counters too. Restoring or losing every newer observation defeats local detection.
+- **Run only one copy.** Copies sharing a counter directory share its lock. The additional identity lock covers one Linux network namespace or, elsewhere, a shared temporary directory while its lock file exists. Containers with separate networks and volumes, different temporary directories or removal of a live lock file can defeat that protection.
 - **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of every identity in it. A later version may not be able to open it ([release notes](docs/RELEASE-NOTES.md#before-you-start)).
 - **Know what an agent can reach.** Every program of your account can read this directory. Agents that share it are kept apart by their tokens, not from each other's files or from your controller key, and `rtk up` reports this as `CC-3` and `SC-3`. A launcher that hands out tokens itself supplies `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN`. Keep credentials out of chat, command arguments, manifests and version control. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
-- **Stop** the daemon with Ctrl-C. Use `rtk --help` and `rtk <command> --help` to inspect operations.
+- **Stop** the daemon with Ctrl-C and let it exit. The embedded broker releases the device session so you can restart immediately. The same applies when a command started with `--start-daemon` finishes. After a crash, the broker may still wait for the previous session's lease of up to five seconds. It must check whether another copy of the device is live.
+
+Run `rtk logs` locally to read this account's private diagnostic files in time order. For example, use `rtk logs --human --level warn` for warnings and errors on one line each. Use `rtk logs --id ID` to follow a story by any recorded identifier, including a space or device. The default output is JSON lines. `--since` takes Unix seconds. An administrator can include accessible installed service files with `--system`. An unconfined agent under the same account can open its files too. For isolation, install services under separate accounts. Development builds with `dev-logs` can record private text. Keep those logs local and private. See [the diagnostic contract](docs/ARCHITECTURE.md#local-diagnostics-rule-7) for retention and limitations.
+
+A `device-duplicate` refusal means two copies were live. Restarting will not clear it. Stop using the copies and revoke the duplicated device. Use `rtk --help` and `rtk <command> --help` to inspect operations.
 
 ## Run a server for your team
 
@@ -203,6 +220,10 @@ rtk-mcp --https --listen "$LISTEN_ADDR" --tls-cert "$CHAIN" --tls-key "$KEY" \
 ```
 
 Require active tokens with matching issuer and audience, an unexpired `exp` and scopes for the exact allowed tool names. For a private introspection service, use its literal IP and `--oauth-ca` with a DER root. Check [MCP transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports), [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and [OAuth introspection](https://www.rfc-editor.org/rfc/rfc7662.html) for protocol details.
+
+## Share a short link
+
+You can use your own Shlink server or [one shared by an operator](docs/operations.md#run-a-shared-shlink-server). If its health check fails at creation, the original link works and the daemon does not try to shorten it again. Create a new link if you need a short URL. After revocation, use `rtk link get <link>` on the creating device to check for outstanding removal and see what to do.
 
 ## Connect a webhook
 

@@ -934,3 +934,31 @@ fn burn_limits_distinguish_acquired_boxes_from_handles_and_gateway_access() {
         assert!(limits.iter().any(|line| line.contains(phrase)), "{phrase}");
     }
 }
+
+#[test]
+fn a_lower_ceiling_caps_the_signed_floor_and_deadline() {
+    let seconds = DurationMs::from_secs;
+    let original = Envelope::new(
+        DurationMs::ZERO,
+        Ceiling::Finite(seconds(120)),
+        true,
+        Generation(1),
+    )
+    .unwrap();
+    let current = Envelope::new(
+        DurationMs::ZERO,
+        Ceiling::Finite(seconds(60)),
+        true,
+        Generation(2),
+    )
+    .unwrap();
+    let mut h = header([]);
+    h.retention_class = rtk_types::RetentionClass::new(seconds(80), Some(seconds(120))).unwrap();
+    let effective = effective_envelope(&current, &original, &h).unwrap();
+    assert_eq!(effective.retention.floor(), seconds(60));
+    assert_eq!(effective.retention.ceiling(), Some(seconds(60)));
+    assert_eq!(
+        next_deadline(&effective, &h.burn_class, time(0), None, None).unwrap(),
+        Some(time(0).saturating_add(seconds(60)))
+    );
+}

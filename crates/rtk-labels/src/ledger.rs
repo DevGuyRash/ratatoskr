@@ -149,12 +149,7 @@ pub fn detail_view(
 }
 impl LedgerEntry {
     fn outcome_state(&self, r: &OutcomeRecord) -> Result<DisclosureState, Error> {
-        if r.effect_id != self.attempt.effect_id
-            || r.request_id != self.attempt.request_id
-            || r.executor != self.attempt.executor
-            || r.claim_generation != self.attempt.claim_generation
-            || r.time < self.last_at
-        {
+        if !r.matches_attempt(&self.attempt) || r.time < self.last_at {
             return Err(Error::new(
                 Outcome::Fenced,
                 "outcome does not match attempt",
@@ -183,7 +178,15 @@ impl LedgerEntry {
                 OutcomeStatus::Unknown
             )
         );
-        if !allowed || self.resolution.is_some() {
+        let confirmation = self.attempt.effect_class == rtk_types::EffectClass::E2
+            && matches!(
+                self.state,
+                DisclosureState::Acknowledged | DisclosureState::EndpointClaimed
+            )
+            && matches!(self.resolution, None | Some(Resolution::ConfirmedDone))
+            && next == DisclosureState::Acknowledged
+            && r.status == OutcomeStatus::Done;
+        if !confirmation && (!allowed || self.resolution.is_some()) {
             return Err(Error::new(
                 Outcome::PolicyDenied,
                 "invalid disclosure state transition",
@@ -197,6 +200,12 @@ impl LedgerEntry {
         history: &mut LabelHistory,
     ) -> Result<(), Error> {
         let next = self.outcome_state(r)?;
+        if next == DisclosureState::Acknowledged && self.final_at.is_some() {
+            // A post-restore E2 lookup confirms the same delivery (§19).
+            // Keep its first exposure date and reconciliation history.
+            self.state = next;
+            return Ok(());
+        }
         self.state = next;
         self.policy_generation = None;
         self.last_at = r.time;
@@ -889,6 +898,8 @@ impl DisclosureLedger {
                 (DisclosurePath::Archive, _) => "archive",
                 (DisclosurePath::GatewayRead, _) => "gateway read",
                 (DisclosurePath::CallRecording, _) => "call recording",
+                (DisclosurePath::SecretCarry, _) => "sealed gift and status",
+                (DisclosurePath::CallForwarding(_), _) => "call forwarding",
                 (DisclosurePath::Backup, _) => "backup",
             };
             // Object IDs aggregate repeated deliveries; absent IDs honestly count disclosures.

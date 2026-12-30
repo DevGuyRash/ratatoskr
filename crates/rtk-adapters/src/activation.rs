@@ -341,10 +341,76 @@ pub enum Recovered {
     Ended(RunEnd),
 }
 
+/// Filesystem observations for §15.4. Exit diagnostics stay out of the trace.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum RecoveryInput {
+    Absent,
+    Locked,
+    Exit(#[serde(with = "ExitCode")] RunEnd),
+    MarkerCreated(bool),
+}
+
+// The keeper's tagged JSON representation cannot be decoded by RCE.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RunEnd")]
+enum ExitCode {
+    Completed,
+    StartFailed(String),
+    ConfinementAbsent(String),
+    Exited(i32),
+    Killed,
+    BriefingUnread,
+    TimeLimit,
+    Interrupted,
+}
+
+impl RecoveryInput {
+    pub fn decide(self) -> Recovered {
+        match self {
+            Self::Absent | Self::MarkerCreated(true) => Recovered::NotStarted,
+            Self::Locked => Recovered::Ending,
+            Self::Exit(end) => Recovered::Ended(end),
+            Self::MarkerCreated(false) => Recovered::Ended(RunEnd::Interrupted),
+        }
+    }
+}
+
+/// Record the keeper's real observations, excluding any diagnostic text.
+pub fn recover_traced(
+    directory: &Path,
+    sink: &dyn rtk_env::TraceSink,
+    at: rtk_types::Timestamp,
+) -> Result<Recovered, AdapterError> {
+    let mut input = observe(directory)?;
+    let decision = input.clone().decide();
+    if let RecoveryInput::Exit(RunEnd::StartFailed(text) | RunEnd::ConfinementAbsent(text)) =
+        &mut input
+    {
+        text.clear();
+    }
+    let mut recorded = decision.clone();
+    if let Recovered::Ended(RunEnd::StartFailed(text) | RunEnd::ConfinementAbsent(text)) =
+        &mut recorded
+    {
+        text.clear();
+    }
+    sink.record(rtk_env::TraceRecord::new(
+        "runtime.activation",
+        rtk_codec::to_vec(&input).unwrap_or_default(),
+        rtk_codec::to_vec(&recorded).unwrap_or_default(),
+        at,
+    ));
+    Ok(decision)
+}
+
 /// Settle a run whose launcher is gone. After [`Recovered::NotStarted`] or
 /// [`Recovered::Ended`] no process of the run is left that could still act on the wake, as far
 /// as the platform lets this process establish it.
 pub fn recover(directory: &Path) -> Result<Recovered, AdapterError> {
+    Ok(observe(directory)?.decide())
+}
+
+fn observe(directory: &Path) -> Result<RecoveryInput, AdapterError> {
     match fs::symlink_metadata(directory) {
         Ok(_) => {}
         // Nothing can have run from a directory that was never made.
@@ -354,21 +420,21 @@ pub fn recover(directory: &Path) -> Result<Recovered, AdapterError> {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(Recovered::NotStarted);
+            return Ok(RecoveryInput::Absent);
         }
         Err(error) => return Err(error.into()),
     }
     let lock = open_lock(directory)?;
     match lock.try_lock() {
         Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(Recovered::Ending),
+        Err(fs::TryLockError::WouldBlock) => return Ok(RecoveryInput::Locked),
         Err(fs::TryLockError::Error(error)) => return Err(error.into()),
     }
     if let Some(end) = read_record(&directory.join(EXIT)) {
-        return Ok(Recovered::Ended(end));
+        return Ok(RecoveryInput::Exit(end));
     }
     if create_marker(directory)? {
-        return Ok(Recovered::NotStarted);
+        return Ok(RecoveryInput::MarkerCreated(true));
     }
     // The keeper was killed before it could end the agent.
     if let Some(AgentRecord {
@@ -378,7 +444,7 @@ pub fn recover(directory: &Path) -> Result<Recovered, AdapterError> {
     {
         end_orphan(group, started);
     }
-    Ok(Recovered::Ended(RunEnd::Interrupted))
+    Ok(RecoveryInput::MarkerCreated(false))
 }
 
 fn create_private_directory(directory: &Path) -> io::Result<()> {

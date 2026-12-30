@@ -55,8 +55,8 @@ pub mod withdrawal;
 /// The background owners of one endpoint: its join exchanges, its link duties and its reconciler.
 pub struct Drivers {
     joins: rtk_sdk::JoinDriver,
-    _links: tokio_util::task::AbortOnDropHandle<()>,
-    _reconciler: tokio_util::task::AbortOnDropHandle<()>,
+    links: tokio_util::task::AbortOnDropHandle<()>,
+    reconciler: tokio_util::task::AbortOnDropHandle<()>,
 }
 
 /// Shared state made available to every family module.
@@ -88,17 +88,23 @@ pub struct DispatchContext {
 }
 
 impl DispatchContext {
+    /// A run borrows its principal's endpoint, never the authority to end its gifts.
+    async fn require_secret_owner(&self) -> Result<()> {
+        if let Some(caller) = self.caller
+            && (self.agents.run(caller.token).await.is_some()
+                || !self.tokens.is_active(caller.token))
+        {
+            return Err(Error::denied("a run cannot end the principal's secret"));
+        }
+        Ok(())
+    }
+
     /// The classes in force now. A system install verifies its custodian's construction afresh
     /// (§17.5), so damage, or a repair, shows at the next question.
     pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(CustodianPeer::Service(peer)) = &self.custodian {
-            let veiled = self
-                .classes
-                .unavailable
-                .iter()
-                .any(|capability| capability.to_string() == "secret.veiled");
-            match peer.classes(veiled).await {
+            match peer.classes(self.lifecycle.veiled_unavailable()).await {
                 Ok(classes) => return classes,
                 Err(error) => tracing::warn!(%error, "installed custodian classes"),
             }
@@ -108,6 +114,14 @@ impl DispatchContext {
             return remote.classes(self.classes.clone());
         }
         let mut classes = self.classes.clone();
+        if self.custodian.is_some()
+            && let Ok(veiled) = "secret.veiled".parse::<rtk_types::CapabilityId>()
+        {
+            classes.unavailable.retain(|id| id != &veiled);
+            if self.lifecycle.veiled_unavailable() {
+                classes.unavailable.push(veiled);
+            }
+        }
         if let Some(class) = self
             .custodian
             .as_ref()
@@ -117,10 +131,35 @@ impl DispatchContext {
         }
         classes
     }
+    /// Exercise authenticated dispatch as an activated run in an in-process
+    /// deployment, using the same binding and withdrawal as the agent worker.
+    #[cfg(feature = "test-support")]
+    pub async fn dispatch_as_run(self: &Arc<Self>, request: Request) -> Result<Value> {
+        let binding = crate::api::RunBinding {
+            endpoint: self.endpoint()?,
+            state_dir: self.state_dir.clone(),
+            class: rtk_adapters::activation::RunClass::UNCONFINED,
+        };
+        let token = self.agents.lend_run(&self.tokens, binding).await?;
+        let caller = ApiCaller {
+            uid: rtk_ipc::current_user_id(),
+            token: token.id(),
+            frontend: None,
+            administrator: false,
+        };
+        let result =
+            dispatch_with_caller(Some(caller), request.operation(), request, self.clone()).await;
+        self.agents.withdraw_run(&self.tokens, token.id()).await;
+        result
+    }
+
+    /// End the background owners of every endpoint, and wait until none holds its runtime any more.
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
-        for (_, driver) in drivers {
+        for (_, mut driver) in drivers {
             driver.joins.close().await;
+            crate::endpoint::end(&mut driver.links).await;
+            crate::endpoint::end(&mut driver.reconciler).await;
         }
     }
     /// This context as a background task of its own may hold it: a request's context is gone
@@ -177,16 +216,19 @@ impl DispatchContext {
             device,
             Drivers {
                 joins: driver,
-                _links: links,
-                _reconciler: reconciler,
+                links,
+                reconciler,
             },
         );
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;
-        // The optional authority and enrollment broker do not gate local endpoint operations.
+        // Check optional peers only on the operations that need them.
         for (role, peer) in &self.peers {
-            if !matches!(role, ProcessRole::Authority | ProcessRole::Broker) {
+            if !matches!(
+                role,
+                ProcessRole::Authority | ProcessRole::Broker | ProcessRole::Custodian
+            ) {
                 peer.check()?;
             }
         }
@@ -203,10 +245,17 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 pub fn domain(error: impl HasOutcome) -> Error {
     match (error.proposal(), error.explanation()) {
         (Some(proposal), _) => Error::Ceremony(proposal),
-        (None, Some(reason)) => Error::Explained {
-            outcome: error.outcome(),
-            reason,
-        },
+        (None, Some(reason)) => {
+            let outcome = error.outcome();
+            match error.retry_after() {
+                Some(retry_after) => Error::Passing {
+                    outcome,
+                    reason,
+                    retry_after,
+                },
+                None => Error::Explained { outcome, reason },
+            }
+        }
         (None, None) => {
             let outcome = error.outcome();
             let reason = plainly(&outcome);
@@ -239,6 +288,9 @@ fn plainly(outcome: &Outcome) -> &'static str {
         Outcome::CasConflict => {
             "this was changed since you read it: read it again, and repeat this with what it says now"
         }
+        Outcome::EpochStale => {
+            "this was sent before a change that a device may have missed, so it goes no further there. Whoever made the request reads in `rtk request get` what became of it. Only where that says `epoch-stale` they cancel it, because somebody else may still take it, and submit it again with a new key"
+        }
         Outcome::TimedOut | Outcome::OutcomeUnknown { .. } => {
             "The effect may have happened. Check `rtk request get` with space and request and inspect `rtk reconcile` including not_established. Never repeat an unresolved external effect."
         }
@@ -247,7 +299,7 @@ fn plainly(outcome: &Outcome) -> &'static str {
             "Saved locally. Broker acknowledgment is unconfirmed. Keep the daemon running and check history or request get with the original IDs."
         }
         Outcome::NoWillingExecutor => {
-            "Everyone eligible declined. If the audience changes, submit a new request with a new key."
+            "Everyone eligible declined. If the audience changes, submit a new request with a new key. Where the request asked for an effect outside, first make sure at the outside system itself that it did not happen. An empty `rtk reconcile` does not show that, and a new key would do it a second time."
         }
         Outcome::DeclinedByExecutor => {
             "This executor declined. Check request get for a replacement or no-willing-executor."
@@ -415,7 +467,7 @@ async fn dispatch_scoped(
             };
             if let Some(proposal) = proposal {
                 if let Some(record) = secret::find_proposal(&scoped.state_dir, proposal)? {
-                    if record.creator.principal != scoped.endpoint()?.principal() {
+                    if record.principal != scoped.endpoint()?.principal() {
                         return Err(Error::refused(
                             Outcome::NotVisible,
                             "secret activation principal",
@@ -455,6 +507,7 @@ async fn dispatch_scoped(
                         | OperationId::BridgeProposals
                         | OperationId::ApprovalList
                         | OperationId::NotifyList
+                        | OperationId::StateList
                         | OperationId::NoticeList
                         | OperationId::SubscriptionList
                         | OperationId::QuorumList
@@ -489,6 +542,7 @@ async fn dispatch_scoped(
         context
     };
     use OperationId::*;
+    withdrawal::local(&context, &request).await?;
     if matches!(operation, ProposalGet | Confirm)
         && let Some(answer) = secret::ceremony(operation, &request, context.clone()).await?
     {
@@ -644,7 +698,7 @@ async fn dispatch_scoped(
         }
         NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull
         | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
-        | QuietHoursGet | ReputationInspect | ReputationRespond => {
+        | QuietHoursGet | AddressedOnly | ReputationInspect | ReputationRespond => {
             apart(move || notification::dispatch(operation, request, context))
         }
         BudgetApply
@@ -749,8 +803,8 @@ async fn dispatch_scoped(
             apart(move || transfer::dispatch(operation, request, context))
         }
         SecurityAnswer => apart(move || security::dispatch(operation, request, context)),
-        StateRead | StateWrite | StateWriters | StateHistory | StateWatch | Evidence | Explain
-        | Preflight | Rehearse | Pair => {
+        StateList | StateRead | StateWrite | StateWriters | StateHistory | StateWatch
+        | Evidence | Explain | Preflight | Rehearse | Pair => {
             apart(move || diagnostics::dispatch(operation, request, context))
         }
     };
@@ -873,6 +927,10 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        member_classes: info.member_classes.iter().map(|row| rtk_api::dto::MemberClassView {
+            principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,
+            declared_enforcement: row.declared_enforcement, declared_wake_tier: row.declared_wake_tier,
+        }).collect(),
         template_policy: Some(info.template_policy.clone()),
         label_text: info.label_text.clone(),
         space: info.space,
@@ -888,8 +946,10 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
                 rtk_api::dto::SpaceConfirmation::Unchecked { source, since }
             }
         },
-        agents_held: info.agents_held.then(|| {
-            "This device never read something that was sent in this space. It may have been an emergency stop or a changed right, so its agents start nothing here. You can read and write as before. It ends by itself once another member is seen to hold the same, which they compare after the next member joins or leaves.".into()
+        agents_held: info.agents_held.then(|| if info.only_inviter {
+            "This device never read something that was sent in this space, or was let in again and only one member told it how things stand. It may have been an emergency stop. So its agents start nothing here. You can read and write as before, but it lets no other device back in, and may be unable to change the members or the policy for up to a week. By itself it asks the other members for what it missed. If that can't be had any more, nobody can let this device in again, because only you may invite here, and its agents stay held. Then agree over another channel who goes on, and one of you runs `rtk space recover` with the step `propose` and names them in `members`. That starts a new space, where a stop has to be raised again. If you give a second member `invite` there beforehand, this can't happen to you again.".into()
+        } else {
+            "This device never read something that was sent in this space, or was let in again and only one member told it how things stand. It may have been an emergency stop. So its agents start nothing here. You can read and write as before, but it lets no other device back in, and may be unable to change the members or the policy for up to a week. By itself it asks the other members for what it missed. If that can't be had any more, it asks a member who may invite to let it in again, and its agents go on once a second member confirms the state. If it knew of a stop that it is no longer told of, that also ends when somebody who may do so lifts the stop once more. If nobody can let it in, agree over another channel who goes on, then one of you runs `rtk space recover` with the step `propose` and names them in `members`. That starts a new space, where a stop has to be raised again.".into()
         }),
         verification: verification_view(info),
         introductions_held: Vec::new(),

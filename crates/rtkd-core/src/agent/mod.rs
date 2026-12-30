@@ -148,9 +148,17 @@ struct Found {
     recorded: bool,
 }
 impl Found {
-    fn of(directory: &Path) -> Result<Self> {
+    fn of(directory: &Path, endpoint: Option<&rtk_sdk::Endpoint>) -> Result<Self> {
+        let state = if let Some(endpoint) = endpoint
+            && let Some(sink) = endpoint.decision_trace()
+        {
+            rtk_adapters::activation::recover_traced(directory, sink.as_ref(), endpoint.now())
+        } else {
+            recover(directory)
+        }
+        .map_err(domain)?;
         Ok(Self {
-            state: recover(directory).map_err(domain)?,
+            state,
             recorded: directory.exists(),
         })
     }
@@ -161,11 +169,16 @@ impl Host {
         matches!(self, Self::Here)
     }
     /// What became of `run`, whose launcher may be gone.
-    async fn find(&self, state_dir: &Path, run: ActivationId) -> Result<Found> {
+    async fn find(
+        &self,
+        state_dir: &Path,
+        run: ActivationId,
+        endpoint: &rtk_sdk::Endpoint,
+    ) -> Result<Found> {
         match self {
-            Self::Here => Found::of(&directory(state_dir, run)),
+            Self::Here => Found::of(&directory(state_dir, run), Some(endpoint)),
             #[cfg(any(target_os = "macos", windows))]
-            Self::Nowhere => Found::of(&directory(state_dir, run)),
+            Self::Nowhere => Found::of(&directory(state_dir, run), Some(endpoint)),
             #[cfg(target_os = "linux")]
             Self::Session(starter) => starter.find(run).await,
         }
@@ -479,7 +492,7 @@ async fn settle_earlier(
             let Some(run) = endpoint.open_activation().await.map_err(domain)? else {
                 return Ok(true);
             };
-            let found = host.find(state_dir, run.id).await?;
+            let found = host.find(state_dir, run.id, endpoint).await?;
             let (end, shown) = match found.state {
                 Recovered::Ending => return Ok(false),
                 Recovered::NotStarted if run.started && !found.recorded => (
@@ -933,7 +946,12 @@ async fn launch_and_wait(
         Ok(process) => process,
         Err(reason) => {
             // The run's own record decides whether the agent can have run.
-            return match agent.host.find(&agent.state_dir, run).await?.state {
+            return match agent
+                .host
+                .find(&agent.state_dir, run, endpoint)
+                .await?
+                .state
+            {
                 Recovered::NotStarted => Ok(Ended::fault(reason)),
                 Recovered::Ended(end) => Ok(Ended::of(end, None)),
                 Recovered::Ending => Err(Error::Explained {
@@ -994,6 +1012,7 @@ fn keeper(executable: &Path) -> std::process::Command {
         .arg("agent-keeper")
         .env_clear()
         .envs(crate::process::child_environment())
+        .envs(rtk_env::log::child_env())
         .stderr(std::process::Stdio::inherit());
     keeper
 }

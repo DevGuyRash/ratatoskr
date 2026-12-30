@@ -37,14 +37,21 @@ pub(crate) async fn serve(
             }
         };
         let exchange = async {
-            let bytes = ipc::read_frame(&mut stream, LIMIT).await?;
+            let (diagnostics, bytes) = ipc::read_call(&mut stream, LIMIT).await?;
             let (operation, result) = match Request::from_json(&bytes) {
                 Ok(Request::GatewayStop(_)) => {
                     (OperationId::GatewayStop, Ok(serde_json::json!({})))
                 }
                 Ok(request) => (
                     request.operation(),
-                    management::manage(gateway, config, request).await,
+                    diagnostics
+                        .operation(request.operation() as usize)
+                        .scope(rtk_sdk::services::env::log::observe(
+                            rtk_sdk::services::env::log::Step::Gateway,
+                            Some(DEADLINE),
+                            management::manage(gateway, config, request),
+                        ))
+                        .await,
                 ),
                 Err(error) => (OperationId::GatewayStatus, Err(error.outcome().into())),
             };
@@ -68,9 +75,17 @@ pub async fn call(state: &Path, request: &Request) -> Result<serde_json::Value> 
     let mut stream = ipc::connect_stream(state.join(SOCKET))
         .await
         .map_err(|_| unavailable())?;
+    #[cfg(windows)]
+    if ipc::peer_credentials(&stream)
+        .map_err(|_| unavailable())?
+        .uid
+        != ipc::current_user_id()
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let bytes = serde_json::to_vec(request).map_err(|_| Error::from(Outcome::Malformed))?;
     let exchange = async {
-        ipc::write_frame(&mut stream, &bytes, LIMIT).await?;
+        ipc::write_call(&mut stream, &bytes, LIMIT).await?;
         ipc::read_frame(&mut stream, LIMIT).await
     };
     let reply = tokio::time::timeout(DEADLINE + Duration::from_secs(5), exchange)

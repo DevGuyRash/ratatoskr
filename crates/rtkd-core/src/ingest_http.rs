@@ -216,18 +216,25 @@ async fn upload(
         Ok(value) => value,
         Err(error) => return refused(error.outcome()),
     };
-    if import.request.origin == rtk_proto::IngestOrigin::Exchange {
-        // The code waits in custody for the activation that journals and performs the exchange.
-        return answer(shared.codes.stage(&import.request, value).await);
-    }
-    // Only this custodian task has value bytes. put applies the existing signed policy,
-    // registration, custody floor and independent activation rules without a second evaluator.
-    answer(
+    // Show the deadline in the put reply as well as on the confirming device.
+    let Ok(bundle) = rtk_custodian::PolicyBundle::decode(&import.request.policy) else {
+        return refused(Outcome::Malformed);
+    };
+    let mut result = if import.request.origin == rtk_proto::IngestOrigin::Exchange {
+        shared.codes.stage(&import.request, value).await
+    } else {
         shared
             .custodian
             .put(&import.creator, import.request, value)
-            .await,
-    )
+            .await
+    };
+    if let IngestAnswer::PendingActivation { exposure } = &mut result {
+        exposure.push(format!(
+            "Expires by {} including the space's retention limit measured from proposal creation.",
+            bundle.policy.expires.rfc3339()
+        ));
+    }
+    answer(result)
 }
 /// Stage a custody backup for a restore (§7.9, §7.11 "Backups"): only ciphertext arrives here,
 /// and only into a custodian that holds no secret.

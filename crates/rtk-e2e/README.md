@@ -13,6 +13,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [scenarios](tests/scenarios.rs) | CLI, API and MCP responses, enrollment, remote TLS attachment, message and reply delivery, request claims and results, burn, web locators, gateway access and revocation, broker journal crashes and recovery |
 | [authority](tests/authority.rs) | Ticket and device-code enrollment, organization-managed devices, binding status, OPAQUE sessions and backup retrieval, authority restart and fencing |
 | [boundaries](tests/boundaries.rs) | Custodian import, confirmation, use, output filtering, revocation, sequenced budgets, media review gates and restart at three bootstrap boundaries |
+| [host_sees](tests/host_sees.rs) | PRD §3.3 examples on SQLite and PostgreSQL. Checks planted values in attempted SDK submissions, broker rows, surviving files and captured output. Checks selected reply, mention and locator associations within individual records. Does not cover every encoding, sequence-only references, transient storage or transport changes. |
 | [calls](tests/calls.rs) | A call served by the shipped `rtkd` through its media processes against a standalone broker, withdrawal of a killed media process, and the end of a call whose daemon was killed |
 | [links](tests/links.rs) | One-use and passphrase-protected pastes, drop box creation and screening of deposits |
 | [delivery_coordination](tests/delivery_coordination.rs) | Durable decisions and disputes, commit and reveal, cancellation, claim fencing and summaries |
@@ -26,6 +27,12 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [system_install_macos](tests/system_install_macos.rs) | The macOS system install and its SC-2 custodian on a Mac nobody uses, as GitHub's are: installation, a secret's use, attacks, damage, upgrade and removal. It runs only with `RTK_PROVE_ON_THIS_MAC=1` and assumes [passwordless sudo for the job account alone](../rtkd-core/README.md#macos-system-install). A trial with System Integrity Protection off cannot verify operation with it enabled. A pass writes `target/system-install-proof-macos.json`. It has not passed yet |
 | [remote_custodian](tests/remote_custodian.rs) | A custodian on another machine, for which a disposable guest stands: setup, SC-1 and its absence on the same machine, a signing key put there from a second computer, its use and its end |
 | [wording](tests/wording.rs) | Appendix F wording in CLI strings, rendered labels and six counterexamples |
+
+## Scripted agent qualification
+
+The [class contracts](../../xtask/src/evidence/reach.rs) bind each required success and failure journey to its workspace test program. The standing CI suite runs [links](tests/links.rs) for R0 and R2 and [gateway](tests/gateway.rs) plus the [gateway process test](../rtk-gateway/tests/process.rs) for R1. The local SC-3 refusal cannot qualify as a successful handle use. R1 also requires `standalone_gateway_with_handle::sqlite` of the gateway process test, which uses a handle at a custodian on another machine.
+
+Read `xtask-results/tested-agents.json` after CI. It lists the contracts, test executable hashes, qualified scripted clients and missing observations. Each case must pass once in its own program. An unsuccessful CI join withholds all qualifications. The signed `agents-evidence.json` records one implementation result per class for the test bundle. The bundle hash covers the compact JSON encoding of the report's `bundle` object. Release binaries retain their own evidence requirements. No result qualifies a hosted tool or establishes its browser or network policy.
 
 ## Interpreting the results
 
@@ -51,9 +58,43 @@ cargo run --locked -p rtk-e2e --example release-records -- trust DESK OUTPUT
 cargo run --locked -p rtk-e2e --example release-records -- sign DESK VERSION target/debug/rtkd target/system-install-proof.json OUTPUT CELL-INIT
 ```
 
-[remote_custodian](tests/remote_custodian.rs) boots the same guest as a second machine with one forwarded port, and writes `target/remote-custodian-proof.json`. Sign its record the same way, without the cell init, and give `release-trust.rce` and `conformance.rce` to `rtkd remote-custodian init`. A guest is run by this host, so the test shows that the parts work between two kernels, not that such a guest separates anything.
+[remote_custodian](tests/remote_custodian.rs) boots the same guest as a second machine with one forwarded port, and writes `target/remote-custodian-proof.json`. Its two external unlock tests need Ubuntu packages `opensc`, `libsofthsm2`, `libsecret-tools`, `gnome-keyring` and `dbus-daemon` in the shared system. They exercise software implementations only. Sign its record the same way, without the cell init, and give `release-trust.rce` and `conformance.rce` to `rtkd remote-custodian init`. A guest is run by this host, so the test shows that the parts work between two kernels, not that such a guest separates anything.
 
 Each proof covers only those exact bytes. With `RTK_GUEST_SHORT_RTKD=1` the guest gets `rtkd` without its symbols, which is much faster to read for a debug build; such a proof is of that other file, and `release-records` and `rtkd release sign-conformance` refuse it for yours. A release build needs its own run, with `--release` and `target/release/rtkd`. The guest is one kernel and one systemd version with no security module, desktop session or package manager; a run on a real host must still confirm the installation there.
+
+## Native restart and failover drills
+
+Run `cargo test --locked -p rtk-e2e --test first_use native_user_restart_and_retry -- --exact` on Linux, macOS or Windows. Two agent identities on one daemon start from empty user state, check SC-3, CC-3 and X1 for the daemon gate, exchange a direct message, restart, retry with the original key and check delivery in both directions. Linux runs the case in the workspace suite. The full macOS and Windows jobs select it explicitly. This single journey does not establish the complete cross-platform runtime suite.
+
+Run `cargo test --locked -p rtk-e2e --test postgres_scale acknowledged_work_survives_a_new_sequencer_and_primary -- --exact` on a Unix host with the testkit PostgreSQL binaries. The drill transfers a space after broker death, promotes a synchronous replica, retries acknowledged writes and checks the original ciphertext, claim and next sequence. It uses the W7 components without its fleet or timing requirements. Certificate renewal failure already has a [separate driver](tests/network_lifecycle.rs).
+
+## Native crash, takeover and restore cases
+
+Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 -- --exact --nocapture` on Linux x86-64. Substitute one of the exact suffixes below. Each case reports elapsed time after binary setup. The target is well under two minutes. A four-minute test timeout leaves room to diagnose slow restarts on shared runners. Each case uses two daemons with distinct principals and devices and their CLI, a standalone broker, external witnesses and the testkit HTTPS and S3 services. The object store is independent of the disposable primary but runs on the same machine. The explicit claim expires after 12 seconds. Each row adds the named E3 cut to an E2 cut at PB3 and broker cuts before and after the revocation append. Five cases per store are the minimum for five different E3 cuts with one E3 request apiece.
+
+| SQLite | PostgreSQL | E3 and restore |
+|---|---|---|
+| `sqlite_pb1` | `postgres_pb1` | No attempt. B makes the first call. |
+| `sqlite_pb2` | `postgres_pb2` | Attempt without a call. Reconcile as not done. E2 provider ignores keys. |
+| `sqlite_pb3` | `postgres_pb3` | Call without outcome. Restore intact and reconcile as done. |
+| `sqlite_pb4` | `postgres_pb4` | Recorded outcome. Restore with the later evidence missing. Require fail-closed and the named gap before recovering the missing objects and seeking a confirmed decision. B’s own shell must leave the proposal pending. A third space member who was offline across the backup sees the same gap without holding a claim. A separately enrolled device of B confirms it. Restart B and require both the proposal and the gap to be gone. The explanation must still name the approved attempt and the confirmed decision. |
+| `sqlite_pb5` | `postgres_pb5` | At least once, first response lost. Count duplicate and restore intact after result queueing. |
+
+| PRD lines | Native observation or gap |
+|---|---|
+| 4029, 4031 | All ten exchange work and withdraw a device right. E2 uses a keyed extension. Bound-use custody remains open. |
+| 4032–4036 | PB1 through PB5 respectively. Require the named executor crash and the provider count. PB5 is after durable queueing, before waiting for acceptance. It cannot prove the first byte left the process. |
+| 4038, 4048 | All ten check access before commitment, no primary application at either crash, replay, deduplication and denial on restart and after any restore. |
+| 4040 | All ten check B's second generation for the same request. Custodian relay and slice transfer remain open. |
+| 4042 | PB3–5 on both stores. Copy the stopped primary after the claim, before E3 and revocation. Require later witnessed heads. PB4 rolls back the evidence objects alone. |
+| 4044–4047 | All ten compare one E1 message reference across agents and after restart. PB2 forces an E2 duplicate, the others require one keyed effect. PB1–4 cover at most once. PB5 requires counted retries. |
+| 4049 | Open in every row. No secret passes through the extension. The model's capture checks cannot establish native budget conservation or non-disclosure. |
+| 4050–4052 | All ten check delivery, claims, results or explicit uncertainty and CLI explanations. The attempt check excludes the argument marker. PB2, PB3 and PB5 also compare commitments across effects. This does not establish resistance to enumeration. |
+| 4054 | Both stores and the combinations above. Other §21.2 combinations remain open. |
+
+PB4 uses the live broker log and `rtk enroll --add-device`. A separate `rtkd device` process runs with its own state, keys, machine ID and boot ID in a Linux mount namespace. It joins B’s identity, never the space. The test supplies the displayed confirmation code. This exercises separate enrollment and signing on one host, without proving physical isolation or human presence. The other cases use the fixture’s static organization declarations. In all cases the two witnesses run as processes, the revoked device is a separate broker client, and the HTTPS providers and object store are loopback test servers in the test process.
+
+CI reports the individual workspace test observations in `w5.json`. W5 stays open even if every row passes.
 
 ## Capacity workloads
 
@@ -74,6 +115,12 @@ cargo test --locked --release -p rtk-e2e --test boundaries custody_scale::w8_sec
 
 W2 includes a ten-minute baseline, ten minutes of scheduled traffic and a separate replay phase. W5 runs in the regular suite. W6 uses local TLS fixtures and failing sinks. W7 starts disposable broker processes, a PostgreSQL primary and two synchronous standbys, then kills a broker and the primary. The single-host exercise covers failover and fencing, with no evidence of site independence. W8 needs X2 confinement and 200 endpoints. Cargo builds the same Rust load client for each confined agent and its direct control. Each process uses fresh HTTP connections on a fixed schedule and measures through the last response byte. Both groups run concurrently. It compares requests with and without a secret, grouped by budget, adapter and response size. The request without a secret is a plain HTTPS request from outside the sandbox. A contained use is an E3 effect, whose journaled attempt §10.3 requires with or without a secret, so its overhead here includes that journal. `rtk run` takes no command without a secret, so the same contained request without one cannot be measured through the shipped programs. Check the actual test count and printed measurements for every run. A timeout, skipped test or unmet percentile leaves that workload open.
 
+### Matched W5 drivers
+
+Use `cargo test --locked --release -p rtk-e2e --test scenarios workloads::w5_latency_sqlite -- --exact --nocapture` for the durable local control and `cargo test --locked --release -p rtk-e2e --test scenarios workloads::w5_object_sqlite -- --ignored --exact --nocapture` for the object protocol. Replace `sqlite` with `postgres` for the other primary. Set `RTK_RESULTS_DIR` to an existing fresh absolute directory for each repetition. Alternate order between repetitions. Keep both primaries on comparable durable volumes. The same established client measures ordinary send, alternating E3/E2 attempt and authority acknowledgments in order, 100 of each series. The JSON files contain individual nanosecond values in sample order. Compare each series separately. A failed run disqualifies its samples.
+
+The S3 fixture exercises the independent journal protocol on a loopback, memory-backed service. Its declarations describe the fixture. No measurements here establish the cost of a durable external quorum. The two local journal files or databases share the primary's failure domain. Neither configuration qualifies W5 for release.
+
 ### W4 and W6 coverage
 
 No W1–W8 result qualifies on the reference configuration. There are no measured W4 activation times, W6 acceptance percentiles or ping journal timings for these drivers. The local W5 samples below belong to the named older revision. The old in-memory W2 run and any timings from the former dispatcher fixture cannot establish durable capacity.
@@ -89,6 +136,8 @@ cargo test --locked -p rtk-e2e --test sinks w6_sinks_smoke
 W4 has two probes. The standalone broker grants three wakes in the small case and 500 in the reference case. Duplicate bursts, an urgent upgrade and a fresh target past the budget check both sender feedback and recipient annotations. The activation probe uses one embedded broker and two two-agent daemons, or twenty 25-agent daemons at reference size. Each daemon has one slot. A Tier D command holds it until every waiting message has returned typed overload feedback with a retry delay to its sender. The process log and final status check that all commands then finish once in sequence. The reference timer runs from the start of sending until every daemon reports every agent running or queued. Process completion is outside that second.
 
 W6 uses four verified HTTPS ping receivers (one returning 503), one mirror, ten notify registrations and 50 fetches of one link in the ordinary run. The manual run uses 200 receivers (50 returning 503), 20 mirrors, 200 notify registrations and 1,000 fetches across 20 links. It compares 1,200 scheduled sends during the loaded minute with two idle samples of 1,200 sends each in the same space. Each sink must receive traffic during the minute. The mirror load enters at `Delivery::run` with the daemon's Slack worker limits, real SDK claims and a rate-limiting HTTPS fake. It checks three 429s and an open breaker per channel. Policy inputs and platform transport are fixtures. This covers registered notices and mirror delivery, not a running bridge daemon or notice throughput. Links must return the original ciphertext and refuse the 121st request from a fresh address within a minute.
+
+W6 defines unchanged as a loaded-to-idle p99 ratio within 0.95–1.05. This is a fixed engineering tolerance. Both extremes allowed by the two order-statistic intervals must fit. Disjoint results outside tolerance fail as changed. Ambiguous results fail as “not precise enough”. The four binomial tails give at least 95% joint coverage under independent stationary sampling within each population. Queuing can correlate adjacent sends, so inspect repeated runs for dependence before claiming reference evidence.
 
 The broker polls each registration every five seconds after finishing its previous round. Keep failing receivers down through the load and until each breaker has opened after five failed POSTs. Retry jitter and cooldown can extend this beyond a minute even in the small case. After recovery every sink must reach the last accepted cursor and the broker must hold its signed delivery receipt before removal and the closing baseline.
 

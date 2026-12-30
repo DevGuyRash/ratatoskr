@@ -2028,7 +2028,7 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
 /// Passing the available machine checks must never erase these §21.3 obligations.
 pub(crate) fn canonical_gaps() -> Vec<String> {
     [
-        "AT-CAN-07/08: simulated custodian admission, destination origin and identity pin require separate process evidence",
+        "AT-CAN-07/08: W5 remains open. Native keyed extensions do not prove bound-use HTTP, custodian relay, partitioned spending or projection across takeover and restore",
         "INV-73: PostgreSQL and complete service/adversarial/federation fault combinations require their real drivers",
     ].map(str::to_owned).to_vec()
 }

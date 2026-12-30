@@ -1,16 +1,136 @@
 //! D3/D4 grant-time recording. The controller ceremony is authenticated by the gate's
 //! identity layer; the creator's policy, cell passport and grant binding are checked here.
 //! rtk-secrets makes the grant decision. No count is spent and no credential is opened.
-use crate::protocol::UseCall;
-use crate::state::{LedgerEvent, UseLedgerEntry};
+use crate::protocol::{GrantFacts, UseCall};
+use crate::state::{LedgerEvent, LedgerScope, UseLedgerEntry};
 use crate::{Custodian, Error, Result};
 use rtk_proto::Signed;
 use rtk_secrets::policy::{
-    ControllerEvidence, ControllerGrantKind, PolicyVerification, VerifiedControllerGrant,
+    ControllerEvidence, ControllerGrant, ControllerGrantKind, PolicyVerification, UsePolicy,
+    VerifiedControllerGrant,
 };
-use rtk_types::Outcome;
+use rtk_types::{Outcome, SpaceId, Timestamp};
+
+fn verify(
+    facts: &GrantFacts,
+    policy: &UsePolicy,
+    now: Timestamp,
+) -> Result<VerifiedControllerGrant> {
+    Ok(VerifiedControllerGrant::verify(
+        &facts.grant,
+        &ControllerEvidence {
+            creator: policy.creator,
+            key: facts.key,
+            human: facts.human,
+            separation: facts.separation,
+            user_verified: facts.user_verified,
+            ceremony_completed: facts.ceremony_completed,
+        },
+        now,
+    )?)
+}
+
+fn grant_entry(
+    space: SpaceId,
+    policy: &UsePolicy,
+    grant: &ControllerGrant,
+    reveal: bool,
+    now: Timestamp,
+) -> Result<UseLedgerEntry> {
+    let destination = match &grant.destination {
+        rtk_secrets::policy::Destination::Origin { origin, .. } => origin.clone(),
+        rtk_secrets::policy::Destination::Executable { digest, .. } => {
+            data_encoding::HEXLOWER.encode(digest)
+        }
+    };
+    Ok(UseLedgerEntry {
+        receipt: None,
+        readers: crate::state::ledger_readers(policy),
+        scope: Some(LedgerScope {
+            space,
+            principal: grant.creator,
+            generation: grant.generation,
+            grantee: Some(grant.recipient),
+            grant_digest: Some(rtk_proto::tagged_digest(
+                "ratatoskr.secret.grant-ledger/1",
+                grant,
+            )?),
+        }),
+        seq: 0,
+        use_class: None,
+        handle: grant.handle,
+        event: LedgerEvent::Grant,
+        use_name: grant.use_name.clone(),
+        destination,
+        stamp: None,
+        at: now,
+        outcome: None,
+        reveal_equivalent: reveal,
+        echo_detected: false,
+        attempt: None,
+        on_behalf_of: None,
+    })
+}
+
+fn existing<'a>(
+    state: &'a crate::state::State,
+    entry: &UseLedgerEntry,
+) -> Option<&'a Signed<UseLedgerEntry>> {
+    state.ledger.values().rev().find(|signed| {
+        signed.statement.event == LedgerEvent::Grant
+            && signed.statement.handle == entry.handle
+            && signed.statement.scope == entry.scope
+    })
+}
 
 impl Custodian {
+    /// D4. The creator need not hold a recipient envelope. The authenticated
+    /// gate supplies the facts from the completed ceremony, once per grant.
+    pub(crate) async fn record_activation(
+        &self,
+        space: SpaceId,
+        policy: &UsePolicy,
+        grants: &[GrantFacts],
+    ) -> Result<()> {
+        let now = self.now();
+        policy.validate(now)?;
+        let mut entries = std::collections::BTreeMap::new();
+        for facts in grants {
+            let verified = verify(facts, policy, now)?;
+            let grant = verified.grant();
+            let clause = policy.clause(&grant.use_name)?;
+            if clause.class != rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
+                || grant.expires != policy.expires
+                || !verified.permits(
+                    ControllerGrantKind::PassThrough,
+                    policy,
+                    grant.recipient,
+                    clause,
+                    now,
+                )
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let entry = grant_entry(space, policy, grant, true, now)?;
+            if entries
+                .insert((grant.recipient, grant.use_name.clone()), entry)
+                .is_some()
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+        self.transact(|txn, durable| {
+            for entry in entries.values() {
+                if existing(&durable.state, entry).is_none() {
+                    let signed = txn.record(&self.inner.keys, entry.clone())?;
+                    txn.put_unposted(signed.statement.seq, policy.creator);
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn record_controller_grant(&self, call: UseCall) -> Result<Signed<UseLedgerEntry>> {
         let now = self.now();
         let request = &call.passport.statement;
@@ -24,6 +144,7 @@ impl Custodian {
                 .handle(&request.handle)
                 .cloned()
                 .ok_or_else(|| Error::from(Outcome::NotFound))?;
+            self.check_feed(&record, self.now())?;
             let cell = durable
                 .state
                 .cells
@@ -66,18 +187,7 @@ impl Custodian {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let grant = VerifiedControllerGrant::verify(
-                &facts.grant,
-                &ControllerEvidence {
-                    creator: record.bundle.policy.creator,
-                    key: facts.key,
-                    human: facts.human,
-                    separation: facts.separation,
-                    user_verified: facts.user_verified,
-                    ceremony_completed: facts.ceremony_completed,
-                },
-                now,
-            )?;
+            let grant = verify(facts, &record.bundle.policy, now)?;
             if grant.grant().use_name != request.use_name
                 || grant.grant().recipient != cell.principal
             {
@@ -98,31 +208,20 @@ impl Custodian {
                 }
                 ControllerGrantKind::Reveal => return Err(Outcome::PolicyDenied.into()),
             };
-            let destination = match &grant.grant().destination {
-                rtk_secrets::policy::Destination::Origin { origin, .. } => origin.clone(),
-                rtk_secrets::policy::Destination::Executable { digest, .. } => {
-                    data_encoding::HEXLOWER.encode(digest)
-                }
-            };
+            let entry = grant_entry(
+                record.space,
+                &record.bundle.policy,
+                grant.grant(),
+                reveal,
+                now,
+            )?;
             txn.put_handle(request.handle, record);
-            txn.record(
-                &self.inner.keys,
-                UseLedgerEntry {
-                    seq: 0,
-                    use_class: None,
-                    handle: request.handle,
-                    event: LedgerEvent::Grant,
-                    use_name: request.use_name.clone(),
-                    destination,
-                    stamp: None,
-                    at: now,
-                    outcome: None,
-                    reveal_equivalent: reveal,
-                    echo_detected: false,
-                    attempt: None,
-                    on_behalf_of: request.on_behalf_of,
-                },
-            )
+            // Deduplicate only after the fresh passport, policy, authority and
+            // grant checks. A prior record confers no permission.
+            if let Some(previous) = existing(&durable.state, &entry) {
+                return Ok(previous.clone());
+            }
+            txn.record(&self.inner.keys, entry)
         })
         .await
     }

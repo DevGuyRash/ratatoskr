@@ -7,8 +7,8 @@ use rtk_broker::{BrokerError, BrokerResult, DeviceCodeReply, Listing, Pending};
 use rtk_types::{Outcome, PrincipalId};
 use zeroize::Zeroizing;
 
-/// The longest message but a page of a journal: an enrollment step with who asks.
-const STEP: usize = 8192 + 33;
+/// Limit on standing and listing requests. Journal pages and encrypted backups use the IPC frame bound.
+const STEP: usize = rtk_broker::ENROLLMENT_REQUEST_BYTES + 33;
 
 /// The parent only relays the broker's four private message types. It never
 /// accepts an authority operation chosen by a network client.
@@ -19,8 +19,8 @@ pub(crate) async fn relay(
     loop {
         let request = channel.recv_secret(protocol::MAX_FRAME).await?;
         let known = match request.first() {
-            Some(&JOURNAL) => true,
-            Some(&BROKER | &STANDING | &LISTING) => request.len() <= STEP,
+            Some(&JOURNAL | &BROKER) => true,
+            Some(&STANDING | &LISTING) => request.len() <= STEP,
             _ => false,
         };
         if !known {
@@ -45,7 +45,8 @@ pub(crate) async fn relay(
 }
 
 fn check_budget() -> std::time::Duration {
-    crate::supervisor::RestartPolicy::default().call_timeout
+    // Standing and journal lookups do not wait for a custodian exchange.
+    std::time::Duration::from_secs(10)
 }
 
 async fn bounded_call(call: impl Future<Output = DaemonResult<Secret>>) -> DaemonResult<Secret> {
@@ -69,6 +70,9 @@ struct DeviceCodeService {
     standing: tokio::sync::mpsc::Sender<Call>,
     /// Public listings must leave room for journal and enrollment requests.
     listings: tokio::sync::Semaphore,
+    transparency: tokio::sync::Semaphore,
+    feed_reads: tokio::sync::Mutex<()>,
+    witnesses: Option<(rtk_sdk::KtTrust, rtk_net::Network)>,
 }
 const LISTINGS: usize = 2;
 
@@ -110,6 +114,9 @@ impl DeviceCodeService {
                 queue,
                 standing,
                 listings: tokio::sync::Semaphore::new(LISTINGS),
+                transparency: tokio::sync::Semaphore::new(2),
+                feed_reads: tokio::sync::Mutex::new(()),
+                witnesses: None,
             },
             Calls {
                 queue: requests,
@@ -141,6 +148,45 @@ impl DeviceCodeService {
 }
 
 impl DeviceCodeService {
+    fn check_log(&self, note: &rtk_kt::CheckpointNote) -> BrokerResult<()> {
+        if let Some((trust, _)) = &self.witnesses {
+            if note.head().origin != trust.origin {
+                return Err(BrokerError::refused(Outcome::PolicyInputStale));
+            }
+            note.verify_log_signature(&trust.log_key)?;
+        }
+        Ok(())
+    }
+
+    // Run the witness requests here, outside the authority's serial IPC
+    // loop. Only the log itself can prove growth from a witness's last head.
+    async fn checkpoint(&self, note: rtk_kt::CheckpointNote) -> BrokerResult<Vec<u8>> {
+        let Some((trust, network)) = &self.witnesses else {
+            return Ok(note.as_bytes().to_vec());
+        };
+        self.check_log(&note)?;
+        let signed = rtk_broker::witnessing::cosign(
+            network,
+            &trust.witnesses,
+            &trust.log_key,
+            note,
+            || rtk_env::Clock::now(&rtk_env::SystemClock),
+            || Ok(()),
+            |old| async move {
+                let query = rtk_broker::TransparencyQuery::Consistency {
+                    size: old.size,
+                    root: old.root,
+                };
+                match self.ask(&JournalStep::Transparency(query)).await? {
+                    AuthorityResponse::Consistency(proof) => Ok(proof),
+                    _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+                }
+            },
+        )
+        .await?;
+        Ok(signed.as_bytes().to_vec())
+    }
+
     async fn ask(&self, step: &JournalStep) -> BrokerResult<AuthorityResponse> {
         let mut request = Zeroizing::new(vec![JOURNAL]);
         request.extend(rtk_codec::to_vec(step)?);
@@ -159,9 +205,21 @@ pub async fn enrollment_broker(mut context: crate::supervisor::RoleContext) -> D
         .state_directory
         .as_deref()
         .ok_or_else(|| Error::malformed("broker state"))?;
-    let config = rtk_broker::BrokerConfig::load(&state.join("authority/enrollment-broker.toml"))
-        .map_err(super::super::domain)?;
-    let (service, mut queue) = DeviceCodeService::channel();
+    let mut config =
+        rtk_broker::BrokerConfig::load(&state.join("authority/enrollment-broker.toml"))
+            .map_err(super::super::domain)?;
+    let (mut service, mut queue) = DeviceCodeService::channel();
+    let path = state.join("authority/connection.toml");
+    if path.try_exists()? {
+        let connection = crate::connection::read(&path)?;
+        if !connection.kt.witnesses.is_member_operated() {
+            let source = connection
+                .kt_source(std::sync::Arc::new(rtk_env::SystemClock))
+                .map_err(super::super::domain)?;
+            service.witnesses = Some((connection.kt, source.network));
+            config.state.member_operated_log = false;
+        }
+    }
     let broker =
         rtk_broker::launch_with_enrollment(&config, false, Some(std::sync::Arc::new(service)))
             .await
@@ -192,7 +250,7 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
         &self,
         principal: PrincipalId,
         device: rtk_types::DeviceId,
-    ) -> Pending<'_, BrokerResult<bool>> {
+    ) -> Pending<'_, BrokerResult<Option<bool>>> {
         Box::pin(async move {
             let mut request = Zeroizing::new(vec![STANDING]);
             request.extend(rtk_codec::to_vec(&(principal, device))?);
@@ -202,10 +260,9 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                 .await
                 .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
             match protocol::decode_reply(&body) {
-                Ok((AuthorityResponse::Done, None)) => Ok(true),
-                Err(e) if matches!(e.outcome, Outcome::NotAdmitted | Outcome::NotFound) => {
-                    Ok(false)
-                }
+                Ok((AuthorityResponse::Done, None)) => Ok(Some(true)),
+                Err(e) if e.outcome == Outcome::NotAdmitted => Ok(Some(false)),
+                Err(e) if e.outcome == Outcome::NotFound => Ok(None),
                 Err(e) => Err(BrokerError::from_outcome(&e)),
                 _ => Err(BrokerError::refused(Outcome::Malformed)),
             }
@@ -262,22 +319,27 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
             request.extend_from_slice(&body);
             let body = self.call(request).await?;
             let mut unread = None;
+            let mut status = None;
             let admission =
                 match protocol::unframe(&body).map_err(|e| BrokerError::from_outcome(&e))? {
                     (
                         protocol::Reply::Completed(AuthorityResponse::DeviceCodeAdmission {
+                            status: signed,
                             result,
                             authority,
                             proof,
                             recoveries,
                         }),
                         None,
-                    ) => Some(Listing {
-                        authority: *authority,
-                        device: result.certificate.statement.device,
-                        entry: proof.lookup.entry,
-                        recoveries,
-                    }),
+                    ) => {
+                        status = signed.map(|value| *value);
+                        Some(Listing {
+                            authority: *authority,
+                            device: result.certificate.statement.device,
+                            entry: proof.lookup.entry,
+                            recoveries,
+                        })
+                    }
                     (
                         protocol::Reply::Completed(AuthorityResponse::MemberDeclared {
                             posture,
@@ -329,6 +391,7 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
             Ok(DeviceCodeReply {
                 body,
                 admission,
+                status,
                 unread,
             })
         })
@@ -361,6 +424,41 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                 Err(error) => Err(error),
                 Ok(_) => Err(BrokerError::refused(Outcome::Malformed)),
             }
+        })
+    }
+    fn transparency(
+        &self,
+        query: rtk_broker::TransparencyQuery,
+    ) -> Pending<'_, BrokerResult<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            let _turn = self
+                .transparency
+                .try_acquire()
+                .map_err(|_| BrokerError::Overloaded {
+                    retry_after: rtk_types::DurationMs::from_secs(1),
+                })?;
+            match self.ask(&JournalStep::Transparency(query)).await? {
+                AuthorityResponse::Lookup(result) => match *result {
+                    rtk_kt::LookupResult::Found(lookup) => Ok(Some(rtk_codec::to_vec(&*lookup)?)),
+                    rtk_kt::LookupResult::NotFound => Ok(None),
+                },
+                AuthorityResponse::Checkpoint(Some(note)) => self.checkpoint(*note).await.map(Some),
+                AuthorityResponse::Consistency(proof) => Ok(Some(proof)),
+                _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+            }
+        })
+    }
+    fn feed_head(&self) -> Pending<'_, Option<rtk_kt::LogHead>> {
+        Box::pin(async {
+            // One relay slot at most. No witness calls on the feed path. A
+            // broker-signed head cannot replace direct witness observations.
+            let _turn = self.feed_reads.lock().await;
+            let step = JournalStep::Transparency(rtk_broker::TransparencyQuery::Checkpoint);
+            let AuthorityResponse::Checkpoint(Some(note)) = self.ask(&step).await.ok()? else {
+                return None;
+            };
+            self.check_log(&note).ok()?;
+            Some(note.head().clone())
         })
     }
     fn revoked(&self, from: u64) -> Pending<'_, BrokerResult<(u64, Vec<PrincipalId>)>> {
@@ -410,6 +508,28 @@ mod tests {
         for listing in asked {
             assert!(!listing.await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn public_log_reads_leave_room_for_the_revocation_feed() {
+        let (service, mut queue) = DeviceCodeService::channel();
+        let mut reads: Vec<_> = (0..2)
+            .map(|_| service.transparency(rtk_broker::TransparencyQuery::Checkpoint))
+            .collect();
+        for read in &mut reads {
+            assert!(futures::poll!(read).is_pending());
+        }
+        let third = service.transparency(rtk_broker::TransparencyQuery::Checkpoint);
+        assert!(matches!(
+            futures::poll!(third),
+            std::task::Poll::Ready(Err(BrokerError::Overloaded { .. }))
+        ));
+        // A feed may still ask the private relay for the existing checkpoint.
+        let mut head = service.feed_head();
+        assert!(futures::poll!(&mut head).is_pending());
+        let mut revoked = service.revoked(0);
+        assert!(futures::poll!(&mut revoked).is_pending());
+        let _held: Vec<_> = (0..4).map(|_| queue.queue.try_recv().unwrap()).collect();
     }
 
     #[tokio::test]
@@ -478,6 +598,6 @@ mod tests {
                 .send(protocol::reply_frame(&done, None).unwrap())
                 .is_ok()
         );
-        assert!(again.await.unwrap());
+        assert_eq!(again.await.unwrap(), Some(true));
     }
 }

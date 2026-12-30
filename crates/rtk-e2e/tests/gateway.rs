@@ -413,7 +413,15 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
         let header = view["authorization"].as_str().unwrap();
         let once = view["mode"] == "once";
         assert!(!curl.get(path).1.contains("The archive opens tomorrow"));
-        let fetch = || curl.run(path, Some(header), once.then_some(""));
+        let fetch = || {
+            let (status, body, guide) = curl.run_with(path, Some(header), once.then_some(""), None);
+            if once {
+                assert!(guide.is_empty());
+            } else {
+                assert!(guide.contains("L3 view repeatable") && guide.contains("Authorization"));
+            }
+            (status, body)
+        };
         let (status, body) = fetch();
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("The archive opens tomorrow"));
@@ -431,13 +439,37 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
         assert_eq!(curl.deposit(path, bearer, "let me in", None).0, 404);
     }
     assert_eq!(curl.deposit(path, Some(authorization), "", None).0, 400);
-    let first = curl.deposit(path, Some(authorization), "a first suggestion", Some("one"));
-    assert_eq!(first.0, 200, "{}", first.1);
+    // A lookup can end before the gateway gets the broker's signed receipt, even
+    // on a replay. Only a pending answer with the same key invites another POST.
+    let deposit = async |text: &str, key: Option<&str>, redemption: u32| {
+        let mut key = key.map(str::to_owned);
+        until("the gateway returns the deposit receipt", || {
+            let (status, body) = curl.deposit(path, Some(authorization), text, key.as_deref());
+            assert!(matches!(status, 200 | 202), "{status}: {body}");
+            let reply: Value = serde_json::from_str(&body).unwrap();
+            if status == 200 {
+                assert_eq!(
+                    reply,
+                    json!({"status": "accepted", "redemption": redemption})
+                );
+                return true;
+            }
+            assert_eq!(reply["status"], "pending");
+            let returned = reply["idempotency_key"].as_str().unwrap();
+            assert!(!returned.is_empty());
+            if let Some(original) = &key {
+                assert_eq!(original, returned);
+            } else {
+                key = Some(returned.to_owned());
+            }
+            false
+        })
+        .await;
+    };
+    deposit("a first suggestion", Some("one"), 1).await;
     // A client that lost the answer asks again, and leaves nothing twice.
-    let again = curl.deposit(path, Some(authorization), "a first suggestion", Some("one"));
-    assert_eq!(again, first);
-    let second = curl.deposit(path, Some(authorization), "a second suggestion", None);
-    assert_eq!(second.0, 200, "{}", second.1);
+    deposit("a first suggestion", Some("one"), 1).await;
+    deposit("a second suggestion", None, 2).await;
     let mut left = Vec::new();
     until("both suggestions are in the space", || {
         left = organization
@@ -445,12 +477,16 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
             .into_iter()
             .filter(|message| message["kind"] == "external")
             .collect();
+        assert!(left.len() <= 2, "{left:?}");
         left.len() == 2
     })
     .await;
-    for message in &left {
-        let text = message["text"].as_str().unwrap();
-        assert!(text.ends_with("suggestion"), "{message}");
+    for expected in ["a first suggestion", "a second suggestion"] {
+        assert!(
+            left.iter()
+                .any(|message| message["text"].as_str().unwrap().ends_with(expected)),
+            "{left:?}"
+        );
     }
     let target = json!({"kind": "link", "id": link});
     let explained = organization.operation("explain", &json!({"target": target, "diagram": false}));
@@ -487,6 +523,8 @@ async fn exercise(
     let (status, page) = curl.get("/");
     assert_eq!(status, 200);
     assert!(page.contains(OPERATOR) && page.contains(INFRASTRUCTURE));
+    assert!(page.contains("operator holds the secret values"));
+    assert!(page.contains("External tools remain X0"));
 
     // Read by REST and MCP, and only this thread.
     until("the delegate reads its thread", || {

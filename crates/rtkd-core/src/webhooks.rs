@@ -261,7 +261,7 @@ pub fn operation_descriptors() -> Result<Vec<rtk_policy::OperationDescriptor>> {
 }
 fn operation(stance: &Stance) -> &'static str {
     match stance {
-        Stance::AtMostOnce => "rtk.webhooks.egress.once",
+        Stance::AtMostOnce => crate::reconciler::WEBHOOK_ONCE,
         Stance::DuplicateTolerant => "rtk.webhooks.egress.tolerant",
         Stance::E2 { .. } => "rtk.webhooks.egress.keyed",
     }
@@ -586,13 +586,50 @@ impl WebhookWorker {
         gate: G,
     ) -> Self {
         let stop = CancellationToken::new();
-        let task = tokio::spawn(run(context, Arc::new(gate), stop.clone()));
+        let stopping = stop.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = run(context.clone(), Arc::new(gate), stopping.clone()) => {}
+                () = retire_pings(&context) => {}
+            }
+        });
         Self { stop, task }
     }
     /// Stop admitting rounds. A delivery in progress finishes.
     pub async fn shutdown(self) {
         self.stop.cancel();
         let _ = self.task.await;
+    }
+}
+
+// Run independently of delivery. Shutdown cancels pending journal reads.
+// The SDK remembers only completed spaces, so an interrupted pass can retry.
+async fn retire_pings(context: &DispatchContext) {
+    loop {
+        let pass = async {
+            let runtime = context.endpoint()?;
+            if !runtime
+                .endpoint()
+                .withdrawals()
+                .await
+                .map_err(crate::ops::domain)?
+                .iter()
+                .any(|w| w.statement.capability.as_str() == "webhook.ping")
+            {
+                return Ok::<_, Error>(false);
+            }
+            runtime
+                .sequencer()
+                .await?
+                .retire_withdrawn_pings()
+                .await
+                .map_err(crate::ops::domain)?;
+            Ok(true)
+        };
+        if matches!(pass.await, Ok(true)) {
+            return std::future::pending().await;
+        }
+        tokio::time::sleep(TICK).await;
     }
 }
 
@@ -1478,7 +1515,14 @@ impl Round<'_> {
         // lost with the broker as easily as with the sink.
         let standing = runner.standing(carrier, request).await.map_err(domain)?;
         match (result, standing) {
-            (Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }), _)
+            (
+                Ok(
+                    EffectOutcome::Done { .. }
+                    | EffectOutcome::DoneWithoutAnswer { .. }
+                    | EffectOutcome::Recovered { .. },
+                ),
+                _,
+            )
             | (_, EffectStanding::Done) => {
                 tracing::debug!(registration = %id, "webhook-delivered");
                 forget(self.context, self.endpoint(), carrier, hook, &job).await?;
@@ -1787,7 +1831,7 @@ fn answered(status: u16) -> CallResult {
     match status {
         200..=299 => CallResult::Done(response),
         // These say the sink did nothing.
-        400 | 401 | 403 | 404 | 410 | 413 | 422 => CallResult::Refused(response),
+        status if rtk_delivery::definite_refusal(status) => CallResult::Refused(response),
         _ => CallResult::Ambiguous(response),
     }
 }

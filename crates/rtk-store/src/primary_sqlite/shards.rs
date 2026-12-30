@@ -48,6 +48,12 @@ impl SqliteShardRouter {
             routes: Arc::default(),
         })
     }
+    /// Keep live object-journal hints on the deployment shard so that
+    /// relocating a space cannot lose its pending position.
+    pub fn object_journal_index(&self) -> Arc<dyn crate::ObjectJournalIndex> {
+        Arc::new(self.initial[0].clone())
+    }
+
     /// Apply `placements` as each space's sequencer lease is acquired: the lease is what fences
     /// every other writer while its state moves.
     pub fn with_placements(
@@ -234,6 +240,7 @@ impl SqliteShardRouter {
         }
         let location = path.clone();
         let shard = tokio::task::spawn_blocking(move || {
+            SqlitePrimaryStore::check_layout(&location)?;
             let database = Database::open_existing(&location, migrate)?;
             Ok::<_, StoreError>(SqlitePrimaryStore {
                 database,
@@ -329,6 +336,10 @@ impl PrimaryStore for SqliteShardRouter {
         )
         .await
     }
+    async fn generation(&self, space: SpaceId) -> StoreResult<Generation> {
+        self.routed(space, |shard| async move { shard.generation(space).await })
+            .await
+    }
     async fn advance_generation(
         &self,
         space: SpaceId,
@@ -377,6 +388,16 @@ impl PrimaryStore for SqliteShardRouter {
     }
 }
 impl JournalApplier for SqliteShardRouter {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        self.route(space)
+            .await?
+            .begin_mark(space, key, &self.initial[0])
+            .await
+    }
     type ApplyTxn = <SqlitePrimaryStore as JournalApplier>::ApplyTxn;
     async fn begin_apply(
         &self,
@@ -386,6 +407,16 @@ impl JournalApplier for SqliteShardRouter {
     ) -> StoreResult<Self::ApplyTxn> {
         self.at(scope, |shard| async move {
             shard.begin_apply(kind, scope, lease).await
+        })
+        .await
+    }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        self.at(Scope::Deployment, |shard| async move {
+            shard.revocations(after, limit).await
         })
         .await
     }

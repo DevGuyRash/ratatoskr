@@ -33,8 +33,9 @@ pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) 
 
 /// The link domain's part of applying a `LinkEnded` authority event: a tombstone that outlives
 /// even a restore from a backup older than the link's creation, the row's ending state, and the
-/// deletion of the ciphertext and of every deposit still waiting on it. An assembler whose own authority applier handles every other category
-/// calls this from its `LinkEnded` arm so that revocation and replay agree.
+/// deletion of the ciphertext and of every deposit and reservation still waiting on it. An
+/// assembler whose own authority applier handles every other category calls this from its
+/// `LinkEnded` arm so that revocation and replay agree.
 pub async fn apply_link_end<T: ApplyTxn>(
     tx: &mut T,
     link: LinkId,
@@ -61,6 +62,7 @@ pub async fn apply_link_end<T: ApplyTxn>(
         tx.put_sequenced(StateTable::Registers, row_key(link), encode(&row)?)
             .await?;
         crate::queue::end_waiting(tx, row.declaration.space, link).await?;
+        crate::tickets::end_waiting(tx, row.declaration.space, link).await?;
     }
     Ok(())
 }
@@ -351,9 +353,20 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         facts: impl std::future::Future<Output = Result<ActionFacts>>,
         broker: &BrokerSigner<'_>,
     ) -> Result<http::Response<Zeroizing<Vec<u8>>>> {
+        self.serve_matching(request, facts, broker, None).await
+    }
+
+    /// Check the requested representation under the same fence as the read and receipt.
+    pub async fn serve_matching(
+        &self,
+        request: ServeRequest<'_>,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
+        broker: &BrokerSigner<'_>,
+        required: Option<crate::linkbox::ViewKind>,
+    ) -> Result<http::Response<Zeroizing<Vec<u8>>>> {
         let result = uniform(async {
             let facts = facts.await?;
-            self.serve_inner(request, &facts, broker).await
+            self.serve_inner(request, &facts, broker, required).await
         })
         .await;
         match result {
@@ -366,6 +379,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         request: ServeRequest<'_>,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
+        required: Option<crate::linkbox::ViewKind>,
     ) -> Result<http::Response<Zeroizing<Vec<u8>>>> {
         if !facts.rate_allowed {
             return Err(Error::new(Outcome::Overloaded, "link rate limit"));
@@ -389,6 +403,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .ok_or_else(Error::hidden)?;
         let mut row: LinkRecord = decode(&bytes)?;
         row.check(facts, now)?;
+        if required.is_some() && required != row.view_kind {
+            return Ok(pages::response(406, "text/plain", Vec::new()));
+        }
         if (request.method == Method::Get && row.declaration.mode == RetrievalMode::Once)
             || row.declaration.level == LinkLevel::L0
         {
@@ -435,8 +452,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         begin_effect();
         tx.commit().await?;
-        Ok(pages::response(
-            200,
+        Ok(pages::object(
+            request.method,
+            &row.declaration,
             "application/octet-stream",
             body.to_vec(),
         ))
@@ -950,12 +968,14 @@ pub async fn lookup_until<T>(
     deadline: tokio::time::Instant,
     operation: impl std::future::Future<Output = T>,
 ) -> Option<T> {
+    // Each wrapper would hold the operation twice, as its argument and as what it awaits. A nested
+    // serving call then takes more of its thread's stack than there is.
+    let mut operation = Box::pin(operation);
     if EFFECT.try_with(|_| ()).is_ok() {
         return Some(operation.await);
     }
     EFFECT
         .scope(std::cell::Cell::new(false), async {
-            tokio::pin!(operation);
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => {
@@ -976,6 +996,7 @@ pub async fn lookup_until<T>(
 pub(crate) async fn uniform<T>(
     operation: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
+    let operation = Box::pin(operation);
     if EFFECT.try_with(|_| ()).is_ok() {
         return operation.await;
     }

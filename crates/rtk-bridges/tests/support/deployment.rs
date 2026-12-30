@@ -30,6 +30,8 @@ pub struct Held {
     pub spaces: Vec<rtk_types::SpaceId>,
     /// Only from the client's own next change of the space's group on.
     pub from_commit: bool,
+    /// Only what follows the next control of this device that the client gets.
+    pub after_control: Option<rtk_types::DeviceId>,
 }
 /// A client's connection that hears everything but what the broker has sequenced in a held space.
 /// That waits, in order, until the space is let go, so a test decides when a member learns what
@@ -46,6 +48,7 @@ impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Holding<C> {
             inner,
             held: self.held.subscribe(),
             committed: Default::default(),
+            controlled: false,
             waiting: Default::default(),
         };
         Ok((transport, exporter))
@@ -56,10 +59,16 @@ pub struct HoldingTransport<T> {
     held: tokio::sync::watch::Receiver<Held>,
     /// The spaces whose group the client changed since anything was held.
     committed: std::collections::BTreeSet<rtk_types::SpaceId>,
+    /// Whether the control that is waited for has come since anything was held.
+    controlled: bool,
     waiting: std::collections::VecDeque<rtk_proto::Frame>,
 }
 /// The space `frame` tells of something sequenced in.
 fn sequenced_in(frame: &rtk_proto::Frame) -> Option<rtk_types::SpaceId> {
+    // The end of a cursor page cannot overtake its withheld deliveries.
+    if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
+        return Some(end.space);
+    }
     let accepted = frame.open::<rtk_proto::SendAccepted>();
     let annotation = accepted.map(|accepted| accepted.annotation).or_else(|_| {
         frame
@@ -87,6 +96,7 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for HoldingTranspor
             let held = self.held.borrow_and_update().clone();
             if held.spaces.is_empty() {
                 self.committed.clear();
+                self.controlled = false;
             }
             if held.spaces.is_empty()
                 && let Some(frame) = self.waiting.pop_front()
@@ -99,6 +109,12 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for HoldingTranspor
                     let waits = sequenced_in(&frame).is_some_and(|space| {
                         held.spaces.contains(&space)
                             && (!held.from_commit || self.committed.contains(&space))
+                            && (held.after_control.is_none() || self.controlled)
+                    });
+                    self.controlled |= frame.open::<rtk_proto::Deliver>().is_ok_and(|sent| {
+                        let header = &sent.header.statement;
+                        header.kind == rtk_types::Kind::Control
+                            && held.after_control == Some(header.sender_device)
                     });
                     if !waits {
                         return Ok(frame);
@@ -160,6 +176,7 @@ impl Deployment {
                 link_webhook_log_retention: "test lifetime".into(),
                 join_request_retention: "test lifetime".into(),
                 call_metadata_retention: "test lifetime".into(),
+                encryption_layer: None,
                 at_rest_encryption: "test fixture only".into(),
                 backup_retention_days: None,
                 legal_demand_policy: "test fixture only".into(),
@@ -260,6 +277,21 @@ impl Deployment {
         joiner: &sdk::Member,
         space: rtk_types::SpaceId,
     ) {
+        self.admit_member(owner, owner_client, joiner, space).await;
+        sdk::eventually(&joiner.endpoint, || async {
+            joiner.endpoint.create_space_locator(space).await.is_ok()
+        })
+        .await;
+    }
+
+    /// Commit the new roster and accept the welcome, before locator key delivery.
+    pub async fn admit_member(
+        &self,
+        owner: &sdk::Member,
+        owner_client: &BrokerClient,
+        joiner: &sdk::Member,
+        space: rtk_types::SpaceId,
+    ) {
         let invitation = owner
             .endpoint
             .invite(space, joiner.principal)
@@ -284,10 +316,6 @@ impl Deployment {
             .unwrap();
         let welcome = owner.endpoint.welcome(pending).await.unwrap();
         joiner.endpoint.accept_welcome(welcome).await.unwrap();
-        sdk::eventually(&joiner.endpoint, || async {
-            joiner.endpoint.create_space_locator(space).await.is_ok()
-        })
-        .await;
     }
 }
 
@@ -353,5 +381,25 @@ impl Deployment {
     ) {
         owner.endpoint.publish_space(client, space).await.unwrap();
         client.flush();
+    }
+}
+
+/// The system clock plus an offset the test can move forward: time passes as it does for the
+/// other endpoints, and a test can add more.
+#[derive(Clone, Default)]
+pub struct OffsetClock(Arc<std::sync::atomic::AtomicU64>);
+impl OffsetClock {
+    pub fn advance(&self, by: rtk_types::DurationMs) {
+        self.0
+            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl rtk_env::Clock for OffsetClock {
+    fn now(&self) -> rtk_types::Timestamp {
+        rtk_env::SystemClock
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_millis(
+                self.0.load(std::sync::atomic::Ordering::SeqCst),
+            ))
     }
 }

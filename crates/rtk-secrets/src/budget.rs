@@ -589,7 +589,12 @@ impl RateWindow {
             self.uses.pop_front();
         }
         if self.uses.len() as u64 >= rate.count {
-            return Err(Error::denied("per-custodian rate exhausted"));
+            return Err(Error::new(
+                Outcome::SecretUseDenied {
+                    reason: Some(rtk_types::SecretUseDeniedReason::RateLimit),
+                },
+                "per-custodian rate exhausted",
+            ));
         }
         self.uses.push_back(now);
         self.last = Some(now);

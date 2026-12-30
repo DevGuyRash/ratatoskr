@@ -6,7 +6,7 @@ use crate::{DelegateRegistration, DelegateService, Error, Gateway, Result, launc
 use rtk_sdk::services::{
     api::{OperationId, Request, dto},
     crypto::{self, rand_core::RngCore},
-    ipc, policy,
+    ipc, labels, policy,
     proto::DerivativeValue,
     types::{
         DelegateClass, HasOutcome, Outcome, PrincipalId, ProposalId, RequestId, SpaceId, Timestamp,
@@ -51,7 +51,7 @@ impl Parent {
         let output = tokio::net::unix::pipe::OpenOptions::new()
             .open_sender("/dev/stdout")
             .map_err(|_| Error::from(Outcome::TargetUnavailable))?;
-        let bytes = ipc::read_frame(&mut input, LIMIT)
+        let (_, bytes) = ipc::read_call(&mut input, LIMIT)
             .await
             .map_err(|e| Error::from(e.outcome()))?;
         let Request::GatewayStart(start) =
@@ -86,7 +86,7 @@ impl Parent {
 
     pub async fn serve(&mut self, gateway: &Arc<Gateway>, config: &GatewayConfig) -> Result<()> {
         loop {
-            let bytes = match ipc::read_frame(&mut self.input, LIMIT).await {
+            let (diagnostics, bytes) = match ipc::read_call(&mut self.input, LIMIT).await {
                 Ok(bytes) => bytes,
                 Err(ipc::IpcError::UnexpectedEof) => return Ok(()),
                 Err(error) => return Err(Error::from(error.outcome())),
@@ -99,7 +99,16 @@ impl Parent {
                     self.stopped = true;
                     return Ok(());
                 }
-                request => manage(gateway, config, request).await,
+                request => {
+                    diagnostics
+                        .operation(operation as usize)
+                        .scope(rtk_sdk::services::env::log::observe(
+                            rtk_sdk::services::env::log::Step::Gateway,
+                            None,
+                            manage(gateway, config, request),
+                        ))
+                        .await
+                }
             };
             self.send(operation, result).await?;
         }
@@ -400,9 +409,11 @@ async fn create(
     else {
         return Err(Outcome::UnsupportedForReachClass.into());
     };
-    // This gateway's custodian and its remote tools stay below the floor for secret uses (§7.11).
     if !input.secrets.is_empty() {
-        return Err(Outcome::UnsupportedForReachClass.into());
+        gateway.custodian.conformance().await?;
+        if gateway.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3 {
+            return Err(Outcome::UnsupportedForReachClass.into());
+        }
     }
     let space = gateway.endpoint.space_info(input.space).await?;
     // Members read this name beside what the delegate writes. It is no member's (§10.6).
@@ -429,7 +440,18 @@ async fn create(
     gateway.broker.flush();
     let token =
         policy::CapabilityToken::from_bytes(capability.0).map_err(|e| Error::from(e.outcome()))?;
+    let mut gifts = Vec::new();
+    for handle in input.secrets.into_iter().collect::<BTreeSet<_>>() {
+        gifts.push(
+            gateway
+                .endpoint
+                .gateway_secret(input.space, handle)
+                .await?
+                .gift,
+        );
+    }
     let registration = DelegateRegistration {
+        gifts,
         principal,
         holder: gateway.endpoint.device_key(),
         signature_key: None,
@@ -498,15 +520,13 @@ fn delegate_view(
         space: delegate.space,
         threads: delegate.threads.iter().copied().collect(),
         rights: delegate.rights.iter().cloned().collect(),
-        secrets: Vec::new(),
+        secrets: delegate.gifts.iter().map(|gift| gift.handle).collect(),
         expires: delegate.expires.unwrap_or(Timestamp::UNIX_EPOCH),
         state,
         credential_proposal,
         credential_file: None,
         started: false,
-        isolation: "isolated by the gateway's process and network boundary; compromise of the \
-                    gateway exposes every delegate under it"
-            .into(),
+        isolation: labels::catalog::GATEWAY_ISOLATION.into(),
         isolation_unavailable: None,
         exit: None,
         output: None,

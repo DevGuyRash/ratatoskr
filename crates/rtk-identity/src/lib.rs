@@ -36,12 +36,16 @@ mod error;
 mod external;
 mod fido_recovery;
 mod handles;
+pub mod history;
 mod join;
 mod journal;
+mod known;
 mod markings;
+mod objections;
 mod openpgp;
 mod org;
 mod pairing;
+mod recertification;
 mod recovery;
 mod renewal;
 mod rotation;
@@ -74,13 +78,14 @@ pub use core::{
     verify_custodian_key_certificate, verify_principal_credential,
 };
 pub use enrollment::{
-    DEVICE_LINK_OFFER, DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentAuthentication,
-    EnrollmentClaim, EnrollmentMode, EnrollmentProof, EnrollmentTicket, EnrollmentTicketId,
-    EnrollmentToken, FIRST_DEVICE_AUTHENTICATION, FirstDeviceAuthentication, FirstDeviceCeremony,
-    HumanEnrollmentPlan, LinkApproval, LinkInvitation, LinkOffer, RecoveryAdmission, RecoveryProof,
-    RecoveryRequest, RecoverySignerBinding, TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT,
-    TicketClaim, TicketGrant, TicketIssuer, TicketPresentation, link_comparison, link_transcript,
-    prepare_human_enrollment, validate_device_link, verify_link_offer,
+    DEVICE_LINK_OFFER, DeviceAdmissionProof, DeviceLinkRequest, DeviceProof, ENROLLMENT_PROOF,
+    EnrollmentAuthentication, EnrollmentClaim, EnrollmentMode, EnrollmentProof, EnrollmentTicket,
+    EnrollmentTicketId, EnrollmentToken, FIRST_DEVICE_AUTHENTICATION, FirstDeviceAuthentication,
+    FirstDeviceCeremony, HumanEnrollmentPlan, LinkApproval, LinkEvidence, LinkInvitation,
+    LinkOffer, PrincipalStatus, RecoveryAdmission, RecoveryProof, RecoveryRequest,
+    RecoverySignerBinding, TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT, TicketClaim, TicketGrant,
+    TicketIssuer, TicketPresentation, link_comparison, link_transcript, prepare_human_enrollment,
+    validate_device_link, verify_link_offer,
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;
@@ -96,9 +101,10 @@ pub use journal::{
     IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
     RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
     RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
-    StatementState, replay_custody, replay_identity, replay_recoveries, void_changes,
+    StatementState, replay_custody, replay_identity, replay_recoveries,
 };
 pub use markings::*;
+pub use objections::{ContestedDevices, JournalIndex, Objections};
 pub use openpgp::OpenPgpCert;
 pub use org::{
     IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, OrgRootRotation,
@@ -106,6 +112,9 @@ pub use org::{
     check_external_binding_lifetime,
 };
 pub use pairing::pairing;
+pub use recertification::{
+    CarriedDecision, IdentitySequenced, recertified, same_statement as same_decision,
+};
 pub use recovery::{
     BACKUP_KEY_BINDING, BackupKeyBinding, CodeChangeRequest, KeyAdmissionStatus, RecoveryAuthority,
     RecoveryCode, RecoveryCodeStore, RecoveryDecision, RecoveryEvent, RecoveryEventKind,

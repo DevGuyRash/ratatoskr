@@ -63,6 +63,7 @@ fn operator_statement(pki: &common::Pki) -> rtk_kt::SignedOperatorStatement {
             join_request_retention: "30 days".into(),
             call_metadata_retention: "none".into(),
             roles: Default::default(),
+            encryption_layer: None,
             at_rest_encryption: "encrypted disk".into(),
             backup_retention_ms: None,
             legal_demand_policy: "published".into(),
@@ -277,6 +278,15 @@ async fn a_delegate_capability_is_scoped_to_its_threads() {
 /// (§3.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
+    renewal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawal_stops_automatic_derivative_renewal() {
+    renewal(true).await;
+}
+
+async fn renewal(withdraw: bool) {
     use rtk_proto::{DerivativePolicy, DerivativeValue};
     let start = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() - 3 * 60 * 60 * 1000;
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
@@ -317,6 +327,32 @@ async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
         assert_eq!(standing().await, decided);
     }
 
+    if withdraw {
+        // The previous renewal must be applied: a pending decision would
+        // independently prevent renewal, even with a usable manifest.
+        let generation = async || {
+            endpoint
+                .consent_projections(space, [alice.principal].into())
+                .await
+                .unwrap()
+                .fresh(
+                    alice.principal,
+                    space,
+                    endpoint.now(),
+                    DurationMs::from_days(1),
+                )
+                .map(|p| p.cg)
+        };
+        common::eventually(endpoint, || async { generation().await == Some(3) }).await;
+        alice.withdraw_manifest(&pki).await;
+        clock.advance(DurationMs::from_mins(31));
+        assert!(!renew().await);
+        assert_eq!(standing().await, DerivativePolicy::default());
+        assert_eq!(generation().await, Some(3));
+        client.close().await;
+        return;
+    }
+
     // Taken back, it is no default any more and nothing renews it.
     let published = endpoint
         .publish_derivative_consent(space, DerivativeValue::WithinSpace)
@@ -326,5 +362,122 @@ async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
     clock.advance(DurationMs::from_mins(31));
     assert_eq!(standing().await, DerivativePolicy::default());
     assert!(!renew().await);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawal_stops_a_queued_derivative_grant_on_reconnect() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 12_522, PrincipalKind::Human).await;
+    let endpoint = &alice.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
+        .await
+        .unwrap();
+    let broker = pki.sqlite_broker();
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.close().await;
+    let queued = endpoint
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    alice.withdraw_manifest(&pki).await;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    assert_eq!(
+        client
+            .wait_accepted(queued, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityWithdrawn {
+            id: "consent.manifest".parse().unwrap()
+        }
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_labels_name_only_the_operator_of_a_custodian() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 12_530, PrincipalKind::Human).await;
+    let gateway = Member::enroll_with_custody(
+        &pki,
+        12_531,
+        PrincipalKind::Service,
+        pki.feeds(1),
+        KeyCustody::OperatedBy(party("Acme Gateways")),
+    )
+    .await;
+    common::introduce(&owner, &gateway).await;
+    let sdk = &owner.endpoint;
+    let client = BrokerClient::start(sdk.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    for custodian in [owner.principal, gateway.principal] {
+        let space = sdk
+            .create_named_space(
+                pki.template(SpaceTemplate::Team),
+                SpaceKind::Group,
+                rtk_sdk::space_management::CreationOptions {
+                    name: "Archive".into(),
+                    policy: None,
+                    confidentiality: rtk_types::Confidentiality::Sealed,
+                    discoverability: rtk_types::Discoverability::Private,
+                    retention: None,
+                    default_burn: None,
+                    group: rtk_mls::GroupPolicy {
+                        history: rtk_mls::HistoryPolicy::Archive {
+                            custodians: [custodian].into(),
+                            retention: DurationMs::from_days(7),
+                        },
+                        ..Default::default()
+                    },
+                    witness_k: None,
+                    kt_max_staleness: None,
+                    verified_within: None,
+                },
+            )
+            .await
+            .unwrap();
+        gateway
+            .endpoint
+            .prepare_join_egress(declaration(&gateway, space, "Acme hosting account"))
+            .await
+            .unwrap();
+        let pending = sdk
+            .admit(offer(&owner, &gateway, space).await.unwrap())
+            .await
+            .unwrap();
+        client.wait_accepted(pending.commit, WAIT).await.unwrap();
+        gateway
+            .endpoint
+            .accept_welcome(sdk.welcome(pending).await.unwrap())
+            .await
+            .unwrap();
+        let notice = "Acme Gateways can read archived content.";
+        for endpoint in [sdk, &gateway.endpoint] {
+            let view = endpoint.space_info(space).await.unwrap();
+            assert_eq!(
+                view.label_text.contains(notice),
+                custodian == gateway.principal
+            );
+        }
+        let said = sdk
+            .publish_gateway_inventory(space, Vec::new(), [party("Acme Gateways")].into())
+            .await
+            .unwrap();
+        client.wait_accepted(said, WAIT).await.unwrap();
+        let inventory = sdk.space_inventories(space).await.unwrap();
+        assert_eq!(
+            inventory
+                .combinations
+                .reductions
+                .iter()
+                .any(|rule| rule.id.as_str() == "LR-03"),
+            custodian == gateway.principal
+        );
+    }
     client.close().await;
 }

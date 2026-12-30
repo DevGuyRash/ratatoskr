@@ -61,6 +61,28 @@ async fn conforming_system_answers_outcome_lookups_by_key() {
 }
 
 #[tokio::test]
+async fn a_lookup_outage_exposes_neither_success_nor_absence_and_preserves_keys() {
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, LONG).await;
+    fake.set_lookup_outage(true);
+    assert_eq!(effect(&ca, &fake, Some("done")).await.status, 200);
+    for key in ["done", "missing"] {
+        assert_eq!(common::get(&ca, &fake.outcome_url(key)).await.status, 503);
+    }
+    assert_eq!(fake.set_lookup_outage(false), 3);
+    assert_eq!(
+        common::get(&ca, &fake.outcome_url("done")).await.status,
+        200
+    );
+    assert_eq!(
+        common::get(&ca, &fake.outcome_url("missing")).await.status,
+        404
+    );
+    assert_eq!(fake.counts().performed, 1);
+    assert_eq!(fake.counts().lookups, 4);
+}
+
+#[tokio::test]
 async fn conforming_system_refuses_a_request_without_a_key() {
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, LONG).await;

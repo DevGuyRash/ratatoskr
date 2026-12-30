@@ -1,10 +1,12 @@
 #![cfg(unix)]
 //! A team on several machines through the shipped programs alone (PRD §4.1 to §4.6, §7.6, §18.1,
 //! §19, §20.1): what `docs/operations.md` tells an operator to type, typed. Each machine is its own
-//! state directory and working directory. This test writes no state file itself: everything on a
-//! machine was made there by a command or carried to it as a person would carry it.
+//! state directory and working directory. The compatibility test removes a layout marker to
+//! represent an earlier development database. Other state comes from the shipped programs.
 #[path = "support/first_device.rs"]
 mod first_device;
+#[path = "support/journal_witness.rs"]
+mod journal_witness;
 #[cfg(target_os = "linux")]
 #[path = "support/lost_server.rs"]
 mod lost_server;
@@ -14,6 +16,8 @@ mod second_device;
 #[path = "support/server_copies.rs"]
 mod server_copies;
 
+#[path = "support/security_key.rs"]
+mod security_key;
 use first_device::Enrolling;
 use serde_json::{Value, json};
 use std::{
@@ -61,6 +65,7 @@ impl Drop for Service {
 }
 
 struct Machine {
+    partners: bool,
     disk: tempfile::TempDir,
     state: PathBuf,
     /// A file with this machine's ID, where the test needs one that differs.
@@ -74,6 +79,7 @@ impl Machine {
             disk,
             state,
             id: None,
+            partners: false,
         }
     }
     /// A machine that another ID tells apart from every other one.
@@ -85,7 +91,24 @@ impl Machine {
         machine.id = Some(file);
         machine
     }
+    fn for_partners(mut self) -> Self {
+        self.partners = true;
+        self
+    }
     fn command(&self, program: PathBuf) -> Command {
+        let mut daemon = rtkd();
+        let mut program = program;
+        if self.partners {
+            let features = &["rtkd-core/test-support"];
+            let is_daemon = program == daemon;
+            daemon = rtk_testkit::bin_path_with_features("rtkd", "rtkd", features);
+            program = if is_daemon {
+                daemon.clone()
+            } else {
+                assert_eq!(program, rtk());
+                rtk_testkit::bin_path_with_features("rtk-cli", "rtk", features)
+            };
+        }
         let mut command = match &self.id {
             None => Command::new(program),
             Some(id) => {
@@ -99,8 +122,11 @@ impl Machine {
         command
             .current_dir(self.disk.path())
             .env_clear()
-            .env("RTKD_BIN", rtkd())
+            .env("RTKD_BIN", daemon)
             .env("RUST_LOG", "warn");
+        if self.partners {
+            command.env("RTK_E2E_PARTNERS", "1");
+        }
         command
     }
     /// Run `rtk` on this machine and return its whole JSON answer.
@@ -161,11 +187,15 @@ impl Machine {
         }
     }
     fn daemon(&self) -> Service {
+        self.daemon_with_stderr(Stdio::inherit())
+    }
+    fn daemon_with_stderr(&self, stderr: Stdio) -> Service {
         let child = self
             .command(rtk())
             .arg("--state-dir")
             .arg(&self.state)
             .args(["daemon", "run"])
+            .stderr(stderr)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
@@ -203,7 +233,12 @@ impl Machine {
         let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
         let shown = self.rtk(&["confirm", proposal]);
         let decision = shown["reply"]["reason"].as_str().unwrap();
-        assert!(decision.contains(member), "{decision}");
+        let (hints, signed) = decision
+            .split_once("\nDecision covered by the code:\n")
+            .unwrap();
+        assert!(hints.starts_with("Local hints only (not covered by the code)"));
+        assert!(hints.contains(member), "{hints}");
+        assert!(signed.contains(member), "{signed}");
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let confirmed = self.rtk(&["confirm", proposal, "--code", code]);
         assert_eq!(
@@ -318,7 +353,10 @@ impl Server {
     }
     /// A new machine whose user compared the connection file with what the operator told them.
     fn join(&self) -> Machine {
-        let machine = Machine::new();
+        let machine = Machine {
+            partners: self.machine.partners,
+            ..Machine::new()
+        };
         let file = machine.receive(&self.directory.join("connection.toml"), "connection.toml");
         let shown = machine.rtk(&["connect", &file]);
         assert_eq!(shown["installed"], false);
@@ -408,18 +446,26 @@ impl Server {
 /// `rtkd device enroll` on `machine`. The page has one port on a computer, and these machines share
 /// one: it is this person's as long as the file is held.
 fn enrolling(machine: &Machine) -> (std::fs::File, Enrolling) {
+    (page_lock(), Enrolling::start(enroll_command(machine)))
+}
+
+fn page_lock() -> std::fs::File {
     let page = std::fs::File::create(
         Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
     )
     .unwrap();
     page.lock().unwrap();
+    page
+}
+
+fn enroll_command(machine: &Machine) -> Command {
     let mut command = machine.command(rtkd());
     command
         .args(["device", "enroll", "--state-dir"])
         .arg(&machine.state)
         .arg("--invitation")
         .arg(machine.invitation());
-    (page, Enrolling::start(command))
+    command
 }
 
 /// How long an introduction takes at most. An entry of the log counts once its witnesses signed it,
@@ -447,26 +493,35 @@ fn open_direct(from: &Machine, to: &str) -> String {
 fn say(from: &Machine, space: &str, text: &str) {
     let sent = from.rtk(&["send", "--space", space, "--text", text]);
     assert!(
-        sent["reply"]["status"] == "completed" || sent["reply"]["outcome"] == "durably-queued",
+        sent["reply"]["status"] == "completed"
+            || matches!(
+                sent["reply"]["outcome"].as_str(),
+                Some("durably-queued" | "verification-stale")
+            ),
         "{sent}"
     );
 }
 fn hears(machine: &Machine, text: &str) {
     let query = json!({"query": text, "page": {"limit": 10}}).to_string();
-    machine.wait_for(&["message", "search", "--args", &query], |found| {
-        found.to_string().contains(text).then_some(())
-    });
+    machine.wait_within(
+        INTRODUCED,
+        &["message", "search", "--args", &query],
+        |found| found.to_string().contains(text).then_some(()),
+    );
 }
 
 #[test]
 fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
+    let port = rtk_testkit::free_port();
     let server = Server::set_up_with(
         Machine::new(),
-        rtk_testkit::free_port(),
+        port,
         "example.org",
         &[
             "--at-rest-encryption",
             "LUKS2 on both volumes",
+            "--encryption-layer",
+            "volume",
             "--backup-retention-days",
             "13",
         ],
@@ -478,6 +533,15 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "hello from the first machine");
     hears(&bob, "hello from the first machine");
+    let view = bob.done(&[
+        "space",
+        "get",
+        "--args",
+        &json!({"space": space}).to_string(),
+    ]);
+    let label = view["label_text"].as_str().unwrap();
+    let statement = format!("https://127.0.0.1:{port}/v1/operator-statement");
+    assert_eq!(label.matches(&statement).count(), 1, "{label}");
     let inventory = bob.done(&[
         "space",
         "inventory",
@@ -485,6 +549,8 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         &json!({"space": space}).to_string(),
     ]);
     let storage = inventory["operator_statements"].to_string();
+    assert!(storage.contains("§19 storage: declared"), "{storage}");
+    assert!(storage.contains(&statement), "{storage}");
     assert!(storage.contains("LUKS2 on both volumes"), "{storage}");
     assert!(
         storage.contains("up to 13 days after deletion"),
@@ -497,7 +563,9 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let explained = bob.done(&["explain", "message", &id]);
     let limits = explained["detail"]["message"]["disclosures"]["limits"].to_string();
     assert!(
-        limits.contains("LUKS2 on both volumes") && limits.contains("up to 13 days after deletion"),
+        limits.contains("§19 storage: declared")
+            && limits.contains("LUKS2 on both volumes")
+            && limits.contains("up to 13 days after deletion"),
         "{limits}"
     );
     say(&bob, &space, "hello back from the second machine");
@@ -518,6 +586,25 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     std::fs::write(&invitation, server.invitation(&[])).unwrap();
     let with = format!("@{}", invitation.display());
     let carol = ada.done(&["--agent", "carol", "up", "--ticket", &with]);
+    let nested = ada.disk.path().join("work/carol/src");
+    std::fs::create_dir_all(&nested).unwrap();
+    let output = ada
+        .command(rtk())
+        .current_dir(nested)
+        .args(["--json", "--state-dir"])
+        .arg(&ada.state)
+        .arg("inbox")
+        .output()
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    assert!(
+        refused["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("another agent"),
+        "{refused}"
+    );
     let carol = carol["principal"].as_str().unwrap();
     // The operator gives names in the organization's domain (§13.9). Bob starts a conversation with
     // one, and nobody finds a name that was never given or was given up.
@@ -577,14 +664,23 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     ada.review_consent(&["--agent", "carol"]);
     let space = open_direct(&bob, "carolyn@example.org");
     say(&bob, &space, "welcome to the first machine");
-    let query = json!({"query": "welcome", "page": {"limit": 10}}).to_string();
-    let args = ["--agent", "carol", "message", "search", "--args", &query];
-    ada.wait_for(&args, |found| {
-        found
-            .to_string()
-            .contains("welcome to the first machine")
-            .then_some(())
-    });
+    let carol_hears = |text: &str| {
+        let query = json!({"query": text, "page": {"limit": 10}}).to_string();
+        let args = ["--agent", "carol", "message", "search", "--args", &query];
+        ada.wait_for(&args, |found| {
+            found.to_string().contains(text).then_some(())
+        });
+    };
+    carol_hears("welcome to the first machine");
+
+    // The machine starts while the server is away. Once the server is there again, every agent of
+    // the machine is reached, and nobody has to bring one up.
+    ada_daemon.stop();
+    running.stop();
+    let ada_daemon = ada.daemon();
+    let running = server.run();
+    say(&bob, &space, "the server is back");
+    carol_hears("the server is back");
 
     ada_daemon.stop();
     bob_daemon.stop();
@@ -596,7 +692,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         .map(|entry| entry.unwrap().path())
         .find(|agent| std::fs::read(agent.join("name")).unwrap() == b"carol")
         .unwrap();
-    for state in [ada.state.clone(), bob.state.clone(), further] {
+    for state in [ada.state.clone(), bob.state.clone(), further.clone()] {
         let output = ada
             .command(rtkd())
             .args(["transparency-status", "--state-dir"])
@@ -605,8 +701,21 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
             .unwrap();
         let seen: Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| panic!("{state:?}: {}", String::from_utf8_lossy(&output.stderr)));
-        assert_eq!(seen["state"], "Fresh", "{state:?}: {seen}");
-        assert_eq!(seen["alerts"], json!([]), "{state:?}: {seen}");
+        // Carol looked again when her machine was back, and is told of the names the operator gave
+        // her, which she did not add herself.
+        let (expected, names): (_, &[_]) = if state == further {
+            ("Alert", &["carol@example.org", "carolyn@example.org"])
+        } else {
+            ("Fresh", &[])
+        };
+        assert_eq!(seen["state"], expected, "{state:?}: {seen}");
+        let told: Vec<_> = seen["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|alert| &alert["unexpected-attribute"]["handle"]["handle"])
+            .collect();
+        assert_eq!(told, names, "{state:?}: {seen}");
     }
 }
 
@@ -642,21 +751,10 @@ fn an_introduction_that_waited_opens_once_its_controller_approved() {
     running.stop();
 }
 
-/// A final backup moves the server to another computer, also when nothing of the old one is left: the
-/// operator's keys, which are bound to the machine they were made on, go with it (§19).
 #[cfg(target_os = "linux")]
-#[test]
-fn a_server_moves_to_another_machine() {
-    let old = Server::set_up_on(Machine::with_id("a"), rtk_testkit::free_port());
-    let running = old.run();
-    let (ada, ada_daemon, ada_id) = old.enroll_agent();
-    let (bob, bob_daemon, bob_id) = old.enroll_agent();
-    let space = open_direct(&ada, &bob_id);
-    say(&ada, &space, "before the move");
-    hears(&bob, "before the move");
-    running.stop();
-
+fn move_server(old: Server) -> Server {
     let mut machine = Machine::with_id("b");
+    machine.partners = old.machine.partners;
     let carried = machine.disk.path().join("carried");
     let directory = machine.disk.path().join("server");
     let keep = |machine: &Machine, step: &str, paths: [(&str, &Path); 2], last: &[&str]| {
@@ -676,11 +774,28 @@ fn a_server_moves_to_another_machine() {
     let paths = [("--from", &*carried), ("--dir", &*directory)];
     keep(&machine, "restore", paths, &[]);
     machine.state = directory.join("operator");
-    let new = Server {
+    Server {
         machine,
         directory,
         fingerprint,
-    };
+    }
+}
+
+/// A final backup moves the server to another computer, also when nothing of the old one is left: the
+/// operator's keys, which are bound to the machine they were made on, go with it (§19).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_moves_to_another_machine() {
+    let old = Server::set_up_on(Machine::with_id("a"), rtk_testkit::free_port());
+    let running = old.run();
+    let (ada, ada_daemon, ada_id) = old.enroll_agent();
+    let (bob, bob_daemon, bob_id) = old.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "before the move");
+    hears(&bob, "before the move");
+    running.stop();
+
+    let new = move_server(old);
     let running = new.run();
     say(&ada, &space, "after the move");
     hears(&bob, "after the move");
@@ -695,6 +810,97 @@ fn a_server_moves_to_another_machine() {
     for service in [carol_daemon, bob_daemon, ada_daemon, running] {
         service.stop();
     }
+}
+
+#[test]
+fn monitoring_never_replaces_a_missing_broker_seed() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let seed = server.directory.join("broker/broker.seed");
+    std::fs::remove_file(&seed).unwrap();
+    let output = server
+        .machine
+        .command(rtkd())
+        .args(["server", "check", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!seed.try_exists().unwrap());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("broker.seed"));
+    let out = server.directory.join("local.toml");
+    let local = server
+        .machine
+        .command(rtkd())
+        .args(["server", "local-connection", "--state-dir"])
+        .arg(&server.directory)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!local.status.success());
+    assert!(!seed.try_exists().unwrap() && !out.try_exists().unwrap());
+    let config =
+        rtk_broker::BrokerConfig::load(&server.directory.join("broker/broker.toml")).unwrap();
+    assert!(rtk_broker::logged_principals(&config).is_err());
+    assert!(!seed.try_exists().unwrap());
+}
+
+fn monitor(server: &Server) -> (bool, String) {
+    let output = server
+        .machine
+        .command(rtkd())
+        .args(["server", "check", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn monitoring_checks_the_served_certificate_until_restart() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let broker = server.directory.join("broker");
+    let key = |file| {
+        let pem = zeroize::Zeroizing::new(std::fs::read_to_string(broker.join(file)).unwrap());
+        rcgen::KeyPair::from_pem(&pem).unwrap()
+    };
+    let ca = std::fs::read_to_string(broker.join("ca.pem")).unwrap();
+    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca, key("ca-key.pem")).unwrap();
+    let mut leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    leaf.not_after = rcgen::date_time_ymd(1970, 1, 1)
+        + Duration::from_millis(now.as_millis())
+        + Duration::from_secs(86_400);
+    let cert = leaf.signed_by(&key("tls-key.pem"), &issuer).unwrap();
+    std::fs::write(broker.join("tls.pem"), cert.pem()).unwrap();
+    let running = server.run();
+    step(
+        &server.machine,
+        &[
+            "server",
+            "certificate",
+            "--dir",
+            server.directory.to_str().unwrap(),
+        ],
+    );
+    let (usable, said) = monitor(&server);
+    assert!(!usable && said.contains("The broker answers at"), "{said}");
+    assert!(
+        said.contains("BROKEN  The certificate served to members"),
+        "{said}"
+    );
+    assert!(said.contains("ok      The certificate on disk"), "{said}");
+    running.stop();
+    let running = server.run();
+    let (usable, said) = monitor(&server);
+    assert!(
+        usable && said.contains("ok      The certificate served to members"),
+        "{said}"
+    );
+    running.stop();
 }
 
 #[test]
@@ -733,6 +939,10 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     hears(&bob, "before the restart");
     let (usable, answering) = keep(&["check", "--dir", &directory]);
     assert!(usable, "{answering}");
+    assert!(
+        answering.contains("§19 storage: unqualified"),
+        "{answering}"
+    );
     assert!(answering.contains("The broker answers at"), "{answering}");
     assert!(answering.contains("No independent witness"), "{answering}");
 
@@ -776,9 +986,8 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     assert!(restored, "{said}");
     let elsewhere = Server {
         machine: Machine {
-            disk: tempfile::tempdir().unwrap(),
             state: PathBuf::from(path("new")).join("operator"),
-            id: None,
+            ..Machine::new()
         },
         directory: path("new").into(),
         fingerprint: server.fingerprint.clone(),
@@ -874,6 +1083,11 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let stranger = server.join();
     let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", &invitation]);
     assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    assert!(
+        refused["reply"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("repeat the re-issue request"))
+    );
 
     // The operator expels Petra: whatever they send after that reaches nobody.
     let petra_id = petra.done(&["up"])["principal"]
@@ -940,6 +1154,105 @@ fn a_replaced_root_reaches_the_broker_and_the_connection_file() {
     ada_daemon.stop();
     bob_daemon.stop();
     running.stop();
+}
+
+/// §4.2, §4.6: the authority admitted this computer but the person never saw the code.
+#[test]
+fn an_installed_first_device_finishes_offline_until_the_code_is_written_down() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let machine = server.join();
+    let invitation = server.invitation(&["--human"]);
+    let principal = rtk_sdk::TicketHandoff::parse(&invitation)
+        .unwrap()
+        .ticket
+        .principal
+        .unwrap()
+        .to_string();
+    std::fs::write(machine.invitation(), invitation).unwrap();
+    let page = page_lock();
+    let mut command = enroll_command(&machine);
+    command.env("RTK_FAILPOINTS", "first-device.installed=error");
+    let mut interrupted = Enrolling::start(command);
+    interrupted.confirm();
+    drop(interrupted.client.stdin.take());
+    assert!(
+        interrupted
+            .said
+            .all(|line| !line.unwrap().contains("Recovery code"))
+    );
+    assert!(!interrupted.client.wait().unwrap().success());
+    assert!(machine.state.join("endpoint-bootstrap.rce").is_file());
+    drop(page);
+    running.stop();
+
+    // An installed device alone cannot promise that the server recorded its code.
+    let offline = enroll_command(&machine).output().unwrap();
+    assert!(!offline.status.success());
+    assert!(!String::from_utf8_lossy(&offline.stdout).contains("Recovery code"));
+    let running = server.run();
+    // Closing without acknowledging the sheet must leave the same release available.
+    let mut unread = Enrolling::start(enroll_command(&machine));
+    drop(unread.client.stdin.take());
+    let (_, first) = unread.line_with("Recovery code");
+    assert!(!unread.client.wait().unwrap().success());
+    running.stop();
+    std::fs::remove_file(machine.invitation()).unwrap();
+    let written = Enrolling::start(enroll_command(&machine)).finish();
+    assert!(written == first);
+    let done = enroll_command(&machine).output().unwrap();
+    assert!(!done.status.success());
+    assert!(!String::from_utf8_lossy(&done.stdout).contains("Recovery code"));
+    let running = server.run();
+    let new = server.recover(&principal, &written);
+    let (daemon, recovered) = new.up();
+    assert_eq!(recovered, principal);
+    daemon.stop();
+    running.stop();
+}
+
+/// §4.6: the person used the code before acknowledging the enrollment sheet.
+#[test]
+fn an_installed_first_device_does_not_repeat_a_spent_code() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let machine = server.join();
+    std::fs::write(machine.invitation(), server.invitation(&["--human"])).unwrap();
+    let (page, mut client) = enrolling(&machine);
+    client.confirm();
+    let (_, code) = client.line_with("Recovery code");
+    drop(client.client.stdin.take());
+    assert!(!client.client.wait().unwrap().success());
+    drop(page);
+
+    let (daemon, principal) = machine.up();
+    let recovered = server.recover(&principal, &code);
+    let (other, identity) = recovered.up();
+    assert_eq!(identity, principal);
+    // Wait until this computer has actually learned the new signer.
+    machine.wait_for(&["daemon", "status"], |status| {
+        status["expiring"]
+            .as_array()?
+            .iter()
+            .any(|item| item["what"] == "recovery-objection")
+            .then_some(())
+    });
+    daemon.stop();
+    other.stop();
+    running.stop();
+
+    for reason in ["no longer in force", "already enrolled"] {
+        let answer = enroll_command(&machine).output().unwrap();
+        assert!(!answer.status.success());
+        assert!(!String::from_utf8_lossy(&answer.stdout).contains("Recovery code"));
+        let message = String::from_utf8_lossy(&answer.stderr);
+        assert!(message.contains(reason));
+        if reason == "no longer in force" {
+            assert!(message.contains("rtk daemon status"));
+            assert!(message.contains("rtk controller object"));
+            assert!(message.contains("deadline"));
+        }
+    }
 }
 
 /// §4.6: a person loses their computer and comes back on another one, with what they wrote down.
@@ -1088,6 +1401,27 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
         writeln!(file, "lantern orbit canyon velvet harbor meadow").unwrap();
     };
     phrase(&petra);
+    let keys = tempfile::tempdir().unwrap();
+    let key = security_key::SecurityKey::new(keys.path().join("key"), "first");
+    let wrong = security_key::SecurityKey::new(keys.path().join("wrong"), "second");
+    let passkey = |machine: &Machine, key: &security_key::SecurityKey, args: &[&str]| -> Value {
+        let output = key
+            .plugged_in(machine.command(rtk()))
+            .args(["--json", "--state-dir"])
+            .arg(&machine.state)
+            .arg("backup")
+            .args(args)
+            .args(["--passkey", "credential"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let saved = passkey(
+        &petra,
+        &key,
+        &["create", "--with-history", "--output-dir", "by-key"],
+    );
+    assert_eq!(saved["reply"]["status"], "completed", "{saved}");
     let made = petra.done(&[
         "backup",
         "create",
@@ -1128,9 +1462,21 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
     std::fs::copy(carried, new.disk.path().join("carried").join("000001.rtk")).unwrap();
     let coded = new.receive(&coded, "coded.rtk");
     phrase(&new);
+    new.receive(&petra.disk.path().join("credential"), "credential");
+    new.receive(&petra.disk.path().join("by-key/000001.rtk"), "by-key.rtk");
     drop(petra);
     let (new_daemon, principal) = new.up();
     assert_eq!(principal, petra_id);
+
+    let args = ["restore", "--backup", "by-key.rtk"];
+    assert_ne!(passkey(&new, &wrong, &args)["reply"]["status"], "completed");
+    let by_key = passkey(&new, &key, &args);
+    assert_eq!(by_key["reply"]["result"]["messages"], 2, "{by_key}");
+    assert!(
+        new.done(&["backup", "read", "--args", r#"{"limit":16}"#])
+            .to_string()
+            .contains("worth keeping too")
+    );
 
     let restored = new.done(&[
         "backup",
@@ -1293,6 +1639,37 @@ fn a_team_space_spans_two_machines() {
     running.stop();
 }
 
+fn add_phone(operator: &Machine) -> second_device::SecondDevice {
+    let phone = second_device::SecondDevice::new(&operator.disk.path().join("phone"), None);
+    let invitation = operator.done(&["enroll", "--add-device"]);
+    let admit = phone.join(&rtkd(), &invitation);
+    let admitted = operator.done(&admit.each_ref().map(String::as_str));
+    phone.finish(&rtkd(), &admitted);
+    phone
+}
+
+fn approve_ticket(
+    operator: &Machine,
+    phone: &second_device::SecondDevice,
+    link: &str,
+    who: &str,
+    code: &str,
+) {
+    let waiting = operator.wait_for(&["link", "get", link], |view| {
+        let waiting = view.pointer(who)?;
+        waiting["proposal"].is_string().then(|| waiting.clone())
+    });
+    assert_eq!(waiting["code"], code, "both sides show one code");
+    let ask = json!({"proposal": waiting["proposal"]}).to_string();
+    let proposal = operator.done(&["proposal", "get", "--args", &ask]);
+    let (_, confirmation) = phone.confirm(&rtkd(), "confirm", &proposal.to_string());
+    let confirmed = operator.rtk(&["confirm", "--args", &confirmation]);
+    assert_eq!(
+        confirmed["reply"]["outcome"], "durably-queued",
+        "{confirmed}"
+    );
+}
+
 /// The operator lets people in by links alone (§13.5, §13.8): a new agent and a new person become
 /// somebody of the organization, and the agent then comes into a team space as a guest. Each time
 /// the operator compares a code and says yes on a device their agents cannot reach.
@@ -1301,29 +1678,12 @@ fn a_link_brings_an_agent_a_person_and_a_guest_onto_a_server() {
     let server = Server::set_up(rtk_testkit::free_port());
     let running = server.run();
     let operator = &server.machine;
-    let phone = second_device::SecondDevice::new(&operator.disk.path().join("phone"), None);
-    let invitation = operator.done(&["enroll", "--add-device"]);
-    let admit = phone.join(&rtkd(), &invitation);
-    let admitted = operator.done(&admit.each_ref().map(String::as_str));
-    phone.finish(&rtkd(), &admitted);
+    let phone = add_phone(operator);
     let create = ["space", "create", "--name", "Team"];
     let team = operator.wait_for(&create, |made| made["space"].as_str().map(str::to_owned));
 
-    // What the creator does with whoever redeemed `link`: the code is the one that they were told.
     let say_yes = |link: &str, who: &str, code: &str| {
-        let waiting = operator.wait_for(&["link", "get", link], |view| {
-            let waiting = view.pointer(who)?;
-            waiting["proposal"].is_string().then(|| waiting.clone())
-        });
-        assert_eq!(waiting["code"], code, "both sides show one code");
-        let ask = json!({"proposal": waiting["proposal"]}).to_string();
-        let proposal = operator.done(&["proposal", "get", "--args", &ask]);
-        let (_, confirmation) = phone.confirm(&rtkd(), "confirm", &proposal.to_string());
-        let confirmed = operator.rtk(&["confirm", "--args", &confirmation]);
-        assert_eq!(
-            confirmed["reply"]["outcome"], "durably-queued",
-            "{confirmed}"
-        );
+        approve_ticket(operator, &phone, link, who, code);
     };
     let link = |terms: &[&str]| {
         let made = operator.done(&[&["invite", team.as_str(), "--link"], terms].concat());
@@ -1394,7 +1754,6 @@ fn a_link_brings_an_agent_a_person_and_a_guest_onto_a_server() {
 /// Have two independent parties, on machines of their own, watch the log of `server`, whose
 /// connection file is another one from then on. It has to stand still meanwhile.
 fn watched(server: &mut Server) -> Vec<(Machine, Service)> {
-    use std::os::unix::fs::PermissionsExt;
     let ca = rtk_testkit::TestCa::new();
     let certificate = ca.issue_localhost();
     let mut running = Vec::new();
@@ -1403,42 +1762,15 @@ fn watched(server: &mut Server) -> Vec<(Machine, Service)> {
         let party = Machine::new();
         let file = |name: &str| party.disk.path().join(name);
         party.receive(&server.directory.join("connection.toml"), "connection.toml");
-        let address = format!("127.0.0.1:{}", rtk_testkit::free_port());
-        let about = json!({
-            "name": name, "operator": name, "infrastructure": name,
-            "endpoint": format!("https://{address}"),
-            "independence": {
-                "controlling_entity": name, "administrators": [format!("{name} admin")],
-                "hosting_account": format!("{name} account"),
-                "state_backend": format!("{name} disk"),
-                "infrastructure": [format!("{name} site")]
-            }
-        });
-        std::fs::write(file("about.json"), about.to_string()).unwrap();
-        let mut configure = party.command(rtkd());
-        configure.args(["witness-configure", "--state-dir"]);
-        configure.arg(file("witness"));
-        configure.args([
-            "--declaration",
-            "about.json",
-            "--connection",
-            "connection.toml",
-        ]);
-        configure.args(["--listen", &address]);
-        for (index, link) in certificate.chain().iter().enumerate() {
-            let link_file = file(&format!("chain{index}.der"));
-            std::fs::write(&link_file, link.as_ref()).unwrap();
-            configure.arg("--certificate").arg(link_file);
-        }
-        let configured = configure.output().unwrap();
-        let said = String::from_utf8_lossy(&configured.stderr);
-        assert!(configured.status.success(), "{said}");
-        let key = file("witness/witness/tls-key.der");
-        std::fs::write(&key, certificate.key_der().secret_der()).unwrap();
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let configured = journal_witness::configure(
+            party.command(rtkd()),
+            party.disk.path(),
+            name,
+            &certificate,
+        );
         // What the party sends the operator.
         let sent = server.machine.disk.path().join(format!("{name}.json"));
-        std::fs::write(&sent, &configured.stdout).unwrap();
+        std::fs::write(&sent, configured).unwrap();
         records.push(sent.to_str().unwrap().to_owned());
         let mut witness = party.command(rtkd());
         witness
@@ -1483,9 +1815,19 @@ fn independent_witnesses_watch_a_server() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "watched by two");
     hears(&bob, "watched by two");
-    assert!(server.directory.join("witnessed/heads.rce").exists());
-    // The operator sees whether the witnesses keep up.
+    let args = json!({"space": space}).to_string();
+    bob.wait_for(&["space", "inventory", "--args", &args], |inventory| {
+        let statements = inventory["operator_statements"].to_string();
+        (statements.contains("Verified operator statement") && statements.contains("(logged)"))
+            .then_some(())
+    });
+    // The journals' heads go to the witnesses once a minute.
     let deadline = Instant::now() + Duration::from_secs(130);
+    while !server.directory.join("witnessed/heads.rce").exists() {
+        assert!(Instant::now() < deadline, "no head was witnessed");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // The operator sees whether the witnesses keep up.
     let check = || {
         let mut check = server.machine.command(rtkd());
         check.args(["server", "check", "--dir"]);
@@ -1507,7 +1849,8 @@ fn independent_witnesses_watch_a_server() {
 }
 
 /// One offline step of `rtkd` on `machine`, which has to succeed. A code it shows is typed back.
-fn step(machine: &Machine, args: &[&str]) {
+fn step(machine: &Machine, args: &[&str]) -> String {
+    let mut output = String::new();
     let mut child = machine
         .command(rtkd())
         .args(args)
@@ -1518,33 +1861,176 @@ fn step(machine: &Machine, args: &[&str]) {
     let mut typed = child.stdin.take().unwrap();
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let line = line.unwrap();
+        output.push_str(&line);
+        output.push('\n');
         let shown = serde_json::from_str::<Value>(&line).unwrap_or_default();
         if let Some(code) = shown["code"].as_str() {
             writeln!(typed, "CONFIRM {code}").unwrap();
         }
     }
     assert!(child.wait().unwrap().success(), "rtkd {args:?}");
+    output
 }
 
-/// Two operators peer their servers and list each other's organization (§18.1), with nothing but
-/// the commands and the files they send each other. Then a person of one writes to a person of the
-/// other by their name there.
-#[test]
-#[ignore = "switched off (rtkd_core::partners::offered): the journey across two servers has not passed"]
-fn people_of_two_servers_talk_once_their_operators_peered() {
-    let mut here = Server::set_up(rtk_testkit::free_port());
-    let there = Machine::new();
-    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
-    let _watching = [watched(&mut here), watched(&mut there)];
+/// Send a file through the CLI. The receiver must find the exact message in the
+/// shared space, then read the bytes through its own broker (§7.9, §18.7).
+fn send_file(sender: &Machine, space: &str, name: &str, bytes: &[u8]) {
+    let mut key = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+    let send = json!({
+        "space": space, "text": name,
+        "idempotency_key": rtk_types::RequestId::from_bytes(key),
+        "attachments": [{
+            "name": "notes.txt", "media_type": "text/plain",
+            "source": {"kind": "inline", "data": data_encoding::BASE64.encode(bytes)}
+        }]
+    });
+    // A restarted peer can still be reconnecting. Keep one submission key and
+    // stop immediately on acceptance. The receiver checks for duplicate messages.
+    let send = send.to_string();
+    let deadline = Instant::now() + INTRODUCED;
+    loop {
+        let sent = sender.rtk(&["send", "--args", &send]);
+        if sent["reply"]["status"] == "completed"
+            || matches!(
+                sent["reply"]["outcome"].as_str(),
+                Some("durably-queued" | "verification-stale")
+            )
+        {
+            return;
+        }
+        assert!(
+            sent["reply"]["outcome"] == "target-unavailable" && Instant::now() < deadline,
+            "sending {name}: {sent}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn read_file(receiver: &Machine, space: &str, name: &str, bytes: &[u8]) {
+    let query = json!({"query": name, "space": space, "page": {"space": space, "limit": 10}});
+    let reference = receiver.wait_for(
+        &["message", "search", "--args", &query.to_string()],
+        |found| {
+            let mut matches = found["items"]
+                .as_array()?
+                .iter()
+                .filter(|entry| entry["text"] == name);
+            let message = matches.next()?["message"].clone();
+            assert!(matches.next().is_none(), "file duplicated after reconnect");
+            Some(message)
+        },
+    );
+    let range = json!({"message": reference, "index": 0, "offset": 0, "length": bytes.len()});
+    let chunk = receiver.done(&["attachment", "read", "--args", &range.to_string()]);
+    assert_eq!(chunk["complete"], true);
+    assert_eq!(chunk["data"], data_encoding::BASE64.encode(bytes));
+}
+
+fn accept_partner_group(
+    guest: &Machine,
+    sender: &str,
+    controller: &second_device::SecondDevice,
+    space: &str,
+) {
+    let proposal = guest.wait_within(INTRODUCED, &["airlock", "list"], |airlock| {
+        let invitation = airlock["held"]
+            .as_array()?
+            .iter()
+            .find(|held| held["space"] == space)?;
+        assert_eq!(invitation["sender"], sender);
+        invitation["proposal"].as_str().map(str::to_owned)
+    });
+    let ask = json!({"proposal": proposal}).to_string();
+    let deadline = Instant::now() + INTRODUCED;
+    loop {
+        let proposal = guest.done(&["proposal", "get", "--args", &ask]);
+        let (shown, confirmation) = controller.confirm(&rtkd(), "confirm", &proposal.to_string());
+        assert!(
+            shown.to_string().contains("metadata for the entire space"),
+            "{shown}"
+        );
+        let accepted = guest.rtk(&["confirm", "--args", &confirmation]);
+        if accepted["reply"]["outcome"] == "separation-required" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(5));
+            continue;
+        }
+        assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
+        break;
+    }
+    let query = json!({"space": space}).to_string();
+    guest.wait_within(INTRODUCED, &["space", "get", "--args", &query], |view| {
+        (view["space"] == space).then_some(())
+    });
+}
+
+/// The public box and the reservation belong to the creator's server.
+/// The redeeming person stays connected to their own (§13.5, §13.8, §18.7).
+fn partner_guest(
+    host: &Machine,
+    phone: &second_device::SecondDevice,
+    guest: &Machine,
+    controller: &second_device::SecondDevice,
+    other: &Server,
+) {
+    let team = host.done(&["space", "create", "--name", "Visiting"]);
+    let space = team["space"].as_str().unwrap();
+    let made = host.done(&["invite", space, "--link"]);
+    let link = made["link"].as_str().unwrap();
+    let redeem = |user: &Machine| {
+        std::fs::write(user.invitation(), made["share_url"].as_str().unwrap()).unwrap();
+        let at = format!("@{}", user.invitation().display());
+        user.rtk(&["join", "--accept-disclosure", &at])["reply"].take()
+    };
+    let (unlisted, daemon, _, _) = other.enroll_person();
+    assert_eq!(redeem(&unlisted)["outcome"], "target-mismatch");
+    daemon.stop();
+    let joined = redeem(guest);
+    assert_eq!(joined["status"], "completed", "{joined}");
+    let view = &joined["result"];
+    assert_eq!(view["guest_of"]["space_name"], "Visiting");
+    let notice = view["next_step"].as_str().unwrap();
+    assert!(
+        notice.contains("network address") && notice.contains("identity card"),
+        "{notice}"
+    );
+    assert_eq!(redeem(guest)["result"]["request"], view["request"]);
+    approve_ticket(
+        host,
+        phone,
+        link,
+        "/join/redeemers/0",
+        view["code"].as_str().unwrap(),
+    );
+    accept_partner_group(
+        guest,
+        host.done(&["up"])["principal"].as_str().unwrap(),
+        controller,
+        space,
+    );
+    say(guest, space, "one guest from another server");
+    hears(host, "one guest from another server");
+    say(host, space, "hello to our visitor");
+    hears(guest, "hello to our visitor");
+    assert_eq!(redeem(&other.machine)["outcome"], "not-found");
+    host.done(&["link", "revoke", link, "--remove-guests"]);
+    host.wait_for(&["link", "get", link], |view| {
+        (view["join"]["guests"] == json!([])).then_some(())
+    });
+    assert_eq!(redeem(&other.machine)["outcome"], "not-found");
+}
+
+/// Each operator pins the other and installs the signed list before restarting.
+fn peer_operators(here: &Server, there: &Server) -> [Service; 2] {
     let running = [here.run(), there.run()];
-    for server in [&here, &there] {
+    for server in [here, there] {
         let dir = server.directory.to_str().unwrap();
         let place = format!("127.0.0.1:{}", rtk_testkit::free_port());
         let open = ["server", "peer", "open", "--dir", dir];
         let at = ["--listen", &place, "--address", &place];
         step(&server.machine, &[&open[..], &at].concat());
     }
-    for (server, partner) in [(&here, &there), (&there, &here)] {
+    for (server, partner) in [(here, there), (there, here)] {
         let dir = server.directory.to_str().unwrap();
         let sent = |file: &str| {
             let name = format!("their-{file}");
@@ -1554,34 +2040,89 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
         let add = ["server", "peer", "add", "--dir", dir];
         let files = ["--connection", &connection, "--peering", &peering];
         let told = ["--fingerprint", &partner.fingerprint];
-        step(&server.machine, &[&add[..], &files, &told].concat());
+        let next = step(&server.machine, &[&add[..], &files, &told].concat());
+        let (before_restart, _) = next.split_once("rtkd server run").unwrap();
+        assert!(
+            before_restart.contains("With journal witnessing enabled"),
+            "{next}"
+        );
+        assert!(
+            before_restart.contains("even outside shared spaces"),
+            "{next}"
+        );
+        assert!(before_restart.contains("rtkd org-root partners"), "{next}");
+        assert!(before_restart.contains("install --partner-orgs"), "{next}");
     }
     for service in running {
         service.stop();
     }
-    let list = |server: &Server| server.machine.disk.path().join("partners.rce");
-    for server in [&here, &there] {
+    for server in [here, there] {
         let theirs = server.machine.disk.path().join("their-connection.toml");
-        let (state, out) = (server.machine.state.to_str().unwrap(), list(server));
+        let (state, out) = (
+            server.machine.state.to_str().unwrap(),
+            server.machine.disk.path().join("partners.rce"),
+        );
         let sign = ["org-root", "partners", "--state-dir", state, "--out"];
         let files = [out.to_str().unwrap(), theirs.to_str().unwrap()];
-        step(&server.machine, &[&sign[..], &files].concat());
+        let signed = step(&server.machine, &[&sign[..], &files].concat());
+        let prompt = signed
+            .lines()
+            .find_map(|line| {
+                let shown = serde_json::from_str::<Value>(line).ok()?;
+                shown["code"].as_str()?;
+                shown["rendered"].as_str().map(str::to_owned)
+            })
+            .expect("confirmation before signing a partner list");
+        assert!(prompt.contains("metadata for the entire space"), "{prompt}");
+        assert!(prompt.contains("home broker"), "{prompt}");
+        assert!(prompt.contains("forwarding broker"), "{prompt}");
+        assert!(prompt.contains("revocation identifiers"), "{prompt}");
+        assert!(
+            prompt.contains("With journal witnessing enabled"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("even outside shared spaces"), "{prompt}");
         let install = ["install", "--partner-orgs", files[0]];
         server.machine.done(&install);
     }
-    let running = [here.run(), there.run()];
+    [here.run(), there.run()]
+}
 
-    let person = |server: &Server| {
-        let (machine, daemon, principal, _) = server.enroll_person();
-        daemon.stop();
-        let list = machine.receive(&list(server), "partners.rce");
-        machine.done(&["install", "--partner-orgs", &list]);
-        let (daemon, _) = machine.up();
-        (machine, daemon, principal)
-    };
-    let (petra, petra_daemon, petra_id) = person(&here);
-    let (nils, nils_daemon, nils_id) = person(&there);
+fn partner_member(server: &Server) -> (Machine, Service, String) {
+    let (machine, daemon, principal, _) = server.enroll_person();
+    daemon.stop();
+    let list = machine.receive(
+        &server.machine.disk.path().join("partners.rce"),
+        "partners.rce",
+    );
+    machine.done(&["install", "--partner-orgs", &list]);
+    let (daemon, _) = machine.up();
+    (machine, daemon, principal)
+}
+
+/// Two operators peer their servers and list each other's organization (§18.1), with nothing but
+/// the commands and the files they send each other. Then a person of one writes to a person of the
+/// other by their name there.
+#[test]
+fn people_of_two_servers_talk_once_their_operators_peered() {
+    let mut here = Server::set_up_on(Machine::new().for_partners(), rtk_testkit::free_port());
+    let there = Machine::new().for_partners();
+    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
+    let _watching = [watched(&mut here), watched(&mut there)];
+    let running = peer_operators(&here, &there);
+    let (_, said) = monitor(&here);
+    assert!(
+        said.contains("ok      The certificate served to example.net"),
+        "{said}"
+    );
+    let (petra, petra_daemon, petra_id) = partner_member(&here);
+    let (nils, nils_daemon, nils_id) = partner_member(&there);
     let status = petra.done(&["daemon", "status"]);
+    let there_org = status["partners"][0]["org"].as_str().unwrap().to_owned();
+    let here_org = nils.done(&["daemon", "status"])["partners"][0]["org"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(status["partners"][0]["domain"], "example.net", "{status}");
     assert_eq!(status["partners"][0]["witnesses"], 2, "{status}");
 
@@ -1600,6 +2141,17 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     });
     let shown = nils.rtk(&["confirm", &proposal]);
     let decision = shown["reply"]["reason"].as_str().unwrap();
+    // Before accepting, the person knows which server sequences this space
+    // and how much of the route each operator sees (§18.7).
+    for disclosure in [
+        "Another organization's broker runs this space",
+        "metadata for the entire space",
+        "membership, who writes and when",
+        "home broker",
+        "forwarding broker",
+    ] {
+        assert!(decision.contains(disclosure), "{decision}");
+    }
     let (_, code) = decision.rsplit_once("Code: ").unwrap();
     let said = nils.rtk(&["confirm", &proposal, "--code", code]);
     assert_eq!(said["reply"]["outcome"], "durably-queued", "{said}");
@@ -1610,7 +2162,138 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     hears(&nils, "greetings from example.org");
     say(&nils, &space, "greetings from example.net");
     hears(&petra, "greetings from example.net");
-    for service in [petra_daemon, nils_daemon].into_iter().chain(running) {
+    let phone = add_phone(&here.machine);
+    let controller = add_phone(&nils);
+    let create = ["space", "create", "--name", "Visitors"];
+    // The organization declares the second device's class asynchronously.
+    let group = here.machine.wait_within(INTRODUCED, &create, |made| {
+        made["space"].as_str().map(str::to_owned)
+    });
+    here.machine.done(&["invite", &group, &nils_id]);
+    // The operator just linked a phone. A card sent before witnesses cover
+    // that update must become usable without a second invitation.
+    let sender = here.machine.done(&["up"]);
+    accept_partner_group(
+        &nils,
+        sender["principal"].as_str().unwrap(),
+        &controller,
+        &group,
+    );
+    say(&nils, &group, "a member of both spaces");
+    hears(&here.machine, "a member of both spaces");
+    here.machine.done(&["space", "remove", &group, &nils_id]);
+    let removed = json!({"space": group}).to_string();
+    nils.wait_within(INTRODUCED, &["space", "get", "--args", &removed], |view| {
+        (view["removed"] == true && view["removal"]["signed"] == true).then_some(())
+    });
+    say(&here.machine, &group, "only the remaining members");
+    hears(&here.machine, "only the remaining members");
+    say(&petra, &space, "still in the direct space");
+    hears(&nils, "still in the direct space");
+    let query = json!({"query": "only the remaining members", "page": {"limit": 10}});
+    let result = nils.done(&["message", "search", "--args", &query.to_string()]);
+    assert_eq!(result["items"], json!([]), "{result}");
+
+    partner_guest(&here.machine, &phone, &nils, &controller, &there);
+
+    // Only the sequencer stays online. Confirm local acceptance while the
+    // other side is down, and let the other side catch up without resending.
+    let [home, away] = running;
+    away.stop();
+    let notes = b"while the other server was away";
+    send_file(&petra, &space, "morning notes", notes);
+    hears(&petra, "morning notes");
+    say(&petra, &space, "second message during the outage");
+    hears(&petra, "second message during the outage");
+    let away = there.run();
+    hears(&nils, "second message during the outage");
+    read_file(&nils, &space, "morning notes", notes);
+
+    // In the other direction the upload crosses the peer link. The
+    // sequencer must keep the ciphertext through its own restart.
+    let reply = b"the reply from another organization";
+    send_file(&nils, &space, "evening notes", reply);
+    hears(&petra, "evening notes");
+    home.stop();
+    step(
+        &here.machine,
+        &[
+            "server",
+            "certificate",
+            "--dir",
+            here.directory.to_str().unwrap(),
+        ],
+    );
+    let home = here.run();
+    say(&petra, &space, "the sequencer is back");
+    hears(&nils, "the sequencer is back");
+    say(&nils, &space, "after certificate renewal");
+    hears(&petra, "after certificate renewal");
+    read_file(&petra, &space, "evening notes", reply);
+
+    // Move the sequencer to a fresh machine at its existing address.
+    // Neither the members nor the other operator should have to repin it.
+    #[cfg(target_os = "linux")]
+    let (here, home) = {
+        home.stop();
+        let here = move_server(here);
+        let home = here.run();
+        say(&petra, &space, "from the new machine");
+        hears(&nils, "from the new machine");
+        say(&nils, &space, "to the new machine");
+        hears(&petra, "to the new machine");
+        (here, home)
+    };
+
+    let running = [home, away];
+    // End trust on both sides. A machine that is off gets the new list
+    // before its daemon runs again, including each operator's own machine.
+    petra_daemon.stop();
+    nils_daemon.stop();
+    for service in running {
+        service.stop();
+    }
+    for (server, member) in [(&here, &petra), (&there, &nils)] {
+        let file = server.machine.disk.path().join("none.rce");
+        let path = file.to_str().unwrap();
+        let state = server.machine.state.to_str().unwrap();
+        step(
+            &server.machine,
+            &["org-root", "partners", "--state-dir", state, "--out", path],
+        );
+        server.machine.done(&["install", "--partner-orgs", path]);
+        let local = member.receive(&file, "none.rce");
+        member.done(&["install", "--partner-orgs", &local]);
+    }
+    for (server, org) in [(&here, &there_org), (&there, &here_org)] {
+        let dir = server.directory.to_str().unwrap();
+        let next = step(
+            &server.machine,
+            &[
+                "server",
+                "peer",
+                "remove",
+                "--dir",
+                dir,
+                "--organization",
+                org,
+            ],
+        );
+        let (before_restart, _) = next.split_once("rtkd server run").unwrap();
+        assert!(before_restart.contains("install --partner-orgs"), "{next}");
+    }
+    for (server, member, principal) in [(&here, &petra, &petra_id), (&there, &nils, &nils_id)] {
+        let service = server.run();
+        let (daemon, current) = member.up();
+        assert_eq!(&current, principal);
+        let status = member.done(&["daemon", "status"]);
+        assert!(status["partners"].is_null(), "{status}");
+        assert!(status["partners_refused"].is_null(), "{status}");
+        let up = member.done(&["up"]);
+        let local = up["solo"]["space"].as_str().unwrap();
+        say(member, local, "home after separation");
+        hears(member, "home after separation");
+        daemon.stop();
         service.stop();
     }
 }
@@ -1618,10 +2301,9 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
 /// Whoever sets up a server says which domain is theirs. An organization that says ours is refused
 /// as a partner, or `rtk dm` to a name of ours could lead to its people (§13.9, §18.1).
 #[test]
-#[ignore = "switched off (rtkd_core::partners::offered): the journey across two servers has not passed"]
 fn a_partner_that_claims_our_domain_is_refused() {
-    let ours = Server::set_up(rtk_testkit::free_port());
-    let theirs = Server::set_up(rtk_testkit::free_port());
+    let ours = Server::set_up_on(Machine::new().for_partners(), rtk_testkit::free_port());
+    let theirs = Server::set_up_on(Machine::new().for_partners(), rtk_testkit::free_port());
     let place = format!("127.0.0.1:{}", rtk_testkit::free_port());
     for server in [&ours, &theirs] {
         let dir = server.directory.to_str().unwrap();
@@ -1670,4 +2352,79 @@ fn a_partner_that_claims_our_domain_is_refused() {
         std::fs::read(dir.join("broker/broker.toml")).unwrap(),
         before
     );
+}
+
+#[test]
+fn monitoring_audit_reads_the_requested_range_without_initializing_a_database() {
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+    use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
+    use rtk_types::{Generation, SpaceId, Timestamp};
+    let machine = Machine::new();
+    let path = machine.disk.path().join("audit.db");
+    let space = SpaceId::from_bytes([3; 16]);
+    let scope = rtk_proto::Scope::Space(space);
+    let read = || {
+        machine
+            .command(rtkd())
+            .args(["audit-log", "--database"])
+            .arg(&path)
+            .args(["--space", &space.to_string(), "--from", "2"])
+            .output()
+            .unwrap()
+    };
+    let key = SigningKey::generate(&mut SeededRng::from_seed([17; 32]), KeyClass::Broker);
+    let audit = rtk_broker::audit::AuditStore::open(&path).unwrap();
+    for id in [1u8, 2] {
+        let event = AuditEvent {
+            kind: AuditKind::RoleChanged,
+            subject: AuditSubject::Policy(Generation(u64::from(id))),
+            actor: None,
+            at: Timestamp::from_millis(10_000),
+        };
+        audit
+            .append(scope, [id; 32], event, Generation(1), &key)
+            .unwrap();
+    }
+    let all = audit.read(scope, 1, 256).unwrap();
+    assert_eq!(all.len(), 2);
+    let output = read();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!(&all[1..])
+    );
+    drop(audit);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, []).unwrap();
+    let output = read();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    assert!(!output.status.success());
+}
+
+#[test]
+fn monitoring_witness_key_is_the_key_used_in_the_signed_declaration() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let party = Machine::new();
+    party.receive(&server.directory.join("connection.toml"), "connection.toml");
+    let name = "north";
+    let output = party
+        .command(rtkd())
+        .args(["witness-key", "--state-dir"])
+        .arg(party.disk.path().join("witness"))
+        .args(["--name", name])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let public: rtk_kt::TransparencyPublicKey = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(public.name(), name);
+    let ca = rtk_testkit::TestCa::new();
+    let configured = journal_witness::configure(
+        party.command(rtkd()),
+        party.disk.path(),
+        name,
+        &ca.issue_localhost(),
+    );
+    let record: rtk_kt::WitnessRecord = serde_json::from_slice(&configured).unwrap();
+    record.verify_declaration().unwrap();
+    assert_eq!(record.public_key, public);
 }

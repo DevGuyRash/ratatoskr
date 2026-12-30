@@ -283,6 +283,64 @@ impl VerifiedEvent {
         };
         parse_message(self.platform, &json)
     }
+    pub(crate) fn post(&self) -> &str {
+        &self.post
+    }
+
+    /// Provider message IDs, in the same form as the custodian's post receipts.
+    /// A channel alone (including a Telegram chat) is never a reply ID.
+    pub(crate) fn reply_posts(&self) -> Result<Vec<String>> {
+        let json = if self.platform == Platform::Slack {
+            slack_json(&self.body)?
+        } else {
+            serde_json::from_slice(&self.body).map_err(malformed)?
+        };
+        let mut parents = Vec::new();
+        let mut add = |path: &str| -> Result<()> {
+            if json.pointer(path).is_some_and(|value| !value.is_null()) {
+                let id = id_at(&json, path)?;
+                parents.push(if self.platform == Platform::Telegram {
+                    format!("{}/{id}", id_at(&json, "/message/chat/here")?)
+                } else {
+                    id
+                });
+            }
+            Ok(())
+        };
+        match self.platform {
+            Platform::Slack => add("/event/thread_ts")?,
+            Platform::Discord => add("/message_reference/message_id")?,
+            Platform::Teams => {
+                add("/replyToId")?;
+                if let Some((_, root)) =
+                    text_at(&json, "/conversation/id")?.split_once(";messageid=")
+                {
+                    parents.push(root.to_owned());
+                }
+            }
+            Platform::Matrix => {
+                add("/content/m.relates_to/m.in_reply_to/event_id")?;
+                if json
+                    .pointer("/content/m.relates_to/rel_type")
+                    .and_then(|v| v.as_str())
+                    == Some("m.thread")
+                {
+                    add("/content/m.relates_to/event_id")?;
+                }
+            }
+            Platform::Telegram => {
+                if json.get("pressed").is_some() {
+                    add("/message/message_id")?;
+                } else {
+                    add("/message/reply_id")?;
+                    add("/message/thread_id")?;
+                }
+            }
+            _ => {}
+        }
+        Ok(parents)
+    }
+
     pub fn event_id(&self) -> &str {
         &self.id
     }
@@ -548,20 +606,14 @@ pub struct Ingest {
     pub signer: Arc<SigningKey>,
 }
 impl Ingest {
-    #[allow(clippy::too_many_arguments)]
-    pub async fn accept_with_attachments<B: rtk_sdk::BlobTransport, F: AttachmentSource>(
+    /// Both SDK handoffs enforce the choice made by the bridge. Supplying a
+    /// registration directly must not be enough to select a private pair.
+    async fn addressed_message(
         &self,
-        endpoint: &rtk_sdk::Endpoint,
-        event: VerifiedEvent,
+        registration: &crate::registration::Registration,
+        event: &VerifiedEvent,
         namespace: &str,
-        now: Timestamp,
-        space: rtk_types::SpaceId,
-        files: &F,
-        blobs: &B,
-    ) -> Result<rtk_sdk::OutboxId> {
-        let registration =
-            crate::registration::Registration::open(self.store.clone(), self.registration).await?;
-        let _admit = registration.admit_ingest(now).await?;
+    ) -> Result<InboundMessage> {
         if self
             .store
             .is_own_post(event.platform, namespace, &event.post)
@@ -576,6 +628,41 @@ impl Ingest {
         {
             return Err(Outcome::TargetMismatch.into());
         }
+        if registration.is_pair().await? {
+            let route = self
+                .store
+                .get(crate::routing::route_key(&message, event)?)
+                .await?;
+            if !matches!(route, Some(crate::routing::Route::Deliver(id)) if id == self.registration)
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            if let Some((_, body)) = crate::routing::selector(&message.text) {
+                message.text = body.to_owned();
+            }
+        }
+        Ok(message)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_with_attachments<B: rtk_sdk::BlobTransport, F: AttachmentSource>(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        event: VerifiedEvent,
+        namespace: &str,
+        now: Timestamp,
+        space: rtk_types::SpaceId,
+        files: &F,
+        blobs: &B,
+    ) -> Result<rtk_sdk::OutboxId> {
+        let registration =
+            crate::registration::Registration::open(self.store.clone(), self.registration)
+                .await?
+                .for_endpoint(endpoint);
+        let _admit = registration.admit_ingest(now).await?;
+        let mut message = self
+            .addressed_message(&registration, &event, namespace)
+            .await?;
         let at = self
             .store
             .receive_time(
@@ -697,22 +784,13 @@ impl Ingest {
         now: Timestamp,
     ) -> Result<rtk_sdk::OutboxId> {
         let registration =
-            crate::registration::Registration::open(self.store.clone(), self.registration).await?;
+            crate::registration::Registration::open(self.store.clone(), self.registration)
+                .await?
+                .for_endpoint(endpoint);
         let _admit = registration.admit_ingest(now).await?;
-        if self
-            .store
-            .is_own_post(event.platform, namespace, &event.post)
-            .await?
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        let mut message = event.message()?;
-        if event.platform != registration.config().platform
-            || namespace != registration.config().namespace
-            || !message.addressed_to(registration.config())
-        {
-            return Err(Outcome::TargetMismatch.into());
-        }
+        let mut message = self
+            .addressed_message(&registration, &event, namespace)
+            .await?;
         if message.account.platform == Platform::Slack {
             message.mentions = self
                 .identities
@@ -1337,7 +1415,9 @@ impl Ingest {
             return Err(Outcome::PolicyDenied.into());
         }
         let registration =
-            crate::registration::Registration::open(self.store.clone(), self.registration).await?;
+            crate::registration::Registration::open(self.store.clone(), self.registration)
+                .await?
+                .for_endpoint(endpoint);
         if event.namespace != registration.config().namespace {
             return Err(Outcome::TargetMismatch.into());
         }

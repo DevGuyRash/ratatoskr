@@ -121,7 +121,8 @@ async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api()
     let mut bad_envelope = envelope;
     bad_envelope.if_generation = Generation(4);
     bad_envelope.allowed_triggers = vec![BurnTriggerKind::AfterAck];
-    bad_envelope.retention = RetentionClass::new(DurationMs::ZERO, None).unwrap();
+    // Without a stated ceiling the configured one counts, unless the floor lies above it.
+    bad_envelope.retention = RetentionClass::new(DurationMs::from_days(91), None).unwrap();
     let result = daemon
         .call::<ops::SpacePolicySetEnvelope>(&bad_envelope)
         .await;

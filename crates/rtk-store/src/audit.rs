@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 pub enum Action {
     Delivered(MessageRef),
+    Reported(MessageRef, rtk_proto::SendAudit),
     JoinDecision(RequestId, PrincipalId),
     LinkCreated { link: LinkId, exports_content: bool },
     ExternalDelivery(AttemptId),

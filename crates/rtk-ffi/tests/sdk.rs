@@ -556,6 +556,15 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
             Some(claim.device),
         )
         .unwrap();
+    let mut other = certificate.clone();
+    other.device = rtk_types::DeviceId::from_bytes([88; 16]);
+    assert_eq!(
+        outcome(&call(
+            client,
+            json!({"op":"certify-device", "certificate":other})
+        )),
+        "policy-denied"
+    );
     let certificate = serde_json::from_value(value(
         client,
         json!({"op":"certify-device", "certificate":certificate}),
@@ -566,6 +575,8 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
         certificate_signer: proof.device_key,
         credential: Signed::sign(
             PrincipalCredential {
+                enrollment_passkey: None,
+                home_nonce: None,
                 principal_id: principal,
                 kind: PrincipalKind::Human,
                 org: pki.org,
@@ -867,6 +878,7 @@ fn embedded_views_distinguish_the_author_from_the_member_who_shared() {
                     policy: None,
                     confidentiality: rtk_types::Confidentiality::Sealed,
                     discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
                     retention: None,
                     group: rtk_mls::GroupPolicy {
                         history: rtk_mls::HistoryPolicy::ReShare,

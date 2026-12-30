@@ -27,13 +27,42 @@ pub struct SqlitePrimaryStore {
 }
 impl SqlitePrimaryStore {
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        Self::check_layout(path.as_ref())?;
         Self::new(Some(path.as_ref()))
+    }
+
+    /// Check before WAL setup, or before consuming a server backup. A missing
+    /// database can be created on first start or rebuilt from journals.
+    pub fn check_layout(path: &Path) -> StoreResult<()> {
+        if !path
+            .try_exists()
+            .map_err(|e| StoreError::Backend(e.to_string()))?
+        {
+            return Ok(());
+        }
+        let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sqlite_error)?;
+        let tx = db.transaction().map_err(sqlite_error)?;
+        has_layout(&tx)?;
+        Ok(())
     }
     pub fn in_memory() -> StoreResult<Self> {
         Self::new(None)
     }
     fn new(path: Option<&Path>) -> StoreResult<Self> {
         let database = Database::open(path, migrate)?;
+        Self::from_database(path, database)
+    }
+
+    /// §5.1. Open under the embedded broker's exclusive lock. The flag means that the
+    /// separately retained record is newer. Declare a restore before using the store.
+    pub fn open_observed(path: &Path, record: &Path) -> StoreResult<(Self, bool)> {
+        Self::check_layout(path)?;
+        let (database, older) = Database::open_observed(path, migrate, record)?;
+        Ok((Self::from_database(Some(path), database)?, older))
+    }
+
+    fn from_database(path: Option<&Path>, database: Database) -> StoreResult<Self> {
         let path = path
             .map(std::fs::canonicalize)
             .transpose()
@@ -135,6 +164,24 @@ impl PrimaryStore for SqlitePrimaryStore {
                 )
                 .map_err(sqlite_error)?;
                 Ok(())
+            })
+            .await
+    }
+    async fn generation(&self, space: SpaceId) -> StoreResult<Generation> {
+        self.database
+            .read(move |db| {
+                check_active_space(db, space)?;
+                let generation = db
+                    .query_row(
+                        "SELECT generation FROM sequencer WHERE space_id=?1",
+                        [space.as_bytes()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?;
+                generation.map_or(Ok(Generation(0)), |found| {
+                    i64_u64(found, "generation").map(Generation)
+                })
             })
             .await
     }
@@ -290,20 +337,7 @@ impl SequencedTxn for SqliteSequencedTxn {
         Ok(item)
     }
     async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
-        let space = self.space;
-        self.session
-            .call(move |db| {
-                let sql = "SELECT ciphertext FROM space_log
-                       WHERE space_id=?1 AND seq=?2 AND burned=0";
-                db.query_row(
-                    sql,
-                    params![space.as_bytes(), u64_i64(seq.0, "sequence")?],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_error)
-            })
-            .await
+        read_ciphertext(&mut self.session, self.space, seq).await
     }
     async fn queue_recipients(
         &mut self,
@@ -368,6 +402,23 @@ impl SequencedTxn for SqliteSequencedTxn {
     async fn queue(&mut self, recipient: DeviceId) -> StoreResult<Vec<Seq>> {
         let s = self.space;
         self.session.call(move |db| { let mut q=db.prepare("SELECT seq FROM queue_pointers WHERE space_id=?1 AND recipient=?2 ORDER BY seq").map_err(sqlite_error)?; let rows=q.query_map(params![s.as_bytes(),recipient.as_bytes()],|r|r.get::<_,i64>(0)).map_err(sqlite_error)?; rows.map(|r|i64_u64(r.map_err(sqlite_error)?,"sequence").map(Seq)).collect() }).await
+    }
+    async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
+        let space = self.space;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    "DELETE FROM queue_pointers WHERE space_id=?1 AND recipient=?2 AND seq=?3",
+                    params![
+                        space.as_bytes(),
+                        recipient.as_bytes(),
+                        u64_i64(seq.0, "sequence")?
+                    ],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
     }
     async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
         let space = self.space;
@@ -538,6 +589,8 @@ fn check_lease(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreR
 }
 /// Transactional derived journal state and progress on the shard writer.
 pub struct SqliteApplyTxn {
+    // A different shard owns deployment state. Keep its writer until this commit.
+    deployment: Option<Session>,
     database: Database,
     lease: Option<SequencerLease>,
     reservations: Reservations,
@@ -598,7 +651,103 @@ async fn apply_session(
     }).await
 }
 
+impl SqlitePrimaryStore {
+    async fn begin_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+        root: &Self,
+    ) -> StoreResult<(SqliteApplyTxn, Option<Vec<u8>>)> {
+        let mut tx = self
+            .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
+            .await?;
+        tx.session
+            .call(move |db| check_active_space(db, space))
+            .await?;
+        // The first shard's BEGIN IMMEDIATE serializes all starts, irrespective of
+        // state.dir. No other shard is needed while its writer is held.
+        if self.path != root.path {
+            tx.deployment = Some(apply_session(&root.database, Scope::Deployment, None).await?);
+        }
+        let session = tx.deployment.as_mut().unwrap_or(&mut tx.session);
+        let completed = session
+            .call(move |db| {
+                journal_values(db, JournalKind::Evidence, Scope::Deployment, &[key])
+                    .map(|mut values| values.pop().flatten())
+            })
+            .await?;
+        Ok((tx, completed))
+    }
+}
+
+impl crate::ObjectJournalIndex for SqlitePrimaryStore {
+    fn record(&self, kind: JournalKind, scope: Scope, position: u64) -> crate::ApplyFuture<'_> {
+        // The apply transaction released the writer and kept its scope
+        // reservation. This independent write touches no fenced domain state.
+        Box::pin(self.database.write(scope, move |db| {
+            db.execute(
+                "INSERT INTO object_pending(kind,scope,position) VALUES (?1,?2,?3)
+                 ON CONFLICT(kind,scope) DO UPDATE SET position=max(object_pending.position,excluded.position)",
+                params![kind.name(), encode_scope(scope)?, u64_i64(position, "journal position")?],
+            ).map_err(sqlite_error)?;
+            Ok(())
+        }))
+    }
+
+    fn page(
+        &self,
+        kind: JournalKind,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> crate::PendingPage<'_> {
+        Box::pin(self.database.read(move |db| {
+            let start = after.map(encode_scope).transpose()?.unwrap_or_default();
+            let mut statement = db.prepare(
+                "SELECT scope,position FROM object_pending WHERE kind=?1 AND scope>?2 ORDER BY scope LIMIT ?3",
+            ).map_err(sqlite_error)?;
+            let mut rows = statement.query(params![kind.name(), start, i64::try_from(limit).unwrap_or(i64::MAX)]).map_err(sqlite_error)?;
+            let mut page = Vec::new();
+            while let Some(row) = rows.next().map_err(sqlite_error)? {
+                let key: Vec<u8> = row.get(0).map_err(sqlite_error)?;
+                let scope = rtk_codec::from_slice(&key).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                page.push((scope, i64_u64(row.get(1).map_err(sqlite_error)?, "journal position")?));
+            }
+            Ok(page)
+        }))
+    }
+
+    fn acknowledge<'a>(
+        &'a self,
+        kind: JournalKind,
+        applied: &'a [(Scope, u64)],
+    ) -> crate::ApplyFuture<'a> {
+        let page = applied.to_vec();
+        Box::pin(self.database.write(Scope::Deployment, move |db| {
+            let mut delete = db
+                .prepare("DELETE FROM object_pending WHERE kind=?1 AND scope=?2 AND position<=?3")
+                .map_err(sqlite_error)?;
+            for (scope, position) in page {
+                delete
+                    .execute(params![
+                        kind.name(),
+                        encode_scope(scope)?,
+                        u64_i64(position, "journal position")?
+                    ])
+                    .map_err(sqlite_error)?;
+            }
+            Ok(())
+        }))
+    }
+}
+
 impl JournalApplier for SqlitePrimaryStore {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        self.begin_mark(space, key, self).await
+    }
     type ApplyTxn = SqliteApplyTxn;
     async fn begin_apply(
         &self,
@@ -616,6 +765,7 @@ impl JournalApplier for SqlitePrimaryStore {
                 })
                 .await?;
             Ok(SqliteApplyTxn {
+                deployment: None,
                 session,
                 kind,
                 head,
@@ -627,6 +777,34 @@ impl JournalApplier for SqlitePrimaryStore {
             })
         })
         .await
+    }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        self.database.read(move |db| {
+            let sql = if after.is_some() {
+                "SELECT id,scope,position FROM applied_revocations WHERE id > ?1 ORDER BY id LIMIT ?2"
+            } else {
+                "SELECT id,scope,position FROM applied_revocations ORDER BY id DESC LIMIT 1"
+            };
+            let mut stmt = db.prepare(sql).map_err(sqlite_error)?;
+            let mut rows = match after {
+                Some(cursor) => stmt.query(params![u64_i64(cursor, "cursor")?, u64_i64(limit as u64, "limit")?]),
+                None => stmt.query([]),
+            }.map_err(sqlite_error)?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next().map_err(sqlite_error)? {
+                let scope: Vec<u8> = row.get(1).map_err(sqlite_error)?;
+                result.push((
+                    i64_u64(row.get(0).map_err(sqlite_error)?, "cursor")?,
+                    rtk_codec::from_slice(&scope).map_err(|e| StoreError::Invalid(e.to_string()))?,
+                    i64_u64(row.get(2).map_err(sqlite_error)?, "position")?,
+                ));
+            }
+            Ok(result)
+        }).await
     }
     async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
         self.database
@@ -697,6 +875,26 @@ impl JournalApplier for SqlitePrimaryStore {
             .await
     }
 }
+async fn read_ciphertext(
+    session: &mut Session,
+    space: SpaceId,
+    seq: Seq,
+) -> StoreResult<Option<Vec<u8>>> {
+    session
+        .call(move |db| {
+            let sql = "SELECT ciphertext FROM space_log
+                       WHERE space_id=?1 AND seq=?2 AND burned=0";
+            db.query_row(
+                sql,
+                params![space.as_bytes(), u64_i64(seq.0, "sequence")?],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_error)
+        })
+        .await
+}
+
 impl ApplyTxn for SqliteApplyTxn {
     fn staging_directory(&self) -> Option<PathBuf> {
         match &self.reservations {
@@ -871,6 +1069,9 @@ impl ApplyTxn for SqliteApplyTxn {
             .call(move |db| write_claim(db, space_scope(scope)?, &claim))
             .await
     }
+    async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
+        read_ciphertext(&mut self.session, space_scope(self.head.scope)?, seq).await
+    }
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let scope = self.head.scope;
         self.session
@@ -966,6 +1167,19 @@ impl ApplyTxn for SqliteApplyTxn {
             })
             .await
     }
+    async fn index_revocation(&mut self, position: u64) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    "INSERT INTO applied_revocations(scope,position) VALUES (?1,?2)",
+                    params![encode_scope(scope)?, u64_i64(position, "position")?],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
     async fn record_applied(&mut self, entry: &JournalEntry) -> StoreResult<()> {
         rtk_proto::verify_chain(&self.head, std::slice::from_ref(entry))
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
@@ -1002,11 +1216,44 @@ fn applied(db: &Connection, kind: JournalKind, scope: Scope) -> StoreResult<Jour
     .unwrap_or_else(|| Ok(JournalHead::genesis(scope)))
 }
 
+fn has_layout(db: &Connection) -> StoreResult<bool> {
+    if db
+        .table_exists(None, "rtk_primary_layout")
+        .map_err(sqlite_error)?
+    {
+        let current: bool = db
+            .query_row(
+                "SELECT count(*)=1 AND min(version)=?1 FROM rtk_primary_layout",
+                [crate::PRIMARY_LAYOUT],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+        return current
+            .then_some(true)
+            .ok_or(StoreError::IncompatiblePrimary);
+    }
+    if db.table_exists(None, "space_log").map_err(sqlite_error)? {
+        return Err(StoreError::IncompatiblePrimary);
+    }
+    Ok(false)
+}
+
 fn migrate(connection: &Connection) -> StoreResult<()> {
     let transaction =
         rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
             .map_err(sqlite_error)?;
     let connection = &transaction;
+    if !has_layout(connection)? {
+        connection
+            .execute_batch("CREATE TABLE rtk_primary_layout(version INTEGER NOT NULL)")
+            .map_err(sqlite_error)?;
+        connection
+            .execute(
+                "INSERT INTO rtk_primary_layout VALUES (?1)",
+                [crate::PRIMARY_LAYOUT],
+            )
+            .map_err(sqlite_error)?;
+    }
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS shard_layout(id INTEGER PRIMARY KEY CHECK(id=1),fingerprint BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS space_moves(space_id BLOB PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('incoming','retired','active')));
@@ -1021,7 +1268,9 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
          CREATE TABLE IF NOT EXISTS ledger_slices(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS registers(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BLOB NOT NULL, dedup_key BLOB NOT NULL, value BLOB NOT NULL, expires_at INTEGER, PRIMARY KEY(space_id,dedup_key));
+         CREATE TABLE IF NOT EXISTS object_pending(kind TEXT NOT NULL,scope BLOB NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(kind,scope));
          CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BLOB NOT NULL,position INTEGER NOT NULL,generation INTEGER NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(kind,scope));
+         CREATE TABLE IF NOT EXISTS applied_revocations(id INTEGER PRIMARY KEY, scope BLOB NOT NULL, position INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(kind,scope,key));",
     ).map_err(sqlite_error)?;
     let has_local_only: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('restore_gate') WHERE name='local_only')", [], |r| r.get(0)).map_err(sqlite_error)?;

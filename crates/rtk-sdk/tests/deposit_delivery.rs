@@ -1,5 +1,5 @@
 //! A deposit between its link's redemption and the space (PRD §13.5, §4.3): it arrives however long
-//! that takes, and is given up when the endpoint that took it was removed. A failpoint of the
+//! that takes, including when the endpoint has to rejoin. A failpoint of the
 //! broker, which is this process's, keeps the message from being sequenced, so these tests have a
 //! program of their own and run one after the other.
 
@@ -19,6 +19,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use tokio::sync::oneshot;
 use world::*;
 
 const REFUSE_SENDS: &str = "broker.before_send_commit";
@@ -165,19 +166,37 @@ async fn a_redeemed_deposit_arrives_after_its_link_ended() {
     shutdown(world).await;
 }
 
-/// A member that was removed and is back before anything looked at its deposits: they waited for
-/// the members of then. The secret the custodian holds, and the one it was still importing, are
-/// named for removal, and neither is announced to the members of now.
+/// The broker redeemed both deposits. One notice was refused and the reply
+/// to the other redemption never reached the receiving endpoint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nothing_waits_for_a_member_that_was_removed_and_returned() {
+async fn redeemed_deposits_survive_removal_and_a_lost_reply() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let (world, clock) = passing_world().await;
     let space = bare_space(&world).await;
     let (bob, client) = second_member(&world, space, 319).await;
     let_create_links(&world, space, &bob).await;
-    let (_, mut found) = waiting_secrets(&world, (&bob, &client), space, 2).await;
+    let (link, mut found) = waiting_secrets(&world, (&bob, &client), space, 2).await;
     redeemed_and_refused(&world, &client, found.remove(0)).await;
-
+    const LOST: &str = "endpoint.deposit.redeemed";
+    failpoints::set(LOST, Action::Error);
+    client
+        .take_secret_deposit(
+            found.remove(0),
+            "second".into(),
+            ProposalId::from_bytes([2; 16]),
+        )
+        .await
+        .unwrap();
+    failpoints::remove(LOST);
+    assert_eq!(
+        client
+            .link_get(space, link, world.origin())
+            .await
+            .unwrap()
+            .redemptions,
+        2
+    );
+    assert_eq!(notices(&world, space).await, 0);
     let alice = &world.alice.endpoint;
     let removal = alice.remove_device(space, bob.device).await.unwrap();
     world.client.wait_accepted(removal, WAIT).await.unwrap();
@@ -188,21 +207,132 @@ async fn nothing_waits_for_a_member_that_was_removed_and_returned() {
     .await;
     common::join(&world.pki, &world.alice, &world.client, &bob, space).await;
 
-    assert_eq!(client.abandoned_deposits().await.unwrap().len(), 2);
-    assert!(client.unannounced_deposits().await.unwrap().is_empty());
-    let passed = DurationMs::from_mins(2).as_millis();
-    clock.0.fetch_add(passed, Ordering::SeqCst);
-    client.advance_deposits().await.unwrap();
-    assert_eq!(notices(&world, space).await, 0);
+    assert!(client.abandoned_deposits().await.unwrap().is_empty());
+    assert_eq!(client.unannounced_deposits().await.unwrap().len(), 2);
+    clock
+        .0
+        .fetch_add(DurationMs::from_mins(2).as_millis(), Ordering::SeqCst);
+    common::eventually(alice, || async {
+        client.advance_deposits().await.unwrap();
+        notices(&world, space).await == 2 && client.unannounced_deposits().await.unwrap().is_empty()
+    })
+    .await;
+    assert!(client.abandoned_deposits().await.unwrap().is_empty());
     client.stop().await.ok();
     shutdown(world).await;
 }
 
-/// A removal is acted on at once, even while a refused message rests.
+/// A notice was sequenced but the sender received no success reply. Catch-up and
+/// the broker's deposit report must converge on that one message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_removed_member_gives_a_resting_deposit_up_at_once() {
+async fn a_lost_notice_acknowledgment_does_not_repeat_the_deposit() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let (world, clock) = passing_world().await;
+    let space = bare_space(&world).await;
+    let (bob, client) = second_member(&world, space, 321).await;
+    let_create_links(&world, space, &bob).await;
+    let (_, mut found) = waiting_secrets(&world, (&bob, &client), space, 1).await;
+    const LOST: &str = "broker.after_send_commit";
+    failpoints::set(LOST, Action::Error);
+    client
+        .take_secret_deposit(
+            found.remove(0),
+            "token".into(),
+            ProposalId::from_bytes([3; 16]),
+        )
+        .await
+        .unwrap();
+    failpoints::remove(LOST);
+    let alice = &world.alice.endpoint;
+    common::eventually(alice, || async { notices(&world, space).await == 1 }).await;
+    let removal = alice.remove_device(space, bob.device).await.unwrap();
+    world.client.wait_accepted(removal, WAIT).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    common::join(&world.pki, &world.alice, &world.client, &bob, space).await;
+    clock
+        .0
+        .fetch_add(DurationMs::from_mins(2).as_millis(), Ordering::SeqCst);
+    common::eventually(alice, || async {
+        client.advance_deposits().await.unwrap();
+        client.unannounced_deposits().await.unwrap().is_empty()
+    })
+    .await;
+    assert!(client.abandoned_deposits().await.unwrap().is_empty());
+    assert_eq!(notices(&world, space).await, 1);
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// Holds what a space sequences next between its commit and its delivery, until released.
+fn hold_fanout() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (entered, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    failpoints::pause_once("broker.before_fanout", async move {
+        let _ = entered.send(());
+        let _ = released.await;
+    });
+    (held, release)
+}
+
+/// The broker refuses the acceptance of a receiver it removed, so nothing was redeemed, however late
+/// the receiver learns why: what its custodian holds is nobody's and has to go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposit_accepted_after_an_unnoticed_removal_is_given_up() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let (world, _clock) = passing_world().await;
+    let space = bare_space(&world).await;
+    let (bob, client) = second_member(&world, space, 322).await;
+    let_create_links(&world, space, &bob).await;
+    let (link, mut found) = waiting_secrets(&world, (&bob, &client), space, 1).await;
+    // The broker sequences the removal and tells no member of it yet. What Alice had queued
+    // before it goes first.
+    let alice = &world.alice.endpoint;
+    let (mut held, mut release) = hold_fanout();
+    alice.remove_device(space, bob.device).await.unwrap();
+    world.client.flush();
+    loop {
+        tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+        if client.link_get(space, link, world.origin()).await.is_err() {
+            break;
+        }
+        let next = hold_fanout();
+        release.send(()).unwrap();
+        (held, release) = next;
+    }
+    client
+        .take_secret_deposit(
+            found.remove(0),
+            "token".into(),
+            ProposalId::from_bytes([4; 16]),
+        )
+        .await
+        .unwrap();
+    let state = bob.endpoint.space_info(space).await.unwrap().state;
+    assert_ne!(state, rtk_sdk::SpaceState::Removed);
+    assert_eq!(client.unannounced_deposits().await.unwrap().len(), 1);
+    release.send(()).unwrap();
+    common::eventually(&bob.endpoint, || async {
+        let state = bob.endpoint.space_info(space).await.unwrap().state;
+        state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    client.advance_deposits().await.unwrap();
+    assert_eq!(client.abandoned_deposits().await.unwrap().len(), 1);
+    assert!(client.unannounced_deposits().await.unwrap().is_empty());
+    let info = world.client.link_get(space, link, world.origin()).await;
+    assert_eq!(info.unwrap().redemptions, 0);
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// While removed, the receiver cannot send the notice or discard the redeemed deposit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redeemed_secret_waits_while_the_receiver_is_removed() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let (world, clock) = passing_world().await;
     let space = bare_space(&world).await;
     let (bob, client) = second_member(&world, space, 320).await;
     let_create_links(&world, space, &bob).await;
@@ -216,8 +346,13 @@ async fn a_removed_member_gives_a_resting_deposit_up_at_once() {
         state == rtk_sdk::SpaceState::Removed
     })
     .await;
+    clock
+        .0
+        .fetch_add(DurationMs::from_mins(2).as_millis(), Ordering::SeqCst);
     client.advance_deposits().await.unwrap();
-    assert_eq!(client.abandoned_deposits().await.unwrap().len(), 1);
+    assert!(client.abandoned_deposits().await.unwrap().is_empty());
+    assert_eq!(client.unannounced_deposits().await.unwrap().len(), 1);
+    assert_eq!(notices(&world, space).await, 0);
     client.stop().await.ok();
     shutdown(world).await;
 }
@@ -285,6 +420,8 @@ async fn a_contradicted_space_keeps_a_deposit_until_its_link_ends() {
     .await;
     let annotation = rtk_proto::DeliveryAnnotation {
         wake_window: None,
+        readmitted: None,
+        claim_exhausted: false,
         space,
         seq: item.seq,
         generation: item.generation,

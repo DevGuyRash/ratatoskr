@@ -7,11 +7,12 @@ use crate::{
     store::{RestoreInput, restore_decision},
 };
 use rtk_crypto::{EffectKey, VerifyingKey};
+pub use rtk_delivery::{Acceptance, SequencerDecision, trace::Input as RuntimeInput};
 use rtk_delivery::{
-    Acceptance, AttemptState, Claim, ClaimCoordinator, EffectChecks, EffectClassification,
-    EffectDeclaration, EffectMachine, ExternalResult, JournalResult, LookupResult, QuorumStatus,
-    RecoveredOutcome, RecoveryAction, SendKey, SendRequest, Sequencer, SequencerConfig,
-    SequencerDecision, SignerBinding, StoredAcceptance, classify_operation,
+    AttemptState, Claim, ClaimCoordinator, EffectChecks, EffectClassification, EffectDeclaration,
+    EffectMachine, ExternalResult, JournalResult, LookupResult, QuorumStatus, RecoveredOutcome,
+    RecoveryAction, SendKey, SendRequest, Sequencer, SequencerConfig, SignerBinding,
+    StoredAcceptance, classify_operation,
 };
 use rtk_env::TraceRecord;
 use rtk_proto::{
@@ -324,7 +325,9 @@ pub(crate) fn restore_result(decision: rtk_store::RestoreDecision) -> Decision {
                     (
                         kind.name().into(),
                         match why {
-                            rtk_store::RestoreFailure::Unavailable => "unavailable",
+                            rtk_store::RestoreFailure::Unavailable
+                            | rtk_store::RestoreFailure::UnavailableObject(_) => "unavailable",
+                            rtk_store::RestoreFailure::MissingRecovery(_) => "missing-recovery",
                             rtk_store::RestoreFailure::HashChainGap => "hash-chain-gap",
                             rtk_store::RestoreFailure::Forged(_) => "forged",
                             rtk_store::RestoreFailure::BehindWitness => "behind-witness",

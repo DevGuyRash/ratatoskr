@@ -29,7 +29,6 @@ use rtk_links::{
     machine::{ActionFacts, IpClass, State},
     serving::{BrokerSigner, LinkStore, Method, ServeRequest},
 };
-use rtk_policy::Right;
 use rtk_proto::{DedupKey, Frame, Refused, Scope, Signed};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
 use rtk_types::{HasOutcome, LinkId, LinkLevel, Outcome, SpaceId};
@@ -37,8 +36,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
-/// not negotiate a level cannot create or manage links of it.
+/// not negotiate a level can only end serving of links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
+
+/// A ticket names its serving broker, not a space to locate or relay.
+pub(crate) fn is_redemption(frame: &Frame) -> bool {
+    frame.op == rtk_links::tickets::REDEEM && CAPABILITIES.contains(&frame.cap.as_str())
+}
+
 const OPS: [&str; 11] = [
     endpoint::CREATE,
     endpoint::GET,
@@ -233,27 +238,6 @@ where
         crate::wire::decode(&bytes)
     }
 
-    /// Load the space's actor (repairing its scope and acquiring its lease) and return the
-    /// rights of `caller` in it.
-    async fn rights(
-        &self,
-        shared: &Arc<Shared<P, J>>,
-        caller: &Caller,
-        space: SpaceId,
-    ) -> BrokerResult<BTreeSet<Right>> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        crate::space::handle(shared, space).submit(
-            crate::space::Command::Rights {
-                caller: caller.clone(),
-                reply,
-            },
-            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
-    }
-
     /// Make the space's actor exist and hold its lease without any caller (public fetches).
     async fn warm(&self, shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<()> {
         if !self.served_space(shared, space).await? {
@@ -271,7 +255,7 @@ where
         let shared = self.shared()?;
         shared.journals.require_not_fail_closed()?;
         let caller = &request.caller;
-        if shared.is_revoked(caller.principal, caller.device).await? {
+        if shared.caller_revoked(caller).await? {
             return Err(BrokerError::not_found());
         }
         let level = level_of(request.frame.cap.as_str())?;
@@ -294,7 +278,7 @@ where
                     return Err(BrokerError::not_found());
                 }
                 let space = declaration.space;
-                let rights = self.rights(&shared, caller, space).await?;
+                let rights = crate::session::member_of(&shared, caller, space).await?;
                 if !crate::policy::holds(&rights, "read") {
                     return Err(BrokerError::not_found());
                 }
@@ -341,7 +325,7 @@ where
                     return Err(BrokerError::not_found());
                 }
                 let space = declaration.space;
-                let rights = self.rights(&shared, caller, space).await?;
+                let rights = crate::session::member_of(&shared, caller, space).await?;
                 if !crate::policy::holds(&rights, "read") {
                     return Err(BrokerError::not_found());
                 }
@@ -387,10 +371,16 @@ where
                 rtk_codec::to_vec(&row.info(shared.now()))?
             }
             endpoint::INVENTORY => {
-                let query = verified::<endpoint::InventoryQuery>(request)?;
-                let store = self
-                    .member_store(&shared, caller, query.space, &restore)
-                    .await?;
+                // Only the visibility decision belongs in the short window.
+                // A member may see the size of the inventory (§13.8).
+                let (query, store) = lookup_frame(async {
+                    let query = verified::<endpoint::InventoryQuery>(request)?;
+                    let store = self
+                        .member_store(&shared, caller, query.space, &restore)
+                        .await?;
+                    Ok((query, store))
+                })
+                .await?;
                 let mut scan = store
                     .inventory_rows()
                     .await
@@ -463,7 +453,7 @@ where
             }
             endpoint::REVOKE => {
                 let query = verified::<LinkQuery>(request)?;
-                let rights = self.rights(&shared, caller, query.space).await?;
+                let rights = crate::session::member_of(&shared, caller, query.space).await?;
                 if !crate::policy::holds(&rights, "read") {
                     return Err(BrokerError::not_found());
                 }
@@ -584,10 +574,7 @@ where
         space: SpaceId,
         restore: &'a rtk_store::RestoreDecision,
     ) -> BrokerResult<LinkStore<'a, P, J>> {
-        let rights = self.rights(shared, caller, space).await?;
-        if !crate::policy::holds(&rights, "read") {
-            return Err(BrokerError::not_found());
-        }
+        check_read(shared, caller, space).await?;
         store(shared, space, restore)
     }
 
@@ -614,9 +601,12 @@ where
             compute: shared.journals.compute().clone(),
         };
         let ip = ip_class(request.client);
-        // A `POST` with a body redeems a ticket. The empty `POST` redeems a box, and fetches a
-        // ticket's without consuming it.
-        if request.post && !request.body.is_empty() {
+        let snapshot = request.accept.as_deref() == Some(rtk_links::client::SNAPSHOT_BOX);
+        // A nonempty POST other than the snapshot selector redeems a ticket.
+        if request.post
+            && !request.body.is_empty()
+            && !(snapshot && request.body.as_ref() == rtk_links::client::SNAPSHOT_BOX.as_bytes())
+        {
             return match row.declaration().verb {
                 rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll => {
                     let submission = rtk_links::tickets::TicketSubmission::decode(&request.body)
@@ -636,7 +626,7 @@ where
         }
         let facts = facts(&shared, row.declaration()).await?;
         let response = store
-            .serve(
+            .serve_matching(
                 ServeRequest {
                     link,
                     method: if request.post {
@@ -650,9 +640,13 @@ where
                 },
                 async { Ok(facts) },
                 &signer,
+                snapshot.then_some(rtk_links::linkbox::ViewKind::Snapshot),
             )
             .await
             .map_err(|e| BrokerError::from_outcome(&e))?;
+        if response.status() == http::StatusCode::NOT_ACCEPTABLE {
+            return Ok(LinkAnswer::NotAcceptable);
+        }
         if response.status() != http::StatusCode::OK {
             return Ok(LinkAnswer::NotFound);
         }
@@ -662,11 +656,40 @@ where
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        Ok(LinkAnswer::Served(crate::router::LinkResponse {
+        let object = crate::router::LinkResponse {
             content_type,
             body: bytes::Bytes::copy_from_slice(response.body()),
-        }))
+        };
+        Ok(match response.headers().get(rtk_net::fetch::LINK_GUIDE) {
+            Some(guide) => LinkAnswer::Object(object, guide.clone()),
+            None => LinkAnswer::Served(object),
+        })
     }
+}
+
+/// Ordinary links and L3 share the same visibility and queueing rules.
+pub(crate) async fn check_read<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // The actor's queue is private too. Rule out strangers with the
+    // same stored lookup for an absent space and for a private one.
+    if crate::space::listed(shared, (caller.principal, caller.device), space)
+        .await?
+        .is_none_or(|entry| entry.key() != caller.key)
+    {
+        return Err(BrokerError::not_found());
+    }
+    let rights = crate::session::member_of(shared, caller, space).await?;
+    if !crate::policy::holds(&rights, "read") {
+        return Err(BrokerError::not_found());
+    }
+    Ok(())
 }
 
 /// The link store of `space`, under the lease this broker holds for it.
@@ -856,6 +879,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    rtk_env::failpoint!("broker.link_facts")
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
     shared.journals.settle(Scope::Space(d.space)).await?;
     let mut tx = shared
         .journals
@@ -871,14 +896,13 @@ where
 /// Cover the whole authenticated lookup, including rights and actor startup.
 /// The store marks any handoff to commit. A timeout is never a verdict on a
 /// deposit that may have been submitted earlier.
-pub(crate) async fn lookup_frame(
-    operation: impl Future<Output = BrokerResult<Frame>>,
-    timeout: Outcome,
-) -> BrokerResult<Frame> {
+pub(crate) async fn lookup_frame<T>(
+    operation: impl Future<Output = BrokerResult<T>>,
+) -> BrokerResult<T> {
     let release = tokio::time::Instant::now() + crate::server::LINK_LOOKUP;
     let answer = rtk_links::serving::lookup_until(release, operation)
         .await
-        .unwrap_or_else(|| Err(BrokerError::refused(timeout)));
+        .unwrap_or_else(|| Err(BrokerError::refused(Outcome::TargetUnavailable)));
     if answer.is_err() {
         crate::session::hold_refusal(release).await;
     }
@@ -893,15 +917,22 @@ where
     fn handle(&self, request: ServiceRequest) -> crate::Pending<'_, Vec<Frame>> {
         Box::pin(async move {
             use rtk_links::tickets;
-            let operation = self.process(&request);
+            // On the heap: an unoptimized build copies a future into every wrapper it passes
+            // through, and this one alone fills a worker's stack.
+            let operation = Box::pin(self.process(&request));
             let result = match request.frame.op.as_str() {
                 endpoint::GET
                 | endpoint::LIST
-                | endpoint::INVENTORY
                 | tickets::POLL
                 | tickets::REDEEM
                 | tickets::CONSUME
-                | tickets::ANSWER => lookup_frame(operation, Outcome::NotFound).await,
+                | tickets::ANSWER => lookup_frame(operation).await,
+                // Leave room for the response inside the SDK's 30 s domain call.
+                endpoint::INVENTORY => {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), operation)
+                        .await
+                        .unwrap_or_else(|_| Err(BrokerError::refused(Outcome::TargetUnavailable)))
+                }
                 _ => operation.await,
             };
             match result {
@@ -931,15 +962,18 @@ where
         Box::pin(async move {
             let deposit =
                 request.post && !request.body.is_empty() && request.authorization.is_some();
-            rtk_links::serving::lookup_until(deadline, async {
-                if deposit {
-                    deposits::told(self.public_deposit(request).await)
-                } else {
-                    self.public_fetch(request)
-                        .await
-                        .unwrap_or(LinkAnswer::NotFound)
-                }
-            })
+            rtk_links::serving::lookup_until(
+                deadline,
+                Box::pin(async {
+                    if deposit {
+                        deposits::told(self.public_deposit(request).await)
+                    } else {
+                        self.public_fetch(request)
+                            .await
+                            .unwrap_or(LinkAnswer::NotFound)
+                    }
+                }),
+            )
             .await
             .unwrap_or(if deposit {
                 LinkAnswer::Busy

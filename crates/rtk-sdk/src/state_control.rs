@@ -57,8 +57,10 @@ fn is_named(name: &str) -> bool {
         crate::join_link::ENDED_CONTROL,
         crate::reporting::CONTROL,
         crate::permission::ENDED_CONTROL,
-        crate::bridge_approval::ATTACHMENT,
-        crate::bridge_approval::DETACHED,
+        crate::bridge_approval::ATTACHMENT_CONTROL,
+        crate::bridge_approval::DETACHED_CONTROL,
+        crate::derivation::CONSENT_CONTROL,
+        crate::derivation::WIDENING_CONTROL,
     ]
     .contains(&name)
         || is_call_control(name)
@@ -75,6 +77,77 @@ pub(crate) fn changes_authority(name: &str) -> bool {
         crate::permission::ENDED_CONTROL,
     ]
     .contains(&name)
+}
+/// Whether `payload` may take something from somebody: a right, a permission, or work that was going
+/// on. The key that a member's grants are signed with, and a request to leave, count as that: whoever
+/// lacks the one takes a later stop for void, and whoever lacks the other the commit that follows it.
+/// Its header says so (`op_class: control`), because whoever never reads it has to know that it
+/// may lack that ([`crate::missed`]), and because the sequencer lets nobody burn what says it. Of the
+/// space's own state, one that does not say it is void.
+///
+/// The space's host learns by it which controls these are, and not what they say.
+pub(crate) fn takes_away(payload: &Payload) -> bool {
+    let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
+        return false;
+    };
+    changes_authority(name)
+        || [
+            crate::andon::ANDON_CONTROL,
+            crate::andon::LEGACY_ANDON_CONTROL,
+            crate::approval::REVOKE_CONTROL,
+            crate::bridge_approval::DETACHED_CONTROL,
+            crate::capability::CONTROL,
+            crate::derivation::CONSENT_CONTROL,
+            crate::governance::NARROWING_CONTROL,
+            crate::join_link::ENDED_CONTROL,
+            crate::links::REVOKED_CONTROL,
+            crate::reporting::CONTROL,
+            crate::safety::CONTROL,
+            crate::safety::CONSTRAINT_CONTROL,
+            crate::space_close::CONTROL,
+            crate::space_management::LEAVE_CONTROL,
+        ]
+        .contains(&name.as_str())
+        || name == crate::derivation::WIDENING_CONTROL
+            && crate::derivation::widening_takes_away(body)
+        || is_call_control(name) && call_takes_away(body)
+}
+/// Whether whoever never read `payload` may be behind the members: it is of the space's state, or takes
+/// something away. Members hand each other copies of nothing else.
+pub(crate) fn leaves_behind(payload: &Payload) -> bool {
+    of(payload).is_some() || takes_away(payload)
+}
+/// Whether every member has to be able to read `payload` for as long as the space keeps anything: what
+/// [`leaves_behind`], and what an Add is checked against.
+pub(crate) fn lasts(payload: &Payload) -> bool {
+    leaves_behind(payload)
+        || matches!(payload, Payload::Control(ControlPayload::Domain { name, .. })
+            if name == space::ADMISSION_CONTROL)
+}
+/// Whether `header` says itself when its content goes, by a burn trigger or a ceiling. A control that
+/// [`lasts`] is void then for everybody: the space's ceiling ends it (§8.3), and nothing else may.
+/// Otherwise its sender could choose who reads it, and whoever came too late would hold another state,
+/// or have to assume so. However long the ceiling is, this asks for nothing but the header, because
+/// members that missed a change of the space's ceiling would answer differently.
+pub(crate) fn names_its_end(header: &rtk_proto::PublicHeader) -> bool {
+    header.burn_class != HeaderBurnClass::default() || header.retention_class.ceiling().is_some()
+}
+/// Whether the state control `name` says only who confirms whose admission. No other one is judged by
+/// that, and it is not judged again ([`crate::missed`]).
+pub(crate) fn stands_alone(name: &str) -> bool {
+    [
+        crate::newcomer::ANCHOR_CONTROL,
+        crate::newcomer::REQUEST_CONTROL,
+    ]
+    .contains(&name)
+}
+#[cfg(feature = "calls")]
+fn call_takes_away(body: &[u8]) -> bool {
+    crate::calls::takes_away(body)
+}
+#[cfg(not(feature = "calls"))]
+fn call_takes_away(_: &[u8]) -> bool {
+    false
 }
 #[cfg(feature = "calls")]
 fn is_call_control(name: &str) -> bool {
@@ -144,22 +217,36 @@ pub(crate) enum Effect {
     Added,
 }
 
-/// Every member receives the control, and it says nothing beside itself that a member could judge
-/// by its own history.
-fn check_form(
+/// Whether what is addressed to `audience` goes to everybody in `roster`.
+pub(crate) fn is_for_all(audience: &Audience, roster: &[DeviceCertificate]) -> bool {
+    match audience {
+        Audience::ThreadSubscribers => true,
+        Audience::Principals(named) => roster.iter().all(|m| named.contains(&m.principal)),
+    }
+}
+
+/// Whether `payload` takes something away and `header` does not say it. The sequencer orders commits
+/// against such controls by their headers (`rtk_broker::wire::CommitBasis`), and a member that never reads
+/// one learns from its header that it lacks it.
+pub(crate) fn hides_what_it_takes(header: &rtk_proto::PublicHeader, payload: &Payload) -> bool {
+    takes_away(payload) && header.op_class != rtk_types::OpClass::Control
+}
+
+/// Every member receives the control, for as long as the space keeps anything, and it says nothing
+/// beside itself that a member could judge by its own history. What is refused for this changes nothing
+/// for anybody, its sender included.
+pub(crate) fn check_form(
     header: &SignedHeader,
     body: &SealedBody,
     roster: &[DeviceCertificate],
 ) -> Result<()> {
     let header = &header.statement;
-    let everyone = match &header.audience {
-        Audience::ThreadSubscribers => true,
-        Audience::Principals(named) => roster.iter().all(|m| named.contains(&m.principal)),
-    };
-    if !everyone {
+    if !is_for_all(&header.audience, roster) {
         return Err(Outcome::PolicyDenied.into());
     }
-    if header.burn_class != HeaderBurnClass::default()
+    if names_its_end(header)
+        || hides_what_it_takes(header, &body.payload)
+        || body.payload.kind() != header.kind
         || body.reply_to.is_some()
         || body.quote.is_some()
         || body.reply_depth != 0
@@ -167,6 +254,7 @@ fn check_form(
         || !body.refs.is_empty()
         || !body.attachments.is_empty()
         || !body.lineage.derived_from.is_empty()
+        || body.bridge_only
         || body.derivative_policy != Default::default()
         || body.effect_key.is_some()
     {
@@ -186,10 +274,6 @@ pub(crate) fn apply(
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
     check_form(header, body, &roster)?;
-    // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`).
-    if changes_authority(name) && header.statement.op_class != rtk_types::OpClass::Control {
-        return Err(Outcome::HeaderMismatch.into());
-    }
     let author = Author::of(&roster, header.statement.sender_device)?;
     // Of the space's own state a guest changes nothing but its own stay (§13.5). An anchor is
     // among what it does not send: whoever found a link's URL would otherwise settle what a
@@ -222,8 +306,10 @@ pub(crate) fn apply(
         | crate::capability::CONTROL
         | crate::join_link::CREATED_CONTROL
         | crate::join_link::ENDED_CONTROL
-        | crate::bridge_approval::ATTACHMENT
-        | crate::bridge_approval::DETACHED => false,
+        | crate::bridge_approval::ATTACHMENT_CONTROL
+        | crate::bridge_approval::DETACHED_CONTROL
+        | crate::derivation::CONSENT_CONTROL
+        | crate::derivation::WIDENING_CONTROL => false,
         _ => true,
     };
     let seq = annotation.statement.seq;
@@ -241,7 +327,7 @@ pub(crate) fn apply(
             Effect::Bounded
         }
         crate::capability::CONTROL => {
-            crate::capability::receive(ctx, space, &author, bytes)?;
+            crate::capability::receive(ctx, space, &author, seq, bytes)?;
             Effect::Added
         }
         crate::authority::CONTROL => crate::authority::apply(ctx, space, &author, bytes)?,
@@ -249,11 +335,11 @@ pub(crate) fn apply(
             crate::governance::apply_role_edit(ctx, space, &author, seq, bytes)?
         }
         crate::governance::GRANT_CONTROL => {
-            crate::governance::apply_grant_issuance(ctx, space, &author, bytes)?;
+            crate::governance::apply_grant_issuance(ctx, space, &author, seq, bytes)?;
             Effect::Added
         }
         crate::governance::GRANT_REVOKE_CONTROL => {
-            crate::governance::apply_grant_revocation(ctx, space, &author, bytes)?;
+            crate::governance::apply_grant_revocation(ctx, space, &author, seq, bytes)?;
             Effect::Bounded
         }
         crate::space_management::CONTROL => {
@@ -261,6 +347,7 @@ pub(crate) fn apply(
                 ctx,
                 space,
                 &author,
+                seq,
                 bytes,
                 header.statement.claimed_state_change,
             )?;
@@ -277,12 +364,20 @@ pub(crate) fn apply(
             crate::reporting::apply(ctx, space, &author, &roster, bytes)?;
             Effect::Bounded
         }
-        crate::bridge_approval::ATTACHMENT => {
+        crate::bridge_approval::ATTACHMENT_CONTROL => {
             crate::bridge_approval::apply_announced(ctx, space, &roster, &author, seq, bytes)?;
             Effect::Added
         }
-        crate::bridge_approval::DETACHED => {
+        crate::bridge_approval::DETACHED_CONTROL => {
             crate::bridge_approval::apply_detached(ctx, space, &author, seq, bytes)?;
+            Effect::Bounded
+        }
+        crate::derivation::CONSENT_CONTROL | crate::derivation::WIDENING_CONTROL => {
+            crate::derivation::apply_consent(ctx, space, author.principal, header, name, bytes)?;
+            let message = annotation.statement.message_ref();
+            let device = header.statement.sender_device;
+            let said = crate::governance::Said::Decision;
+            crate::governance::consent_said(ctx.tx, message, author.principal, device, said)?;
             Effect::Bounded
         }
         _ => return Err(Outcome::Malformed.into()),

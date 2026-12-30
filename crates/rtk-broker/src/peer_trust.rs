@@ -113,7 +113,7 @@ impl LogSource {
     }
 
     /// The log's present head, with the proof that it extends `from`.
-    async fn head_after(
+    pub(crate) async fn head_after(
         &self,
         network: &rtk_net::Network,
         from: &rtk_kt::LogHead,

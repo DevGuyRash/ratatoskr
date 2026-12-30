@@ -16,7 +16,7 @@ pub struct RestartPolicy {
     pub max_backoff: Duration,
     /// Maximum initialization time before readiness, in (0, 24h].
     pub start_timeout: Duration,
-    /// Maximum admitted application exchange time, in (0, 24h]. A timeout discards the stream.
+    /// Maximum admitted application exchange time, in (0, 24h]. Late replies are drained before reuse.
     pub call_timeout: Duration,
 }
 impl Default for RestartPolicy {
@@ -26,7 +26,9 @@ impl Default for RestartPolicy {
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(5),
             start_timeout: Duration::from_secs(3),
-            call_timeout: Duration::from_secs(10),
+            // Leave room for admission, the network attempt and durable settlement.
+            call_timeout: Duration::from_millis(rtk_net::Limits::default().absolute.as_millis())
+                * 3,
         }
     }
 }
@@ -75,6 +77,8 @@ pub enum RoleState {
 }
 
 #[cfg(any(unix, windows))]
+pub(crate) use local::PLATFORM_LIMIT;
+#[cfg(any(unix, windows))]
 pub(crate) use local::token_from_entropy;
 #[cfg(any(unix, windows))]
 pub use local::{
@@ -110,6 +114,8 @@ mod local {
     struct BootstrapMetadata {
         socket: PathBuf,
         role: ProcessRole,
+        #[serde(default)]
+        bridge: bool,
         supervisor_uid: u32,
         supervisor_pid: u32,
         #[serde(default)]
@@ -215,7 +221,13 @@ mod local {
         }
     }
 
+    pub(crate) const PLATFORM_LIMIT: usize = 4;
+    // One extra stream exclusively for local lifecycle operations.
+    const CUSTODY_STREAMS: usize = PLATFORM_LIMIT + 1;
     pub struct RoleContext {
+        /// Local custody use streams followed by one lifecycle stream (§17.6).
+        pub platforms: Vec<AuthenticatedStream>,
+        pub(crate) bridge: bool,
         pub role: ProcessRole,
         /// Application traffic has its own authenticated stream so the lifetime monitor can keep
         /// recv pending while a role body waits for work or performs an operation.
@@ -229,15 +241,21 @@ mod local {
         pub runtime_directory: PathBuf,
         pub supervisor_uid: u32,
         pub cancellation: CancellationToken,
-        ready: Option<oneshot::Sender<()>>,
+        ready: Option<oneshot::Sender<Option<rtk_custodian::Custodian>>>,
     }
     impl RoleContext {
         /// Call after initialization and required-peer authentication, before accepting work.
         pub fn ready(&mut self) -> Result<()> {
+            self.ready_with(None)
+        }
+        pub(crate) fn ready_with(
+            &mut self,
+            custody: Option<rtk_custodian::Custodian>,
+        ) -> Result<()> {
             self.ready
                 .take()
                 .ok_or_else(|| Error::denied("role already ready"))?
-                .send(())
+                .send(custody)
                 .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor gone"))
         }
     }
@@ -271,11 +289,24 @@ mod local {
             return Err(Error::denied("supervisor application PID"));
         }
         channel.send(b"application").await?;
+        let mut platforms = Vec::new();
+        if bootstrap.metadata.role == ProcessRole::Custodian {
+            for _ in 0..CUSTODY_STREAMS {
+                let mut stream = connect().await?;
+                if stream.peer_credentials().pid != Some(bootstrap.metadata.supervisor_pid) {
+                    return Err(Error::denied("supervisor platform PID"));
+                }
+                stream.send(b"platform").await?;
+                platforms.push(stream);
+            }
+        }
         let cancellation = CancellationToken::new();
         let (ready, wait_ready) = oneshot::channel();
         let work = body(RoleContext {
             role: bootstrap.metadata.role,
+            bridge: bootstrap.metadata.bridge,
             channel,
+            platforms,
             tokens: tokens.clone(),
             token: token.clone(),
             state_directory: bootstrap.metadata.state_directory,
@@ -291,25 +322,44 @@ mod local {
         });
         tokio::pin!(work);
         // recv cancellation below always discards its stream; partial framing is never reused.
-        tokio::select! {
+        let custody = tokio::select! {
             result=&mut work=>return result,
-            result=wait_ready=>{result.map_err(|_|Error::refused(Outcome::TargetUnavailable,"role not ready"))?;},
+            result=wait_ready=>{result.map_err(|_|Error::refused(Outcome::TargetUnavailable,"role not ready"))?},
             _=monitor.recv()=>{tokens.revoke(token.id());cancellation.cancel();return work.await;}
-        }
+        };
         monitor.send(READY).await?;
-        tokio::select! {result=&mut work=>result,_=monitor.recv()=>{tokens.revoke(token.id());cancellation.cancel();work.await}}
+        let heartbeat = async {
+            while let Ok(frame) = monitor.recv().await {
+                if let Some(custodian) = &custody {
+                    custodian.wait_responsive().await;
+                }
+                if frame != READY || monitor.send(READY).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {result=&mut work=>result,_=heartbeat=>{tokens.revoke(token.id());cancellation.cancel();work.await}}
     }
 
+    type Reply = oneshot::Sender<Result<Zeroizing<Vec<u8>>>>;
     struct Call {
+        context: rtk_env::log::Context,
         payload: Zeroizing<Vec<u8>>,
-        reply: oneshot::Sender<Result<Zeroizing<Vec<u8>>>>,
+        reply: Reply,
+        _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     }
+    type Destinations =
+        Arc<std::sync::Mutex<BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Semaphore>>>>;
     #[derive(Clone)]
     pub struct RoleHandle {
         role: ProcessRole,
         state: watch::Receiver<RoleState>,
         guard: PeerRequired,
         calls: mpsc::Sender<Call>,
+        platforms: mpsc::Sender<([u8; 32], Call)>,
+        ends: mpsc::Sender<([u8; 32], Call)>,
+        destinations: Destinations,
+        deadline: Duration,
         enabled: watch::Sender<bool>,
     }
     impl RoleHandle {
@@ -358,6 +408,23 @@ mod local {
             self.guard.check()?;
             Ok(())
         }
+        /// Wait only for the first start attempt. A failed optional
+        /// custodian retries in the background while messages are served.
+        pub async fn first_start(&mut self) -> Result<()> {
+            while matches!(self.state(), RoleState::Starting) {
+                self.state
+                    .changed()
+                    .await
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor ended"))?;
+            }
+            self.check().map_err(|error| {
+                Error::refused(
+                    rtk_types::HasOutcome::outcome(&error),
+                    never_started(self.role),
+                )
+            })
+        }
+
         pub async fn wait_running(&mut self) -> Result<RoleState> {
             loop {
                 match self.state() {
@@ -393,17 +460,99 @@ mod local {
             &self,
             payload: Zeroizing<Vec<u8>>,
         ) -> Result<Zeroizing<Vec<u8>>> {
-            self.check()?;
-            if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
-                return Err(Error::malformed("role frame size"));
+            self.enqueue(None, payload, false).await
+        }
+
+        /// One bound platform use. Calls for a destination keep admission order
+        /// even if their caller stops waiting after the attempt was recorded.
+        pub async fn platform_call(
+            &self,
+            destination: [u8; 32],
+            payload: Vec<u8>,
+        ) -> Result<Vec<u8>> {
+            if self.role != ProcessRole::Custodian {
+                return Err(Error::denied("platform use requires a custodian"));
             }
-            let (reply, received) = oneshot::channel();
-            self.calls
-                .try_send(Call { payload, reply })
-                .map_err(|_| Error::refused(Outcome::Overloaded, "role request queue"))?;
-            received
-                .await
-                .map_err(|_| Error::refused(Outcome::TargetUnavailable, "role disconnected"))?
+            let mut reply = self
+                .enqueue(Some(destination), Zeroizing::new(payload), false)
+                .await?;
+            Ok(std::mem::take(&mut *reply))
+        }
+
+        /// Custody lifecycle traffic never queues behind an issuer or use.
+        pub async fn end_call(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
+            if self.role != ProcessRole::Custodian {
+                return Err(Error::denied("end requires a custodian"));
+            }
+            let mut reply = self.enqueue(None, Zeroizing::new(payload), true).await?;
+            Ok(std::mem::take(&mut *reply))
+        }
+
+        async fn enqueue(
+            &self,
+            destination: Option<[u8; 32]>,
+            payload: Zeroizing<Vec<u8>>,
+            end: bool,
+        ) -> Result<Zeroizing<Vec<u8>>> {
+            let limit = (self.role == ProcessRole::Custodian).then_some(self.deadline);
+            rtk_env::log::observe(rtk_env::log::Step::Ipc, limit, async {
+                self.check()?;
+                if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
+                    return Err(Error::malformed("role frame size"));
+                }
+                let (reply, received) = oneshot::channel();
+                let full = || Error::refused(Outcome::Overloaded, "role request queue");
+                // One running and one waiting per destination, including the
+                // input channel and replies that still have to be drained.
+                let permit = if let Some(key) = destination {
+                    let mut keys = self
+                        .destinations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    keys.retain(|_, weak| weak.strong_count() != 0);
+                    let limit = keys.entry(key).or_default();
+                    let slots = limit.upgrade().unwrap_or_else(|| {
+                        let slots = Arc::new(tokio::sync::Semaphore::new(2));
+                        *limit = Arc::downgrade(&slots);
+                        slots
+                    });
+                    Some(slots.try_acquire_owned().map_err(|_| full())?)
+                } else {
+                    None
+                };
+                let call = Call {
+                    context: rtk_env::log::Context::current(),
+                    payload,
+                    reply,
+                    _permit: permit,
+                };
+                if end {
+                    self.ends.try_send(([0; 32], call)).map_err(|_| full())?;
+                } else if let Some(key) = destination {
+                    self.platforms.try_send((key, call)).map_err(|_| full())?;
+                } else {
+                    self.calls.try_send(call).map_err(|_| full())?;
+                }
+                let result = if self.role == ProcessRole::Custodian {
+                    tokio::time::timeout(self.deadline, received)
+                        .await
+                        .map_err(|_| {
+                            Error::refused(
+                                Outcome::OutcomeUnknown { reason: None },
+                                "role deadline",
+                            )
+                        })?
+                } else {
+                    received.await
+                };
+                result.map_err(|_| {
+                    Error::refused(
+                        Outcome::OutcomeUnknown { reason: None },
+                        "role disconnected",
+                    )
+                })?
+            })
+            .await
         }
     }
     pub struct Supervisor {
@@ -417,7 +566,7 @@ mod local {
             restart: RestartPolicy,
             clock: Arc<dyn Clock>,
         ) -> Result<Self> {
-            Self::start_configured(plan, restart, clock, None)
+            Self::start_configured(plan, restart, clock, None, false)
         }
         /// Configure a state directory before readiness. Each role appends its closed role
         /// name and opens only its own state; no secret value or key crosses this boundary.
@@ -427,16 +576,27 @@ mod local {
             clock: Arc<dyn Clock>,
             state_directory: PathBuf,
         ) -> Result<Self> {
+            Self::start_for(plan, restart, clock, state_directory, false)
+        }
+        /// A bridge's custodian has a narrower role on every restart (§17.5).
+        pub fn start_for(
+            plan: SupervisorPlan,
+            restart: RestartPolicy,
+            clock: Arc<dyn Clock>,
+            state_directory: PathBuf,
+            bridge: bool,
+        ) -> Result<Self> {
             if !state_directory.is_absolute() {
                 return Err(Error::malformed("role state directory must be absolute"));
             }
-            Self::start_configured(plan, restart, clock, Some(state_directory))
+            Self::start_configured(plan, restart, clock, Some(state_directory), bridge)
         }
         fn start_configured(
             plan: SupervisorPlan,
             restart: RestartPolicy,
             clock: Arc<dyn Clock>,
             state_directory: Option<PathBuf>,
+            bridge: bool,
         ) -> Result<Self> {
             if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
                 return Err(Error::absent("authenticated role IPC construction"));
@@ -480,6 +640,8 @@ mod local {
                 let (enabled, desired) = watch::channel(true);
                 let (publish, state) = watch::channel(RoleState::Starting);
                 let (calls, receiver) = mpsc::channel(8);
+                let (platforms, platform_rx) = mpsc::channel(8);
+                let (ends, end_rx) = mpsc::channel(8);
                 let guard = PeerRequired::new();
                 handles.insert(
                     spec.role,
@@ -490,22 +652,33 @@ mod local {
                             state,
                             guard: guard.clone(),
                             calls,
+                            platforms,
+                            ends,
+                            deadline: restart.call_timeout,
+                            destinations: Default::default(),
                             enabled,
                         },
                     ),
                 );
-                tasks.spawn(role_loop(
-                    plan.executable.clone(),
-                    spec.role,
-                    restart.clone(),
-                    clock.clone(),
-                    cancel.child_token(),
-                    publish,
-                    guard,
-                    receiver,
-                    state_directory.clone(),
-                    desired,
-                    authority,
+                tasks.spawn(rtk_env::log::task(
+                    rtk_env::log::Step::Supervisor,
+                    role_loop(
+                        plan.executable.clone(),
+                        spec.role,
+                        !spec.required && spec.role == ProcessRole::Custodian,
+                        restart.clone(),
+                        clock.clone(),
+                        cancel.child_token(),
+                        publish,
+                        guard,
+                        receiver,
+                        platform_rx,
+                        end_rx,
+                        bridge,
+                        state_directory.clone(),
+                        desired,
+                        authority,
+                    ),
                 ));
             }
             Ok(Self {
@@ -594,6 +767,7 @@ mod local {
         child: OwnedChild,
         monitor: AuthenticatedStream,
         application: AuthenticatedStream,
+        platforms: Vec<AuthenticatedStream>,
         tokens: TokenRegistry,
         token: ClientToken,
         _directory: tempfile::TempDir,
@@ -603,6 +777,7 @@ mod local {
             self.tokens.revoke(self.token.id());
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn start_child(
         executable: &std::path::Path,
         role: ProcessRole,
@@ -611,6 +786,7 @@ mod local {
         cancel: &CancellationToken,
         state_directory: Option<&std::path::Path>,
         enrollment: bool,
+        bridge: bool,
     ) -> Result<Incarnation> {
         let directory = tempfile::Builder::new().prefix("rtkd-role-").tempdir()?;
         #[cfg(windows)]
@@ -628,6 +804,7 @@ mod local {
             .args(role.argv())
             .env_clear()
             .envs(crate::process::child_environment())
+            .envs(rtk_env::log::child_env())
             // What stops or fails this daemon at a chosen step does so in its roles as well.
             .envs(std::env::var_os(FAILPOINTS).map(|spec| (FAILPOINTS, spec)))
             .stdin(Stdio::piped())
@@ -638,6 +815,12 @@ mod local {
         command.process_group(0);
         #[cfg(windows)]
         command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
+        // A partner journey must exercise the same list check in the
+        // supervised custodian as in its daemon (test builds only).
+        #[cfg(feature = "test-support")]
+        if role == ProcessRole::Custodian && std::env::var_os("RTK_E2E_PARTNERS").is_some() {
+            command.env("RTK_E2E_PARTNERS", "1");
+        }
         if enrollment {
             command.arg("--enrollment-child");
         }
@@ -653,6 +836,7 @@ mod local {
         let metadata = BootstrapMetadata {
             socket,
             role,
+            bridge,
             supervisor_uid: rtk_ipc::current_user_id(),
             supervisor_pid: std::process::id(),
             state_directory: state_directory.map(std::path::Path::to_path_buf),
@@ -673,10 +857,16 @@ mod local {
         let handshake = async {
             let mut monitor = accept_child(&listener, pid, b"monitor").await?;
             let application = accept_child(&listener, pid, b"application").await?;
+            let mut platforms = Vec::new();
+            if role == ProcessRole::Custodian {
+                for _ in 0..CUSTODY_STREAMS {
+                    platforms.push(accept_child(&listener, pid, b"platform").await?);
+                }
+            }
             if monitor.recv().await? != READY {
                 return Err(Error::denied("child readiness"));
             }
-            Ok::<_, Error>((monitor.hold(guard), application))
+            Ok::<_, Error>((monitor.hold(guard), application, platforms))
         };
         let started = tokio::select! {
             biased;
@@ -688,7 +878,8 @@ mod local {
             result = tokio::time::timeout(deadline, handshake) => result.unwrap_or_else(|_| Err(Error::refused(Outcome::TimedOut, "child readiness timeout"))),
         };
         match started {
-            Ok((monitor, application)) => Ok(Incarnation {
+            Ok((monitor, application, platforms)) => Ok(Incarnation {
+                platforms,
                 child,
                 monitor,
                 application,
@@ -728,16 +919,123 @@ mod local {
             _ => "a process of the daemon does not start or keeps ending",
         }
     }
+    // Check the process independently of any particular worker. A slow
+    // destination must never be evidence of an unresponsive child.
+    async fn watchdog(monitor: &mut AuthenticatedStream, deadline: Duration) -> Result<()> {
+        loop {
+            tokio::time::sleep(deadline).await;
+            tokio::time::timeout(deadline, async {
+                monitor.send(READY).await?;
+                if monitor.recv().await? != READY {
+                    return Err(Error::denied("role heartbeat"));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| Error::refused(Outcome::TimedOut, "role stopped answering"))??;
+        }
+    }
+
+    // A caller deadline does not cancel a write or start a second read in
+    // the middle of a frame. Keep ownership of this stream and destination
+    // until the late reply is drained. Never retry an admitted operation.
+    async fn exchange(
+        stream: &mut AuthenticatedStream,
+        payload: &[u8],
+        scoped: bool,
+        reply: &mut Option<Reply>,
+        deadline: Duration,
+    ) -> Result<()> {
+        let io = async {
+            if scoped {
+                stream.send_call(payload).await?;
+            } else {
+                stream.send(payload).await?;
+            }
+            stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await
+        };
+        tokio::pin!(io);
+        let lost = || Error::refused(Outcome::OutcomeUnknown { reason: None }, "role reply lost");
+        match tokio::time::timeout(deadline, &mut io).await {
+            Ok(Ok(frame)) => {
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Ok(frame));
+                }
+                Ok(())
+            }
+            Ok(Err(_)) => Err(lost()),
+            Err(_) => {
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Err(lost()));
+                }
+                io.await.map(drop).map_err(|_| lost())
+            }
+        }
+    }
+
+    async fn platform_calls(
+        mut idle: Vec<AuthenticatedStream>,
+        rx: &mut mpsc::Receiver<([u8; 32], Call)>,
+        deadline: Duration,
+    ) -> Error {
+        use futures::StreamExt;
+        if idle.is_empty() {
+            return std::future::pending().await;
+        }
+        let mut busy = std::collections::BTreeSet::new();
+        let mut waiting = std::collections::VecDeque::<([u8; 32], Call)>::new();
+        let mut running = futures::stream::FuturesUnordered::new();
+        loop {
+            while !idle.is_empty() {
+                let Some(index) = waiting.iter().position(|(key, _)| !busy.contains(key)) else {
+                    break;
+                };
+                let Some((key, call)) = waiting.remove(index) else {
+                    break;
+                };
+                let Some(mut stream) = idle.pop() else { break };
+                busy.insert(key);
+                running.push(async move {
+                    let _permit = call._permit;
+                    let result = call
+                        .context
+                        .scope(exchange(
+                            &mut stream,
+                            &call.payload,
+                            true,
+                            &mut Some(call.reply),
+                            deadline,
+                        ))
+                        .await;
+                    (key, stream, result)
+                });
+            }
+            tokio::select! {
+                Some((key, stream, result)) = running.next(), if !running.is_empty() => {
+                    if let Err(error) = result { return error; }
+                    busy.remove(&key);
+                    idle.push(stream);
+                }
+                Some(item) = rx.recv(), if waiting.len() < 8 => waiting.push_back(item),
+                else => return std::future::pending().await,
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn role_loop(
         executable: PathBuf,
         role: ProcessRole,
+        retry_custody: bool,
         restart: RestartPolicy,
         clock: Arc<dyn Clock>,
         cancel: CancellationToken,
         publish: watch::Sender<RoleState>,
         guard: PeerRequired,
         mut calls: mpsc::Receiver<Call>,
+        mut platform_rx: mpsc::Receiver<([u8; 32], Call)>,
+        mut end_rx: mpsc::Receiver<([u8; 32], Call)>,
+        bridge: bool,
         state_directory: Option<PathBuf>,
         mut enabled: watch::Receiver<bool>,
         authority: Option<RoleHandle>,
@@ -763,13 +1061,17 @@ mod local {
                 &cancel,
                 state_directory.as_deref(),
                 authority.is_some(),
+                bridge,
             )
             .await
             {
                 Ok(session) => (Some(session), Outcome::TargetUnavailable),
                 Err(error) => {
                     if !cancel.is_cancelled() {
-                        tracing::warn!(target: "rtk_service", role = %role.name(), %error, "a process of the daemon did not start");
+                        rtk_env::log::failure(
+                            rtk_env::log::Step::Supervisor,
+                            &rtk_types::HasOutcome::outcome(&error),
+                        );
                     }
                     (None, rtk_types::HasOutcome::outcome(&error))
                 }
@@ -784,7 +1086,7 @@ mod local {
                 });
                 // Monitor stays pinned across application requests. Framing futures canceled by
                 // a child exit, timeout or shutdown are discarded together with their stream.
-                let monitor = session.monitor.recv();
+                let monitor = watchdog(&mut session.monitor, restart.call_timeout);
                 tokio::pin!(monitor);
                 if let Some(authority) = &authority {
                     // The enrollment broker initiates requests on its authenticated
@@ -802,24 +1104,54 @@ mod local {
                         _ = crate::roles::enrollment::relay(authority, &mut session.application) => {},
                     }
                 } else {
-                    loop {
-                        tokio::select! {biased;
-                            _=cancel.cancelled()=>break,
-                            changed = enabled.changed() => { if changed.is_err() || !*enabled.borrow() { break; } },
-                            _=session.child.0.wait()=>break,
-                            _=&mut monitor=>break,
-                            call=calls.recv()=>{
-                                let Some(call)=call else {break};
-                                let request=async {
-                                    let exchange=async {session.application.send(&call.payload).await?;session.application.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await};
-                                    exchange.await.map_err(|_|Error::refused(Outcome::OutcomeUnknown {reason:None},"role request lost its reply"))
-                                };
-                                let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(restart.call_timeout,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
-                                if let Err(error) = &result { last_outcome = rtk_types::HasOutcome::outcome(error); }
-                                let failed=result.is_err();if failed {publish.send_replace(RoleState::Backoff {attempt,at:clock.now()});}
-                                let _=call.reply.send(result);if failed {break}
-                            }
+                    let ends = platform_calls(
+                        session.platforms.pop().into_iter().collect(),
+                        &mut end_rx,
+                        restart.call_timeout,
+                    );
+                    let platforms = platform_calls(
+                        std::mem::take(&mut session.platforms),
+                        &mut platform_rx,
+                        restart.call_timeout,
+                    );
+                    tokio::pin!(platforms);
+                    let mut active = None;
+                    let application = async {
+                        while let Some(call) = calls.recv().await {
+                            active = Some(call.reply);
+                            call.context
+                                .scope(exchange(
+                                    &mut session.application,
+                                    &call.payload,
+                                    role == ProcessRole::Custodian,
+                                    &mut active,
+                                    restart.call_timeout,
+                                ))
+                                .await?;
                         }
+                        Ok(())
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Ok(()),
+                        _ = enabled.wait_for(|on| !*on) => Ok(()),
+                        result = &mut monitor => result,
+                        _ = session.child.0.wait() => Ok(()),
+                        error = &mut platforms => Err(error),
+                        error = ends => Err(error),
+                        result = application => result,
+                    };
+                    if let Err(error) = result {
+                        last_outcome = rtk_types::HasOutcome::outcome(&error);
+                    }
+                    if active.is_some() {
+                        if last_outcome != Outcome::TimedOut {
+                            last_outcome = Outcome::OutcomeUnknown { reason: None };
+                        }
+                        publish.send_replace(RoleState::Backoff {
+                            attempt,
+                            at: clock.now(),
+                        });
                     }
                 }
                 if Duration::from_millis(clock.now().saturating_since(running_at).as_millis())
@@ -841,6 +1173,14 @@ mod local {
                 }
                 drop(session);
             }
+            for rx in [&mut platform_rx, &mut end_rx] {
+                while let Ok((_, call)) = rx.try_recv() {
+                    let _ = call.reply.send(Err(Error::refused(
+                        Outcome::TargetUnavailable,
+                        "role incarnation ended",
+                    )));
+                }
+            }
             while let Ok(call) = calls.try_recv() {
                 let _ = call.reply.send(Err(Error::refused(
                     Outcome::TargetUnavailable,
@@ -854,12 +1194,17 @@ mod local {
                 attempt = 0;
                 continue;
             }
-            if attempt >= restart.max_restarts {
+            if !retry_custody && attempt >= restart.max_restarts {
                 publish.send_replace(RoleState::Failed(last_outcome));
                 return Ok(());
             }
             let delay = restart.delay(attempt);
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
+            rtk_env::log::retry(
+                rtk_env::log::Step::Supervisor,
+                u64::from(attempt),
+                &last_outcome,
+            );
             generation = generation.saturating_add(1);
             tokio::select! {biased;_=cancel.cancelled()=>break,_=tokio::time::sleep(delay)=>{}}
         }

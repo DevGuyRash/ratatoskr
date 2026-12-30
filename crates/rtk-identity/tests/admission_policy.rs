@@ -180,6 +180,26 @@ fn policy() -> (EndpointAdmissionPolicy, CommitterAdmission, KeyPackageRef) {
 }
 
 #[test]
+fn approval_to_admit_a_newcomer_does_not_authorize_leaf_replacement() {
+    let (mut request, mut policy, key) = admission_fixture();
+    let candidate = &request.certificate.statement;
+    policy.members.insert(candidate.device, candidate.principal);
+    policy
+        .approved_joins
+        .insert((candidate.principal, request.key_package_ref.0));
+    let now = rtk_types::Timestamp::from_millis(3);
+    validate_add_commit(&request, &policy, now).unwrap();
+    request.committer.statement.right = AdmissionRight::Admit;
+    request.committer = Signed::sign(request.committer.statement, &key).unwrap();
+    assert!(matches!(
+        validate_add_commit(&request, &policy, now),
+        Err(IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight
+        })
+    ));
+}
+
+#[test]
 fn admit_and_auto_admit_require_exact_local_approval_and_current_membership() {
     let (mut policy, mut claim, package) = policy();
     assert!(!policy.permits(&claim, package, 7));

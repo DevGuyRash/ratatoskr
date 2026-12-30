@@ -3,8 +3,7 @@
 //! These accessors answer only what the outbound gates need: who authored a held message,
 //! whether it is view-limited or burned, the author's sealed `derivative_policy`, and the
 //! author's published consent projection. Sealed content is returned only to a caller that
-//! already holds the message (`bridge_message`); a secret payload is reduced to its handle
-//! here, so no envelope or policy can reach a platform adapter.
+//! already holds the message (`bridge_message`). Bridges read only `message_facts` for secrets.
 use crate::{Endpoint, Result, SdkError};
 use rtk_policy::ProjectionStore;
 use rtk_proto::{DerivativePolicy, Payload, SealedBody};
@@ -31,7 +30,7 @@ pub struct MessageFacts {
 }
 
 /// A held message prepared for an outbound bridge gate. The payload has already passed the
-/// retention gate; a secret shows only its handle.
+/// retention gate. Only native readers can see a secret handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeMessage {
     pub facts: MessageFacts,
@@ -59,7 +58,7 @@ fn outbound_gate(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
         {
             Err(Outcome::PolicyInputStale.into())
         }
-        Ok(()) => Ok(()),
+        Ok(()) => crate::derivation::source_gate(ctx, &crate::receive::held(ctx.tx, message)?),
     }
 }
 
@@ -113,15 +112,7 @@ impl Endpoint {
             let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let body = SealedBody::from_plaintext(&plaintext)?;
-            let payload = match &body.payload {
-                Payload::Secret(secret) => Payload::Secret(rtk_proto::SecretPayload {
-                    handle: secret.handle.clone(),
-                    envelopes: Vec::new(),
-                    policy: Vec::new(),
-                    authority: None,
-                }),
-                other => other.clone(),
-            };
+            let payload = crate::receive::visible_payload(ctx, message.space, &body.payload)?;
             Ok(BridgeMessage {
                 facts,
                 payload,
@@ -133,7 +124,8 @@ impl Endpoint {
                         (index as u32, crate::AttachmentInfo::of(attachment))
                     })
                     .collect(),
-                derivative_policy: body.derivative_policy.clone(),
+                derivative_policy: crate::derivation::relaxed(ctx, message, held.sender, None)?
+                    .unwrap_or(body.derivative_policy),
             })
         })
         .await
@@ -201,8 +193,10 @@ impl Endpoint {
             .await
     }
 
-    /// The consent projections the named authors published in `space`, as this endpoint holds
-    /// them. Staleness is judged by the policy evaluator, never here.
+    /// The consent projections the named authors published in `space`, as this endpoint may use
+    /// them. Staleness is judged by the policy evaluator, never here. A permission its author may
+    /// have taken back without this endpoint having read it counts as one that ran out (§3.6): it
+    /// is good again once that was read. A refusal stands.
     pub async fn consent_projections(
         &self,
         space: SpaceId,
@@ -211,10 +205,14 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut store = ProjectionStore::default();
             for author in authors {
-                if let Some(projection) = ctx.tx.get::<rtk_policy::ConsentProjection>(
-                    "derivative-consent",
-                    &rtk_codec::to_vec(&(space, author))?,
-                )? {
+                if let Some(mut projection) = crate::derivation::projection(ctx, space, author)? {
+                    let permits = projection.value == rtk_proto::DerivativeValue::Allow
+                        || !projection.bridge_attachments.is_empty();
+                    if permits
+                        && crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)?
+                    {
+                        projection.published_at = Timestamp::UNIX_EPOCH;
+                    }
                     store.accept(projection)?;
                 }
             }
@@ -236,6 +234,10 @@ impl Endpoint {
         space: SpaceId,
         operations: Vec<rtk_policy::Right>,
     ) -> Result<()> {
+        // Concurrent registrations must see the preceding policy acknowledgement
+        // before deciding whether to extend the same carrier owner role.
+        let lock = crate::endpoint::shared_lock(&self.inner.outbound_policy_locks, space);
+        let _guard = lock.lock().await;
         let change = self
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
@@ -568,72 +570,8 @@ impl Endpoint {
         ) {
             return Err(Outcome::Malformed.into());
         }
-        self.run_changed(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            let old = crate::gateway_inventory::records(ctx, space)?
-                .into_iter()
-                .find(|inventory| {
-                    inventory.statement.declaration.statement.device == ctx.inner.device
-                });
-            let previous = old.as_ref().map(|inventory| &inventory.statement);
-            let mut destinations = previous
-                .map(|inventory| inventory.declaration.statement.destinations.clone())
-                .unwrap_or_default();
-            destinations.retain(|current| current.id != destination.id);
-            if !removed {
-                destinations.push(destination);
-            }
-            let declaration = rtk_proto::Signed::sign(
-                rtk_labels::inventory::EgressDeclaration {
-                    space,
-                    member: ctx.principal()?,
-                    device: ctx.inner.device,
-                    policy_generation: record.policy.generation,
-                    issued_at: ctx.now,
-                    refresh_interval: rtk_types::DurationMs::from_days(1),
-                    destinations,
-                    persists_plaintext_to_disk: true,
-                    user_backup: previous
-                        .is_some_and(|inventory| inventory.declaration.statement.user_backup),
-                    backup_includes_custodian_keys: previous.is_some_and(|inventory| {
-                        inventory
-                            .declaration
-                            .statement
-                            .backup_includes_custodian_keys
-                    }),
-                    unmediated_paths: previous
-                        .map(|inventory| inventory.declaration.statement.unmediated_paths.clone())
-                        .unwrap_or_default(),
-                    unknown_paths: previous
-                        .map(|inventory| inventory.declaration.statement.unknown_paths.clone())
-                        .unwrap_or_default(),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::egress::check_publication(ctx, space, &declaration)?;
-            let inventory = rtk_proto::Signed::sign(
-                crate::GatewayInventory {
-                    org_attestation: None,
-                    declaration,
-                    host_parties: previous
-                        .map(|inventory| inventory.host_parties.clone())
-                        .unwrap_or_default(),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::outbox::queue(
-                ctx,
-                crate::Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: crate::gateway_inventory::CONTROL.into(),
-                        body: rtk_codec::to_vec(&inventory)?,
-                    }),
-                ),
-            )
-        })
-        .await
+        self.publish_destination(space, destination, removed, true)
+            .await
     }
 }
 
@@ -665,17 +603,19 @@ impl Endpoint {
                 .into_iter()
                 .map(|candidate| candidate.registration)
                 .collect();
-            let old = crate::derivation::latest_own_projection(ctx, space, me)?;
+            let old = crate::derivation::latest_to_follow(ctx, space, me)?;
             let held = old
                 .as_ref()
                 .map(|p| p.bridge_attachments.clone())
                 .unwrap_or_default();
-            let renewable = crate::derivation::renewable_projection(ctx, space, me)?;
-            let aged = renewable.is_some_and(|old| {
-                ctx.now
-                    .as_millis()
-                    .saturating_sub(old.published_at.as_millis())
-                    >= rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2
+            let waits = crate::derivation::renewable_projection(ctx, space, me)?.is_none();
+            let aged = old.as_ref().is_some_and(|old| {
+                !waits
+                    && ctx
+                        .now
+                        .as_millis()
+                        .saturating_sub(old.published_at.as_millis())
+                        >= rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2
             });
             if named == held && (named.is_empty() || !aged) {
                 return Ok(None);
@@ -683,11 +623,7 @@ impl Endpoint {
             let projection = rtk_policy::ConsentProjection {
                 principal: me,
                 space,
-                cg: old
-                    .as_ref()
-                    .map_or(0, |p| p.cg)
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                cg: crate::derivation::next_generation(ctx, space, me, old.as_ref())?,
                 value: old.map_or(rtk_proto::DerivativeValue::WithinSpace, |p| p.value),
                 bridge_attachments: named,
                 published_at: ctx.now,
@@ -706,23 +642,7 @@ impl Endpoint {
         space: SpaceId,
     ) -> Result<rtk_proto::DerivativePolicy> {
         let (candidates, preview) = self
-            .run(move |ctx| {
-                let attached = crate::bridge_approval::standing(ctx, space)?
-                    .into_iter()
-                    .map(|row| {
-                        let attachment = row.attachment;
-                        BridgeCandidate::new(
-                            attachment.registration,
-                            attachment.platform,
-                            &attachment.operator,
-                        )
-                    });
-                let pair = pair_of(ctx, space)?.map(|pair| pair.candidate());
-                Ok((
-                    attached.chain(pair).collect::<Vec<_>>(),
-                    ctx.preview.is_some(),
-                ))
-            })
+            .run(move |ctx| Ok((bridge_candidates(ctx, space)?, ctx.preview.is_some())))
             .await?;
         let mut policy = self
             .run(move |ctx| crate::derivation::standing_policy(ctx, space))
@@ -821,6 +741,44 @@ impl Endpoint {
     }
 }
 
+fn bridge_candidates(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+) -> Result<Vec<BridgeCandidate>> {
+    let attached = crate::bridge_approval::standing(ctx, space)?
+        .into_iter()
+        .map(|row| {
+            let attachment = row.attachment;
+            BridgeCandidate::new(
+                attachment.registration,
+                attachment.platform,
+                &attachment.operator,
+            )
+        });
+    let pair = pair_of(ctx, space)?.map(|pair| pair.candidate());
+    Ok(attached.chain(pair).collect())
+}
+
+/// Renew the entire publication or leave it to another device. Omitting an attachment would
+/// withdraw it even where the author still has a live opt-in.
+pub(crate) fn can_renew(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    attachments: &BTreeSet<rtk_types::RegistrationId>,
+) -> Result<bool> {
+    if attachments.is_empty() {
+        return Ok(true);
+    }
+    let candidates = bridge_candidates(ctx, space)?;
+    let permits = bridge_permission(ctx, space)?;
+    Ok(attachments.iter().all(|id| {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.registration == *id);
+        permits(*id, candidate)
+    }))
+}
+
 /// Those of `candidates` this principal opts in to: a live rule of their manifest names the bridge,
 /// or they accepted the bridged pair it carries, and no rule withholds it. A withdrawal stands
 /// beside the opt-in it takes back, and it wins (PRD §12.9 "deny over ask over allow").
@@ -829,81 +787,65 @@ fn opted_in(
     space: SpaceId,
     candidates: Vec<BridgeCandidate>,
 ) -> Result<Vec<BridgeCandidate>> {
-    let rules = ctx
-        .tx
-        .get::<rtk_proto::ConsentManifest>(crate::store::kind::SINGLETON, b"consent-manifest")?
+    let permits = bridge_permission(ctx, space)?;
+    Ok(candidates
+        .into_iter()
+        .filter(|c| permits(c.registration, Some(c)))
+        .collect())
+}
+
+fn bridge_permission(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+) -> Result<impl Fn(rtk_types::RegistrationId, Option<&BridgeCandidate>) -> bool> {
+    let decision = crate::consent::for_decision(ctx)?;
+    let rules = decision
+        .manifest
         .map_or_else(Vec::new, |manifest| manifest.rules);
     let accepted = pair_of(ctx, space)?
         .filter(|pair| pair.accepted)
         .map(|pair| pair.registration);
-    let any = |judge: fn(&rtk_proto::ConsentRule, SpaceId, Timestamp, &BridgeCandidate) -> bool,
-               candidate: &BridgeCandidate| {
-        rules
-            .iter()
-            .any(|rule| judge(rule, space, ctx.now, candidate))
-    };
-    Ok(candidates
-        .into_iter()
-        .filter(|candidate| {
-            (any(names_bridge, candidate) || accepted == Some(candidate.registration))
-                && !any(withholds_bridge, candidate)
-        })
-        .collect())
-}
-
-/// Whether a live manifest rule keeps this author's words from the candidate bridge: a `deny` or
-/// `ask` of derivatives to `via-bridge` contact that reaches into this space and names the bridge,
-/// or no bridge in particular.
-fn withholds_bridge(
-    rule: &rtk_proto::ConsentRule,
-    space: SpaceId,
-    now: Timestamp,
-    candidate: &BridgeCandidate,
-) -> bool {
-    use rtk_proto::{ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
-    *rule.subject() == ConsentSubject::ViaBridge
-        && rule.action() == ConsentAction::Derivatives
-        && rule.decision() != ConsentDecision::Allow
-        && rule.expiry().is_none_or(|expiry| now < expiry)
-        && match rule.scope() {
-            ConsentScope::Global => true,
-            ConsentScope::Space(scoped) | ConsentScope::Thread(scoped, _) => scoped == space,
+    Ok(move |id, candidate: Option<&BridgeCandidate>| {
+        if decision.withdrawn {
+            return false;
         }
-        && rule
-            .bridge()
-            .is_none_or(|target| names_candidate(target, candidate))
-}
-
-fn names_candidate(target: &rtk_proto::BridgeTarget, candidate: &BridgeCandidate) -> bool {
-    match target {
-        rtk_proto::BridgeTarget::Attachment(id) => *id == candidate.registration,
-        rtk_proto::BridgeTarget::Platform { platform, operator } => {
-            *platform == candidate.platform && *operator == candidate.operator
+        let mut allowed = accepted == Some(id);
+        for rule in &rules {
+            use rtk_proto::{
+                BridgeTarget, ConsentAction, ConsentDecision, ConsentScope, ConsentSubject,
+            };
+            if *rule.subject() != ConsentSubject::ViaBridge
+                || rule.action() != ConsentAction::Derivatives
+                || rule.expiry().is_some_and(|expiry| ctx.now >= expiry)
+            {
+                continue;
+            }
+            let grant = rule.decision() == ConsentDecision::Allow;
+            let applies = match rule.scope() {
+                ConsentScope::Global => true,
+                ConsentScope::Space(scoped) => scoped == space,
+                ConsentScope::Thread(scoped, _) => !grant && scoped == space,
+            };
+            if !applies {
+                continue;
+            }
+            // A projection alone gives the registration. Without platform metadata an exact
+            // opt-in can still count, but a platform restriction cannot be ruled out.
+            let matches = match rule.bridge() {
+                Some(BridgeTarget::Attachment(target)) => *target == id,
+                Some(BridgeTarget::Platform { platform, operator }) => candidate
+                    .map_or(!grant, |c| {
+                        *platform == c.platform && *operator == c.operator
+                    }),
+                None => !grant,
+            };
+            if matches {
+                if !grant {
+                    return false;
+                }
+                allowed |= rule.expiry().is_some();
+            }
         }
-    }
-}
-
-/// Whether a live manifest rule is this author's opt-in for the candidate bridge (PRD §12.9):
-/// an `allow` of derivatives to `via-bridge` contact, in this space or everywhere, naming the
-/// attachment or its platform together with the bridge's declared operator. A general
-/// derivative `allow` names no bridge and never counts.
-fn names_bridge(
-    rule: &rtk_proto::ConsentRule,
-    space: SpaceId,
-    now: Timestamp,
-    candidate: &BridgeCandidate,
-) -> bool {
-    use rtk_proto::{ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
-    *rule.subject() == ConsentSubject::ViaBridge
-        && rule.action() == ConsentAction::Derivatives
-        && rule.decision() == ConsentDecision::Allow
-        && rule.expiry().is_some_and(|expiry| now < expiry)
-        && match rule.scope() {
-            ConsentScope::Global => true,
-            ConsentScope::Space(scoped) => scoped == space,
-            ConsentScope::Thread(..) => false,
-        }
-        && rule
-            .bridge()
-            .is_some_and(|target| names_candidate(target, candidate))
+        allowed
+    })
 }

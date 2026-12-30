@@ -551,3 +551,114 @@ async fn lifecycle(env: Env) {
 on_both! {
     ordinary_links_are_created_served_redeemed_listed_revoked_and_invalidated => lifecycle;
 }
+
+/// Fill the inventory projection in one transaction. Duplicating a valid
+/// snapshot row keeps the per-link end and source burn checks in the timed
+/// request, without measuring thousands of unrelated creation ceremonies.
+async fn fill_inventory(primary: &impl rtk_store::JournalApplier, sample: &live_links::Made) {
+    use rtk_links::serving::{MAX_SPACE_LINKS, row_key};
+    use rtk_store::{ApplyTxn, JournalKind, StateTable};
+    let space = sample.declaration.space;
+    let mut tx = primary
+        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
+        .await
+        .unwrap();
+    let mut index = std::collections::BTreeMap::new();
+    let mut row = serde_json::to_value(&sample.creation.statement.record).unwrap();
+    row["ciphertext"] = serde_json::Value::Null;
+    for i in 1..=MAX_SPACE_LINKS {
+        let link = LinkId::from_bytes((i as u128).to_be_bytes());
+        row["declaration"]["link"] = serde_json::to_value(link).unwrap();
+        let record: rtk_links::machine::LinkRecord = serde_json::from_value(row.clone()).unwrap();
+        tx.put_sequenced(
+            StateTable::Registers,
+            row_key(link),
+            rtk_codec::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+        index.insert(link, sample.declaration.expiry);
+    }
+    let key = rtk_proto::DedupKey(rtk_crypto::sha256(
+        &[b"ratatoskr.link.space-index/1".as_slice(), space.as_bytes()].concat(),
+    ));
+    tx.put_sequenced(
+        StateTable::Registers,
+        key,
+        rtk_codec::to_vec(&index).unwrap(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// PRD §13.8. Measure complete signed queries through the authenticated
+/// broker binding. The visibility deadline is not a limit on the scan.
+async fn full_inventory(env: Env) {
+    use rtk_links::serving::MAX_SPACE_LINKS;
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let offers = ["link.l1".parse().unwrap()];
+    let mut client = Client::connect_offering(broker.addr, &env.ca, &id, &offers).await;
+    let space = create_space(&mut client).await;
+    let sample = make(
+        &rtk_store::SqliteJournalStore::in_memory().unwrap(),
+        space,
+        &id,
+        broker.id,
+        LinkLevel::L1,
+        RetrievalMode::Repeatable,
+        false,
+    )
+    .await;
+    let stores = Stores::main(&env);
+    match env.backend {
+        Backend::Sqlite => {
+            let primary = rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
+            fill_inventory(&primary, &sample).await;
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 2))
+                    .await
+                    .unwrap();
+            fill_inventory(&primary, &sample).await;
+        }
+    }
+    for run in 1..=3 {
+        let nonce = [run; 32];
+        let query = Signed::sign(endpoint::InventoryQuery { space, nonce }, &id.key).unwrap();
+        let body = rtk_codec::to_vec(&query).unwrap();
+        let started = std::time::Instant::now();
+        let answer = call::<Signed<endpoint::LinkInventory>>(
+            &mut client,
+            LinkLevel::L1,
+            endpoint::INVENTORY,
+            body,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        eprintln!(
+            "{:?} full inventory run {run} took {elapsed:?}, over 250 ms = {}, refusal = {:?}",
+            env.backend,
+            elapsed > std::time::Duration::from_millis(250),
+            answer.as_ref().err()
+        );
+        let signed = answer.unwrap();
+        let inventory = signed.verify(&broker.key).unwrap();
+        assert_eq!((inventory.space, inventory.nonce), (space, nonce));
+        assert_eq!(inventory.live.len(), MAX_SPACE_LINKS);
+        for (i, (link, item)) in inventory.live.iter().enumerate() {
+            assert_eq!(*link, LinkId::from_bytes(((i + 1) as u128).to_be_bytes()));
+            assert_eq!(item.creator, id.principal);
+            assert_eq!(item.level, LinkLevel::L1);
+        }
+    }
+    client.close().await;
+    broker.stop().await;
+}
+
+on_both! {
+    authenticated_inventory_includes_all_4096_live_links => full_inventory;
+}

@@ -234,29 +234,6 @@ impl Asking {
     }
 }
 
-/// A session of `other`, which is another device of `member`'s.
-async fn second_session(world: &World, member: &Member, other: &Member) -> BrokerClient {
-    let mut devices = Vec::new();
-    for endpoint in [&member.endpoint, &other.endpoint] {
-        devices.push(endpoint.identity().await.unwrap().certificate.statement);
-    }
-    let credential = &member.facts.credential.statement;
-    let entry = rtk_kt::KtEntry {
-        principal: member.principal,
-        devices,
-        custodian_keys: Vec::new(),
-        credentials: vec![credential.clone()],
-        controller_set: credential.controller_set.clone(),
-        attributes: Vec::new(),
-    };
-    let of = rtk_kt::LookupIdentifier::Principal(member.principal);
-    let listed = world.broker.kt_append(of, entry, world.pki.now()).await;
-    listed.unwrap();
-    let client = connect(world, other);
-    client.connected(WAIT).await.unwrap();
-    client
-}
-
 async fn offer(who: &Member, invitation: Signed<Invitation>) -> JoinOffer {
     let space = invitation.statement.space;
     match who.endpoint.consider_invitation(invitation).await.unwrap() {

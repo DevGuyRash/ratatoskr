@@ -120,7 +120,9 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::LinkCreate, Request::LinkCreate(input)) => {
-            create(operation, input, &endpoint, &context).await
+            create(operation, input, &endpoint, &context)
+                .await
+                .map_err(|error| creation_error(operation, error))
         }
         (OperationId::LinkGet, Request::LinkGet(input)) => {
             let client = endpoint.sequencer().await?;
@@ -130,7 +132,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let mut view = link_view(summary, None);
-            add_redeemers(&endpoint, space, &mut view).await?;
+            add_local_details(&endpoint, space, &mut view).await?;
             crate::api::completed(operation, view)
         }
         (OperationId::LinkList, Request::LinkList(input)) => {
@@ -181,7 +183,7 @@ pub(super) async fn dispatch(
                 for row in rows {
                     next_cursor = Some(format!("{}/{}", space, row.declaration.link));
                     let mut view = link_view(row, None);
-                    add_redeemers(&endpoint, space, &mut view).await?;
+                    add_local_details(&endpoint, space, &mut view).await?;
                     items.push(view);
                 }
                 if items.len() == input.limit as usize {
@@ -220,9 +222,9 @@ pub(super) async fn dispatch(
                 },
             )
         }
-        (OperationId::Paste, Request::Paste(input)) => {
-            paste(operation, input, &endpoint, &context).await
-        }
+        (OperationId::Paste, Request::Paste(input)) => paste(operation, input, &endpoint, &context)
+            .await
+            .map_err(|error| creation_error(operation, error)),
         (OperationId::LinkOpen, Request::LinkOpen(input))
         | (OperationId::LinkRedeem, Request::LinkRedeem(input)) => {
             open(operation, input, &endpoint, &context).await
@@ -231,6 +233,24 @@ pub(super) async fn dispatch(
             post(operation, input, &endpoint, &context).await
         }
         _ => unavailable(operation, "link operation mismatch"),
+    }
+}
+
+pub(crate) const PASTE_TIMEOUT: &str =
+    "The note may already be queued. Repeat the paste with the same input to resume it.";
+
+/// A queued note, request or declaration does not establish link creation.
+fn creation_error(operation: OperationId, error: Error) -> Error {
+    match error.outcome() {
+        Outcome::DurablyQueued | Outcome::TimedOut if operation == OperationId::Paste => {
+            Error::refused(Outcome::TimedOut, PASTE_TIMEOUT)
+        }
+        Outcome::DurablyQueued => domain(Outcome::TimedOut),
+        outcome if !operation.spec().allows(&outcome) => {
+            tracing::warn!(%outcome, "link creation did not settle");
+            domain(Outcome::OutcomeUnknown { reason: None })
+        }
+        _ => error,
     }
 }
 
@@ -304,7 +324,9 @@ fn link_view(
             rtk_links::machine::State::Revoked | rtk_links::machine::State::ServingRevoked
         ),
         short_url: None,
+        shortened_without_url: false,
         shortener_outcome: None,
+        short_url_cleanup: None,
         uses: d.uses,
         redemptions: summary.redemptions,
         join: (d.verb == rtk_policy::LinkVerb::JoinGuest).then(|| rtk_api::dto::LinkJoinView {
@@ -319,17 +341,45 @@ fn link_view(
         }),
         enrolling: None,
         enroll_problem: None,
+        leaked: false,
     }
 }
 
-/// Who redeemed a link of this endpoint's and waits for its decision, and who came in by it
+/// Cleanup on the creating endpoint, who waits for a decision and who came in by this link
 /// (§13.8).
-async fn add_redeemers(
+async fn add_local_details(
     endpoint: &EndpointRuntime,
     space: rtk_types::SpaceId,
     view: &mut rtk_api::dto::LinkView,
 ) -> Result<()> {
     let endpoint = endpoint.endpoint();
+    let (short, missing) = endpoint.link_shortening(view.link).await.map_err(domain)?;
+    view.short_url = short.map(|url| url.as_str().to_owned());
+    view.shortened_without_url = missing;
+    if let Some((url, status)) = endpoint.short_cleanup(view.link).await.map_err(domain)? {
+        use rtk_sdk::links::ShortCleanup;
+        view.short_url = Some(url.as_str().to_owned());
+        let reason = match status {
+            ShortCleanup::Pending => {
+                "Cleanup is pending. The daemon will try automatically.".to_owned()
+            }
+            ShortCleanup::Retry(outcome) => {
+                let reason = format!("The daemon will retry after {outcome}.");
+                view.shortener_outcome = Some(outcome);
+                reason
+            }
+            ShortCleanup::KeyWithdrawn => {
+                "The key was withdrawn. Automatic cleanup has stopped.".to_owned()
+            }
+            ShortCleanup::KeyExpired => {
+                "The key expired. Automatic cleanup has stopped.".to_owned()
+            }
+        };
+        view.short_url_cleanup = Some(format!(
+            "Short URL removal is unconfirmed. {reason} Check the mapping in Shlink and remove it only if it still points to this link, or ask the operator."
+        ));
+    }
+    view.leaked = endpoint.link_leaked(view.link).await.map_err(domain)?;
     if let Some(join) = &mut view.join {
         let waiting = endpoint.link_redeemers(view.link).await.map_err(domain)?;
         join.redeemers = waiting.into_iter().map(redeemer_view).collect();
@@ -391,22 +441,60 @@ pub(crate) async fn redeemable(
     Ok((url, passphrase, network))
 }
 
+/// A link this endpoint redeemed.
+pub(super) struct Joined {
+    pub progress: rtk_sdk::JoinProgress,
+    pub redemption: rtk_sdk::LinkRedemption,
+    /// The server of another organization issued it.
+    partner: bool,
+}
+
+impl Joined {
+    pub fn next_step(&self) -> Option<String> {
+        let state = super::governance::exchange_view(self.progress.clone()).state;
+        let step = rtk_api::dto::JoinView::next_step(&state);
+        if !self.partner {
+            return step;
+        }
+        let told = format!("{} {}", rtk_sdk::GUEST_ROUTE, step.unwrap_or_default());
+        Some(told.trim_end().to_owned())
+    }
+}
+
 /// `join` with a link (§13.5, §13.8): fetch and open its ticket box, then redeem it. The join
-/// driver carries the redemption to the broker and the exchange to its end.
+/// driver carries the redemption to the broker and the exchange to its end. What a partner's link
+/// tells the two servers is `agreed` to before anything is sent (§18.7).
 pub(super) async fn join(
     input: rtk_api::dto::JoinLinkInput,
+    agreed: bool,
     endpoint: &Arc<EndpointRuntime>,
     context: &Arc<DispatchContext>,
-) -> Result<(rtk_sdk::JoinProgress, rtk_sdk::LinkRedemption)> {
+) -> Result<Joined> {
     let (url, passphrase, network) = redeemable(&input, endpoint, context).await?;
-    // The broker the link is on also carries the exchange, so this endpoint has to be its client.
-    let origin = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
-    if origin.destination().origin().as_str() != broker_origin(endpoint, context).await? {
-        return Err(Error::refused(
-            Outcome::TargetMismatch,
-            "a join link is redeemed at the broker that serves it",
-        ));
-    }
+    // Fetch only the public box at the exact pinned origin. The SDK checks
+    // the creator and sends the redemption over the authenticated peer link.
+    let parsed = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
+    let origin = parsed.destination().origin().as_str();
+    let partner = origin != broker_origin(endpoint, context).await?;
+    let network = if !partner {
+        network
+    } else {
+        let broker = endpoint
+            .endpoint()
+            .partner_broker_at(origin.to_owned())
+            .await
+            .map_err(domain)?
+            .ok_or_else(|| {
+                Error::refused(
+                    Outcome::TargetMismatch,
+                    "a join link needs this organization's broker or an installed partner",
+                )
+            })?;
+        if !agreed {
+            return Err(Error::refused(Outcome::PolicyDenied, rtk_sdk::GUEST_ROUTE));
+        }
+        crate::endpoint::pinned_network(parsed.destination(), broker.ca, broker.addresses, None)?
+    };
     let ticket = endpoint
         .endpoint()
         .open_join_ticket(&url, passphrase, &network)
@@ -414,11 +502,16 @@ pub(super) async fn join(
         .map_err(domain)?;
     frontend(context, ticket.declaration.source_label)?;
     refresh_card(endpoint).await;
-    endpoint
+    let (progress, redemption) = endpoint
         .endpoint()
         .redeem_join_ticket(ticket)
         .await
-        .map_err(domain)
+        .map_err(domain)?;
+    Ok(Joined {
+        progress,
+        redemption,
+        partner,
+    })
 }
 
 /// Read what the transparency log shows of this device now. The other side of a ticket may know
@@ -642,10 +735,6 @@ fn gateway_of(
     }
 }
 
-/// The most deposits of one box whose secrets are declared as strong as a generated key: strangers
-/// make them, and each uses up a twentieth of what this custodian imports in one epoch.
-const STRONG_USES: u32 = 5;
-
 /// A secret box's intake and the age recipient its custodian derives for it.
 async fn intake_of(
     input: &rtk_api::dto::LinkCreateRequest,
@@ -661,19 +750,6 @@ async fn intake_of(
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
     custodian.ingests_locally()?;
-    // Every import of a value as strong as a generated key counts against an allowance of the
-    // whole custodian (§7.11 T-IMPORT-ORACLE), which its creator's own imports need too.
-    if metadata.declared_entropy_bits.unwrap_or(0)
-        >= rtk_types::defaults::RESIDUAL_SECURITY_MARGIN_BITS
-        && input.uses.is_some_and(|uses| uses > STRONG_USES)
-    {
-        return Err(Error::refused(
-            Outcome::BoundViolated {
-                parameter: rtk_types::Param::NImport,
-            },
-            "a box for strong secrets takes at most five deposits",
-        ));
-    }
     crate::ops::secret::check_intake(metadata, endpoint, context).await?;
     // The same request names the same box, so a retried creation finds the same link.
     let drop_box = rtk_proto::tagged_digest(
@@ -767,7 +843,11 @@ async fn create_native(
             match client.shorten_link(view.link, &system).await {
                 Ok(short) => view.short_url = Some(short.as_str().to_owned()),
                 Err(error) => {
-                    view.shortener_outcome = Some(rtk_types::HasOutcome::outcome(&error));
+                    if let Ok((_, true)) = endpoint.endpoint().link_shortening(view.link).await {
+                        view.shortened_without_url = true;
+                    } else {
+                        view.shortener_outcome = Some(rtk_types::HasOutcome::outcome(&error));
+                    }
                 }
             }
         }
@@ -1029,9 +1109,9 @@ async fn open(
     let url = holder_url(endpoint, context, input.link, input.credential_transfer).await?;
     let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
     let network = network_for(endpoint, &url).await?;
-    let opened = endpoint
+    let snapshot = endpoint
         .endpoint()
-        .open_link(
+        .open_snapshot(
             &url,
             passphrase,
             operation == OperationId::LinkRedeem,
@@ -1039,13 +1119,6 @@ async fn open(
         )
         .await
         .map_err(domain)?;
-    if !rtk_links::snapshot::Snapshot::is_snapshot(opened.content()) {
-        return Err(Error::refused(
-            Outcome::TargetMismatch,
-            "the link holds pasted bytes or a drop box, not messages",
-        ));
-    }
-    let snapshot = rtk_links::snapshot::Snapshot::decode(opened.content()).map_err(domain)?;
     let items = snapshot
         .messages
         .into_iter()

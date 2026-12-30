@@ -217,9 +217,10 @@ fn rotation(s: &Sample) -> KeyRotation {
     let next = key(14, KeyClass::Device);
     KeyRotation {
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            s.principal,
             s.device,
             &s.device_key,
-            next.verifying_key(),
+            &next,
             s.at,
         )
         .unwrap(),
@@ -322,6 +323,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     .unwrap();
     let validation = Signed::sign(
         rtk_broker::identity_admission::ValidatedAdmission {
+            home_nonce: None,
             certificate: s.certificate.clone(),
             permission,
         },
@@ -351,7 +353,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     vectors.push(("roster-journal-admitted", bytes));
     // A device a commit removed keeps the stay it had.
     let mut departed = roster.clone();
-    departed.remove(s.device, Seq(9));
+    departed.remove(s.device, Seq(9), None, Seq(0));
     assert!(departed.members.is_empty());
     assert_eq!(departed.departed[&s.device].until, Seq(9));
     let bytes = rtk_codec::to_vec(&departed).unwrap();
@@ -539,6 +541,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     vectors.push(("legacy-identity-log", legacy));
     let progress = Signed::sign(
         IdentityLogProgress {
+            read_at: None, // The original signed shape must still round-trip.
             principal: s.principal,
             after: 5,
             through: 9,

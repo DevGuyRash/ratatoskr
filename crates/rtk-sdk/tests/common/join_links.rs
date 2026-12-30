@@ -126,7 +126,7 @@ pub async fn decide(
     let waiting = endpoint.link_redeemers(link).await.unwrap();
     let waiting = waiting
         .iter()
-        .find(|waiting| waiting.device == seen.device)
+        .find(|waiting| waiting.request == seen.request)
         .expect("the redeemer waits");
     assert_eq!(waiting.code, seen.code, "both sides show one code");
     let proposal = waiting.proposal.expect("a decision to take");
@@ -168,12 +168,18 @@ pub async fn admit(world: &World, link: LinkId, url: &str, who: &Member, client:
     let redemption = redeem(world, who, url).await.unwrap();
     let alice = &world.alice.endpoint;
     let parties = [(&who.endpoint, client), (alice, &world.client)];
+    // An earlier redemption of the same device may still be there.
+    let waits = async || {
+        let waiting = alice.link_redeemers(link).await.unwrap();
+        waiting
+            .iter()
+            .any(|seen| seen.request == redemption.request)
+    };
     drive(&parties, "the redemption reaches its creator", || async {
-        !alice.link_redeemers(link).await.unwrap().is_empty()
-            || status(&who.endpoint, &redemption).await == JoinStatus::Admitted
+        waits().await || status(&who.endpoint, &redemption).await == JoinStatus::Admitted
     })
     .await;
-    if !alice.link_redeemers(link).await.unwrap().is_empty() {
+    if waits().await {
         assert!(who.endpoint.space_info(redemption.space).await.is_err());
         decide(world, link, &redemption, CeremonyDecision::Confirm).await;
     }
@@ -220,6 +226,18 @@ pub fn refused<T>(result: Result<T, SdkError>) -> Outcome {
     result.err().expect("refused").outcome()
 }
 
+/// Whether `device` hears nothing of the ticket of `link`, however often it asks: a link that ended,
+/// a no and a slow server are one answer to it (§13.4). Whoever holds the ticket hears that it does.
+pub async fn ticket_gone(device: &Endpoint, link: LinkId, network: &rtk_net::Network) -> bool {
+    for _ in 0..4 {
+        let answer = device.enrollment_link_answer(link, network).await;
+        if answer.map(drop).err().map(|e| e.outcome()) != Some(Outcome::TargetUnavailable) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The space's owner gives `who` the rights `names` on top of its own, at the broker too.
 pub async fn empower(world: &World, space: SpaceId, who: &Member, names: &[&str]) {
     let alice = &world.alice.endpoint;
@@ -248,5 +266,45 @@ async fn applied(world: &World, space: SpaceId, who: &Member, sent: rtk_sdk::Out
             at.space_info(space).await.unwrap().cursor >= seq
         })
         .await;
+    }
+}
+
+/// Redeem the link at `url` as `count` devices that somebody who found it made up, one after another.
+/// The link admits one at a time, so the next one gets its place only once the last was let go.
+pub async fn made_up_redeemers(world: &World, link: LinkId, url: &str, count: u8) {
+    let alice = &world.alice.endpoint;
+    let boxed = world.fetch(url, true).await.unwrap();
+    let open = rtk_links::urls::OpenUrl::parse(url).unwrap();
+    let certificate = alice.identity().await.unwrap().certificate.statement;
+    let opened =
+        rtk_links::ticket::open_box(&boxed, &open.fragment, None, &certificate, link).unwrap();
+    for n in 1..=count {
+        let key = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(n.into()),
+            rtk_crypto::KeyClass::Device,
+        );
+        let redemption = rtk_links::ticket::Redemption::sign(
+            link,
+            world.alice.principal,
+            rtk_types::DeviceId::from_bytes([n; 16]),
+            Some(rtk_proto::KeyPackageRef([n; 32])),
+            alice.now(),
+            &key,
+        )
+        .unwrap();
+        let exchange = redemption.statement.exchange().unwrap();
+        let submission = rtk_links::tickets::TicketSubmission::new(
+            &opened.credential,
+            redemption,
+            b"nobody".to_vec(),
+        );
+        let body = submission.encode().unwrap();
+        let public = url.split('#').next().unwrap();
+        rtk_links::client::redeem_ticket(&world.holder(), public, body)
+            .await
+            .unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(alice.join_progress(exchange).await.unwrap().is_none());
+        assert!(alice.link_redeemers(link).await.unwrap().is_empty());
     }
 }

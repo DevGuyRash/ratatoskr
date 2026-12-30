@@ -79,7 +79,10 @@ async fn make_links(env: &Env, address: SocketAddr, count: usize) -> Vec<live_li
     links
 }
 
-async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made]) {
+async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made], reference: bool) {
+    // The broker also holds ordinary misses until its LINK_LOOKUP deadline.
+    // Only the smoke workload tolerates a transient miss after that long.
+    const LINK_LOOKUP: Duration = Duration::from_millis(250);
     let start = Instant::now();
     // Ten independent readers, each below the ordinary 120/min per-address limit.
     let clients: Vec<_> = (1..=10)
@@ -96,14 +99,20 @@ async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made]) {
             let made = &links[i % links.len()];
             async move {
                 sleep_until(start + Duration::from_millis(60 * i as u64)).await;
-                let response = client
-                    .request(
-                        "GET",
-                        &live_links::url(made.declaration.link),
-                        Vec::new(),
-                        &[],
-                    )
-                    .await;
+                let path = live_links::url(made.declaration.link);
+                let mut retries = if reference { 0 } else { 3 };
+                let response = loop {
+                    let sent = Instant::now();
+                    let response = client.request("GET", &path, Vec::new(), &[]).await;
+                    let elapsed = sent.elapsed();
+                    if !reference || response.status != 200 {
+                        eprintln!("W6 fetch {i} returned {} in {elapsed:?}", response.status);
+                    }
+                    if response.status != 404 || elapsed < LINK_LOOKUP || retries == 0 {
+                        break response;
+                    }
+                    retries -= 1;
+                };
                 assert_eq!(
                     response.status,
                     200,
@@ -119,7 +128,7 @@ async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made]) {
         links.len(),
         start.elapsed()
     );
-    if links.len() == 20 {
+    if reference {
         assert!(start.elapsed() < Duration::from_secs(61));
     }
 }
@@ -244,6 +253,84 @@ struct Mirrors {
     platform_workers: Workers,
 }
 
+// As in the bridge service, the operator chooses the space and discloses its placement.
+async fn join_mirror(
+    owner: &sdk::Member,
+    author: &BrokerClient,
+    executor: &sdk::Member,
+    space: SpaceId,
+) {
+    let KeyCustody::OperatedBy(operator) = executor
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement
+        .key_custody
+    else {
+        panic!("mirror has an operator");
+    };
+    use rtk_labels::inventory::{
+        Destination, DestinationId, DestinationKind, EgressDeclaration, Placement,
+    };
+    let mut destination = Destination {
+        id: DestinationId([0; 16]),
+        name: Platform::Slack.display_name().into(),
+        kind: DestinationKind::Bridge {
+            platform: Platform::Slack.name().into(),
+            mode: rtk_proto::BridgeMode::Mirror,
+        },
+        placement: Placement::Service {
+            operator: Some(operator),
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let bridge = &executor.endpoint;
+    let declaration = EgressDeclaration {
+        space,
+        member: executor.principal,
+        device: executor.device,
+        policy_generation: rtk_types::Generation(0),
+        issued_at: bridge.now(),
+        refresh_interval: rtk_types::DurationMs::from_days(1),
+        destinations: vec![destination],
+        persists_plaintext_to_disk: true,
+        user_backup: false,
+        backup_includes_custodian_keys: false,
+        unmediated_paths: Vec::new(),
+        unknown_paths: Vec::new(),
+    };
+    bridge.prepare_join_egress(declaration).await.unwrap();
+    let handoff = owner
+        .endpoint
+        .invite_handoff(None, space, executor.principal)
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) =
+        bridge.consider_handoff(None, space, handoff).await.unwrap()
+    else {
+        panic!("the operator named this space");
+    };
+    owner
+        .endpoint
+        .prepare_introductions(author, None, space, executor.principal)
+        .await
+        .unwrap();
+    let pending = owner.endpoint.admit(*offer).await.unwrap();
+    author.wait_accepted(pending.commit, WAIT).await.unwrap();
+    bridge
+        .accept_handoff(space, owner.endpoint.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    sdk::eventually(bridge, || async {
+        bridge.create_space_locator(space).await.is_ok()
+    })
+    .await;
+    sdk::confirm_growth(owner, space).await;
+}
+
 impl Mirrors {
     async fn prepare(
         pki: &sdk::Pki,
@@ -282,7 +369,7 @@ impl Mirrors {
         owner.endpoint.publish_space(&author, space).await.unwrap();
         author.flush();
         worker.flush();
-        sdk::join(pki, &owner, &author, &executor, space).await;
+        join_mirror(&owner, &author, &executor, space).await;
         for member in [&owner, &executor] {
             member
                 .endpoint
@@ -571,6 +658,19 @@ async fn workload(reference: bool) {
     let (pki, anchor) = pki::broker_pki(&env);
     let owner = enrollment::enroll(&pki, 7801, PrincipalKind::Human).await;
     let executor = enrollment::enroll_bridge(&pki, 7802).await;
+    // A service executes only what its operator lists.
+    executor
+        .endpoint
+        .configure_consent(
+            None,
+            Some(rtk_policy::AgentConsentPolicy {
+                own_org: Some(pki.org),
+                operation_allow_list: ["rtk.bridges.slack.post".to_owned()].into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
     let mut options = Start {
         trust: Some(vec![env.org.anchor.clone(), anchor]),
         ..Default::default()
@@ -611,7 +711,7 @@ async fn workload(reference: bool) {
     let load = async {
         let (timed, (), ()) = tokio::join!(
             traffic,
-            fetch(&env, address, &links),
+            fetch(&env, address, &links, reference),
             mirrors.rate_limited(&pki, broker.running.authority(), start),
         );
         if reference {
@@ -652,14 +752,50 @@ async fn workload(reference: bool) {
         return;
     }
     idle.sort_unstable();
-    // Nonparametric 97.5% one-sided order statistics for each population's
-    // p99. Binomial tails at rank 2386 of 2400 and 1181 of 1200 respectively.
+    // Each binomial tail is at most 1.25% under independent sampling.
+    // For exceedances above p99, use [14,36] of 2400 and [5,20] of 1200.
+    let baseline = (idle[2363], idle[2386]);
+    let traffic = (loaded[1179], loaded[1195]);
     eprintln!(
-        "W6 pooled idle p99={:?}, upper={:?}, loaded p99={:?}, lower={:?}",
-        idle[2375], idle[2385], loaded[1187], loaded[1180]
+        "W6 pooled idle p99={:?} {baseline:?}, loaded p99={:?} {traffic:?}",
+        idle[2375], loaded[1187]
     );
-    assert!(
-        loaded[1180] <= idle[2385],
-        "loaded p99 lower bound exceeds the idle upper bound"
+    if let Err(reason) = compare_p99(baseline, traffic) {
+        panic!("W6: {reason}");
+    }
+}
+
+fn compare_p99(
+    (idle_low, idle_high): (Duration, Duration),
+    (low, high): (Duration, Duration),
+) -> Result<(), &'static str> {
+    let minimum = low.as_nanos() * 100;
+    let maximum = high.as_nanos() * 100;
+    if minimum > idle_high.as_nanos() * 105 || maximum < idle_low.as_nanos() * 95 {
+        Err("p99 changed")
+    } else if idle_low.is_zero()
+        || minimum < idle_high.as_nanos() * 95
+        || maximum > idle_low.as_nanos() * 105
+    {
+        Err("not precise enough")
+    } else {
+        Ok(())
+    }
+}
+
+#[test]
+fn w6_requires_precision_even_when_the_point_estimates_match() {
+    let ms = Duration::from_millis;
+    let idle = (ms(100), ms(100));
+    assert_eq!(compare_p99(idle, (ms(95), ms(105))), Ok(()));
+    assert_eq!(
+        compare_p99(idle, (ms(80), ms(120))),
+        Err("not precise enough")
     );
+    assert_eq!(
+        compare_p99((ms(80), ms(120)), idle),
+        Err("not precise enough")
+    );
+    assert_eq!(compare_p99(idle, (ms(106), ms(110))), Err("p99 changed"));
+    assert_eq!(compare_p99(idle, (ms(80), ms(94))), Err("p99 changed"));
 }

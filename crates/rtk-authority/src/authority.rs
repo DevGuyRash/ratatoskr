@@ -19,6 +19,24 @@ use rtk_types::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeSet, sync::Arc};
 
+/// A private page of current organization membership (§13.9).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberQuery {
+    pub from: u64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberPage {
+    pub members: Vec<Member>,
+    pub next: Option<u64>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Member {
+    pub principal: PrincipalId,
+    pub kind: PrincipalKind,
+    pub handle: Option<String>,
+    pub devices: Vec<DeviceId>,
+}
+
 /// Root-certified namespace and the exact operator keys authorized to manage this authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgConfiguration {
@@ -63,6 +81,9 @@ impl<T: Serialize> Statement for OperatorCommand<T> {
 /// Immutable ticket-bound credential fields reviewed by the admitting party.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentPlan {
+    /// For a federated principal, the public nonce used in PrincipalCredential::id_for_home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_nonce: Option<[u8; 16]>,
     pub principal: PrincipalId,
     pub kind: PrincipalKind,
     /// Absent on a human invitation; the first device supplies its own keys in the ceremony.
@@ -195,6 +216,8 @@ pub struct PrincipalRecord {
     pub high_risk_withheld_until: Option<Timestamp>,
     /// Signed device admissions, including subsequently revoked devices.
     pub devices: Vec<Signed<DeviceCertificate>>,
+    /// Evidence for each non-initial admission, indexed by the immutable device ID.
+    pub proofs: std::collections::BTreeMap<DeviceId, rtk_identity::DeviceProof>,
     /// The first device's word for the first recovery signer, once it sent it (§4.6).
     #[serde(default)]
     pub recovery_binding: Option<Signed<rtk_identity::RecoveryBinding>>,
@@ -221,11 +244,18 @@ pub struct Recovery {
     pub controllers: Option<rtk_identity::RecoveredControllers>,
 }
 impl PrincipalRecord {
+    fn require_room(&self, by: Admitter) -> Result<()> {
+        let admissions = self.devices.iter().map(|c| c.statement.admitted_by);
+        rtk_identity::history::check_devices(admissions.chain([by]))?;
+        Ok(())
+    }
+
     /// The recovery signer the device set began with.
     pub fn first_recovery_key(&self) -> Option<VerifyingKey> {
-        self.recoveries
-            .first()
-            .map(|recovery| recovery.signer)
+        self.recovery_binding
+            .as_ref()
+            .map(|binding| binding.statement.key)
+            .or_else(|| self.recoveries.first().map(|recovery| recovery.signer))
             .or(self.recovery_key)
     }
 
@@ -267,18 +297,7 @@ pub struct AuthorityFeed {
     pub events: Vec<(u64, rtk_proto::AuthorityEvent)>,
     pub notifications: Vec<(u64, AuthorityNotification)>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceAdmissionProof {
-    pub certificate_digest: [u8; 32],
-}
-impl Statement for DeviceAdmissionProof {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new(
-            "ratatoskr.authority.device-admission-proof",
-            KeyClass::Device,
-        )
-    }
-}
+pub use rtk_identity::DeviceAdmissionProof;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityFeedRequest {
@@ -345,6 +364,7 @@ pub struct Authority<P, J, K> {
     pub(crate) kt_cache: Arc<std::sync::Mutex<Option<crate::transparency::CachedLog>>>,
     pub(crate) kt_guard: Arc<tokio::sync::Mutex<()>>,
     pub(crate) writer_guard: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) approval_signer: crate::approval::ApprovalSource,
     pub(crate) verifier_keys: Option<Arc<K>>,
     pub(crate) verifier_guard: tokio::sync::Mutex<()>,
 }
@@ -479,6 +499,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             config,
             configuration_signature,
             root,
+            approval_signer: crate::approval::ApprovalSource::Unconfigured,
             verifier_keys: None,
             keys,
             authority_key,
@@ -601,7 +622,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         Ok(c.action.clone())
     }
     pub(crate) fn validate_plan(&self, plan: &EnrollmentPlan) -> Result<()> {
-        if plan.credential_expiry <= self.clock.now()
+        if plan.home_nonce.is_some_and(|nonce| {
+            plan.principal != PrincipalCredential::id_for_home(self.config.org, nonce)
+        }) || plan.credential_expiry <= self.clock.now()
             || plan.credential_expiry > self.config.authority.expiry
         {
             return Err(denied());
@@ -623,6 +646,43 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         Ok(())
     }
+    /// Administrator-only membership, in enrollment order (§13.9). Advance
+    /// across unrelated journal pages too. Expelled principals are not members.
+    pub async fn members(
+        &self,
+        command: Signed<OperatorCommand<MemberQuery>>,
+    ) -> Result<MemberPage> {
+        self.db.sync().await?;
+        self.verify_operator(&command).await?;
+        let from = command.statement.action.from.max(1);
+        let page = self.db.notifications(from, 128).await?;
+        let mut members = Vec::new();
+        for (_, notice) in page.notifications {
+            if let AuthorityNotification::Enrolled(result) = notice {
+                let principal = result.credential.statement.principal_id;
+                let record = self.principal(principal).await?;
+                if !record.revoked {
+                    let credential = record.enrollment.credential.statement;
+                    members.push(Member {
+                        principal,
+                        kind: credential.kind,
+                        handle: credential.handle,
+                        devices: record
+                            .devices
+                            .iter()
+                            .map(|c| c.statement.device)
+                            .filter(|d| !record.revoked_devices.contains(d))
+                            .collect(),
+                    });
+                }
+            }
+        }
+        Ok(MemberPage {
+            members,
+            next: (page.next_cursor > from).then_some(page.next_cursor),
+        })
+    }
+
     pub async fn issue_ticket(
         &self,
         command: Signed<OperatorCommand<IssueTicket>>,
@@ -806,6 +866,36 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         proof: EnrollmentProof,
         certificate: Option<Signed<DeviceCertificate>>,
     ) -> Result<EnrollmentResult> {
+        self.enroll_ticket(id, token, proof, certificate, false)
+            .await
+    }
+
+    /// Redeem an org-managed ticket handed over by an enrollment link (§13.5).
+    pub async fn enroll_by_link(
+        &self,
+        token: EnrollmentToken,
+        proof: EnrollmentProof,
+    ) -> Result<EnrollmentResult> {
+        self.enroll_ticket(proof.ticket, token, proof, None, true)
+            .await
+    }
+
+    /// The original signed decision, including on a retry after a lost enrollment reply.
+    pub async fn link_status(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Option<Signed<rtk_identity::PrincipalStatus>>> {
+        self.db.read(key("link-status", &principal)?).await
+    }
+
+    async fn enroll_ticket(
+        &self,
+        id: EnrollmentTicketId,
+        token: EnrollmentToken,
+        proof: EnrollmentProof,
+        certificate: Option<Signed<DeviceCertificate>>,
+        by_link: bool,
+    ) -> Result<EnrollmentResult> {
         let mut presented: TicketRecord = self
             .db
             .read(key("ticket", &id)?)
@@ -874,8 +964,23 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             cert
         };
         let result = self
-            .record_enrollment(&record.plan, certificate, record.ticket.id, &mut tx)
+            .record_enrollment(&record.plan, certificate, record.ticket.id, None, &mut tx)
             .await?;
+        if by_link {
+            let credential = &result.credential.statement;
+            let status = self
+                .sign(rtk_identity::PrincipalStatus::enrolled_by_link(
+                    credential.org,
+                    credential.principal_id,
+                    credential.issued_at,
+                ))
+                .await?;
+            tx.changes.push(
+                self.db
+                    .change(key("link-status", &credential.principal_id)?, &status)
+                    .await?,
+            );
+        }
         tx.changes
             .push(self.db.change(key("ticket", &id)?, &record).await?);
         self.commit_kt(tx).await?;
@@ -946,6 +1051,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             });
         }
         let plan = EnrollmentPlan {
+            home_nonce: record.plan.home_nonce,
             principal: record.plan.principal,
             kind: PrincipalKind::Human,
             controllers: Some(ControllerSet::new(
@@ -976,7 +1082,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             Some(value.recovery_key),
         )?;
         let result = self
-            .record_enrollment(&plan, value.certificate.clone(), record.ticket.id, &mut tx)
+            .record_enrollment(
+                &plan,
+                value.certificate.clone(),
+                record.ticket.id,
+                None,
+                &mut tx,
+            )
             .await?;
         tx.changes.push(
             self.db
@@ -986,6 +1098,108 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.commit_kt(tx).await?;
         Ok(result)
     }
+    /// The native first-device ceremony of §4.2. The driver supplies the SDK's
+    /// rendering and the deployment's WebAuthn verifier, never a remote rendering.
+    pub async fn enroll_first_device(
+        &self,
+        claim: rtk_identity::TicketClaim,
+        rendering: String,
+        verifier: impl rtk_identity::WebAuthnVerifier + Send + 'static,
+    ) -> Result<EnrollmentResult> {
+        let presentation = claim.presentation;
+        let digest = presentation.digest()?;
+        let id = presentation.proof.ticket;
+        let mut tx = self.begin_kt().await?;
+        let receipt = key("first-device-receipt", &id)?;
+        if let Some((prior, result)) = self
+            .db
+            .read::<([u8; 32], EnrollmentResult)>(receipt)
+            .await?
+        {
+            return if prior == digest {
+                Ok(result)
+            } else {
+                Err(denied())
+            };
+        }
+        let tk = key("ticket", &id)?;
+        let mut record: TicketRecord = self.db.read(tk).await?.ok_or_else(missing)?;
+        if record.ticket.mode != EnrollmentMode::HumanFirstDevice
+            || record.plan.kind != PrincipalKind::Human
+        {
+            return Err(denied());
+        }
+        let now = self.clock.now();
+        let keys = self.keys.clone();
+        let (ticket, presentation, checked) = self
+            .compute
+            .submit(move || -> Result<_> {
+                let key = keys
+                    .agreement_key(crate::STORAGE_KEY)?
+                    .ok_or_else(missing)?;
+                let token = rtk_crypto::hpke_open(
+                    &key,
+                    rtk_identity::TICKET_CLAIM_CONTEXT,
+                    &digest,
+                    &claim.sealed_token,
+                )?;
+                let mut ticket = record.ticket;
+                let checked = ticket.redeem_presentation(
+                    &EnrollmentToken::from_bytes(&token)?,
+                    &presentation,
+                    Some(&rendering),
+                    Some(&verifier),
+                    now,
+                )?;
+                Ok((ticket, presentation, checked))
+            })?
+            .await??;
+        record.ticket = ticket;
+        let recovery = presentation.recovery.ok_or_else(denied)?;
+        let binding = Signed {
+            statement: rtk_identity::RecoveryBinding {
+                principal: record.plan.principal,
+                key: recovery.key,
+                bound_at: recovery.bound_at,
+            },
+            signature: recovery.signature,
+        };
+        binding.verify(&checked.device_key)?;
+        if recovery.bound_at > now
+            || recovery.bound_at < presentation.certificate.statement.issued_at
+        {
+            return Err(denied());
+        }
+        let mut plan = record.plan.clone();
+        plan.controllers = Some(presentation.controllers);
+        plan.recovery_key = Some(recovery.key);
+        self.validate_plan(&plan)?;
+        self.check_certificate(
+            &presentation.certificate.statement,
+            &plan,
+            checked.device,
+            checked.device_key,
+            now,
+        )?;
+        let result = self
+            .record_enrollment(
+                &plan,
+                presentation.certificate,
+                id,
+                presentation
+                    .authentication
+                    .as_ref()
+                    .and_then(|auth| rtk_proto::PasskeyKind::from_assertion(&auth.assertion)),
+                &mut tx,
+            )
+            .await?;
+        tx.changes.push(self.db.change(tk, &record).await?);
+        tx.changes
+            .push(self.db.change(receipt, &(digest, &result)).await?);
+        self.commit_kt(tx).await?;
+        Ok(result)
+    }
+
     pub(crate) fn check_certificate(
         &self,
         cert: &DeviceCertificate,
@@ -1010,6 +1224,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         plan: &EnrollmentPlan,
         certificate: Signed<DeviceCertificate>,
         ticket: EnrollmentTicketId,
+        enrollment_passkey: Option<rtk_proto::PasskeyKind>,
         tx: &mut Transaction,
     ) -> Result<EnrollmentResult> {
         let pk = key("principal", &plan.principal)?;
@@ -1032,6 +1247,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let credential = self
             .sign(PrincipalCredential {
+                enrollment_passkey,
+                home_nonce: plan.home_nonce,
                 principal_id: plan.principal,
                 kind: plan.kind,
                 org: self.config.org,
@@ -1065,6 +1282,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             reissued_from: None,
             high_risk_withheld_until: None,
             devices: vec![result.certificate.clone()],
+            proofs: Default::default(),
             recovery_binding: None,
             recoveries: Vec::new(),
         };
@@ -1073,7 +1291,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
             .await?
         {
-            if notice.vetoed || notice.ticket != ticket {
+            // Re-read under the same KT transaction that records the replacement.
+            // An operator may have expelled the person since the invitation was issued.
+            let previous: PrincipalRecord = self
+                .db
+                .read(key("principal", &notice.old)?)
+                .await?
+                .ok_or_else(missing)?;
+            if previous.revoked || notice.vetoed || notice.ticket != ticket {
                 return Err(denied());
             }
             record.reissued_from = Some(notice.old);
@@ -1135,6 +1360,78 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     ) -> Result<()> {
         let mut tx = self.begin_kt().await?;
         let record = self.operator(&command, &mut tx).await?;
+        self.adopt_record(tx, record, crate::DeviceHistory::default())
+            .await
+    }
+
+    /// Adopt an enrollment together with its signed sequence of code changes.
+    /// The record starts with the first code. Each recovery spends the code
+    /// immediately after its own certificate, before any ordinary changes there.
+    pub async fn adopt_with_codes(
+        &self,
+        command: Signed<
+            OperatorCommand<(PrincipalRecord, Vec<rtk_identity::history::RecoveryChange>)>,
+        >,
+    ) -> Result<()> {
+        let mut tx = self.begin_kt().await?;
+        let (mut record, changes) = self.operator(&command, &mut tx).await?;
+        if !record.recoveries.is_empty() {
+            return Err(denied());
+        }
+        let mut history = crate::DeviceHistory {
+            first_code: record.recovery_key,
+            ..Default::default()
+        };
+        let mut changes = changes.into_iter().peekable();
+        for (index, certificate) in record.devices.iter().enumerate() {
+            let after = index + 1;
+            if matches!(
+                certificate.statement.admitted_by,
+                Admitter::RecoverySigner(_)
+            ) {
+                let change = changes
+                    .next_if(|c| {
+                        c.after_certificates == after
+                            && c.signer == certificate.statement.device_key
+                    })
+                    .ok_or_else(denied)?;
+                let signer = record
+                    .recovery_key
+                    .replace(change.rotation.statement.new_key)
+                    .ok_or_else(denied)?;
+                record.recoveries.push(Recovery {
+                    signer,
+                    certificate: certificate.clone(),
+                    rotation: change.rotation,
+                    device_signature: change.device_signature,
+                    announcement: None,
+                    controllers: None,
+                });
+            }
+            while let Some(change) = changes.next_if(|c| c.after_certificates == after) {
+                record.recovery_key = Some(change.rotation.statement.new_key);
+                history.changes.push(crate::PlacedChange {
+                    after_certificates: after,
+                    change: DeviceSetChange::RecoveryRotated {
+                        rotation: change.rotation,
+                        device_signature: change.device_signature,
+                        signer: change.signer,
+                    },
+                });
+            }
+        }
+        if changes.next().is_some() {
+            return Err(denied());
+        }
+        self.adopt_record(tx, record, history).await
+    }
+
+    async fn adopt_record(
+        &self,
+        mut tx: Transaction,
+        record: PrincipalRecord,
+        history: crate::DeviceHistory,
+    ) -> Result<()> {
         let principal = record.enrollment.credential.statement.principal_id;
         rtk_identity::verify_principal_credential(
             &record.enrollment.credential,
@@ -1146,13 +1443,22 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || record.revoked
             || !record.revoked_devices.is_empty()
             || record.devices.is_empty()
-            || record.devices.len() > 256
             || record.devices.first() != Some(&record.enrollment.certificate)
             || record.enrollment.certificate.statement.principal != principal
         {
             return Err(denied());
         }
-        let set = self.device_set(&record).await?.ok_or_else(denied)?;
+        let recovered = rtk_identity::history::check_devices(
+            record.devices.iter().map(|c| c.statement.admitted_by),
+        )?;
+        if recovered != record.recoveries.len() {
+            return Err(denied());
+        }
+        rtk_identity::history::check_codes(history.changes.len(), 0)?;
+        let set = self
+            .rebuild_device_set(&record, &history)
+            .await?
+            .ok_or_else(denied)?;
         if set.principal() != principal {
             return Err(denied());
         }
@@ -1180,6 +1486,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         key("device-public-key", &device.statement.device_key)?,
                         &principal,
                     )
+                    .await?,
+            );
+        }
+        if !history.changes.is_empty() {
+            self.index_rotations(&mut tx, principal, &history).await?;
+            tx.changes.push(
+                self.db
+                    .change(key("device-history", &principal)?, &history)
                     .await?,
             );
         }
@@ -1319,6 +1633,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     ) -> Result<Option<rtk_identity::DeviceSet>> {
         let principal = record.enrollment.credential.statement.principal_id;
         let history = self.device_history(principal).await?;
+        self.rebuild_device_set(record, &history).await
+    }
+
+    async fn rebuild_device_set(
+        &self,
+        record: &PrincipalRecord,
+        history: &crate::DeviceHistory,
+    ) -> Result<Option<rtk_identity::DeviceSet>> {
         let first_code = history.first_code.or(record.first_recovery_key());
         let Some(mut set) = self.initial_set(record, first_code).await? else {
             // Earlier records predate approval publication. They retain the existing
@@ -1326,7 +1648,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Ok(None);
         };
         let mut recoveries = record.recoveries.iter();
-        let mut changes = history.changes.into_iter().peekable();
+        let mut changes = history.changes.iter().peekable();
+        let mut removed = rtk_identity::history::KeysOfRemoved::new();
         for (index, certificate) in record.devices.iter().enumerate() {
             if index > 0 {
                 let signer = match certificate.statement.admitted_by {
@@ -1337,6 +1660,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 set.admit_certificate(
                     certificate.clone(),
                     &signer,
+                    record
+                        .proofs
+                        .get(&certificate.statement.device)
+                        .ok_or_else(denied)?,
                     certificate.statement.issued_at,
                 )?;
                 if matches!(
@@ -1350,14 +1677,33 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         &certificate.statement.device_key,
                     )?;
                 }
+                set.remove_ahead(certificate.statement.device);
             }
             while let Some(placed) =
                 changes.next_if(|placed| placed.after_certificates == index + 1)
             {
-                match placed.change {
-                    DeviceSetChange::Removed { removal, signer } => set.remove(removal, &signer)?,
+                match placed.change.clone() {
+                    // A device may be removed before it is there.
+                    DeviceSetChange::Removed { removal, signer } => {
+                        if set.device(removal.statement.device).is_some() {
+                            set.remove(removal, &signer)?;
+                        } else {
+                            set.remove_later(removal, &signer)?;
+                        }
+                    }
                     DeviceSetChange::KeyRotated { rotation, .. } => {
-                        set.apply_device_key_rotation(rotation)?;
+                        if set
+                            .device(rotation.device)
+                            .is_some_and(|device| !device.is_active())
+                        {
+                            rtk_identity::history::check_of_removed(
+                                &mut set,
+                                &mut removed,
+                                &rotation,
+                            )?;
+                        } else {
+                            set.apply_device_key_rotation(rotation)?;
+                        }
                     }
                     DeviceSetChange::RecoveryRotated {
                         rotation,
@@ -1572,7 +1918,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.charge_device_write(c.device).await?;
         let mut tx = self.begin_kt().await?;
         let c = &certificate.statement;
-        self.active_device(c.device).await?;
+        // The key may have been replaced since the check above, which only guards the quota.
+        certificate.verify(&self.active_device(c.device).await?)?;
         if c.issued_at > self.clock.now() {
             return Err(denied());
         }
@@ -1587,12 +1934,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .ok_or_else(missing)?;
         let mut entry = self.kt_entry(&record).await?;
-        let device = record
-            .devices
-            .iter()
-            .find(|d| d.statement.device == c.device)
-            .ok_or_else(missing)?;
-        rtk_identity::verify_custodian_key_certificate(&certificate, &device.statement)?;
         if let Some(old) = entry
             .custodian_keys
             .iter()
@@ -1652,8 +1993,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         certificate.verify(&signer)?;
         proof.verify(&c.device_key)?;
         if c.issued_at > self.clock.now()
-            || proof.statement.certificate_digest
-                != rtk_proto::tagged_digest("ratatoskr.authority.device-certificate", &certificate)?
+            || proof.statement != DeviceAdmissionProof::of(&certificate)?
         {
             return Err(denied());
         }
@@ -1682,21 +2022,21 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(missing());
         }
+        record.require_room(c.admitted_by)?;
         let signer = match c.admitted_by {
             Admitter::Device(d) if record.devices.iter().any(|c| c.statement.device == d) => {
                 self.active_device(d).await?
             }
             _ => return Err(denied()),
         };
+        let evidence = rtk_identity::DeviceProof::Direct(proof.signature);
         if let Some(mut set) = self.device_set(&record).await? {
-            set.admit_certificate(certificate.clone(), &signer, self.clock.now())?;
+            set.admit_certificate(certificate.clone(), &signer, &evidence, self.clock.now())?;
         } else {
             certificate.verify(&signer)?;
         }
         proof.verify(&c.device_key)?;
-        if proof.statement.certificate_digest
-            != rtk_proto::tagged_digest("ratatoskr.authority.device-certificate", &certificate)?
-        {
+        if proof.statement != DeviceAdmissionProof::of(&certificate)? {
             return Err(denied());
         }
         let dk = key("device", &c.device)?;
@@ -1706,6 +2046,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let mut entry = self.kt_entry(&record).await?;
         entry.devices.push(c.clone());
+        record.proofs.insert(c.device, evidence);
         record.devices.push(certificate.clone());
         tx.changes.push(self.db.change(pk, &record).await?);
         tx.changes.push(self.db.change(dk, &c.principal).await?);
@@ -1735,22 +2076,28 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let bound = &binding.statement;
         let pk = key("principal", &bound.principal)?;
         let mut record: PrincipalRecord = self.db.read(pk).await?.ok_or_else(missing)?;
-        if record.recovery_binding.as_ref() == Some(&binding) {
-            return Ok(());
-        }
-        let history = self.device_history(bound.principal).await?;
         let first = &record.enrollment.certificate.statement;
         binding.verify(&first.device_key)?;
+        if bound.key == first.device_key
+            || bound.bound_at < first.issued_at
+            || bound.bound_at > record.latest_change(self.clock.now())
+        {
+            return Err(denied());
+        }
+        if let Some(held) = &record.recovery_binding {
+            return if held.statement.key == bound.key {
+                Ok(())
+            } else {
+                Err(denied())
+            };
+        }
+        let history = self.device_history(bound.principal).await?;
         if record.revoked
             || record.revoked_devices.contains(&first.device)
-            || record.recovery_binding.is_some()
             || history
                 .first_code
                 .or(record.first_recovery_key())
                 .is_some_and(|key| key != bound.key)
-            || bound.key == first.device_key
-            || bound.bound_at < first.issued_at
-            || bound.bound_at > record.latest_change(self.clock.now())
         {
             return Err(denied());
         }
@@ -1768,6 +2115,23 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         admission: rtk_identity::RecoveryAdmission,
     ) -> Result<PrincipalRecord> {
+        self.recover(admission, false).await
+    }
+
+    /// Separate authority (§4.6). Its driver has read the whole journal and
+    /// must have seen the same first signer as the owner registered.
+    pub async fn recover_journaled(
+        &self,
+        admission: rtk_identity::RecoveryAdmission,
+    ) -> Result<PrincipalRecord> {
+        self.recover(admission, true).await
+    }
+
+    async fn recover(
+        &self,
+        admission: rtk_identity::RecoveryAdmission,
+        require_journal: bool,
+    ) -> Result<PrincipalRecord> {
         let c = &admission.certificate.statement;
         let pk = key("principal", &c.principal)?;
         let mut tx = self.begin_kt().await?;
@@ -1775,6 +2139,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let now = self.clock.now();
         if record.revoked || now >= record.enrollment.credential.statement.expiry {
             return Err(missing());
+        }
+        let history = self.device_history(c.principal).await?;
+        let registered = history.first_code.or(record.first_recovery_key());
+        match &history.journal_binding {
+            Some(binding) if Some(binding.statement.key) != registered => return Err(missing()),
+            None if require_journal => return Err(missing()),
+            _ => {}
         }
         admission.check(now)?;
         if record.recoveries.iter().any(|recovery| {
@@ -1785,6 +2156,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             return Ok(record);
         }
+        record.require_room(c.admitted_by)?;
         let signer = record.recovery_key.ok_or_else(missing)?;
         // A spent code signs for nobody any more.
         admission
@@ -1827,6 +2199,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         .await?;
         let mut entry = self.kt_entry(&record).await?;
         entry.devices.push(c.clone());
+        record.proofs.insert(
+            c.device,
+            rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement.clone())),
+        );
         record.devices.push(admission.certificate.clone());
         record.recovery_key = Some(rotation.new_key);
         record.recoveries.push(Recovery {
@@ -1838,7 +2214,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             controllers: admission.controllers.clone(),
         });
         // The chain checks both signatures of the rotation, and that no earlier code comes back.
-        if self.device_set(&record).await?.is_none() {
+        if self.rebuild_device_set(&record, &history).await?.is_none() {
             return Err(denied());
         }
         tx.changes.push(self.db.change(pk, &record).await?);

@@ -137,13 +137,20 @@ pub(crate) fn held_with(ctx: &crate::endpoint::Ctx<'_>, partner: &Partner) -> Re
     for record in space::all(ctx.tx)? {
         if record.state != SpaceState::Removed
             && (ctx.tx.exists(PARTNER_HELD, record.space.as_bytes())?
-                || record.state == SpaceState::Rejoining)
+                || crate::missed::evidence_owed(ctx.tx, record.space)?
+                || asks(ctx, &record)?)
             && crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == Some(partner)
         {
             held.push(record.space);
         }
     }
     Ok(held)
+}
+
+/// Whether this device asks to be let into `record`'s space with a fresh leaf: it stopped until then, or
+/// it goes on there and is behind.
+fn asks(ctx: &crate::endpoint::Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
+    Ok(space::returns(ctx.tx, record)? || crate::missed::asks_to_return(ctx.tx, record, ctx.now)?)
 }
 
 /// Hold every space of a partner's broker until its resynchronization, after a start or a restore.
@@ -159,12 +166,14 @@ fn hold_partners(tx: &Tx<'_>, restored: bool) -> Result<()> {
 }
 
 /// Whether this endpoint reads `record`'s authority feeds: a space it is a member of, closed or not, or
-/// one it can no longer rejoin but whose burns it still owes its own copies.
+/// one it can no longer rejoin but whose burns it still owes its own copies. The broker has none of a
+/// space it does not know yet.
 pub(crate) fn reads_feeds(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &space::SpaceRecord,
 ) -> Result<bool> {
-    Ok(record.is_followed() || stranded(ctx, record)?)
+    Ok((record.is_followed() || stranded(ctx, record)?)
+        && !crate::native_broker::is_unpublished(ctx.tx, record.space)?)
 }
 
 /// The spaces of the own broker whose execution evidence a resynchronization needs: all this device
@@ -174,6 +183,7 @@ pub(crate) fn resynced(tx: &Tx<'_>) -> Result<Vec<SpaceId>> {
     for record in space::all(tx)? {
         if record.state != SpaceState::Removed
             && crate::sequencer::partner(tx, record.space)?.is_none()
+            && !crate::native_broker::is_unpublished(tx, record.space)?
         {
             spaces.push(record.space);
         }
@@ -229,7 +239,6 @@ pub(crate) fn startup(
     })?;
     match decision {
         SafeRejoinDecision::Normal | SafeRejoinDecision::BrokerRegressed => {
-            crate::dispatch::recover_claims(tx)?;
             facts::resume_burn_feeds(tx)?;
             crate::evidence::resume(tx)?;
             hold_partners(tx, false)?;
@@ -481,7 +490,7 @@ impl Endpoint {
             for space in space::all(ctx.tx)? {
                 if crate::sequencer::partner(ctx.tx, space.space)?.is_none()
                     && reads_feeds(ctx, &space)?
-                    && ctx.tx.exists("burn-sync-error", space.space.as_bytes())?
+                    && crate::burn_sync::unread(ctx.tx, space.space)?
                 {
                     return Err(SdkError::Outcome(Outcome::PolicyInputStale));
                 }
@@ -511,7 +520,8 @@ impl Endpoint {
         .await
     }
 
-    /// Ask to be admitted again to a space this restored device must rejoin, with a fresh
+    /// Ask to be admitted again to a space this device must rejoin, because it was restored or missed
+    /// a change of the space for good, with a fresh
     /// KeyPackage and a join-consent naming the readmitting principal (an `invite` holder).
     pub async fn rejoin_request(
         &self,
@@ -521,10 +531,12 @@ impl Endpoint {
         self.run(move |ctx| {
             let identity = ctx.identity()?;
             let record = space::load(ctx.tx, space)?;
-            if record.state != SpaceState::Rejoining {
+            if !asks(ctx, &record)? {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            if !space::knew_member(ctx, &record, readmitter)? {
+            if !space::knew_member(ctx, &record, readmitter)?
+                || crate::contradiction::concerned(ctx.tx, space)?.contains(&readmitter)
+            {
                 return Err(SdkError::Outcome(Outcome::NotAdmitted));
             }
             let keys = ctx.inner.keys();
@@ -578,8 +590,7 @@ impl Endpoint {
     }
 
     /// Readmit a restored device: replace its old leaf with the fresh one it asks for, in one
-    /// commit (§4.6 step 4). An `invite` holder may, or, where the device's principal is the only
-    /// one, any other member.
+    /// commit (§4.6 step 4). The committer must hold `invite`.
     pub async fn readmit(&self, request: RejoinRequest) -> Result<PendingAdmission> {
         self.run_changed(move |ctx| space::readmit(ctx, request))
             .await
@@ -591,8 +602,10 @@ impl Endpoint {
 const FLOW: &str = "rejoin-flow";
 /// A readmission this device was asked to perform, keyed by space and request.
 const READMIT: &str = "readmission-pending";
-/// How long a restored device waits for one readmitter before it asks another.
-const REJOIN_WAIT: DurationMs = DurationMs::from_hours(1);
+/// How long a restored device waits for one readmitter before it asks another. One that was let in
+/// because it was behind waits as long before it asks again, and longer each further time
+/// ([`crate::missed::asks_to_return`]).
+pub(crate) const REJOIN_WAIT: DurationMs = DurationMs::from_hours(1);
 /// How long each readmission commit is awaited in one pass.
 const COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long a readmitter waits after its first refused or failed step before it tries again; each
@@ -655,9 +668,9 @@ fn readmit_key(space: SpaceId, request: rtk_types::RequestId) -> Vec<u8> {
 }
 
 /// The principal a restored device asks to readmit it: one the sequencer named, the next one after
-/// each that let a request lapse. A holder of `invite` this device knows comes before a member
-/// the sequencer names only because it knows of none. One this device did not know as a member
-/// ([`space::knew_member`]), and one its controller has since denied (§12.9), are never asked:
+/// each that let a request lapse. Prefer those who already held `invite` at the snapshot.
+/// One this device did not know as a member ([`space::knew_member`]), one whose act or statement it
+/// disagreed with there, and one its controller has since denied (§12.9), are never asked:
 /// `not-admitted` when that leaves nobody.
 fn readmitter(
     ctx: &crate::endpoint::Ctx<'_>,
@@ -667,8 +680,12 @@ fn readmitter(
 ) -> Result<PrincipalId> {
     let record = space::load(ctx.tx, space)?;
     let me = ctx.principal()?;
+    let concerned = crate::contradiction::concerned(ctx.tx, space)?;
     let mut willing = Vec::new();
     for principal in &named.principals {
+        if concerned.contains(principal) {
+            continue;
+        }
         if *principal == me
             || space::knew_member(ctx, &record, *principal)?
                 && !space::consent_withdrawn(ctx, &record, *principal)?
@@ -717,7 +734,7 @@ pub(crate) fn receive_rejoin_notice(
         return Ok(true);
     }
     let record = space::load(ctx.tx, space)?;
-    space::readmission_right(ctx, &record, requester)?;
+    record.policy.invitation_right(me, false, ctx.now)?;
     if rejoin.space != space
         || consent.space != space
         || certificate.principal != requester
@@ -760,7 +777,8 @@ pub(crate) fn receive_rejoin_notice(
 }
 
 impl Endpoint {
-    /// Drive safe rejoin (§4.6 steps 4–5) on the restored device's side: ask a member that may to
+    /// Drive safe rejoin (§4.6 steps 4–5) on the side of a restored device, or of one that missed a
+    /// change of a space for good and stopped there: ask a member that may to
     /// readmit it to each rejoining space with a fresh leaf through the broker's admission handoff,
     /// join through the Welcome it returns, and once no space is still rejoining and the burn
     /// and revocation feeds are current, end the hold on E2/E3 work. One space's fault never
@@ -768,11 +786,13 @@ impl Endpoint {
     pub async fn drive_rejoin(&self, client: &crate::BrokerClient) -> Result<()> {
         let rejoining: Vec<SpaceId> = self
             .run(|ctx| {
-                Ok(space::all(ctx.tx)?
-                    .into_iter()
-                    .filter(|record| record.state == SpaceState::Rejoining)
-                    .map(|record| record.space)
-                    .collect())
+                let mut spaces = Vec::new();
+                for record in space::all(ctx.tx)? {
+                    if asks(ctx, &record)? {
+                        spaces.push(record.space);
+                    }
+                }
+                Ok(spaces)
             })
             .await?;
         // Those a partner's broker sequences go with the rest of what it is asked for.
@@ -792,7 +812,32 @@ impl Endpoint {
         if self.run(|ctx| resync_due(ctx)).await? {
             client.refresh_authority().await?;
         }
+        let owed = self
+            .run(|ctx| {
+                let mut owed = Vec::new();
+                for record in space::all(ctx.tx)? {
+                    if crate::missed::evidence_owed(ctx.tx, record.space)?
+                        && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
+                    {
+                        owed.push(record.space);
+                    }
+                }
+                Ok(owed)
+            })
+            .await?;
+        for space in owed {
+            if let Err(error) = client.synchronize_evidence(space).await {
+                failure.get_or_insert(error);
+            }
+        }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Whether this device waits to be admitted to `space` again: it was restored, or it stopped there
+    /// because it missed a change for good.
+    pub async fn awaits_return(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| space::returns(ctx.tx, &space::load(ctx.tx, space)?))
+            .await
     }
 
     /// Whether effects in `space` wait for a resynchronization.
@@ -808,23 +853,28 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
-        let (held, away) = self
+        // A device that stopped because it missed a control is not held, and comes back all the same.
+        let (held, owed, away) = self
             .run(move |ctx| {
                 Ok((
                     ctx.tx.exists(PARTNER_HELD, space.as_bytes())?,
-                    space::load(ctx.tx, space)?.state == SpaceState::Rejoining,
+                    crate::missed::evidence_owed(ctx.tx, space)?,
+                    asks(ctx, &space::load(ctx.tx, space)?)?,
                 ))
             })
             .await?;
         if away {
             return self.rejoin_space(client, space).await;
         }
-        if !held {
+        if !held && !owed {
             return Ok(());
         }
         client.synchronize_evidence(space).await?;
+        if !held {
+            return Ok(());
+        }
         self.run(move |ctx| {
-            if ctx.tx.exists("burn-sync-error", space.as_bytes())? {
+            if crate::burn_sync::unread(ctx.tx, space)? {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             if ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true) {
@@ -836,9 +886,10 @@ impl Endpoint {
         .await
     }
 
-    /// Leave a space that still waits for its readmission (§12.4): this device has no leaf to
+    /// Leave a space that still waits for its readmission (§12.4): this device has no leaf it could
     /// sign a leave with, so it gives up the readmission, and the space no longer holds E2/E3
-    /// work in the others. It is the way out of a space that nobody is left to readmit it to.
+    /// work in the others. It is the way out of a space that nobody is left to readmit it to, or
+    /// that removed it meanwhile. An invitation from then on is one like any other.
     ///
     /// Returns whether it was alone there. Otherwise its old leaf stays until a member removes it,
     /// and so does what it gave there after the backup it was restored from, which it knows nothing
@@ -846,16 +897,21 @@ impl Endpoint {
     pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<bool> {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
-            if record.state != SpaceState::Rejoining {
+            if !space::returns(ctx.tx, &record)? {
                 return Err(SdkError::Outcome(Outcome::CasConflict));
             }
             let alone = stranded(ctx, &record)?;
             crate::outbox::cancel_space_sends(ctx, space)?;
+            if record.state == SpaceState::Contradicted {
+                space::end_stay(ctx, space)?;
+                crate::contradiction::settled(ctx.tx, space)?;
+            }
             record.state = SpaceState::Removed;
             crate::removal::forget(ctx.tx, space)?;
             crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
             ctx.tx.delete(FLOW, space.as_bytes())?;
+            ctx.tx.delete(READMITTERS, space.as_bytes())?;
             Ok(alone)
         })
         .await
@@ -879,9 +935,9 @@ impl Endpoint {
         // It may have been answered in time all the same, while this device was away.
         if let Some(request) = late
             && self
-                .take_welcome(client, space, request)
+                .answered(client, space, request)
                 .await
-                .is_ok_and(|taken| taken)
+                .is_ok_and(|answered| answered)
         {
             return Ok(());
         }
@@ -892,14 +948,22 @@ impl Endpoint {
                 if named.principals.is_empty() {
                     return Ok(()); // Nobody is left to ask ([`stranded`]).
                 }
-                let (readmitter, request) = self
+                let chosen = self
                     .run(move |ctx| {
-                        Ok((
-                            readmitter(ctx, space, &named, lapsed)?,
-                            rtk_types::RequestId::from_bytes(ctx.random()),
-                        ))
+                        let active = space::load(ctx.tx, space)?.state == SpaceState::Active;
+                        match readmitter(ctx, space, &named, lapsed) {
+                            // It goes on there, whether or not somebody can let it in.
+                            Err(SdkError::Outcome(Outcome::NotAdmitted)) if active => Ok(None),
+                            chosen => Ok(Some((
+                                chosen?,
+                                rtk_types::RequestId::from_bytes(ctx.random()),
+                            ))),
+                        }
                     })
                     .await?;
+                let Some((readmitter, request)) = chosen else {
+                    return Ok(());
+                };
                 let rejoin = self.rejoin_request(space, readmitter).await?;
                 let submission = rtk_codec::to_vec(&RejoinSubmission { rejoin })?;
                 self.run_changed(move |ctx| {
@@ -933,12 +997,13 @@ impl Endpoint {
             self.run(move |ctx| ctx.tx.put(FLOW, space.as_bytes(), &sent))
                 .await?;
         }
-        self.take_welcome(client, space, flow.request).await?;
+        self.answered(client, space, flow.request).await?;
         Ok(())
     }
 
-    /// Join through the Welcome that answers `request`; whether there was one.
-    async fn take_welcome(
+    /// Join through the Welcome that answers `request`, if there is one. One that comes before this
+    /// device read the commit it belongs to waits for that.
+    async fn answered(
         &self,
         client: &crate::BrokerClient,
         space: SpaceId,
@@ -950,6 +1015,12 @@ impl Endpoint {
         else {
             return Ok(false);
         };
+        let stopped = self
+            .run(move |ctx| space::returns(ctx.tx, &space::load(ctx.tx, space)?))
+            .await?;
+        if !stopped {
+            return Ok(true);
+        }
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
         self.meet_members(&welcome, client, None).await?;
         self.accept_welcome(welcome).await?;
@@ -1035,16 +1106,12 @@ impl Endpoint {
         };
         // Every step moves the phase forward, or ends this pass: at most two steps.
         loop {
-            if self.now() >= expiry {
-                // The device's consent lapsed: it asks again with a fresh one.
-                return self
-                    .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
-                    .await;
-            }
             match readmission.phase.clone() {
-                // A device that was removed meanwhile, or has to leave, is no member to readmit.
+                // Its consent lapsed: it asks again with a fresh one. Or it was removed meanwhile, or
+                // has to leave, and is no member to readmit.
                 ReadmitPhase::Commit
-                    if !self.run(move |ctx| may_return(ctx, space, device)).await? =>
+                    if self.now() >= expiry
+                        || !self.run(move |ctx| may_return(ctx, space, device)).await? =>
                 {
                     return self
                         .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
@@ -1083,8 +1150,10 @@ impl Endpoint {
                             return self.defer(&key, readmission, error).await;
                         }
                     }
+                    // The commit replaced the device's leaf. Its Welcome is owed to it from then on,
+                    // whether or not the consent still stands.
                     let welcome = self.welcome(pending).await?;
-                    client
+                    let handed = client
                         .join_request(
                             space,
                             readmission.request,
@@ -1093,7 +1162,14 @@ impl Endpoint {
                             Some(readmission.requester),
                             COMMIT_WAIT,
                         )
-                        .await?;
+                        .await;
+                    match handed {
+                        // The broker keeps a request some time past its end, and refuses for good then.
+                        Err(error) if self.now() >= expiry && settled(&error) => {
+                            tracing::warn!(target: "rtk_sdk", %space, outcome = %error.outcome(), "a readmitted device never took its Welcome");
+                        }
+                        handed => drop(handed?),
+                    }
                     return self
                         .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
                         .await;

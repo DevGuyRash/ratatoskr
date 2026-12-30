@@ -11,15 +11,16 @@
 //! content names the hash before it. So an object that was changed, moved to another place or
 //! taken from another journal is refused as [`StoreError::Forged`].
 //!
-//! An older version put back in its own place still carries its MAC. So each version of the two
-//! objects that change, a scope's head and the list of scopes, is counted, and before a write is
+//! An older version put back in its own place still carries its MAC. So each version of the mutable
+//! objects (heads, scope registry and recovery record) is counted, and before a write is
 //! acknowledged its number is left in the store as an object of its own (`mark`). The writer's
 //! credential cannot take such a number away again: a locked version stays, and S3 says when it
 //! is hidden behind a delete marker. A version whose successor's number is there is refused
 //! (`latest`). What the store itself withholds, only the witnessed heads and the primary reveal.
 use crate::{
-    AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalStore, Qualification,
-    Scope, SequencerLease, StoreError, StoreResult, encode_scope,
+    AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalKind, JournalStore,
+    ObjectJournalIndex, Qualification, Scope, SequencerLease, StoreError, StoreResult,
+    encode_scope,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use rtk_proto::BrokerId;
@@ -34,6 +35,8 @@ pub const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 /// Objects that only test the store. They say nothing about the journal and carry no MAC.
 const PROBE: &str = "_rtk_";
 /// The list of scopes, and the numbers of its versions: it only grows, so its length counts them.
+const RECOVERY: &str = "recovery/head";
+const RECOVERY_SERIES: &str = "recovery/revision";
 const SCOPES: &str = "scopes";
 const SCOPES_SERIES: &str = "scopes-revision";
 const MAC_BYTES: usize = 32;
@@ -84,6 +87,7 @@ pub struct ObjectJournalStore<T> {
     retention_days: Option<u64>,
     clock: Arc<dyn rtk_env::Clock>,
     known: Arc<Mutex<Known>>,
+    index: Option<(JournalKind, Arc<dyn ObjectJournalIndex>)>,
 }
 
 /// Committed heads remembered at every multiple of this position.
@@ -141,6 +145,13 @@ where
     T: Fn(Request<Vec<u8>>) -> F + Send + Sync,
     F: Future<Output = StoreResult<Response<Vec<u8>>>> + Send,
 {
+    /// Bind serving writers and recovery readers to the same primary index.
+    /// Standalone journal tools without a primary fall back to the scope registry.
+    pub fn with_index(mut self, kind: JournalKind, index: Arc<dyn ObjectJournalIndex>) -> Self {
+        self.index = Some((kind, index));
+        self
+    }
+
     /// HTTPS and a real stale-ETag CAS probe are mandatory. Without deployment evidence
     /// this constructor remains LocalOnly; use `new_independent` for a C3 journal.
     pub async fn new(endpoint: &str, transport: T, key: ObjectKey) -> StoreResult<Self> {
@@ -163,6 +174,7 @@ where
             retention_days: None,
             clock: Arc::new(rtk_env::SystemClock),
             known: Arc::default(),
+            index: None,
         };
         // The probe has its own permanent reserved key; it is never a journal entry.
         let mut old = store
@@ -721,6 +733,49 @@ where
             _ => Err(StoreError::Unavailable),
         }
     }
+    // The two authenticated states are also the only two possible revisions. As with
+    // scope heads, repair a missing marker or retention lock before relying on a read.
+    async fn load_recovery(&self) -> StoreResult<(Option<crate::Recovery>, Option<String>)> {
+        let mut outdated = None;
+        for _ in 0..8 {
+            let object = self.request(Method::GET, RECOVERY, None, None).await?;
+            let record: Option<crate::Recovery> = if object.status == StatusCode::NOT_FOUND {
+                None
+            } else if object.status.is_success() && object.tag.is_some() {
+                Some(decode(&object.body)?)
+            } else {
+                return Err(StoreError::Unavailable);
+            };
+            let revision = record.as_ref().map_or(0, |r| 1 + u64::from(r.whole));
+            if !self.latest(RECOVERY_SERIES, revision).await? {
+                if outdated.replace(revision) == Some(revision) {
+                    return Err(StoreError::Forged(RECOVERY.into()));
+                }
+                continue;
+            }
+            if record.is_some() && self.verify_retention(&object).is_err() {
+                let tag = object.tag.ok_or(StoreError::Unavailable)?;
+                let repaired = self
+                    .request(
+                        Method::PUT,
+                        RECOVERY,
+                        Some(object.body),
+                        Some(("if-match", tag)),
+                    )
+                    .await?;
+                if repaired.status == StatusCode::PRECONDITION_FAILED {
+                    continue;
+                }
+                if !repaired.status.is_success() || repaired.tag.is_none() {
+                    return Err(StoreError::Unavailable);
+                }
+                return Ok((record, repaired.tag));
+            }
+            return Ok((record, object.tag));
+        }
+        Err(StoreError::Unavailable)
+    }
+
     async fn load_scopes(&self) -> StoreResult<(BTreeSet<Scope>, Option<String>)> {
         let mut outdated = None;
         for _ in 0..8 {
@@ -779,10 +834,75 @@ where
     T: Fn(Request<Vec<u8>>) -> F + Send + Sync,
     F: Future<Output = StoreResult<Response<Vec<u8>>>> + Send,
 {
+    async fn recovery(&self) -> StoreResult<Option<crate::Recovery>> {
+        Ok(self.load_recovery().await?.0)
+    }
+
+    async fn save_recovery(&self, record: &crate::Recovery) -> StoreResult<()> {
+        let (current, tag) = self.load_recovery().await?;
+        let condition = match (current, tag) {
+            (None, None) if !record.whole => ("if-none-match", "*".into()),
+            (Some(old), Some(tag))
+                if record.whole
+                    && !old.whole
+                    && old.id == record.id
+                    && old.target == record.target =>
+            {
+                ("if-match", tag)
+            }
+            _ => return Err(StoreError::Fenced),
+        };
+        let response = self
+            .request(
+                Method::PUT,
+                RECOVERY,
+                Some(encode(record)?),
+                Some(condition),
+            )
+            .await?;
+        match response.status {
+            StatusCode::PRECONDITION_FAILED => Err(StoreError::Fenced),
+            s if s.is_success() => self
+                .mark(RECOVERY_SERIES, 1 + u64::from(record.whole))
+                .await
+                .map_err(|_| StoreError::CommitUnknown),
+            s if s.is_server_error() => Err(StoreError::CommitUnknown),
+            _ => Err(StoreError::Unavailable),
+        }
+    }
+
+    async fn holder(&self, scope: Scope) -> StoreResult<Option<BrokerId>> {
+        let (doc, tag) = self.load_head(scope).await?;
+        Ok(tag.map(|_| doc.holder))
+    }
+
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         let (scopes, _) = self.load_scopes().await?;
         Ok(scopes.into_iter().collect())
     }
+    async fn pending_applications(
+        &self,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
+        let Some((kind, index)) = &self.index else {
+            return Ok(crate::scope_page(self.scopes().await?, after, limit));
+        };
+        Ok(index
+            .page(*kind, after, limit)
+            .await?
+            .into_iter()
+            .map(|(scope, position)| (scope, Some(position)))
+            .collect())
+    }
+
+    async fn acknowledge_applications(&self, applied: &[(Scope, u64)]) -> StoreResult<()> {
+        if let Some((kind, index)) = &self.index {
+            index.acknowledge(*kind, applied).await?;
+        }
+        Ok(())
+    }
+
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         Ok(self.load_head(scope).await?.0.head)
     }
@@ -798,6 +918,15 @@ where
         scope: Scope,
         position: u64,
         max: usize,
+    ) -> StoreResult<Vec<JournalEntry>> {
+        self.read_page(scope, position, max, usize::MAX).await
+    }
+    async fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        bytes: usize,
     ) -> StoreResult<Vec<JournalEntry>> {
         if max == 0 {
             return Ok(Vec::new());
@@ -815,7 +944,8 @@ where
         {
             head = *waypoint;
         }
-        let mut result = Vec::new();
+        let mut result = std::collections::VecDeque::new();
+        let mut size = 0;
         while head.position >= start {
             if head.position.is_multiple_of(WAYPOINT) {
                 self.known()
@@ -832,11 +962,17 @@ where
                 hash: entry.prev_hash(),
             };
             if entry.position() <= end {
-                result.push(entry);
+                // Walking backwards, evict the newest tail as soon as it cannot fit.
+                size += entry.body().len();
+                result.push_front(entry);
+                while size > bytes && result.len() > 1 {
+                    if let Some(last) = result.pop_back() {
+                        size -= last.body().len();
+                    }
+                }
             }
         }
-        result.reverse();
-        Ok(result)
+        Ok(result.into())
     }
     async fn advance_generation(
         &self,
@@ -921,6 +1057,14 @@ where
             return Err(StoreError::Unavailable);
         }
         rtk_env::failpoint!("object.after_entry_put").map_err(|_| StoreError::Unavailable)?;
+        // No head CAS until the primary can remember the work independently
+        // of the writer. A failed CAS may leave a redundant hint, never a commit.
+        if let Some((kind, index)) = &self.index {
+            index
+                .record(*kind, scope, position)
+                .await
+                .map_err(|_| StoreError::Unavailable)?;
+        }
         document.head = entry.head();
         match self.save_head(&document, tag).await {
             Ok(_) => Ok(AppendOutcome::Committed(entry.head())),

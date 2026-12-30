@@ -15,7 +15,7 @@
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_identity::OrgRoot;
 use rtk_proto::{Signed, Statement};
-use rtk_types::{OrgId, Outcome, PrincipalId, SpaceId};
+use rtk_types::{DurationMs, OrgId, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -34,6 +34,8 @@ pub const MAX_PARTNERS: usize = 32;
 pub struct PartnerList {
     /// The org whose people trust these partners.
     pub org: OrgId,
+    /// Time the operator prepared this complete replacement, covered by the signature.
+    pub issued_at: rtk_types::Timestamp,
     pub partners: Vec<Connection>,
 }
 
@@ -44,6 +46,42 @@ impl Statement for PartnerList {
 }
 
 impl PartnerList {
+    const SKEW: DurationMs = DurationMs::from_mins(5);
+
+    /// Check the date again after the operator confirms the prepared list.
+    pub fn sign(self, root: &rtk_crypto::SigningKey, now: Timestamp) -> Result<Signed<Self>> {
+        self.validate()?;
+        self.check_update(None, now)?;
+        Ok(Signed::sign(self, root)?)
+    }
+
+    /// Whether the list is dated clearly after `now`: whoever signed it had a clock that was ahead,
+    /// or this one is behind.
+    pub fn dated_ahead(&self, now: Timestamp) -> bool {
+        self.issued_at > now.saturating_add(Self::SKEW)
+    }
+
+    /// Different lists require increasing dates. A fresh removal of all trust
+    /// can clear a future date left by a fast clock, never grant trust.
+    pub fn check_update(&self, previous: Option<&Self>, now: Timestamp) -> Result<()> {
+        if self.dated_ahead(now) {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        if let Some(old) = previous
+            && self.org == old.org
+            && self != old
+            && self.issued_at <= old.issued_at
+        {
+            let reset = old.dated_ahead(now)
+                && self.partners.is_empty()
+                && self.issued_at.saturating_add(Self::SKEW) >= now;
+            if !reset {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Check that every entry holds together, and that no org is named twice or is the own one. Nor
     /// is a domain: a name would lead to whichever of the two answers.
     /// Who signed the list is for its reader to check.
@@ -70,6 +108,26 @@ impl PartnerList {
 /// The partner `org`, if the installed list names it.
 pub(crate) fn find(tx: &Tx<'_>, org: OrgId) -> Result<Option<Connection>> {
     tx.get(kind::PARTNER_ORG, org.as_bytes())
+}
+
+/// Match a public URL to just one installed partner. Different roots may
+/// share a log origin, so only the pinned broker address counts here.
+pub(crate) fn broker_at(
+    tx: &Tx<'_>,
+    origin: &str,
+) -> Result<Option<crate::provision::RemoteBrokerProvision>> {
+    let mut found = None;
+    for (_, partner) in tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
+        let destination = rtk_net::Destination::parse(&partner.broker.origin())?;
+        if destination.origin().as_str() != origin {
+            continue;
+        }
+        if found.is_some() {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        found = Some(partner.broker);
+    }
+    Ok(found)
 }
 
 /// Whether `principal` is of an org this endpoint trusts no longer. Somebody it holds nothing of is
@@ -122,6 +180,72 @@ impl OrgLog {
         self.partner
     }
 
+    /// Does the evidence name a principal of this log? A device card can supply the
+    /// credential separately. A partner's standalone directory answer has to carry it.
+    pub(crate) fn check_entry(
+        &self,
+        trust: &TrustAnchors,
+        entry: &rtk_kt::KtEntry,
+        standalone: bool,
+    ) -> Result<()> {
+        if standalone && self.partner.is_some() && entry.credentials.is_empty() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        for credential in &entry.credentials {
+            let right_log = match self.partner {
+                Some(org) => credential.org == org,
+                None => trust
+                    .org_roots
+                    .iter()
+                    .any(|root| root.org() == credential.org),
+            };
+            if !right_log || credential.principal_id != entry.principal {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            check_home(trust, credential)?;
+        }
+        Ok(())
+    }
+
+    /// Verify a standalone exact-match lookup before it selects a route or a device key.
+    pub(crate) fn principal_entry<'a>(
+        &self,
+        ctx: &Ctx<'_>,
+        principal: PrincipalId,
+        proof: &'a crate::KtProof,
+    ) -> Result<&'a rtk_kt::KtEntry> {
+        if proof.lookup.identifier != rtk_kt::LookupIdentifier::Principal(principal) {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        self.lookup_entry(ctx, proof)
+    }
+
+    pub(crate) fn lookup_entry<'a>(
+        &self,
+        ctx: &Ctx<'_>,
+        proof: &'a crate::KtProof,
+    ) -> Result<&'a rtk_kt::KtEntry> {
+        let freshness = rtk_kt::evaluate_freshness(
+            &proof.checkpoint,
+            None,
+            &[],
+            &self.kt.witnesses,
+            ctx.now,
+            rtk_types::defaults::KT_MAX_STALENESS,
+            &self.kt.origin,
+            &self.kt.log_key,
+        )?;
+        if freshness.require_fresh(ctx.now)?.head() != &proof.lookup.head {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        let entry = rtk_kt::verify_lookup(&proof.lookup, self.kt.vrf)?;
+        self.check_entry(&ctx.inner.trust, entry, true)?;
+        if crate::verification::kt_conflict(ctx.tx, self, &proof.checkpoint, ctx.now)?.is_some() {
+            return Err(rtk_kt::KtError::Contradicted.into());
+        }
+        Ok(entry)
+    }
+
     /// Where a value kept once for each log is.
     pub(crate) fn key(&self, name: &[u8]) -> Vec<u8> {
         match &self.partner {
@@ -140,6 +264,23 @@ impl OrgLog {
 }
 
 pub(crate) const CONFLICT: &[u8] = b"kt-contradiction";
+
+/// Within the local log the operator can still assign legacy IDs. A partner
+/// cannot establish a home for one of those IDs, even by signing it first.
+pub(crate) fn check_home(
+    trust: &TrustAnchors,
+    credential: &rtk_proto::PrincipalCredential,
+) -> Result<()> {
+    if credential.home_nonce.is_some()
+        || !trust
+            .org_roots
+            .iter()
+            .any(|root| root.org() == credential.org)
+    {
+        credential.require_home()?;
+    }
+    Ok(())
+}
 
 /// The log that `org` keeps its people in. `not-admitted` for an org this endpoint does not trust.
 /// Nothing new is taken from the log of a partner that contradicted itself; the own log's
@@ -235,7 +376,8 @@ pub struct PartnerOrg {
     pub contradicted: bool,
 }
 
-/// What came of the list an endpoint was given at its start, when it did not count.
+/// Keep the signed decision even when the file is temporarily absent.
+const LATEST: &[u8] = b"latest-partner-list";
 const REFUSED: &[u8] = b"partner-list-refused";
 
 impl Endpoint {
@@ -245,7 +387,12 @@ impl Endpoint {
     pub async fn trust_partners(&self, list: Option<Signed<PartnerList>>) -> Result<()> {
         self.run_changed(move |ctx| {
             let judged = match &list {
-                Some(list) => crate::receive::verdict(accept(ctx, list))?,
+                Some(list) => crate::receive::verdict(accept(ctx, list).and_then(|()| {
+                    let previous = ctx.tx.get::<PartnerList>(kind::SINGLETON, LATEST)?;
+                    list.statement.check_update(previous.as_ref(), ctx.now)?;
+                    ctx.tx.put(kind::SINGLETON, LATEST, &list.statement)?;
+                    Ok(())
+                }))?,
                 None => Ok(()),
             };
             for (key, _) in ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
@@ -297,6 +444,14 @@ impl Endpoint {
         .await
     }
 
+    /// The pinned broker serving a partner's guest tickets (§18.7).
+    pub async fn partner_broker_at(
+        &self,
+        origin: String,
+    ) -> Result<Option<crate::provision::RemoteBrokerProvision>> {
+        self.run(move |ctx| broker_at(ctx.tx, &origin)).await
+    }
+
     /// Where `principal`'s entry is read: at the log of the partner it belongs to, over that
     /// partner's public surface, or else from `own`, where this endpoint reads its own org's log.
     pub(crate) async fn log_source(
@@ -326,27 +481,68 @@ impl Endpoint {
         principal: PrincipalId,
     ) -> Result<(OrgLog, crate::KtProof)> {
         let request = crate::transparency::kt_lookup_request(principal)?;
-        let own = crate::transparency::look_up(&own.network, &own.broker, request.clone());
-        if let Some(proof) = own.await? {
-            return Ok((OrgLog::own(&self.inner.trust), proof));
-        }
         let partners = self
             .run(|ctx| ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[]))
             .await?;
-        for (_, partner) in partners {
-            let org = partner.broker.anchor.org;
-            let source = self.partner_source(&partner)?;
-            let asked =
-                crate::transparency::look_up(&source.network, &source.broker, request.clone());
-            // One that cannot be reached is passed over: another may know them.
-            if let Ok(Some(proof)) = asked.await {
-                let log = self
-                    .run(move |ctx| log_of(ctx.tx, &ctx.inner.trust, org))
-                    .await?;
-                return Ok((log, proof));
+        let federated = !partners.is_empty();
+        let sources = std::iter::once((None, Ok(own.clone()))).chain(partners.into_iter().map(
+            |(_, partner)| {
+                (
+                    Some(partner.broker.anchor.org),
+                    self.partner_source(&partner),
+                )
+            },
+        ));
+        let mut forged = false;
+        let mut unknown = false;
+        for (org, source) in sources {
+            let Ok(source) = source else {
+                unknown = true;
+                continue;
+            };
+            let proof = match crate::transparency::look_up(
+                &source.network,
+                &source.broker,
+                request.clone(),
+            )
+            .await
+            {
+                Ok(Some(proof)) => proof,
+                Ok(None) => continue,
+                Err(_) => {
+                    unknown = true;
+                    continue;
+                }
+            };
+            let checked = self
+                .run(move |ctx| {
+                    let log = match org {
+                        Some(org) => log_of(ctx.tx, &ctx.inner.trust, org)?,
+                        None => OrgLog::own(&ctx.inner.trust),
+                    };
+                    log.principal_entry(ctx, principal, &proof)?;
+                    Ok((log, proof))
+                })
+                .await;
+            match checked {
+                Ok(verified) => return Ok(verified),
+                Err(SdkError::Outcome(Outcome::SignatureInvalid)) => forged = true,
+                Err(error) if crate::receive::item_error(&error) => unknown = true,
+                Err(error) => return Err(error),
             }
         }
-        Err(Outcome::NotAdmitted.into())
+        // A dishonest partner cannot preempt the real log. If it was the only
+        // answer and the home could still answer later, retry the lookup.
+        Err(if unknown {
+            Outcome::PolicyInputStale
+        } else if forged {
+            Outcome::SignatureInvalid
+        } else if federated {
+            Outcome::PolicyInputStale
+        } else {
+            Outcome::NotAdmitted
+        }
+        .into())
     }
 
     /// The partner whose people have names under `domain`, as its root signed it, and where its log
@@ -475,11 +671,10 @@ pub(crate) fn require_two_orgs(
     let trust = &ctx.inner.trust;
     let mut found = BTreeSet::new();
     for principal in members.iter().map(|m| m.principal).chain([newcomer]) {
-        if let Some(facts) = crate::facts::load(ctx.tx, principal)? {
-            let org = facts.credential.statement.org;
-            let own = trust.org_roots.iter().any(|root| root.org() == org);
-            found.insert((!own).then_some(org));
-        }
+        let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::PolicyInputStale)?;
+        let org = facts.credential.statement.org;
+        check_home(trust, &facts.credential.statement)?;
+        found.insert(log_of(ctx.tx, trust, org)?.partner());
     }
     if found.len() > 2 {
         tracing::warn!(target: "rtk_sdk", %space, principal = %newcomer, "a space takes people of two organizations at most");
@@ -490,13 +685,27 @@ pub(crate) fn require_two_orgs(
 
 /// The partner orgs that have a member in `space`.
 pub(crate) fn orgs_in(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<OrgId>> {
+    let partners = orgs(ctx.tx)?;
+    if partners.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let roster = crate::space::roster(ctx, space)?;
+    orgs_of(ctx.tx, &roster, partners)
+}
+
+/// Partner organizations in an actual or projected membership (§18.6).
+pub(crate) fn orgs_of(
+    tx: &Tx<'_>,
+    roster: &[rtk_proto::DeviceCertificate],
+    partners: Vec<OrgId>,
+) -> Result<BTreeSet<OrgId>> {
     let mut found = BTreeSet::new();
-    let partners: BTreeSet<_> = orgs(ctx.tx)?.into_iter().collect();
+    let partners: BTreeSet<_> = partners.into_iter().collect();
     if partners.is_empty() {
         return Ok(found);
     }
-    for member in crate::space::roster(ctx, space)? {
-        if let Some(facts) = crate::facts::load(ctx.tx, member.principal)? {
+    for member in roster {
+        if let Some(facts) = crate::facts::load(tx, member.principal)? {
             found.extend(partners.get(&facts.credential.statement.org));
         }
     }

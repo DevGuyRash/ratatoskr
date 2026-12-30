@@ -52,6 +52,7 @@
 #![forbid(unsafe_code)]
 
 mod aead;
+mod device_file;
 mod effect;
 mod error;
 mod franking;
@@ -59,6 +60,7 @@ mod hash;
 mod hpke;
 mod keyfile;
 mod keystore;
+pub mod log;
 #[cfg(feature = "opaque")]
 mod opaque;
 #[cfg(feature = "openpgp")]
@@ -86,7 +88,7 @@ pub use franking::{
 };
 pub use hash::{Sha256Stream, hkdf_sha256, hmac_sha256, sha256, verify_hmac_sha256};
 pub use hpke::{HpkeEnvelope, hpke_open, hpke_seal};
-pub use keyfile::{FileKeyStore, MachineId, MachineKey, Unlock};
+pub use keyfile::{FileKeyStore, MachineId, MachineKey, StateCounter, Unlock};
 pub use keystore::{KeyStore, KeyStoreError, MemoryKeyStore};
 #[cfg(feature = "opaque")]
 pub use opaque::{
@@ -94,7 +96,7 @@ pub use opaque::{
     OpaqueServerSetup,
 };
 #[cfg(feature = "openpgp")]
-pub use openpgp::{OpenPgpCert, verify_openpgp_detached};
+pub use openpgp::{OpenPgpCert, parse_openpgp_signature, verify_openpgp_detached};
 pub use passphrase::{
     Argon2Params, DEFAULT_PASSPHRASE_BITS, MIN_PASSPHRASE_BITS, Passphrase, PassphraseWrapped,
     WEAK_PASSPHRASE_WARNING, unwrap_with_passphrase, wrap_with_passphrase,

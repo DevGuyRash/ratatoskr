@@ -85,7 +85,8 @@ impl ExternalKeyAssurance {
             },
             AssuranceProperty {
                 name: "role binding live at a fresh KT head".into(),
-                assurance: AssuranceLevel::Enforced,
+                // §22.3 gates the designed lifecycle even when the observation holds.
+                assurance: AssuranceLevel::Unavailable,
                 holds: self.role_binding_live_at_fresh_kt_head,
             },
             AssuranceProperty {
@@ -269,7 +270,7 @@ pub struct GuaranteeRecord {
 pub struct Condition {
     pub id: ConditionId,
     pub name: String,
-    pub holds: bool,
+    pub holds: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ConditionId {
@@ -336,6 +337,9 @@ pub struct CatalogEntry {
     pub bounds: &'static [Param],
     pub capabilities: &'static [&'static str],
 }
+
+const ROLLBACK_ANCHOR: &str = "the V or hardware rollback anchor is available";
+const INDEPENDENT_QUORUM: &str = "the independent V quorum or hardware counter is available";
 
 pub const GUARANTEES: &[CatalogEntry] = &[
     CatalogEntry {
@@ -515,7 +519,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the custodian leak ledger",
         failure_mode: "charged output exceeds the lineage bound",
         component: "the no-egress cell and atomic lineage ledger",
-        conditions: &["the V or hardware rollback anchor is available"],
+        conditions: &[ROLLBACK_ANCHOR],
         detector: "the custodian and independent verifier",
         procedure: "verify reserve-before-release and the signed monotone ledger",
         detection_latency: "before each release",
@@ -643,7 +647,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the custodian and independent spend register",
         failure_mode: "concurrent or rolled-back custodians overspend",
         component: "the atomic reserve and sequenced spend ledger",
-        conditions: &["the independent V quorum or hardware counter is available"],
+        conditions: &[INDEPENDENT_QUORUM],
         detector: "the spend register and checkpoints",
         procedure: "replay the anchored ledger and compare total reservations",
         detection_latency: "at each reservation and restore",
@@ -717,7 +721,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         detection_latency: "at commit and restore",
         detection_does_not_cover: "events after an unavailable or gapped journal",
         maximum_overshoot: "not applicable",
-        bounds: &[Param::VQuorum],
+        bounds: &[],
         capabilities: &["journal.authority.first"],
     },
     CatalogEntry {
@@ -862,7 +866,7 @@ fn condition_id(name: &str) -> ConditionId {
     match name {
         "fresh KT head" => ConditionId::Parameter(Param::KtMaxStaleness),
         "k independent witnesses" => ConditionId::Parameter(Param::KtWitnessK),
-        "the V or hardware rollback anchor is available" => ConditionId::Parameter(Param::VQuorum),
+        ROLLBACK_ANCHOR => ConditionId::Parameter(Param::VQuorum),
         "endpoints sync within the configured freshness bound" => {
             ConditionId::Parameter(Param::BurnSyncMaxStaleness)
         }
@@ -906,7 +910,7 @@ pub fn evaluate(
                 Condition {
                     id: condition,
                     name: (*name).into(),
-                    holds,
+                    holds: Some(holds),
                 }
             })
             .collect(),
@@ -967,7 +971,7 @@ pub fn evaluate(
     let unmet = record
         .conditions
         .iter()
-        .find(|condition| !condition.holds)
+        .find(|condition| condition.holds == Some(false))
         .map(|condition| condition.name.clone())
         .or_else(|| {
             unmet_conditions
@@ -1026,4 +1030,109 @@ pub fn evaluate(
             "unproven in this build".into()
         },
     })
+}
+
+/// Measurements at one endpoint, in one space (§3.9). Absence is never success.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Observations {
+    pub conditions: std::collections::BTreeMap<String, bool>,
+    pub parameters: std::collections::BTreeMap<Param, bool>,
+}
+
+pub type ConditionStates = std::collections::BTreeMap<String, Option<bool>>;
+pub type GuaranteeStates = std::collections::BTreeMap<String, ConditionStates>;
+
+impl GuaranteeView {
+    pub fn failed_bound(&self) -> Option<Param> {
+        match self.unavailable.as_ref()?.outcome.as_ref()? {
+            Outcome::BoundViolated { parameter } => Some(*parameter),
+            _ => None,
+        }
+    }
+
+    pub fn observed_assurance(&self, complete: bool) -> Option<AssuranceLevel> {
+        self.assurance.filter(|level| {
+            complete
+                || matches!(
+                    level,
+                    AssuranceLevel::Advisory | AssuranceLevel::NotProvided
+                )
+        })
+    }
+
+    pub fn states(&self) -> ConditionStates {
+        self.record
+            .conditions
+            .iter()
+            .map(|c| (c.name.clone(), c.holds))
+            .collect()
+    }
+}
+
+impl Observations {
+    /// The custodian checks both the independent verifier and hardware alternatives (§3.9).
+    pub fn record_v_quorum(&mut self, holds: bool) {
+        self.parameters.insert(Param::VQuorum, holds);
+        for condition in [ROLLBACK_ANCHOR, INDEPENDENT_QUORUM] {
+            self.conditions.insert(condition.into(), holds);
+        }
+    }
+
+    pub fn bounds(&self) -> Bounds {
+        Bounds::violated(
+            self.parameters
+                .iter()
+                .filter_map(|(&p, &holds)| (!holds).then_some(p)),
+        )
+    }
+
+    pub fn view(
+        &self,
+        id: &str,
+        manifest: Option<&VerifiedManifest>,
+    ) -> Result<GuaranteeView, Error> {
+        self.view_for_bound(id, manifest, None)
+    }
+
+    /// A query for a particular parameter reports that violation first, even
+    /// when another dependency failed in the same space.
+    pub fn view_for_bound(
+        &self,
+        id: &str,
+        manifest: Option<&VerifiedManifest>,
+        parameter: Option<Param>,
+    ) -> Result<GuaranteeView, Error> {
+        let entry = lookup(id).ok_or_else(|| Error::new(Outcome::NotFound, "guarantee"))?;
+        let unmet = entry
+            .conditions
+            .iter()
+            .filter(|&&name| self.conditions.get(name) == Some(&false))
+            .map(|name| condition_id(name))
+            .collect();
+        let mut bounds = self.bounds();
+        if let Some(p) = parameter
+            && bounds.violated.contains(&p)
+        {
+            bounds.violated.retain(|other| *other == p);
+        }
+        let mut view = evaluate(id, &bounds, &unmet, manifest)?;
+        for condition in &mut view.record.conditions {
+            condition.holds = self.conditions.get(&condition.name).copied();
+        }
+        // A measurement here and a property of all endpoints are distinct (e.g. burn sync).
+        for &parameter in entry.bounds {
+            view.record.conditions.push(Condition {
+                id: ConditionId::Parameter(parameter),
+                name: format!("bound:{parameter}"),
+                holds: self.parameters.get(&parameter).copied(),
+            });
+        }
+        if view.assurance
+            != view.observed_assurance(view.record.conditions.iter().all(|c| c.holds.is_some()))
+        {
+            view.assurance = None;
+            view.evidence_label = "conditions unobserved".into();
+        }
+        Ok(view)
+    }
 }

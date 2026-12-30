@@ -57,7 +57,7 @@ pub const ACTORS: &[ActorTrust] = &[
     ActorTrust {
         actor: "Gateway operator (§17.4)",
         trusted_for: "Isolating its delegates from each other and enforcing each delegate's scope.",
-        residual: "Sees every object it reads for its delegates and every secret value it uses for them. Independent of the host only if it declares an operator and infrastructure that the host does not operate (§3.4 path 4).",
+        residual: "Sees every object it reads for its delegates and every secret value its custodian holds for them. Independent of the host only if it declares an operator and infrastructure that the host does not operate (§3.4 path 4).",
     },
     ActorTrust {
         actor: "Release signers",
@@ -112,6 +112,8 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "Membership changes, the policy generation, budget claims, the burn and retention class, and franking commitments. That a space has exactly two principals (the look of a direct space, §6.11), and the shape of a bridged pair space (§6.11).",
     "Attempt-journal metadata: attempt IDs, claim generations, effect classes, executor devices, timestamps, coarse attempt status. Not arguments and not outcome details (§10.3). Includes attempts of secret uses that are E2 or E3 effects, never the value, the secret's name, its use policy, or its destination (§7.11).",
     "Authority-journal metadata: that an authority event of a given class (revocation, role change, controller-set change, bridge detachment) was committed for a scope, and when (§19).",
+    "The authority journal permanently keeps the first signed deletion claim per recipient device and message, including its observation time and the sending device (§9.2).",
+    "The authenticated sender identifies a grant issuance or a declassified projection on the accepted message. The audit records its device, message reference and time, the first publication of each device and the principal and time of a recorded recovery. The signal exposes no grantee, rights, source selection or content (§9.3).",
     "Burn notices: sequence number, header digest, trigger class of every burned message (§8.5).",
     "Link records and every fetch or redemption of a link (time, IP address, user agent), and the registry of broker-emitted webhooks including their sink URLs.",
     "Join requests to Listed and Unlisted spaces: who asked to join which space, and when (§13.9).",
@@ -196,6 +198,7 @@ pub enum ExposureKind {
     Notify,
     GatewayCustodian,
     ContainedUse,
+    SecretCarry,
     CallRecording,
     UserBackup,
     CallForwarding,
@@ -349,6 +352,14 @@ pub const EXPOSURE_PATHS: &[ExposurePathDef] = &[
         default: ExposureDefault::Declared,
     },
     ExposurePathDef {
+        kind: ExposureKind::SecretCarry,
+        feature: "Carrying a sealed gift across spaces (§7.11)",
+        exposed: "The original space ID and log position, maker and device, recipient devices, handle, policy, deadline and sealed envelopes. Signed updates show when the maker checked this gift, replacement, revocation or deletion. No other gifts or roster are included.",
+        recipients: "The delivery group sees the sealed gift. Only named custodians can open it. Status updates address the named recipients.",
+        relation: ExposureRelation::DeclaredRecipient,
+        default: ExposureDefault::CreatorAcknowledgment,
+    },
+    ExposurePathDef {
         kind: ExposureKind::ContainedUse,
         feature: "Contained secret use (§7.11)",
         exposed: "The secret's value",
@@ -487,6 +498,8 @@ pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error
         DisclosurePath::Report => ExposureKind::Report,
         DisclosurePath::GatewayRead => ExposureKind::GatewayLink,
         DisclosurePath::CallRecording => ExposureKind::CallRecording,
+        DisclosurePath::SecretCarry => ExposureKind::SecretCarry,
+        DisclosurePath::CallForwarding(_) => ExposureKind::CallForwarding,
         DisclosurePath::Backup => ExposureKind::UserBackup,
     };
     EXPOSURE_PATHS
@@ -716,3 +729,6 @@ pub const SECRET_RESIDUALS: &[ResidualTrust] = &[
         narrowed_by: "—",
     },
 ];
+
+/// PRD §12.5, shown alongside the rights and handles of a gateway delegate.
+pub const GATEWAY_ISOLATION: &str = "The gateway enforces scope through process and network isolation. Gateway compromise exposes everything it read for every delegate and every secret its custodian held for them. Anyone with a bearer credential can act as that delegate.";

@@ -54,6 +54,7 @@ async fn waiting_session(env: Env) {
                         space,
                         epoch: 0,
                         policy: rtk_broker::SpacePolicy::new_private(id.principal),
+                        retention: None,
                     },
                 )
                 .unwrap(),
@@ -1339,6 +1340,7 @@ async fn ended_sessions(env: Env) {
         space,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+        retention: None,
     };
     let answers = https
         .frames(vec![
@@ -1384,6 +1386,7 @@ async fn ended_sessions(env: Env) {
         space: second,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(laptop_id.principal),
+        retention: None,
     });
     laptop.send_frames(vec![revoke, after]).await;
     let ack = laptop
@@ -1406,6 +1409,7 @@ async fn ended_sessions(env: Env) {
                 space,
                 epoch: 0,
                 policy: rtk_broker::SpacePolicy::new_private(bob_id.principal),
+                retention: None,
             })
             .await;
         open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
@@ -1570,9 +1574,49 @@ async fn credential_namespaces(env: Env) {
 }
 
 on_both! {
+    creation_retry_requires_the_roster_identity => creation_retry;
     native_startup_compares_generation_before_overwriting_it => native_startup;
     commits_that_wait_for_a_device_explain_its_epoch_and_those_it_read_do_not => waiting_commits;
     a_device_that_did_more_than_the_broker_knows_is_told_so => forgotten_device;
+}
+
+fn other_callers(env: &Env, id: &Identity) -> [Identity; 2] {
+    let mut other = env.org.identity();
+    other.key = id.key.clone();
+    [other, env.org.device_of(id.principal)].map(|mut caller| {
+        caller.device = id.device;
+        caller.certificate = env.org.enrolled(
+            caller.principal,
+            id.device,
+            &caller.key,
+            rtk_types::ClientClass::Native,
+        );
+        caller
+    })
+}
+
+async fn creation_retry(env: Env) {
+    use rtk_broker::wire::{SpaceCreate, SpaceCreated};
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let create = SpaceCreate {
+        space: create_space(&mut owner).await,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(id.principal),
+        retention: None,
+    };
+    open_or_refusal::<SpaceCreated>(&owner.call(&create).await).unwrap();
+    owner.close().await;
+    for other in other_callers(&env, &id) {
+        let mut caller = Client::connect(broker.addr, &env.ca, &other).await;
+        assert_eq!(
+            open_or_refusal::<SpaceCreated>(&caller.call(&create).await).err(),
+            Some(Outcome::PolicyDenied)
+        );
+        caller.close().await;
+    }
+    broker.stop().await;
 }
 
 /// PRD §4.6, §19. A broker that was put back from a copy may know neither the device nor a space it
@@ -1628,13 +1672,13 @@ async fn waiting_commits(env: Env) {
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
     let (left, _) = space_with(&mut alice, &mut [&mut bob]).await;
-    let state = |epoch| {
+    let state = |id: &Identity, epoch| {
         let state = DeviceState {
             device: bob_id.device,
             generation: 1,
             epochs: vec![(space, epoch), (left, 1)],
         };
-        Signed::sign(state, &bob_id.key).unwrap()
+        Signed::sign(state, &id.key).unwrap()
     };
     let call = |op: &str, body| Frame {
         cap: caps::SIGNATURE_BINDING.parse().unwrap(),
@@ -1642,7 +1686,10 @@ async fn waiting_commits(env: Env) {
         corr: 900,
         body,
     };
-    let register = call("endpoint.register", rtk_codec::to_vec(&state(1)).unwrap());
+    let register = call(
+        "endpoint.register",
+        rtk_codec::to_vec(&state(&bob_id, 1)).unwrap(),
+    );
     let reply = bob.call_frame(register).await;
     rtk_codec::from_slice::<()>(&reply.body).unwrap();
     bob.close().await;
@@ -1660,9 +1707,9 @@ async fn waiting_commits(env: Env) {
     let compare = async |bob: &mut Client, epoch| -> Vec<_> {
         let query = StartupQuery {
             nonce: [31; 32],
-            local: state(epoch),
+            local: state(&bob.id, epoch),
         };
-        let query = rtk_codec::to_vec(&Signed::sign(query, &bob_id.key).unwrap()).unwrap();
+        let query = rtk_codec::to_vec(&Signed::sign(query, &bob.id.key).unwrap()).unwrap();
         let reply = bob.call_frame(call("endpoint.startup", query)).await;
         let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&reply.body).unwrap();
         let evidence = evidence.verify(&broker.key).unwrap();
@@ -1685,6 +1732,11 @@ async fn waiting_commits(env: Env) {
     assert_eq!(compare(&mut bob, 3).await, [(space, 3, 0), (left, 2, 1)]);
     alice.close().await;
     bob.close().await;
+    for other in other_callers(&env, &bob_id) {
+        let mut caller = Client::connect(broker.addr, &env.ca, &other).await;
+        assert_eq!(compare(&mut caller, 1).await, [(space, 0, 0), (left, 0, 0)]);
+        caller.close().await;
+    }
     broker.stop().await;
 }
 

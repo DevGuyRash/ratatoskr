@@ -1,6 +1,6 @@
 //! Periodic journal-head witnessing, independent retention and peer mirrors (PRD §19).
 use crate::{BrokerError, BrokerResult};
-use rtk_kt::{CheckpointNote, LogHead, RecordLog, SqliteStore, WitnessedJournalHead};
+use rtk_kt::{CheckpointNote, JournalKind, LogHead, RecordLog, SqliteStore, WitnessedJournalHead};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,7 @@ fn audit_anchors(
                 let retained: Vec<WitnessedJournalHead> = crate::wire::decode(&bytes)?;
                 for witnessed in retained {
                     rtk_kt::check_journal_mirror(
+                        JournalKind::Audit,
                         &witnessed,
                         &witnessed.journal_head,
                         &configuration.policy,
@@ -162,9 +163,14 @@ where
 {
     let hash =
         data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(checkpoint.head().origin.as_bytes()));
+    let checkpoint = checkpoint.log_only(log_key)?;
     let mut combined = checkpoint.clone();
+    let mut signed = std::collections::BTreeSet::new();
     for witness in &policy.witnesses {
         running()?;
+        if signed.contains(&witness.public_key.to_bytes()) {
+            continue;
+        }
         let endpoint = witness.cosigning_endpoint.trim_end_matches('/');
         let old = request(
             network,
@@ -227,12 +233,11 @@ where
         let Ok(observed) = CheckpointNote::from_note(bytes) else {
             continue;
         };
-        for signature in observed.signatures() {
-            if let Ok(cosignature) = rtk_kt::Cosignature::from_note_signature(signature)
-                && cosignature.verify(observed.text(), &witness.public_key)
-            {
-                combined = combined.with_signature(signature.clone())?;
-            }
+        if let Some(signature) =
+            witness.timely_signature(&observed, now(), rtk_types::defaults::KT_MAX_STALENESS)
+        {
+            combined = combined.with_signature(signature.clone())?;
+            signed.insert(witness.public_key.to_bytes());
         }
     }
     rtk_kt::evaluate_freshness(
@@ -333,18 +338,23 @@ impl Publisher {
                 &std::fs::read(&config.retained_heads)
                     .map_err(|e| BrokerError::Config(e.to_string()))?,
             )?;
-            anchors.extend(old.authority);
-            anchors.extend(old.evidence);
+            anchors.extend(
+                old.authority
+                    .into_iter()
+                    .map(|h| (JournalKind::Authority, h)),
+            );
+            anchors.extend(old.evidence.into_iter().map(|h| (JournalKind::Evidence, h)));
         }
         let audit_path = config.retained_heads.with_extension("audit.rce");
         if audit_path.exists() {
             let old: Vec<WitnessedJournalHead> = crate::wire::decode(
                 &std::fs::read(audit_path).map_err(|e| BrokerError::Config(e.to_string()))?,
             )?;
-            anchors.extend(old);
+            anchors.extend(old.into_iter().map(|h| (JournalKind::Audit, h)));
         }
-        for anchor in anchors {
+        for (kind, anchor) in anchors {
             rtk_kt::check_journal_mirror(
+                kind,
                 &anchor,
                 &anchor.journal_head,
                 &config.policy,
@@ -433,11 +443,8 @@ impl Publisher {
         shared.check_running()?;
         let mut inputs = Vec::new();
         for (kind, journal) in [
-            (
-                rtk_store::JournalKind::Authority,
-                &shared.journals.authority,
-            ),
-            (rtk_store::JournalKind::Evidence, &shared.journals.evidence),
+            (JournalKind::Authority, &shared.journals.authority),
+            (JournalKind::Evidence, &shared.journals.evidence),
         ] {
             for scope in journal.scopes().await? {
                 shared.check_running()?;
@@ -457,12 +464,13 @@ impl Publisher {
                 .map_err(|_| BrokerError::refused(Outcome::Failed))?;
             let mut indexed = Vec::new();
             for (kind, head) in inputs.iter().copied() {
-                let index = log.append_once(rtk_kt::encode_journal_head(&head)?)?;
+                let index = log.append_once(rtk_kt::encode_journal_head(kind, &head)?)?;
                 indexed.push((kind, head, index));
             }
             let mut audit_proofs = Vec::new();
             for head in audit.heads()? {
-                let index = log.append_once(rtk_kt::encode_journal_head(&head)?)?;
+                let index =
+                    log.append_once(rtk_kt::encode_journal_head(JournalKind::Audit, &head)?)?;
                 audit_proofs.push((head, index));
             }
             let note = log.checkpoint(keys.kt_log())?;
@@ -487,12 +495,14 @@ impl Publisher {
         };
         for (kind, head, index, inclusion) in indexed {
             let witnessed = WitnessedJournalHead {
+                kind,
                 journal_head: head,
                 checkpoint: checkpoint.clone(),
                 kt_index: index,
                 inclusion_proof: inclusion,
             };
             rtk_kt::check_journal_mirror(
+                kind,
                 &witnessed,
                 &head,
                 &retained.policy,
@@ -500,9 +510,10 @@ impl Publisher {
                 &retained.log_key,
                 shared.now(),
             )?;
-            match kind {
-                rtk_store::JournalKind::Authority => retained.authority.push(witnessed),
-                rtk_store::JournalKind::Evidence => retained.evidence.push(witnessed),
+            if kind == JournalKind::Authority {
+                retained.authority.push(witnessed);
+            } else {
+                retained.evidence.push(witnessed);
             }
         }
         let path = self.config.retained_heads.clone();
@@ -510,6 +521,7 @@ impl Publisher {
         let audit_proofs: Vec<_> = audit_proofs
             .into_iter()
             .map(|(head, index, inclusion)| WitnessedJournalHead {
+                kind: JournalKind::Audit,
                 journal_head: head,
                 checkpoint: checkpoint.clone(),
                 kt_index: index,
@@ -556,8 +568,24 @@ impl Publisher {
         })
         .await?;
         if changed && let Some(federation) = &shared.federation {
-            federation.mirror_heads(&retained);
+            federation.mirror_heads();
         }
+        if let Err(error) = self.witness_keys(shared).await {
+            tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable");
+        }
+        Ok(retained)
+    }
+
+    /// Have the witnesses sign the key log as it stands. A lookup counts for an admission only at a
+    /// head they signed (§4.3), and lookups are answered at the newest head.
+    async fn witness_keys<P, J>(
+        &self,
+        shared: &Arc<crate::context::Shared<P, J>>,
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
         let kt = shared.kt.clone();
         let keys = shared.keys.clone();
         let note = crate::space::run_compute(shared, move || {
@@ -565,11 +593,9 @@ impl Publisher {
             kt.checkpoint(keys.kt_log())
         })
         .await?;
-        match self.cosign(shared, note, true).await {
-            Ok(note) => shared.kt.set_cosigned(note),
-            Err(error) => tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable"),
-        }
-        Ok(retained)
+        let note = self.cosign(shared, note, true).await?;
+        shared.kt.set_cosigned(note);
+        Ok(())
     }
 }
 
@@ -594,6 +620,10 @@ pub(crate) fn persist(path: &std::path::Path, bytes: &[u8]) -> BrokerResult<()> 
     rtk_crypto::private_fs::sync_directory(parent).map_err(|e| BrokerError::Config(e.to_string()))
 }
 
+/// How long entries of the key log are gathered before the witnesses sign them: one enrollment
+/// adds several.
+const GATHER: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub(crate) fn start<P, J>(shared: &Arc<crate::context::Shared<P, J>>)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -605,14 +635,58 @@ where
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! { biased; _ = owner.cancel.cancelled() => break, _ = interval.tick() => {} }
+            tokio::select! {
+                biased;
+                _ = owner.cancel.cancelled() => break,
+                _ = interval.tick() => {}
+                publisher = async {
+                    let Some(publisher) = &publisher else { return std::future::pending().await };
+                    owner.kt.grown().await;
+                    tokio::time::sleep(GATHER).await;
+                    publisher
+                } => {
+                    let _cycle = publisher.cycle.lock().await;
+                    if let Err(error) = publisher.witness_keys(&owner).await
+                        && !owner.cancel.is_cancelled()
+                    {
+                        tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable");
+                    }
+                    continue;
+                }
+            }
             if owner.kt.incomplete() {
                 crate::kt::recover(&owner).await;
             }
+            if let Some(publisher) = &publisher && let Some(local) = &owner.operator.local {
+                let result = cosign(
+                    &publisher.network,
+                    &publisher.config.policy,
+                    &owner.keys.transparency_key(),
+                    local.inclusion.checkpoint.clone(),
+                    || owner.now(),
+                    || owner.check_running(),
+                    |old| std::future::ready(local.consistency(&old)),
+                ).await.and_then(|note| owner.operator.publish(note));
+                if let Err(error) = result {
+                    tracing::warn!(outcome = %error.outcome(), "operator statement witnessing unavailable");
+                }
+            }
             // The collector checks shutdown between pages. Never detach an in-flight write.
-            let result = match &publisher { Some(publisher) => publisher.publish(&owner).await.map(|_| ()), None => crate::audit::collect(&owner).await };
-            if owner.cancel.is_cancelled() && matches!(result, Err(BrokerError::Refused(Outcome::TargetUnavailable))) { break; }
-            if let Err(error) = result { tracing::warn!(outcome = %error.outcome(), "journal witnessing unavailable"); }
+            let result = match &publisher {
+                Some(publisher) => publisher.publish(&owner).await.map(|_| ()),
+                None => crate::audit::collect(&owner).await,
+            };
+            if owner.cancel.is_cancelled()
+                && matches!(
+                    result,
+                    Err(BrokerError::Refused(Outcome::TargetUnavailable))
+                )
+            {
+                break;
+            }
+            if let Err(error) = result {
+                tracing::warn!(outcome = %error.outcome(), "journal witnessing unavailable");
+            }
         }
     });
 }

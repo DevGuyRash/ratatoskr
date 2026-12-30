@@ -129,7 +129,8 @@ pub struct CodeChangeRequest {
     pub device: DeviceId,
     /// The recovery signer in force, by which the client tells a code that no longer counts.
     pub signer: VerifyingKey,
-    /// No change of the code dated before this can follow what the principal's devices changed last.
+    /// The first date for it that is behind all that the device holds of the principal. A change of the
+    /// code dated no later than the last one never counts.
     pub not_before: Timestamp,
 }
 
@@ -387,17 +388,66 @@ pub fn evaluate_recovery(
     )],
     device_set: &crate::core::DeviceSet,
 ) -> Result<RecoveryDecision, IdentityError> {
+    let objected = objection_to(
+        &event,
+        announced,
+        now,
+        device_vetoes,
+        recovery_vetoes,
+        device_set,
+    )?;
+    Ok(decided(event, now, objected.is_some()))
+}
+
+/// Where the recovery `event` stands at `now`.
+pub(crate) fn decided(event: RecoveryEvent, now: Timestamp, objected: bool) -> RecoveryDecision {
+    if objected {
+        RecoveryDecision::Vetoed
+    } else if now >= event.window_ends {
+        RecoveryDecision::Applied(event)
+    } else {
+        RecoveryDecision::WindowOpen(event)
+    }
+}
+
+/// Where the first veto is, up to `now`, that counts as an objection to the recovery `event`, which the
+/// journal holds first at `announced`. The vetoes are in journal order.
+pub(crate) fn objection_to(
+    event: &RecoveryEvent,
+    announced: crate::JournalPoint,
+    now: Timestamp,
+    device_vetoes: &[(
+        Signed<crate::controller::DeviceControllerVeto>,
+        crate::JournalPoint,
+    )],
+    recovery_vetoes: &[(
+        Signed<crate::controller::RecoveryControllerVeto>,
+        crate::JournalPoint,
+    )],
+    device_set: &crate::core::DeviceSet,
+) -> Result<Option<crate::JournalPoint>, IdentityError> {
     if device_set.principal() != event.principal {
         return Err(IdentityError::NotAdmitted);
     }
-    let digest = event.digest()?;
-    let window = event.sequenced_at..event.window_ends;
+    let (principal, digest) = (event.principal, event.digest()?);
+    // It has to stand behind the announcement and to be dated before the window ends. No other date
+    // matters: the server's clock may have been set back since the announcement. Only where nothing
+    // says where they stand (`JournalPoint::from`) the dates have to.
+    let from = match announced.position {
+        u64::MAX => event.sequenced_at,
+        _ => Timestamp::from_millis(0),
+    };
+    let window = from..event.window_ends;
+    let behind = |at: &crate::JournalPoint| at.position >= announced.position;
+    let device_vetoes = &device_vetoes[device_vetoes.partition_point(|(_, at)| !behind(at))..];
+    let recovery_vetoes =
+        &recovery_vetoes[recovery_vetoes.partition_point(|(_, at)| !behind(at))..];
     let recovered = event
         .device
         .filter(|_| event.kind == RecoveryEventKind::RecoveredWithRecoveryKey);
-    let vetoed = match recovered {
-        Some(recovered) => crate::controller::has_objection(
-            event.principal,
+    let by_device = match recovered {
+        Some(recovered) => crate::controller::first_objection(
+            principal,
             digest,
             device_vetoes,
             device_set,
@@ -406,8 +456,8 @@ pub fn evaluate_recovery(
             now,
             &window,
         ),
-        None => crate::controller::has_device_veto(
-            event.principal,
+        None => crate::controller::first_device_veto(
+            principal,
             digest,
             device_vetoes,
             device_set,
@@ -415,23 +465,15 @@ pub fn evaluate_recovery(
             &window,
         ),
     };
-    if vetoed
-        || crate::controller::has_recovery_veto(
-            event.principal,
-            digest,
-            recovery_vetoes,
-            device_set,
-            now,
-            &window,
-        )
-    {
-        return Ok(RecoveryDecision::Vetoed);
-    }
-    if now >= event.window_ends {
-        Ok(RecoveryDecision::Applied(event))
-    } else {
-        Ok(RecoveryDecision::WindowOpen(event))
-    }
+    let by_code = crate::controller::first_recovery_veto(
+        principal,
+        digest,
+        recovery_vetoes,
+        device_set,
+        now,
+        &window,
+    );
+    Ok((by_device.into_iter().chain(by_code)).min_by_key(|at| at.position))
 }
 
 /// Constructs a recovery event with the bound-checked objection window.

@@ -92,6 +92,10 @@ fn ask(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     let last = crate::outbox::entries(ctx.tx, space)?
         .last()
         .map_or(0, |entry| entry.order);
+    hold_through(ctx, space, last)
+}
+
+pub(crate) fn hold_through(ctx: &Ctx<'_>, space: SpaceId, last: u64) -> Result<()> {
     ctx.tx.put(BEFORE_PUBLIC, space.as_bytes(), &last)
 }
 

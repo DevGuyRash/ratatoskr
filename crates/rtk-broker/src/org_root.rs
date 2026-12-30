@@ -360,6 +360,9 @@ where
             },
         )
         .await?;
+    if let Some(federation) = &shared.federation {
+        federation.judge_unproven();
+    }
     Ok(ack(&outcome))
 }
 

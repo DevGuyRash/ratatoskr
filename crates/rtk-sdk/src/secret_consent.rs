@@ -27,12 +27,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-pub(crate) const OFFER: &str = "rtk.secret.offer/1";
-pub(crate) const ANSWER: &str = "rtk.secret.offer-answer/1";
+pub(crate) const OFFER_CONTROL: &str = "rtk.secret.offer/2";
+pub(crate) const ANSWER_CONTROL: &str = "rtk.secret.offer-answer/2";
 const CONSENT: &str = "secret-consent";
 const ANSWERED: &str = "secret-consent-answered";
 /// Secrets sealed to this device's custodian that its driver has not handed over yet.
-const RECEIVED: &str = "received-secret";
+pub(crate) const RECEIVED: &str = "received-secret";
 /// An offer read later than this is history: whoever sent it no longer waits.
 const OFFER_AGE: DurationMs = DurationMs::from_mins(5);
 /// One sender's repeated offer of the same uses is answered at most this often.
@@ -46,11 +46,24 @@ type Uses = Vec<(String, UseClass)>;
 /// this whole, so it stands for no other secret and no wider one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferedSecret {
+    /// A creator can ask in a direct conversation for consent to a gift
+    /// bound to this delivery alias. Older readers cannot answer for that scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<SpaceId>,
+    /// A yes to one transfer is not consent to another from the same sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<rtk_types::RequestId>,
+    /// A relay carries the creator's original signed statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<Signed<SecretAuthority>>,
+    /// Device and key pairs in the proposed policy. Empty for a consent-only query.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custodians: std::collections::BTreeMap<DeviceId, X25519Public>,
     pub handle: SecretHandleId,
     /// What the handle is made of, with its creator ([`rtk_proto::secret_handle_id`]).
     pub nonce: [u8; 32],
     pub generation: Generation,
-    /// Whose secret it is, who alone offers it.
+    /// Whose secret it is.
     pub creator: PrincipalId,
     pub uses: Vec<(String, UseClass)>,
 }
@@ -60,7 +73,8 @@ impl OfferedSecret {
     }
     /// Whether it names a bounded number of uses, and a handle its creator made.
     fn well_formed(&self) -> bool {
-        !self.uses.is_empty()
+        self.custodians.len() <= MAX_USES
+            && !self.uses.is_empty()
             && self.uses.len() <= MAX_USES
             && rtk_proto::secret_handle_id(self.creator, &self.nonce)
                 .is_ok_and(|handle| handle == self.handle)
@@ -80,6 +94,7 @@ struct Answer {
     secret: [u8; 32],
     /// Why such a secret would be refused, or nothing.
     refusal: Option<Outcome>,
+    acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
 }
 
 /// A recipient's standing answer to an offer.
@@ -87,6 +102,9 @@ struct Answer {
 pub struct SecretConsent {
     /// Why it would refuse such a secret, or nothing.
     pub refusal: Option<Outcome>,
+    /// The signed affirmative answer for the sealing custodian.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
     /// When the space's sequencer delivered the answer.
     pub at: Timestamp,
 }
@@ -122,6 +140,15 @@ fn consent_key(space: SpaceId, device: DeviceId, secret: &[u8; 32]) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes(), secret].concat()
 }
 
+/// A service principal is a bridge in this build (§17.5). Its own
+/// platform credential is local to its custodian, never a shared gift.
+pub(crate) fn require_recipient(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    if crate::space::may_be_a_bridge(ctx, principal)? {
+        return Err(Outcome::UnsupportedForRecipient.into());
+    }
+    Ok(())
+}
+
 /// This principal's decision on a secret from `sender` (§12.9, §25 F3): one it only carries is S1,
 /// one sealed to it is S2, contained where a use is.
 fn consents(
@@ -130,29 +157,27 @@ fn consents(
     sender: PrincipalId,
     thread: Option<ThreadId>,
     sealed_to_me: bool,
+    shared: bool,
     uses: &Uses,
 ) -> Result<()> {
     let identity = ctx.identity()?;
+    if sealed_to_me {
+        require_recipient(ctx, ctx.principal()?)?;
+    }
     let own = sender == ctx.principal()?;
     let mut world = crate::consent::world(ctx, record, sender, thread)?;
+    world.shared_space = shared;
     world.secret_class = Some(if sealed_to_me { "S2" } else { "S1" }.to_owned());
     world.secret_contained = sealed_to_me && uses.iter().any(|(_, class)| contained(*class));
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
-    let mut policy = policy.unwrap_or_default();
+    let mut rules = crate::consent::for_decision(ctx)?;
+    let policy = rules.policy.get_or_insert_with(Default::default);
     policy.own_org = policy.own_org.or(Some(identity.credential.statement.org));
     if own {
         // Another device of this principal sealing to this one is the principal's own act: only
         // its own rule against that refuses it.
         policy.contained_secret_principals.insert(sender);
     }
-    let result = rtk_policy::evaluate_private_consent(
-        ctx.now,
-        manifest.as_ref(),
-        ConsentAction::Secrets,
-        &world,
-        identity.credential.statement.kind,
-        Some(&policy),
-    );
+    let result = rules.evaluate(ctx, ConsentAction::Secrets, &world, own)?;
     if result.is_allow() || own && matches!(result, rtk_policy::ConsentResult::Ask) {
         Ok(())
     } else {
@@ -177,19 +202,34 @@ pub(crate) fn receive(
         sealed_to_me |= envelope.device == ctx.inner.device
             || crate::facts::principal_of(ctx.tx, envelope.device)? == Some(me);
     }
-    consents(ctx, record, sender, Some(thread), sealed_to_me, &uses)
+    consents(ctx, record, sender, Some(thread), sealed_to_me, true, &uses)
 }
 
-/// Keep a gift sealed to this device's custodian for its driver to hand over. While nothing is
-/// relayed, only the creator's own message gives one.
+const TAKEN: &str = "secret-generation-taken";
+const RESERVED: &str = "secret-generation-offered";
+
+/// Keep the envelope for this device only. Its creator's message still governs its lifetime.
 pub(crate) fn hold(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
-    if crate::secret_standing::gift_in(ctx, message)?
-        .is_some_and(|given| given.recipients.contains(&ctx.inner.device))
+    if let Some(given) = crate::secret_standing::delivery_in(ctx, message)?
+        && given.recipients.contains(&ctx.inner.device)
     {
         ctx.tx
             .put(RECEIVED, &seq_key(message.space, message.seq), &message)?;
     }
     Ok(())
+}
+
+/// Whether the carried copy `message` of `gift` is in custody, or may still come to it.
+pub(crate) fn taken_or_waits(
+    ctx: &Ctx<'_>,
+    gift: &crate::SecretGift,
+    message: MessageRef,
+) -> Result<bool> {
+    let slot = rtk_codec::to_vec(&(gift.handle, gift.generation))?;
+    Ok(ctx.tx.exists(TAKEN, &slot)?
+        || ctx
+            .tx
+            .exists(RECEIVED, &seq_key(message.space, message.seq))?)
 }
 
 /// Answer `sender`'s offer, where it names this principal and still waits.
@@ -226,26 +266,103 @@ pub(crate) fn answer(
     {
         return Ok(());
     }
-    // While nothing is relayed, only its creator offers a secret.
-    let refusal = if sender != creator {
+    // A third party may ask only about a real gift in this space.
+    let authorized = if let Some(alias) = offer.secret.carried_from {
+        // Never sign for a space that exists: a gift from outside has only this alias here.
+        alias == rtk_proto::secret_scope(offer.secret.handle, offer.secret.generation)?
+            && sender == creator
+            && offer.secret.transfer.is_none()
+            && matches!(record.policy.kind, crate::SpaceKind::Direct { .. })
+    } else if sender == creator {
+        true
+    } else if let Some(authority) = &offer.secret.authority {
+        let a = &authority.statement;
+        a.creator == creator
+            && a.space == record.space
+            && a.nonce == offer.secret.nonce
+            && a.generation == offer.secret.generation
+            && a.onward.is_some()
+            && crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, a.creator, a.device)
+                .is_ok_and(|key| authority.verify(&key).is_ok())
+            && crate::secret_standing::original(ctx, a)?.is_some()
+    } else {
+        false
+    };
+    let offered_key = offer.secret.custodians.get(&ctx.inner.device).copied();
+    if !offer.secret.custodians.is_empty() && offered_key.is_none() {
+        return Ok(());
+    }
+    let recognized = if let Some(key) = offered_key {
+        let (records, active) = crate::identity_journal::custody(ctx, ctx.principal()?)?;
+        active.contains(&ctx.inner.device)
+            && records
+                .custodians
+                .get(&ctx.inner.device)
+                .is_some_and(|own| {
+                    own.certificate.statement.custodian_key == key || own.earlier.contains(&key)
+                })
+    } else {
+        true
+    };
+    let slot = rtk_codec::to_vec(&(offer.secret.handle, offer.secret.generation))?;
+    let busy = offer.secret.transfer.is_some()
+        && (ctx.tx.exists(TAKEN, &slot)?
+            || ctx
+                .tx
+                .get::<(PrincipalId, [u8; 32], Timestamp)>(RESERVED, &slot)?
+                .is_some_and(|(who, id, until)| ctx.now < until && (sender, secret) != (who, id)));
+    let refusal = if !recognized {
+        Some(Outcome::PolicyInputStale)
+    } else if !authorized || busy {
         Some(Outcome::PolicyDenied)
     } else {
         let uses = &offer.secret.uses;
         crate::receive::verdict(
             crate::handoff::check_secret_constraints(ctx, record, uses)
-                .and_then(|()| consents(ctx, record, sender, None, true, uses))
-                .and_then(|()| consents(ctx, record, creator, None, true, uses)),
+                .and_then(|()| consents(ctx, record, sender, None, true, true, uses))
+                .and_then(|()| consents(ctx, record, creator, None, true, true, uses)),
         )?
         .err()
     };
+    let acceptance = if refusal.is_none() {
+        Some(Signed::sign(
+            rtk_proto::SecretAcceptance {
+                sender,
+                custodian_key: offered_key,
+                creator,
+                recipient: ctx.principal()?,
+                device: ctx.inner.device,
+                space: offer.secret.carried_from.unwrap_or(record.space),
+                handle: offer.secret.handle,
+                generation: offer.secret.generation,
+                uses: offer.secret.uses,
+                at: ctx.now,
+            },
+            ctx.inner.keys().signing(),
+        )?)
+    } else {
+        None
+    };
     let answer = Answer {
+        acceptance,
         sender,
         secret,
         refusal,
     };
-    let queued = crate::outbox::queue(ctx, control(record, ANSWER, &answer)?);
+    let queued = crate::outbox::queue(ctx, control(record, ANSWER_CONTROL, &answer)?);
     // One this principal may not send is no answer; the offer itself stands in the space.
     if crate::receive::verdict(queued)?.is_ok() {
+        if offer.secret.transfer.is_some() && answer.acceptance.is_some() {
+            ctx.tx.put(
+                RESERVED,
+                &slot,
+                &(
+                    sender,
+                    secret,
+                    ctx.now.saturating_add(defaults::CONSENT_FRESHNESS),
+                ),
+            )?;
+        }
         ctx.tx.put(ANSWERED, &key, &ctx.now)?;
     }
     Ok(())
@@ -262,13 +379,15 @@ pub(crate) fn answered(
     let Ok(answer) = rtk_codec::from_slice::<Answer>(bytes) else {
         return Ok(());
     };
-    if answer.sender != ctx.principal()? {
+    if answer.sender != ctx.principal()? || answer.acceptance.is_some() == answer.refusal.is_some()
+    {
         return Ok(());
     }
     ctx.tx.put(
         CONSENT,
         &consent_key(space, device, &answer.secret),
         &SecretConsent {
+            acceptance: answer.acceptance,
             refusal: answer.refusal,
             at: annotation.statement.delivered_at,
         },
@@ -286,16 +405,60 @@ fn control<T: Serialize>(record: &SpaceRecord, name: &str, body: &T) -> Result<C
     ))
 }
 
+/// Whether a control accepts a secret from somebody else. A refusal, or this principal's answer
+/// to its own other device, rests on no consent.
+pub(crate) fn grants_consent(ctx: &Ctx<'_>, name: &str, bytes: &[u8]) -> Result<bool> {
+    if name != ANSWER_CONTROL {
+        return Ok(false);
+    }
+    let me = ctx.principal()?;
+    let answer: Answer = rtk_codec::from_slice(bytes)?;
+    Ok(answer
+        .acceptance
+        .is_some_and(|given| given.statement.sender != me || given.statement.creator != me))
+}
+
 fn standing(
     ctx: &Ctx<'_>,
     space: SpaceId,
     device: DeviceId,
     secret: &[u8; 32],
+    recipient: PrincipalId,
+    offered: &OfferedSecret,
 ) -> Result<Option<SecretConsent>> {
-    Ok(ctx
+    let Some(held) = ctx
         .tx
         .get::<SecretConsent>(CONSENT, &consent_key(space, device, secret))?
-        .filter(|held| held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)))
+        .filter(|held| held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS))
+    else {
+        return Ok(None);
+    };
+    if held.refusal.is_none() {
+        let Some(signed) = &held.acceptance else {
+            return Ok(None);
+        };
+        if recipient != ctx.principal()? {
+            crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
+        }
+        let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, recipient, device)?;
+        let Ok(proof) = signed.verify(&key) else {
+            return Ok(None);
+        };
+        if proof.sender != ctx.principal()?
+            || proof.custodian_key != offered.custodians.get(&device).copied()
+            || proof.device != device
+            || proof.recipient != recipient
+            || proof.creator != offered.creator
+            || proof.space != offered.carried_from.unwrap_or(space)
+            || proof.handle != offered.handle
+            || proof.generation != offered.generation
+            || proof.uses != offered.uses
+            || !proof.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(held))
 }
 
 /// The custodians `entry` publishes with their statement keys, strongest class first and then the
@@ -355,6 +518,31 @@ fn states(stated: &rtk_identity::DeviceCustodian, found: &SecretRecipient) -> bo
         && stated.statement_key == found.statement_key
 }
 
+// Both the envelope and the ledger signer must be vouched for by a
+// still-active device, with the key it holds now.
+fn certified<'a>(
+    ctx: &Ctx<'_>,
+    records: &'a rtk_identity::CustodyRecords,
+    active: &BTreeSet<DeviceId>,
+    found: &SecretRecipient,
+) -> Result<Option<&'a rtk_identity::DeviceCustodian>> {
+    let Some(stated) = records
+        .custodians
+        .get(&found.device)
+        .filter(|stated| active.contains(&found.device) && states(stated, found))
+    else {
+        return Ok(None);
+    };
+    let key = crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        found.principal,
+        found.device,
+    )?;
+    Ok(stated.certificate.verify(&key).ok().map(|_| stated))
+}
+
 impl Endpoint {
     /// The custodian to seal a secret for `principal` to in `space` (§7.11): the strongest its KT
     /// entry publishes for one of its devices there, other than this device, and that device signed
@@ -368,22 +556,53 @@ impl Endpoint {
         principal: PrincipalId,
         source: Option<&KtSource>,
     ) -> Result<SecretRecipient> {
-        let info = self.space_info(space).await?;
-        if !info.members.contains(&principal) {
+        self.secret_recipient_on(space, principal, None, source)
+            .await
+    }
+
+    /// Resolve an explicit device through the same roster, log and journal checks.
+    pub async fn secret_recipient_on(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        device: Option<DeviceId>,
+        source: Option<&KtSource>,
+    ) -> Result<SecretRecipient> {
+        self.resolve_recipient(Some(space), principal, device, source)
+            .await
+    }
+
+    pub(crate) async fn resolve_recipient(
+        &self,
+        space: Option<SpaceId>,
+        principal: PrincipalId,
+        device: Option<DeviceId>,
+        source: Option<&KtSource>,
+    ) -> Result<SecretRecipient> {
+        if let Some(space) = space
+            && !self.space_info(space).await?.members.contains(&principal)
+        {
             return Err(Outcome::NotAdmitted.into());
         }
+        self.run(move |ctx| require_recipient(ctx, principal))
+            .await?;
         let entry = self.proven_kt_entry(principal, source).await?;
         let published = custodians(&entry);
         let mut found = self
             .run(move |ctx| {
                 let here = ctx.inner.device;
-                let roster = crate::space::roster(ctx, space)?;
+                let roster = space
+                    .map(|space| crate::space::roster(ctx, space))
+                    .transpose()?;
                 let mut there = published
                     .into_iter()
                     .filter(|found| {
-                        found.device != here
-                            && roster.iter().any(|member| {
-                                member.device == found.device && member.principal == principal
+                        device.is_none_or(|id| id == found.device)
+                            && found.device != here
+                            && roster.as_ref().is_none_or(|roster| {
+                                roster.iter().any(|member| {
+                                    member.device == found.device && member.principal == principal
+                                })
                             })
                     })
                     .peekable();
@@ -392,19 +611,7 @@ impl Endpoint {
                 }
                 let (records, active) = crate::identity_journal::custody(ctx, principal)?;
                 for found in there {
-                    let Some(stated) = records
-                        .custodians
-                        .get(&found.device)
-                        .filter(|stated| active.contains(&found.device) && states(stated, &found))
-                    else {
-                        continue;
-                    };
-                    // With the key the device has now: one that was stolen and replaced since could
-                    // still sign what a broker then puts before the replacement.
-                    let trust = &ctx.inner.trust;
-                    let key =
-                        crate::facts::device_key(ctx.tx, ctx.now, trust, principal, found.device)?;
-                    if stated.certificate.verify(&key).is_ok() {
+                    if certified(ctx, &records, &active, &found)?.is_some() {
                         return Ok(found);
                     }
                 }
@@ -432,22 +639,35 @@ impl Endpoint {
         custodian: X25519Public,
         source: Option<&KtSource>,
     ) -> Result<VerifyingKey> {
-        self.proven_kt_entry(principal, source)
-            .await?
-            .attributes
-            .into_iter()
-            .find_map(|attribute| match attribute {
-                KtAttribute::CustodianConformance {
-                    custodian_key,
-                    statement_key,
-                    earlier,
-                    ..
-                } if custodian_key == custodian || earlier.contains(&custodian) => {
-                    Some(statement_key)
+        let entry = self.proven_kt_entry(principal, source).await?;
+        self.run(move |ctx| {
+            let (records, active) = crate::identity_journal::custody(ctx, principal)?;
+            for found in custodians(&entry) {
+                let Some(stated) = certified(ctx, &records, &active, &found)? else {
+                    continue;
+                };
+                let predecessor = stated.earlier.contains(&custodian)
+                    && entry.attributes.iter().any(|attribute| {
+                        let KtAttribute::CustodianConformance {
+                            custodian_key,
+                            statement_key,
+                            earlier,
+                            ..
+                        } = attribute
+                        else {
+                            return false;
+                        };
+                        *custodian_key == found.custodian_key
+                            && *statement_key == found.statement_key
+                            && earlier.contains(&custodian)
+                    });
+                if found.custodian_key == custodian || predecessor {
+                    return Ok(found.statement_key);
                 }
-                _ => None,
-            })
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+            }
+            Err(Outcome::PolicyInputStale.into())
+        })
+        .await
     }
 
     /// State that `root` signs the policies of the secret this principal makes from `nonce`, and
@@ -460,20 +680,40 @@ impl Endpoint {
         origin: rtk_proto::IngestOrigin,
         root: [u8; 32],
     ) -> Result<Signed<SecretAuthority>> {
+        self.sign_onward_authority(nonce, generation, space, origin, root, None)
+            .await
+    }
+
+    /// Bind the policy's onward permission and final S1 devices to the creator's statement.
+    pub async fn sign_onward_authority(
+        &self,
+        nonce: [u8; 32],
+        generation: Generation,
+        space: SpaceId,
+        origin: rtk_proto::IngestOrigin,
+        root: [u8; 32],
+        onward: Option<Vec<DeviceId>>,
+    ) -> Result<Signed<SecretAuthority>> {
         self.run(move |ctx| {
-            Ok(Signed::sign(
-                SecretAuthority {
-                    creator: ctx.principal()?,
-                    device: ctx.inner.device,
-                    nonce,
-                    generation,
-                    after: crate::space::load(ctx.tx, space)?.cursor,
-                    space,
-                    origin,
-                    root,
-                },
-                ctx.inner.keys().signing(),
-            )?)
+            let mut authority = SecretAuthority {
+                forward_signature: None,
+                onward,
+                creator: ctx.principal()?,
+                device: ctx.inner.device,
+                nonce,
+                generation,
+                after: crate::space::load(ctx.tx, space)?.cursor,
+                space,
+                origin,
+                root,
+            };
+            let keys = ctx.inner.keys();
+            let key = keys.signing();
+            if authority.onward.as_ref().is_some_and(|ids| !ids.is_empty()) {
+                authority.forward_signature =
+                    Some(Signed::sign(authority.for_delivery()?, key)?.signature);
+            }
+            Ok(Signed::sign(authority, key)?)
         })
         .await
     }
@@ -494,18 +734,75 @@ impl Endpoint {
             .find(|listed| listed.device == stated.device)
             .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
         signed.verify(&device.device_key)?;
-        Ok(())
+        let (maker, key) = (stated.device, device.device_key);
+        self.run(move |ctx| crate::secret_proof::verified_maker(ctx, maker, key))
+            .await
     }
 
     /// The secrets sealed to this device's custodian that were not handed over yet, in the order
     /// they were sequenced.
     pub async fn received_secrets(&self) -> Result<Vec<crate::GivenSecret>> {
-        self.run(|ctx| {
-            let mut waiting = Vec::new();
-            for (_, message) in ctx.tx.scan::<MessageRef>(RECEIVED, &[])? {
-                waiting.extend(crate::secret_standing::gift_in(ctx, message)?);
+        let (waiting, receipts) = self
+            .run(|ctx| {
+                let mut waiting = Vec::new();
+                let mut receipts = Vec::new();
+                let pending = crate::secret_delivery::outstanding(ctx)?;
+                for (key, message) in ctx.tx.scan::<MessageRef>(RECEIVED, &[])? {
+                    let Some(given) = crate::secret_standing::delivery_in(ctx, message)? else {
+                        ctx.tx.delete(RECEIVED, &key)?;
+                        continue;
+                    };
+                    let gift = given.gift;
+                    let slot = rtk_codec::to_vec(&(gift.handle, gift.generation))?;
+                    let taken = ctx.tx.get::<MessageRef>(TAKEN, &slot)?;
+                    let carried = crate::secret_proof::is_carried(&gift)?;
+                    if carried && taken.is_some_and(|held| held != message) {
+                        // Another carrier brought the same gift. Its copy adds nothing to the one
+                        // in custody. Only the maker's word that it brings counts.
+                        ctx.tx.delete(RECEIVED, &key)?;
+                    } else if taken == Some(message) {
+                        // Acceptance survived a crash or a failed enqueue. Never
+                        // ask custody to accept this message a second time.
+                        if gift.expires <= ctx.now {
+                            ctx.tx.delete(RECEIVED, &key)?;
+                        } else {
+                            receipts.push(message);
+                        }
+                    } else if !pending
+                        .iter()
+                        .any(|(asked, of)| *asked == message || carried && *of == gift)
+                    {
+                        waiting.push(given);
+                    }
+                }
+                Ok((waiting, receipts))
+            })
+            .await?;
+        for message in receipts {
+            if let Err(error) = self.acknowledge_secret_delivery(message).await {
+                tracing::warn!(target:"rtk_sdk", %error, "secret receipt waits");
             }
-            Ok(waiting)
+        }
+        Ok(waiting)
+    }
+
+    /// The carried gift of `handle` that lies here and waits for its maker's word before the
+    /// custodian can take it in.
+    pub async fn secret_awaiting_maker(
+        &self,
+        handle: rtk_types::SecretHandleId,
+    ) -> Result<Option<crate::SecretGift>> {
+        self.run(move |ctx| {
+            for (_, message) in ctx.tx.scan::<MessageRef>(RECEIVED, &[])? {
+                if let Some(given) = crate::secret_standing::delivery_in(ctx, message)?
+                    && given.gift.handle == handle
+                    && crate::secret_proof::is_carried(&given.gift)?
+                    && !crate::secret_proof::vouched(ctx, &given)?
+                {
+                    return Ok(Some(given.gift));
+                }
+            }
+            Ok(None)
         })
         .await
     }
@@ -534,18 +831,54 @@ impl Endpoint {
         uses: Vec<(String, UseClass)>,
     ) -> Result<()> {
         self.run(move |ctx| {
-            let given = crate::secret_standing::gift_in(ctx, message)?
+            let given = crate::secret_standing::delivery_in(ctx, message)?
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let record = crate::space::load(ctx.tx, message.space)?;
             crate::handoff::check_secret_constraints(ctx, &record, &uses)?;
-            consents(ctx, &record, given.gift.creator, None, true, &uses)
+            // The carrier's membership does not imply that the creator and
+            // recipient share a space. Check actual common membership.
+            let creator = given.gift.creator;
+            let mut shared = message.space == given.gift.space;
+            if !shared {
+                crate::secret_proof::check_delivery(ctx, &given)?;
+                for space in crate::space::all(ctx.tx)?
+                    .into_iter()
+                    .filter(SpaceRecord::is_operational)
+                {
+                    if crate::space::roster(ctx, space.space)?
+                        .iter()
+                        .any(|m| m.principal == creator)
+                    {
+                        shared = true;
+                        break;
+                    }
+                }
+            }
+            consents(ctx, &record, creator, None, true, shared, &uses)
         })
         .await
+    }
+
+    /// Only a custodian acceptance occupies the slot permanently. An
+    /// offer reservation still protects the handover while it is pending.
+    pub async fn secret_accepted(&self, given: crate::GivenSecret) -> Result<()> {
+        let gift = given.gift;
+        let message = given.message;
+        self.run(move |ctx| {
+            ctx.tx.put(
+                TAKEN,
+                &rtk_codec::to_vec(&(gift.handle, gift.generation))?,
+                &message,
+            )
+        })
+        .await?;
+        self.acknowledge_secret_delivery(message).await
     }
 
     /// Record that the custodian took `message`'s secret, or definitely refused it.
     pub async fn secret_handed_over(&self, message: MessageRef) -> Result<()> {
         self.run(move |ctx| {
+            crate::secret_delivery::finish(ctx, message)?;
             ctx.tx
                 .delete(RECEIVED, &seq_key(message.space, message.seq))
         })
@@ -568,18 +901,36 @@ impl BrokerClient {
             return Err(Outcome::Malformed.into());
         }
         let endpoint = &self.endpoint;
+        let space = if let Some(origin) = secret.carried_from {
+            let [(peer, _)] = recipients.as_slice() else {
+                return Err(Outcome::UnsupportedForRecipient.into());
+            };
+            if origin != rtk_proto::secret_scope(secret.handle, secret.generation)? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            endpoint
+                .direct_space(*peer)
+                .await?
+                .ok_or(Outcome::UnsupportedForRecipient)?
+        } else {
+            space
+        };
         let mut changes = endpoint.changes();
         let deadline = tokio::time::Instant::now() + wait;
         let offered = secret.digest()?;
         let mut asked = false;
         loop {
             let devices = recipients.clone();
+            let intent = secret.clone();
             let held = endpoint
                 .run(move |ctx| {
                     devices
                         .into_iter()
                         .map(|(principal, device)| {
-                            Ok((principal, standing(ctx, space, device, &offered)?))
+                            Ok((
+                                principal,
+                                standing(ctx, space, device, &offered, principal, &intent)?,
+                            ))
                         })
                         .collect::<Result<Vec<_>>>()
                 })
@@ -602,7 +953,7 @@ impl BrokerClient {
                             to: missing,
                             secret,
                         };
-                        let compose = control(&record, OFFER, &offer)?;
+                        let compose = control(&record, OFFER_CONTROL, &offer)?;
                         crate::outbox::queue(ctx, compose)
                     })
                     .await?;

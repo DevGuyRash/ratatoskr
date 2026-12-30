@@ -17,7 +17,7 @@ use rtk_proto::{
 };
 use rtk_sdk::{BrokerClient, Compose, HistoryStatus, InboxState, SdkError, SpaceKind};
 use rtk_types::{
-    BurnClass, BurnTrigger, DurationMs, Generation, Kind, OpClass, Outcome, RequestId,
+    BurnClass, BurnTrigger, DurationMs, Generation, HasOutcome, Kind, OpClass, Outcome, RequestId,
     RetentionClass, WakeLevel,
 };
 
@@ -55,6 +55,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 policy: None,
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1))),
                 group: Default::default(),
                 witness_k: None,
@@ -548,12 +549,17 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     }
     // A malicious member bypasses the sender's projection checks. The receiver must
     // bound even a validly signed manifest before writing its per-source indexes.
-    for variant in 0..5u8 {
+    for variant in 0..7u8 {
         let payloads = vec![Payload::Text(TextPayload {
             text: "projection bound probe".into(),
             supersedes: None,
         })];
         let mut manifest = rtk_sdk::ProjectionManifest {
+            binding: Some(rtk_proto::ProjectionBinding {
+                salt: [3; 16],
+                opening: [6; 16],
+                sequencer: pki.broker.verifying_key(),
+            }),
             selection: rtk_sdk::ExportSelection {
                 sources: vec![message],
                 destination: space,
@@ -584,6 +590,8 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                     .map(|id| rtk_types::PrincipalId::from_bytes(id.to_be_bytes()))
                     .collect()
             }
+            // Well-formed content without a grant, or with an unrelated one.
+            5 | 6 => {}
             _ => {
                 manifest.attachments = vec![
                     rtk_sdk::AttachmentInfo {
@@ -614,6 +622,10 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         let request = RequestId::from_bytes([20 + variant; 16]);
         let header = PublicHeader {
             kind: Kind::External,
+            claimed_state_change: (variant == 6).then_some(rtk_proto::StateChange::FollowBurn {
+                grant: [4; 32],
+                files: [5; 32],
+            }),
             request_id: request,
             ancestry_digest: AncestryDigest::root(&space, &request),
             idempotency_key: IdempotencyKey([20 + variant; 16]),
@@ -848,7 +860,8 @@ async fn a_message_burned_before_dispatch_is_never_injected() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
-    let (pki, alice, mut bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    let (pki, alice, mut bob, a, b, space, broker) = burning_pair(Arc::new(SystemClock)).await;
+    broker.forward_receipts();
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let mut first = None;
     for text in ["once", "once more"] {
@@ -875,6 +888,11 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
     let inbox = bob.endpoint.inbox().await.unwrap();
     let (one, two) = (inbox[0].message, inbox[1].message);
 
+    // Establish the broker's confirmed generation before working offline.
+    // Recovery of the second view will itself advance the local generation.
+    b.close().await;
+    bob.reopen(&pki).await;
+
     // The first is dispatched once and acknowledged: its copy burns.
     let dispatched = bob.endpoint.dispatch(one).await.unwrap();
     assert!(dispatched.message_value.requires_dispatch_record());
@@ -883,7 +901,6 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
 
     // The second is dispatched, and the endpoint dies before the agent confirms it.
     let _lost = bob.endpoint.dispatch(two).await.unwrap();
-    b.close().await;
     bob.reopen(&pki).await;
     let entry = bob.endpoint.inbox_entry(two).await.unwrap().unwrap();
     assert_eq!(entry.state, InboxState::ViewConsumedUnconfirmed);
@@ -892,6 +909,31 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
         refused.to_string(),
         Outcome::ViewConsumedUnconfirmed.to_string()
     );
+    for message in [one, two] {
+        let proof = bob.endpoint.view_tombstone(message).await.unwrap().unwrap();
+        assert_eq!(proof.views.len(), 1);
+        assert_eq!(proof.tombstone.message_ref().unwrap(), message);
+        assert_eq!(
+            bob.endpoint.body(message).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+    }
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(two).await.unwrap() == Some(Outcome::ViewConsumedUnconfirmed)
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .history_entry(two)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Burned
+    );
+    b.close().await;
     a.close().await;
 }
 
@@ -1159,6 +1201,30 @@ async fn a_secret_reaches_a_model_context_only_as_its_handle() {
         panic!("a secret payload");
     };
     assert!(shown.envelopes.is_empty() && shown.policy.is_empty());
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_cannot_authorize_dispatch() {
+    let (pki, alice, bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    bob.withdraw_manifest(&pki).await;
+    let message = typed_request(
+        &alice,
+        &bob,
+        &a,
+        space,
+        common::NOTIFY_E3,
+        common::NOTIFY_E3,
+    )
+    .await;
+    let history = bob.endpoint.history(space).await.unwrap();
+    let entry = history.iter().find(|e| e.message == message).unwrap();
+    assert_eq!(
+        entry.status,
+        HistoryStatus::Denied(Outcome::DeclinedByExecutor)
+    );
+    assert!(bob.endpoint.inbox_entry(message).await.unwrap().is_none());
     a.close().await;
     b.close().await;
 }

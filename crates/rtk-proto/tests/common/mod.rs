@@ -259,6 +259,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
             "result",
             Payload::Result(ResultPayload {
                 possible_duplicates: 0,
+                output_unavailable: false,
                 request: request(),
                 status: ResultStatus::Failed(Outcome::BudgetDenied),
                 output: vec![4],
@@ -414,6 +415,8 @@ pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &
     let digest = signed.digest().unwrap();
     let annotation = DeliveryAnnotation {
         wake_window: None,
+        readmitted: None,
+        claim_exhausted: false,
         space: space(),
         seq: Seq(42),
         generation: Generation(2),
@@ -552,6 +555,7 @@ pub fn broker_receipt(keys: &Keys) -> Receipt {
 
 pub fn checkpoint() -> Checkpoint {
     Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(42),
         chain_heads: vec![ChainHead {
@@ -794,12 +798,34 @@ pub fn controller_bodies() -> Vec<(&'static str, ControllerStatementBody)> {
                 status_sources: vec!["wkd".to_owned()],
             }),
         ),
+        ("consent-reset", consent_reset()),
+        ("consent-sealed", sealed(consent_reset(), 41)),
     ]
+}
+
+pub fn consent_reset() -> ControllerStatementBody {
+    ControllerStatementBody::ConsentReset {
+        follows: Some([40; 32]),
+        manifest: ConsentManifest {
+            base_version: None,
+            ..consent_manifest()
+        },
+    }
+}
+
+/// `body` as it is signed for the journal, with what it says beside it.
+pub fn sealed(body: ControllerStatementBody, seed: u64) -> ControllerStatementBody {
+    body.sealed(&mut SeededRng::from_u64(seed)).unwrap()
 }
 
 pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
     let change = SignedControllerStatement::sign_ed25519(
         controller_statement(controller_bodies().remove(3).1),
+        &[&keys.controller, &keys.second_controller],
+    )
+    .unwrap();
+    let consent = SignedControllerStatement::sign_ed25519(
+        controller_statement(sealed(consent_reset(), 41)),
         &[&keys.controller, &keys.second_controller],
     )
     .unwrap();
@@ -835,6 +861,10 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
         (
             "controller-set-change",
             AuthorityEvent::ControllerSetChange(change),
+        ),
+        (
+            "consent-change",
+            AuthorityEvent::ControllerSetChange(consent.closed()),
         ),
         ("controller-veto", AuthorityEvent::ControllerVeto(veto)),
         (
@@ -959,6 +989,8 @@ pub fn device_certificate(keys: &Keys, admitted_by: Admitter) -> DeviceCertifica
 
 pub fn principal_credential(keys: &Keys) -> PrincipalCredential {
     PrincipalCredential {
+        enrollment_passkey: None,
+        home_nonce: None,
         principal_id: principal(),
         kind: PrincipalKind::Agent,
         org: org(),
@@ -1097,6 +1129,7 @@ pub fn bundle_items(keys: &Keys) -> Vec<BundleItem> {
         },
         BundleItem::Secret(secret_payload()),
         BundleItem::Outbound(SendMessage {
+            audit: None,
             header: sent.deliver.header,
             mls: vec![56; 16],
             device_generation: 12,

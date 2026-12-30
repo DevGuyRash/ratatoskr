@@ -19,7 +19,7 @@ use rtk_proto::{
     CeremonyConfirmation, Proposal, Signed,
 };
 use rtk_types::{
-    ControllerSeparation, DeviceId, EffectClass, MessageRef, Outcome, PrincipalId, RequestId,
+    ControllerSeparation, DeviceId, EffectClass, MessageRef, Outcome, PrincipalId, RequestId, Seq,
     SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,8 @@ use crate::request::RequestRecord;
 use crate::space::SpaceRecord;
 use crate::store::{Tx, kind};
 
+/// Proof that must be sequenced before a human answer leaves, by answer outbox ID.
+pub(crate) const REQUIRED_PROOF: &str = "approval-required-proof";
 pub(crate) const CEREMONY_CONTROL: &str = "rtk-sdk.ceremony";
 pub(crate) const REVOKE_CONTROL: &str = "rtk-sdk.approval-revoke";
 /// Who hears a proposed approval once its person confirms it, by the proposal's ID.
@@ -222,6 +224,16 @@ pub(crate) fn record_revocation(
     Ok(())
 }
 
+/// By space: the commit that let this device in again.
+const RETURNED: &str = "approval-before-return";
+
+/// This device comes back to `space` with the state of a member at `commit`. An approval is no part of
+/// that, and whether one was revoked meanwhile nobody tells it: what was not used yet has to be given
+/// again to count here. For the others it still counts, so its approver can go on to take it back.
+pub(crate) fn returned(tx: &Tx<'_>, space: SpaceId, commit: Seq) -> Result<()> {
+    tx.put(RETURNED, space.as_bytes(), &commit)
+}
+
 /// An approval as this endpoint holds it: the signed statement and the device that sent it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct HeldApproval {
@@ -270,29 +282,6 @@ pub(crate) fn record(
             message,
         },
     )
-}
-
-/// Where the last of `approvals` of `request` was sequenced first. `None` without one, or while this
-/// endpoint does not hold them all.
-pub(crate) fn all_sequenced(
-    tx: &Tx<'_>,
-    space: SpaceId,
-    request: RequestId,
-    approvals: &BTreeSet<ApprovalDigest>,
-) -> Result<Option<rtk_types::Seq>> {
-    let mut first = std::collections::BTreeMap::new();
-    let key = crate::request::key(space, request);
-    for (_, held) in tx.scan::<HeldApproval>(kind::APPROVAL, &key)? {
-        let digest = held.approval.digest()?;
-        if approvals.contains(&digest) {
-            // The rows come in the order of their positions.
-            first.entry(digest).or_insert(held.message.seq);
-        }
-    }
-    if first.len() < approvals.len() {
-        return Ok(None);
-    }
-    Ok(first.into_values().max())
 }
 
 /// Record the ceremony evidence of a human-required approval; it is checked when used.
@@ -443,7 +432,8 @@ pub(crate) fn decided(
 ) -> Result<bool> {
     let operation = rtk_proto::operation_digest(&request.op, &request.args)?;
     let scope = request.scope.digest()?;
-    for (held, _) in held_for(ctx, record.space, request.request, None, |_| true)? {
+    let schema = ctx.inner.registry.resolve(&request.op).args_schema_id;
+    for (held, evidence) in held_for(ctx, record.space, request.request, None, |_| true)? {
         let approval = &held.approval.statement;
         if held.principal == approver
             && approval.op_digest == operation
@@ -453,7 +443,26 @@ pub(crate) fn decided(
             && crate::receive::message(ctx.tx, record.space, held.message.seq)?
                 .is_some_and(|answer| reaches(&answer.header.statement.audience, asked))
         {
-            return Ok(true);
+            // An older sender could deliver an answer alone. A rejection also
+            // completes the question, so check the ceremony independently of a grant.
+            let Some(evidence) = evidence else { continue };
+            let Some(person) = facts::load(ctx.tx, approver)? else {
+                continue;
+            };
+            let Ok(devices) = person.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)
+            else {
+                continue;
+            };
+            if ceremony_matches(
+                &evidence,
+                &held.approval,
+                &devices,
+                &schema,
+                &request.args,
+                ctx.now,
+            )? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -581,8 +590,8 @@ pub(crate) struct Decision<'a> {
 /// An approval with the ceremony evidence that completes its human decision.
 pub(crate) type Held = (HeldApproval, Option<CeremonyEvidence>);
 
-/// The approvals this endpoint holds for `request` that are neither revoked nor consumed, with
-/// their ceremony evidence. `reusable` says whether an approval consumed by `owner` may still be
+/// The approvals this endpoint holds for `request` that are neither revoked nor consumed, nor from
+/// before it was let in again ([`returned`]), with their ceremony evidence. `reusable` says whether an approval consumed by `owner` may still be
 /// counted: the commit point's own re-check and an idempotent retry.
 pub(crate) fn held_for(
     ctx: &Ctx<'_>,
@@ -594,23 +603,30 @@ pub(crate) fn held_for(
     let stored: Vec<(Vec<u8>, HeldApproval)> = ctx
         .tx
         .scan(kind::APPROVAL, &crate::request::key(space, request))?;
+    let returned: Option<Seq> = ctx.tx.get(RETURNED, space.as_bytes())?;
     let mut held = Vec::new();
     for (_, approval) in stored {
         let Ok(digest) = approval.approval.digest() else {
             continue;
         };
+        // Its approver may have revoked it, and this device never read that.
+        let given = approval.message.seq;
+        if crate::missed::may_have_taken_back(ctx.tx, space, approval.principal, given)? {
+            continue;
+        }
         if ctx.tx.exists(kind::APPROVAL_REVOKED, &digest.0)? {
             continue;
         }
         if selected.is_some_and(|set| !set.contains(&digest)) {
             continue;
         }
-        if let Some(owner) = ctx
+        match ctx
             .tx
             .get::<(SpaceId, RequestId)>(kind::APPROVAL_CONSUMED, &digest.0)?
-            && !reusable(owner)
         {
-            continue;
+            Some(owner) if !reusable(owner) => continue,
+            None if returned.is_some_and(|returned| given < returned) => continue,
+            _ => {}
         }
         let evidence = ctx
             .tx

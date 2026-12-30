@@ -155,6 +155,7 @@ async fn declarations(
         };
         let view = WebhookView {
             last_ping_delivery: None,
+            last_ping_possible_duplicates: None,
             challenge: None,
             internal_exception: declaration.internal_exception,
             registration: config.id,
@@ -316,6 +317,7 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
     };
     let view = WebhookView {
         last_ping_delivery: None,
+        last_ping_possible_duplicates: None,
         registration: id,
         space,
         kind: WebhookKind::MemberDelivery,
@@ -343,11 +345,22 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
     })
 }
 
-pub(super) fn check_registration<'a>(
+async fn require_kind(endpoint: &rtk_sdk::Endpoint, kind: &WebhookKind) -> Result<()> {
+    if *kind == WebhookKind::Ping {
+        endpoint
+            .require_mechanism("webhook.ping")
+            .await
+            .map_err(domain)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn check_registration<'a>(
     input: &'a WebhookRegisterRequest,
     rights: &BTreeSet<rtk_policy::Right>,
     endpoint: &rtk_sdk::Endpoint,
 ) -> Result<Option<&'a str>> {
+    require_kind(endpoint, &input.kind).await?;
     let right = match input.kind {
         WebhookKind::Ping => Kind::Ping.right(),
         WebhookKind::Egress => Kind::Egress.right(),
@@ -417,7 +430,7 @@ pub(super) async fn register(
         .authority_view(input.space, runtime.principal())
         .await
         .map_err(domain)?;
-    let Some(url) = check_registration(&input, &view.rights, endpoint)? else {
+    let Some(url) = check_registration(&input, &view.rights, endpoint).await? else {
         #[cfg(all(any(unix, windows), feature = "notify"))]
         return own::register(operation, context, &runtime, input).await;
         #[cfg(not(all(any(unix, windows), feature = "notify")))]
@@ -456,6 +469,7 @@ pub(super) async fn register(
 
 pub(super) async fn verify(context: &DispatchContext, id: RegistrationId) -> Result<WebhookView> {
     let entry = get(context, id).await?;
+    require_kind(context.endpoint()?.endpoint(), &entry.view.kind).await?;
     if entry.revoked || entry.view.state == WebhookState::Removed {
         return Err(Error::refused(Outcome::PolicyDenied, "webhook removed"));
     }
@@ -488,6 +502,7 @@ pub(super) async fn rotate(
     input: rtk_api::dto::WebhookRotateRequest,
 ) -> Result<WebhookView> {
     let entry = get(context, input.registration).await?;
+    require_kind(context.endpoint()?.endpoint(), &entry.view.kind).await?;
     if entry.own_transport || entry.revoked || entry.view.state == WebhookState::Removed {
         // A member transport is authenticated by the broker's own identity, which its device pins.
         return Err(Error::refused(
@@ -511,6 +526,7 @@ pub(super) async fn redrive(
     input: rtk_api::dto::WebhookRedriveRequest,
 ) -> Result<rtk_api::dto::Committed> {
     let entry = get(context, input.registration).await?;
+    require_kind(context.endpoint()?.endpoint(), &entry.view.kind).await?;
     if entry.view.kind != WebhookKind::Egress || entry.revoked {
         return Err(Error::refused(
             Outcome::PolicyDenied,

@@ -139,7 +139,7 @@ pub fn responses() -> BTreeMap<String, Value> {
         ),
         (
             "ext.invoke",
-            json!({"request":rtk_types::RequestId::from_bytes([0;16]),"completion":example_message(),"value":0,
+            json!({"request":rtk_types::RequestId::from_bytes([0;16]),"completion":example_message(),"answer_unavailable":false,"value":0,
                 "output":[{"provenance":{"instance":instance,"generation":2,"namespace":"example","module_hash":module},
                     "trust_floor":"external","kind":null,"bytes":"AQID"}]}),
         ),
@@ -149,7 +149,9 @@ pub fn responses() -> BTreeMap<String, Value> {
         ),
         (
             "secret.backup",
-            json!({"backup": Rce::new(&example_backup()).unwrap(), "secrets": []}),
+            json!({"backup": Rce::new(&example_backup()).unwrap(), "secrets": [],
+                "included_principals": [], "omitted_principals": [],
+                "omitted_secrets": [rtk_types::SecretHandleId::from_bytes([1; 16])]}),
         ),
         (
             "secret.restore",

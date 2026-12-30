@@ -13,7 +13,7 @@ use crate::ProtoError;
 use crate::ids::BrokerId;
 use crate::sign::{Statement, classes};
 
-/// The fifteen receipt kinds of §9.2.
+/// The §9.2 receipts and §8.4's non-agent endpoint acknowledgment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReceiptKind {
@@ -47,6 +47,8 @@ pub enum ReceiptKind {
     SecretUsed,
     /// The broker saw a redemption request for the link.
     LinkRedeemed,
+    /// A non-agent recipient acknowledged the message (§8.4).
+    AcknowledgedByEndpoint,
 }
 
 /// Who may issue a receipt kind.
@@ -61,8 +63,8 @@ pub enum ReceiptIssuer {
 }
 
 impl ReceiptKind {
-    /// Every kind, in §9.2's order.
-    pub const ALL: [ReceiptKind; 15] = [
+    /// Every kind, with the §8.4 acknowledgment appended.
+    pub const ALL: [ReceiptKind; 16] = [
         ReceiptKind::AcceptedByBroker,
         ReceiptKind::DeliveredToEndpoint,
         ReceiptKind::Validated,
@@ -78,6 +80,7 @@ impl ReceiptKind {
         ReceiptKind::NoticeSent,
         ReceiptKind::SecretUsed,
         ReceiptKind::LinkRedeemed,
+        ReceiptKind::AcknowledgedByEndpoint,
     ];
 
     /// Who may issue it.
@@ -90,6 +93,7 @@ impl ReceiptKind {
             | ReceiptKind::DispatchAttempted
             | ReceiptKind::InjectedIntoContext
             | ReceiptKind::WrittenToPty
+            | ReceiptKind::AcknowledgedByEndpoint
             | ReceiptKind::AcknowledgedByAgent
             | ReceiptKind::ActedUpon
             | ReceiptKind::OutcomeUnknown
@@ -97,6 +101,14 @@ impl ReceiptKind {
             | ReceiptKind::NoticeSent
             | ReceiptKind::SecretUsed => ReceiptIssuer::Device,
         }
+    }
+
+    /// Both recipient acknowledgments settle delivery and read obligations (§8.4).
+    pub fn acknowledges(self) -> bool {
+        matches!(
+            self,
+            Self::AcknowledgedByAgent | Self::AcknowledgedByEndpoint
+        )
     }
 
     /// Whether §9.2 marks the receipt "(a claim)".
@@ -147,6 +159,10 @@ pub enum ReceiptSubject {
     Ping {
         /// The registration that owns the sink.
         registration: rtk_types::RegistrationId,
+        /// Earlier attempts that may also have arrived (§10.2).
+        /// Absent on historical receipts which did not attest a count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        possible_duplicates: Option<u64>,
         /// The opaque CloudEvents identifier.
         event: String,
     },
@@ -172,6 +188,8 @@ pub struct Receipt {
     tier: Option<WakeTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wake_decision: Option<(PrincipalId, WakeLevel, WakeLevel)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_device: Option<DeviceId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     expiry: Vec<(PrincipalId, Outcome)>,
 }
@@ -205,8 +223,27 @@ impl Receipt {
             observed_at,
             tier: None,
             wake_decision: None,
+            queue_device: None,
             expiry: Vec::new(),
         })
+    }
+
+    /// Scope a broker burn to one recipient queue, never the shared ciphertext (§8.2).
+    pub fn for_queue(mut self, device: DeviceId) -> Result<Self, ProtoError> {
+        if self.kind != ReceiptKind::Burned
+            || !matches!(self.issuer, Issuer::Broker(_))
+            || !matches!(self.subject, ReceiptSubject::Message(_))
+            || !self.expiry.is_empty()
+        {
+            return Err(ProtoError::WrongIssuer);
+        }
+        self.queue_device = Some(device);
+        Ok(self)
+    }
+
+    /// The single device whose queue entry was cleared, if this is a queue claim.
+    pub fn queue_device(&self) -> Option<DeviceId> {
+        self.queue_device
     }
 
     /// Bind the sender's per-recipient ceiling outcomes (§8.3) to a broker deletion claim.
@@ -214,6 +251,7 @@ impl Receipt {
         if self.kind != ReceiptKind::Burned
             || !matches!(self.issuer, Issuer::Broker(_))
             || !matches!(self.subject, ReceiptSubject::Message(_))
+            || self.queue_device.is_some()
             || !expiry.windows(2).all(|pair| pair[0].0 < pair[1].0)
             || !expiry.iter().all(|(_, outcome)| {
                 matches!(
@@ -330,6 +368,8 @@ impl<'de> Deserialize<'de> for Receipt {
             #[serde(default)]
             wake_decision: crate::compat::Newer<Option<(PrincipalId, WakeLevel, WakeLevel)>>,
             #[serde(default)]
+            queue_device: crate::compat::Newer<Option<DeviceId>>,
+            #[serde(default)]
             expiry: crate::compat::Newer<Vec<(PrincipalId, Outcome)>>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
@@ -343,6 +383,10 @@ impl<'de> Deserialize<'de> for Receipt {
             Some((target, granted, admitted)) => {
                 receipt.with_wake_decision(target, granted, admitted)
             }
+            None => Ok(receipt),
+        })
+        .and_then(|receipt| match fields.queue_device.0 {
+            Some(device) => receipt.for_queue(device),
             None => Ok(receipt),
         })
         .and_then(|receipt| match fields.tier.0 {

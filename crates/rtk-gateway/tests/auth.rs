@@ -9,6 +9,78 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_longer_registration_cannot_extend_the_credential() {
+    use rtk_env::{Clock, ManualClock};
+    use std::sync::Arc;
+    let clock = Arc::new(ManualClock::new(rtk_types::Timestamp::from_millis(
+        1_800_000_000_000,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let member = common::Member::enroll(&pki, 920, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), rtk_sdk::SpaceKind::Group)
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let directory = tempfile::tempdir().unwrap();
+    let auth = AuthStore::new(
+        rtk_store::EndpointStore::open(directory.path().join("auth.db")).unwrap(),
+        pki.pool.clone(),
+        member.endpoint.clone(),
+    );
+    let principal = PrincipalId::from_bytes([103; 16]);
+    let token = member
+        .endpoint
+        .grant_capability(
+            space,
+            member.endpoint.device_key(),
+            [Right::new("read").unwrap()].into(),
+            DurationMs::from_secs(1),
+        )
+        .await
+        .unwrap();
+    auth.register(
+        DelegateRegistration {
+            gifts: Vec::new(),
+            principal,
+            holder: member.endpoint.device_key(),
+            signature_key: None,
+            space,
+            threads: [thread].into(),
+            rights: Default::default(),
+            assistant: None,
+            services: Vec::new(),
+            expires: Some(clock.now().saturating_add(DurationMs::from_mins(5))),
+        },
+        CapabilityToken::from_bytes(token.0.clone()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", data_encoding::BASE64URL_NOPAD.encode(&token.0))
+            .parse()
+            .unwrap(),
+    );
+    let enter = || {
+        auth.authenticate(
+            http::Method::POST,
+            "https://gateway.invalid/mcp".parse().unwrap(),
+            headers.clone(),
+            Zeroizing::new(Vec::new()),
+        )
+    };
+    enter().await.unwrap();
+    clock.advance(DurationMs::from_secs(1));
+    assert_eq!(
+        enter().await.err().unwrap().outcome(),
+        Outcome::PolicyDenied
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn expired_operator_revocations_are_forgotten_without_restoring_authority() {
     use rtk_env::{Clock, ManualClock};
     use std::sync::Arc;
@@ -42,6 +114,7 @@ async fn expired_operator_revocations_are_forgotten_without_restoring_authority(
         .unwrap();
     auth.register(
         DelegateRegistration {
+            gifts: Vec::new(),
             principal,
             holder: member.endpoint.device_key(),
             signature_key: None,
@@ -100,6 +173,7 @@ async fn expired_operator_revocations_are_forgotten_without_restoring_authority(
     assert_eq!(
         auth.register(
             DelegateRegistration {
+                gifts: Vec::new(),
                 principal,
                 holder: member.endpoint.device_key(),
                 signature_key: None,
@@ -160,6 +234,7 @@ async fn task_credentials_can_rotate_past_the_live_registration_bound() {
             .unwrap();
         auth.register(
             DelegateRegistration {
+                gifts: Vec::new(),
                 principal: PrincipalId::from_bytes(index.to_be_bytes()),
                 holder: member.endpoint.device_key(),
                 signature_key: None,
@@ -189,6 +264,7 @@ async fn task_credentials_can_rotate_past_the_live_registration_bound() {
         .unwrap();
     auth.register(
         DelegateRegistration {
+            gifts: Vec::new(),
             principal: PrincipalId::from_bytes([100; 16]),
             holder: member.endpoint.device_key(),
             signature_key: None,
@@ -223,6 +299,7 @@ async fn bearer_ceiling_unexamined_floor_and_observed_url_breach_are_durable() {
         member.endpoint.clone(),
     );
     let registration = DelegateRegistration {
+        gifts: Vec::new(),
         principal: PrincipalId::from_bytes([91; 16]),
         holder: member.endpoint.device_key(),
         signature_key: None,
@@ -424,6 +501,7 @@ async fn a_signature_expiring_in_the_worker_queue_never_authenticates() {
         .unwrap();
     auth.register(
         DelegateRegistration {
+            gifts: Vec::new(),
             principal,
             holder,
             signature_key: Some(holder.to_bytes()),

@@ -240,16 +240,29 @@ async fn each_live_delivery_checks_standing_without_a_second_idle_read() {
     let (space, first) = live_space(&mut sender, &mut reader).await;
     let scope = rtk_proto::Scope::Principal(reader.id.principal);
     // No two messages can share a page when each waits for the last delivery.
-    let before = primary.standing_reads(scope);
     for i in 1u8..=12 {
+        let (read, release) = primary.hold_standing(scope);
         let sent = send_text(&mut sender, space, 1, &[i]).await;
+        tokio::time::timeout(WAIT, read).await.unwrap().unwrap();
+        // A slow decision may retry within this page. The next page runs in a
+        // fresh task and must not check standing until another item arrives.
+        let delivery = primary.standing(scope).task.expect("delivery task");
+        release.send(()).unwrap();
         let seq = first + u64::from(i);
         assert_eq!(sent.annotation.statement.seq.0, seq);
         let got = items_through(&mut reader, seq, WAIT).await;
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].seq(), seq);
         assert_eq!(got[0].body().unwrap(), &[i]);
-        assert_eq!(primary.standing_reads(scope) - before, usize::from(i));
+        let after = primary.standing_reads(scope);
+        assert!(
+            reader
+                .next(std::time::Duration::from_millis(20))
+                .await
+                .is_none()
+        );
+        assert_eq!(primary.standing(scope).task, Some(delivery));
+        assert_eq!(primary.standing_reads(scope), after);
     }
     broker.stop().await;
 }

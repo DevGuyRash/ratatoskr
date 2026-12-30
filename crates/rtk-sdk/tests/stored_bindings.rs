@@ -197,6 +197,17 @@ async fn read(member: &Member, records: &[&StoredBinding]) -> Vec<ExternalRoleBi
     member.endpoint.external_bindings().await.unwrap()
 }
 
+fn roles(entry: &rtk_kt::KtEntry) -> Vec<&rtk_kt::ExternalKeyRoleBinding> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::ExternalKeyRole(role) => Some(role),
+            _ => None,
+        })
+        .collect()
+}
+
 /// PRD §4.11: disproving a controller grant does not disprove a recovery grant of the
 /// same key that another device published and whose evidence has not reached this device.
 #[tokio::test]
@@ -216,14 +227,16 @@ async fn a_disproved_role_preserves_an_unknown_role_of_the_same_key() {
     );
     assert_eq!(read(&member, &[&valid]).await.len(), 1);
     let mut current = member.endpoint.kt_entry(None, 10).await.unwrap().unwrap();
-    let rtk_kt::KtAttribute::ExternalKeyRole(known) = &current.attributes[0] else {
+    let [known] = roles(&current)[..] else {
         panic!("the native-rooted controller binding was not published");
     };
-    let unknown = rtk_kt::KtAttribute::ExternalKeyRole(rtk_kt::ExternalKeyRoleBinding {
+    let unknown = rtk_kt::ExternalKeyRoleBinding {
         role: "recovery-signer".into(),
         ..known.clone()
-    });
-    current.attributes.push(unknown.clone());
+    };
+    current
+        .attributes
+        .push(rtk_kt::KtAttribute::ExternalKeyRole(unknown.clone()));
     let mut disproved = valid;
     revoke(&mut disproved, None, point(0, 5));
     assert!(read(&member, &[&disproved]).await.is_empty());
@@ -234,8 +247,8 @@ async fn a_disproved_role_preserves_an_unknown_role_of_the_same_key() {
         .unwrap()
         .unwrap_or(current);
     assert_eq!(
-        next.attributes,
-        vec![unknown],
+        roles(&next),
+        vec![&unknown],
         "only the disproved controller grant is removed"
     );
 }
@@ -259,10 +272,10 @@ async fn different_roles_of_the_same_key_keep_independent_kt_status() {
     );
     assert_eq!(read(&member, &[&valid]).await.len(), 1);
     let mut current = member.endpoint.kt_entry(None, 10).await.unwrap().unwrap();
-    let controller = current.attributes[0].clone();
-    let rtk_kt::KtAttribute::ExternalKeyRole(known) = &controller else {
+    let [known] = roles(&current)[..] else {
         panic!("the native-rooted controller binding was not published");
     };
+    let controller = rtk_kt::KtAttribute::ExternalKeyRole(known.clone());
     let recovery = rtk_kt::KtAttribute::ExternalKeyRole(rtk_kt::ExternalKeyRoleBinding {
         role: "recovery-signer".into(),
         kt_position: 7,
@@ -286,7 +299,7 @@ async fn different_roles_of_the_same_key_keep_independent_kt_status() {
         next.attributes.contains(&recovery),
         "the other device's recovery grant stays as published"
     );
-    assert_eq!(next.attributes.len(), 2);
+    assert_eq!(roles(&next).len(), 2);
 }
 
 #[tokio::test]
@@ -500,7 +513,7 @@ async fn transitive_compromise_reverts_immediate_grants_and_renewals_in_both_rec
 
 #[tokio::test]
 async fn a_renewals_own_attester_obeys_its_later_compromise() {
-    let member = Member::enroll(&system_pki(), 9404, PrincipalKind::Human).await;
+    let member = Member::legacy_human(&system_pki(), 9404).await;
     let (a, b, e) = (key(31), key(32), key(33));
     let natives = [&a, &b];
     let controllers = set(&natives, &[&e]);
@@ -553,4 +566,93 @@ async fn a_renewals_own_attester_obeys_its_later_compromise() {
         point(100, 0).at,
         "suspect self-attestation cannot extend the binding"
     );
+}
+
+/// §4.11, §12.9. A separate authority sees an external controller's
+/// signature only after the journal contains both directions of its grant.
+#[tokio::test]
+async fn the_authority_replays_the_evidence_before_counting_an_external_controller() {
+    use rtk_identity::{
+        DeviceSet, IdentityContext, IdentityEvent, IdentityRecord, JournaledIdentity,
+    };
+    let member = Member::enroll(&system_pki(), 9510, PrincipalKind::Human).await;
+    let principal = member.principal;
+    let first = &member.facts.chain[0];
+    let devices = DeviceSet::from_initial(
+        first.certificate.clone(),
+        &first.signer,
+        member.facts.recovery_key,
+    )
+    .unwrap();
+    let (one, two, external, added) = (key(11), key(12), key(13), key(14));
+    let native = [&one, &two];
+    let initial = set(&native, &[&external]);
+    let grant = record(
+        principal,
+        &external,
+        &initial,
+        &native,
+        &[],
+        &one,
+        point(0, 2),
+        200,
+    );
+    let now = point(1, 3).at;
+    let next = KeyMaterial::Ed25519(added.verifying_key());
+    let body = ControllerStatement {
+        principal,
+        signed_at: now,
+        body: ControllerStatementBody::ControllerChange {
+            base_version: initial.version(),
+            change: rtk_proto::ControllerSetChange::AddKey(next.clone()),
+            proposed_at: now,
+        },
+    };
+    let mut change = SignedControllerStatement::sign_ed25519(body.clone(), &[&one]).unwrap();
+    change.signatures.push((
+        material(&external).id().unwrap(),
+        ControllerSignature::Ed25519(external.sign(body.statement_class(), &body).unwrap()),
+    ));
+    let entries = [
+        JournaledIdentity {
+            position: 1,
+            sequenced_at: point(0, 1).at,
+            event: IdentityEvent::Record(IdentityRecord::BindingEvidence {
+                principal,
+                statement: grant.authorization.digest().unwrap(),
+                evidence: grant.evidence,
+            }),
+        },
+        JournaledIdentity {
+            position: 2,
+            sequenced_at: point(0, 2).at,
+            event: IdentityEvent::Statement(grant.authorization),
+        },
+        JournaledIdentity {
+            position: 3,
+            sequenced_at: now,
+            event: IdentityEvent::Statement(change),
+        },
+    ];
+    let context = IdentityContext {
+        owner: principal,
+        initial_set: &initial,
+        device_set: &devices,
+        root: None,
+        bindings: &[],
+        kt_head_at: now,
+        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        suspect: &[],
+        recorded: &[],
+        verifier: None,
+    };
+    let replay = |entries: &[JournaledIdentity]| {
+        rtk_sdk::replay_authority(entries, &context, now)
+            .unwrap()
+            .controller_set
+            .unwrap()
+    };
+    assert!(!replay(&entries[1..]).keys().contains(&next));
+    assert!(replay(&entries).keys().contains(&next));
 }

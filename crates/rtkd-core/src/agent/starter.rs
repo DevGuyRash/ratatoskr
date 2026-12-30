@@ -409,7 +409,7 @@ impl Runs<'_> {
                         recorded: true,
                     }),
                     Some(Err(error)) => Err(super::domain(error)),
-                    None => Found::of(&self.place.record(id)),
+                    None => Found::of(&self.place.record(id), None),
                 };
                 match found {
                     Ok(found) => Answer::State(found),

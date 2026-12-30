@@ -722,7 +722,7 @@ pub(crate) fn apply(
         .remove(&statement.principal);
     record.policy.authority.insert(statement.principal, signed);
     // A narrowed issuer's grants stop here, as a role tightening's do (§12.2).
-    crate::governance::prune_grants(ctx, &mut record.policy, ctx.now)?;
+    crate::governance::prune_grants(&mut record.policy, ctx.now);
     crate::space::store(ctx.tx, &record)?;
     Ok(if adds {
         crate::state_control::Effect::Added

@@ -126,6 +126,7 @@ fn can_follow(header: &rtk_proto::PublicHeader) -> bool {
 /// The author's decision about a copy for somebody who may read the space (§12.9).
 fn author_allows(
     ctx: &Ctx<'_>,
+    reference: MessageRef,
     sender: PrincipalId,
     header: &SignedHeader,
     body: &SealedBody,
@@ -134,16 +135,22 @@ fn author_allows(
     if sender == ctx.principal()? {
         return Ok(());
     }
-    if header.audience != Audience::ThreadSubscribers {
+    let exception = crate::derivation::relaxed(ctx, reference, sender, None)?;
+    if (body.bridge_only && exception.is_none()) || header.audience != Audience::ThreadSubscribers {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
     let record = space::load(ctx.tx, header.space)?;
-    crate::governance::derivative_narrowing_gate(ctx, &record, sender, header.thread)?;
+    crate::governance::derivative_narrowing_gate(ctx, &record, sender, header.thread, false)?;
     // A tightening stands however old it is. Without one the author's default applies.
-    let published = crate::derivation::projection(ctx.tx, header.space, sender)?
+    let published = crate::derivation::projection(ctx, header.space, sender)?
         .map_or(DerivativeValue::WithinSpace, |projection| projection.value);
-    if rtk_policy::evaluate_within_space_derivative(body.derivative_policy.cross_post, published)
-        != rtk_policy::DerivativeExportDecision::Allowed
+    if rtk_policy::evaluate_within_space_derivative(
+        exception
+            .as_ref()
+            .unwrap_or(&body.derivative_policy)
+            .cross_post,
+        published,
+    ) != rtk_policy::DerivativeExportDecision::Allowed
     {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
@@ -172,11 +179,17 @@ fn compose(ctx: &mut Ctx<'_>, source: MessageRef, to: &BTreeSet<PrincipalId>) ->
         }
         shareable(&record.group.history, &original.header, &inner)?;
         author(ctx.tx, &original)?;
-        author_allows(ctx, original.author, &original.header, &inner)?;
+        author_allows(
+            ctx,
+            original.annotation.statement.message_ref(),
+            original.author,
+            &original.header,
+            &inner,
+        )?;
         original
     } else {
         shareable(&record.group.history, &held.header, &body)?;
-        author_allows(ctx, held.sender, &held.header, &body)?;
+        author_allows(ctx, source, held.sender, &held.header, &body)?;
         // A quote removed after burn no longer opens the author's commitment.
         let original = Reshared {
             author: held.sender,

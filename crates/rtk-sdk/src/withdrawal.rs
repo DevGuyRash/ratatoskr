@@ -119,6 +119,12 @@ impl Endpoint {
         self.run(move |ctx| require_usable(ctx.tx, &ids)).await
     }
 
+    /// Check the registry name selected by a local operation (§23.4), including
+    /// operations carried in a session frame for a different capability.
+    pub async fn require_mechanism(&self, name: &'static str) -> Result<()> {
+        self.run(move |ctx| require_named(ctx.tx, name)).await
+    }
+
     /// The capabilities this endpoint offers a broker now: the ones it supports, less the
     /// withdrawn. With a mandatory one withdrawn it offers nothing: no session is established.
     pub(crate) async fn offered_capabilities(&self) -> Result<BTreeSet<CapabilityId>> {
@@ -138,5 +144,61 @@ impl Endpoint {
                 .collect())
         })
         .await
+    }
+}
+
+impl crate::BrokerClient {
+    /// End the principal's broker-owned pings after a signed withdrawal (§17.3, §23.4).
+    /// The broker retains the registrations even if their local declarations burn.
+    pub async fn retire_withdrawn_pings(&self) -> Result<()> {
+        // Older clients marked a refused journal read as complete. Recheck those spaces.
+        const DONE: &str = "withdrawn-pings-retired-v2";
+        let spaces = self
+            .endpoint
+            .run(|ctx| {
+                let id = "webhook.ping"
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("ping capability"))?;
+                if !withdrawals(ctx.tx)?.is_withdrawn(&id) {
+                    return Err(rtk_types::Outcome::PolicyDenied.into());
+                }
+                let mut spaces = Vec::new();
+                for record in crate::space::all(ctx.tx)? {
+                    if record.is_followed() && !ctx.tx.exists(DONE, record.space.as_bytes())? {
+                        spaces.push(record.space);
+                    }
+                }
+                Ok(spaces)
+            })
+            .await?;
+        let mut failure = None;
+        for space in spaces {
+            match self.retire_space_pings(space).await {
+                Ok(()) => {
+                    self.endpoint
+                        .run(move |ctx| ctx.tx.put(DONE, space.as_bytes(), &true))
+                        .await?;
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn retire_space_pings(&self, space: rtk_types::SpaceId) -> Result<()> {
+        use rtk_broker::wire::{OwnPings, OwnPingsResult, WebhookRemove, WebhookRemoved};
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let pings: OwnPingsResult = self.request(&OwnPings { space }, WAIT).await?;
+        for registration in pings.registrations {
+            self.request::<_, WebhookRemoved>(
+                &WebhookRemove {
+                    space,
+                    registration,
+                },
+                WAIT,
+            )
+            .await?;
+        }
+        Ok(())
     }
 }

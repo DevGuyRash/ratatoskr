@@ -59,3 +59,30 @@ pub(crate) fn random_array<const N: usize>(rng: &mut dyn Rng) -> [u8; N] {
     rng.fill_bytes(&mut out);
     out
 }
+
+// rPGP and RSA use rand_core 0.10. Keep the caller's injected stream for both APIs.
+mod openpgp {
+    use super::{Rng, RngCore, SeededRng};
+    use rand_core_10::{TryCryptoRng, TryRng};
+
+    macro_rules! forward_rng {
+        ($source:ty) => {
+            impl TryRng for $source {
+                type Error = std::convert::Infallible;
+                fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                    Ok(RngCore::next_u32(self))
+                }
+                fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                    Ok(RngCore::next_u64(self))
+                }
+                fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+                    RngCore::fill_bytes(self, dst);
+                    Ok(())
+                }
+            }
+            impl TryCryptoRng for $source {}
+        };
+    }
+    forward_rng!(dyn Rng + '_);
+    forward_rng!(SeededRng);
+}

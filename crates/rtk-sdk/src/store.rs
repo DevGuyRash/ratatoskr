@@ -25,8 +25,9 @@ use zeroize::Zeroizing;
 use crate::error::{Result, SdkError};
 
 // Includes files beside the database. Revision 3 uses bare IDs in filenames.
-// Individual RCE payloads have their own, unchanged codec version.
-const ENDPOINT_LAYOUT: u32 = 0x5254_4b03;
+// Revision 4 requires the signed retention-floor control in stored messages.
+// Revision 5 separates saved E2 inputs from the evidence log and indexes their expiry.
+const ENDPOINT_LAYOUT: u32 = 0x5254_4b05;
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
 
@@ -142,6 +143,10 @@ pub(crate) mod kind {
     /// Enrollment tickets that re-issue a principal, by ticket ID: the principal and the
     /// re-issuance its identity authority announced for it.
     pub const REISSUE_TICKET: &str = "reissue-ticket";
+    /// Sealed grant awaiting redemption, indexed by the principal being replaced.
+    pub const PENDING_REISSUE: &str = "pending-reissue";
+    /// Principals already used in the complete key log when this authority resumed.
+    pub const LOGGED_AT_RESTORE: &str = "logged-at-restore";
     /// Ticket presentations this device made and has not installed, by presentation digest.
     pub const TICKET_PRESENTED: &str = "ticket-presented";
     /// Certificates a recovery signer issued for this device, by principal, not yet installed.
@@ -150,11 +155,11 @@ pub(crate) mod kind {
     pub const RECOVERY_HANDOFF: &str = "recovery-handoff";
     /// Confirmed identity decisions whose sequencer steps have not completed, by proposal.
     pub const IDENTITY_AUTHORIZED: &str = "identity-authorized";
-    /// Capability-token identifiers revoked in a space this endpoint is in, with the time from
-    /// which no token they name can be live.
+    /// Capability-token identifiers this endpoint revoked in a space, with the time from which no token
+    /// they name can be live, until the revocation is sequenced.
     pub const GRANT_REVOKED: &str = "grant-revoked-until";
-    /// Controller-approved derivative relaxations.
-    pub const DERIVATIVE_RELAX: &str = "derivative-relax";
+    /// The same for each revocation read in the log of a space, by space, position and identifier.
+    pub const GRANT_REVOKED_AT: &str = "grant-revoked-at";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
     pub const APPROVAL_CONSUMED: &str = "approval-consumed";
     pub const APPROVAL_REVOKED: &str = "approval-revoked";
@@ -380,6 +385,8 @@ impl Db {
             match apply(&Tx {
                 tx,
                 lookup: &lookup,
+                looking: preview,
+                replay_checks: Default::default(),
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -405,6 +412,10 @@ impl Db {
 pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     lookup: &'a RecordLookup<'a>,
+    /// This one only looks (§21.5): nothing may be saved in it, a cache included.
+    pub(crate) looking: bool,
+    /// Requests whose replay inputs may have ended in this transaction.
+    pub(crate) replay_checks: std::cell::RefCell<std::collections::BTreeSet<Vec<u8>>>,
 }
 
 type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;
@@ -592,6 +603,8 @@ impl Tx<'_> {
                 | "label-member-host-parties"
                 | "label-current-devices"
                 | kind::PARTNER_ORG
+                | crate::operator_labels::HOME_ORIGIN
+                | crate::transparency::OPERATORS
                 | "label-operator-signer"
                 | "label-operator-effects"
                 | "label-operator-parties"
@@ -617,6 +630,36 @@ impl Tx<'_> {
         prefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, T)>> {
         self.scan_after(kind, prefix, None, usize::MAX)
+    }
+
+    /// Page through jobs independently of whether every payload still decodes.
+    pub(crate) fn keys_after(
+        &self,
+        kind: &str,
+        prefix: &[u8],
+        after: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut query = self.tx.prepare(
+            "SELECT key FROM sdk_records WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3",
+        )?;
+        let rows = query.query_map(
+            params![
+                kind,
+                after.max(prefix),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| row.get(0),
+        )?;
+        let mut keys = Vec::new();
+        for row in rows {
+            let key: Vec<u8> = row?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            keys.push(key);
+        }
+        Ok(keys)
     }
 
     /// At most `limit` records of `kind` whose key starts with `prefix` and sorts after

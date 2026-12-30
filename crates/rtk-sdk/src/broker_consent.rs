@@ -65,6 +65,9 @@ impl Endpoint {
     ) -> Result<BrokerConsentDisclosure> {
         let (submit, disclosure) = self
             .run_changed(move |ctx| {
+                if !rules.is_empty() {
+                    crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
+                }
                 let manifest = ctx
                     .tx
                     .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?

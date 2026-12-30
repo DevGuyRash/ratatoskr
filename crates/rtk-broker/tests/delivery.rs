@@ -15,6 +15,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
+    a_sender_learns_when_the_report_limit_was_exceeded => report_limit;
     ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
     a_floor_in_force_before_publication_survives_restart => pending_floor;
     sender_heads_recover_after_upgrade => sender_upgrade;
@@ -40,6 +41,8 @@ on_both! {
     a_message_to_a_large_space_is_stored_once => store_once_fan_out;
     a_removed_device_reads_up_to_its_removal_and_its_new_stay_after_it => removed_while_away;
     a_removed_device_learns_of_it_however_many_left_after_it => removed_before_many;
+    a_device_that_was_away_reads_each_of_its_stays_to_the_end => stays_while_away;
+    a_device_with_more_separate_stays_than_a_space_remembers_reads_its_last => separate_stays;
     what_recipients_report_waits_for_a_sender_that_is_away => reports_while_away;
     attachments_move_as_encrypted_chunks => attachments;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
@@ -129,8 +132,9 @@ async fn a_catch_up_page_does_not_block_the_socket() {
     let archive = create_space(&mut owner).await;
     let stored = send_text(&mut owner, archive, 0, b"another backlog").await;
     let first = send_text(&mut owner, slow, 0, b"catch up").await;
-    let (entered, release) = primary.hold_page(slow, Seq(1));
-    resume(&mut owner, slow, 0).await;
+    let after = first.annotation.statement.seq.0 - 1;
+    let (entered, release) = primary.hold_page(slow, first.annotation.statement.seq);
+    resume(&mut owner, slow, after).await;
     tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
     let sent = send_text(&mut owner, fast, 1, b"while reading").await;
     assert_eq!(sent.annotation.statement.seq, Seq(added + 1));
@@ -143,7 +147,7 @@ async fn a_catch_up_page_does_not_block_the_socket() {
     );
     assert_eq!(live[1].body().unwrap(), b"from another device");
     // Subscribing and reading another backlog must also progress.
-    resume(&mut owner, archive, 0).await;
+    resume(&mut owner, archive, stored.annotation.statement.seq.0 - 1).await;
     let page = items(&mut owner, 1, WAIT).await;
     assert_eq!(
         page[0].annotation().statement.message_ref(),
@@ -156,6 +160,71 @@ async fn a_catch_up_page_does_not_block_the_socket() {
         first.annotation.statement.message_ref()
     );
     assert_eq!(got[0].body().unwrap(), b"catch up");
+    sender.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// A session whose place has to be renewed (§4.4) renews it for a delivery and for a request at
+/// once, each in a transaction of the store's only writer. Neither may keep the other from its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_and_a_request_that_both_renew_the_session_go_on() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, primary, _) = counting::start(&env, options).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut sender]).await;
+    // Without its standing the delivery waits, and tries again all the time.
+    let standing = rtk_proto::Scope::Principal(owner.id.principal);
+    primary.refuse_standing(standing);
+    let before = primary.standing_reads(standing);
+    send_text(&mut sender, space, 1, b"waits").await;
+    // The sender subscribes too. Finish its delivery before either lease can expire.
+    assert_eq!(
+        items(&mut sender, 1, WAIT).await[0].body().unwrap(),
+        b"waits"
+    );
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let delivery = loop {
+        let last = primary.standing(standing);
+        if last.count > before {
+            break last.task.expect("the delivery's task");
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the delivery");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    let writer = rtk_proto::Scope::Deployment;
+    // The broker's own round, which is rarer, may renew the place first, also for a time that has
+    // only just come. Then the delivery has nothing to renew until the clock moves again.
+    let (mut begun, release) = primary.hold_begun(writer, delivery);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        clock.advance(DurationMs::from_secs(6));
+        let next = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        if let Ok(held) = tokio::time::timeout_at(next, &mut begun).await {
+            break held.unwrap();
+        }
+        assert!(next < deadline, "the delivery never renews the session");
+    }
+    // The connection answers this one itself. The delivery has the writer and the round waits for it
+    // at most once, so of two that wait one is this request.
+    let request = owner.frame(&SessionResume { cursors: vec![] });
+    let request = owner.send_frames(vec![request]).await[0];
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while primary.begin_waiters(writer) < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "the request waits");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    release.send(()).unwrap();
+    owner.response(request).await.expect("an answer");
+    primary.allow_standing();
+    let got = items(&mut owner, 1, WAIT).await;
+    assert_eq!(got[0].body().unwrap(), b"waits");
     sender.close().await;
     owner.close().await;
     broker.stop().await;
@@ -201,6 +270,20 @@ async fn a_live_item_racing_the_last_catch_up_read_arrives_once() {
     broker.stop().await;
 }
 
+// Pipelined POSTs have to sign the second header before the first acknowledgment.
+fn second_message(
+    id: &Identity,
+    first: &rtk_proto::SendMessage,
+    body: &[u8],
+) -> rtk_proto::SendMessage {
+    let space = first.header.statement.space;
+    let link = rtk_proto::ChainLink::GENESIS
+        .next(1, &first.header)
+        .unwrap();
+    let header = altered_header(id, space, &Spec::text(), body, |h| h.prev_link = link);
+    message_with(header, space, 0, body)
+}
+
 /// A synchronous POST cannot overtake an earlier live request on the
 /// same session. Each acknowledgment must take the requested return path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -219,6 +302,7 @@ async fn switching_post_mode_preserves_space_order() {
         space,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(id.principal),
+        retention: None,
     };
     let made = client.frames(vec![Frame::wrap(1, &create).unwrap()]).await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&made[0]).unwrap();
@@ -239,8 +323,9 @@ async fn switching_post_mode_preserves_space_order() {
         },
     )
     .unwrap();
-    let first = Frame::wrap(3, &message(&id, space, 0, &Spec::text(), b"first")).unwrap();
-    let second = Frame::wrap(4, &message(&id, space, 0, &Spec::text(), b"second")).unwrap();
+    let sent = message(&id, space, 0, &Spec::text(), b"first");
+    let first = Frame::wrap(3, &sent).unwrap();
+    let second = Frame::wrap(4, &second_message(&id, &sent, b"second")).unwrap();
     for frame in [read, first] {
         let reply = live(frame).await;
         assert_eq!(reply.status, 200);
@@ -305,20 +390,22 @@ async fn a_local_actor_does_not_block_a_live_https_batch() {
         space,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(id.principal),
+        retention: None,
     };
     let send = |space, body: &[u8]| message(&id, space, 0, &Spec::text(), body);
+    let before = send(slow, b"before");
     let setup = client
         .frames(vec![
             Frame::wrap(1, &create(slow)).unwrap(),
             Frame::wrap(2, &create(fast)).unwrap(),
-            Frame::wrap(3, &send(slow, b"before")).unwrap(),
+            Frame::wrap(3, &before).unwrap(),
         ])
         .await;
     let first: SendAccepted = setup[2].open().unwrap();
     let (entered, release) = primary.hold_next_authority_append(slow);
     let requests = vec![
         Frame::wrap(4, &burn_of(&id, slow, &first)).unwrap(),
-        Frame::wrap(5, &send(slow, b"later")).unwrap(),
+        Frame::wrap(5, &second_message(&id, &before, b"later")).unwrap(),
         Frame::wrap(6, &send(fast, b"independent")).unwrap(),
     ];
     let body = rtk_codec::to_vec(&requests).unwrap();
@@ -573,6 +660,15 @@ async fn removed_before_many(env: Env) {
     resume(&mut bob, space, added).await;
     let read = items_through(&mut bob, removal, WAIT).await;
     assert_seqs(&read, &broker.key, &[removal]);
+    // Another stay that ends before he is back takes nothing from that.
+    bob.close().await;
+    add_members(&mut alice, space, 10, &[&bob_id]).await;
+    let gone = commit(&alice.id, space, 11, Generation(1), &[], &[bob_id.device]);
+    open_or_refusal::<SendAccepted>(&alice.call(&gone).await).unwrap();
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    resume(&mut bob, space, added).await;
+    let read = items_through(&mut bob, removal, WAIT).await;
+    assert_seqs(&read, &broker.key, &[removal]);
     // Somebody who was never there is told no more than before.
     let mut stranger = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let read = SessionResume {
@@ -585,6 +681,237 @@ async fn removed_before_many(env: Env) {
     alice.close().await;
     bob.close().await;
     stranger.close().await;
+    broker.stop().await;
+}
+
+/// A sender still gets every retained report. A gap is distinct from an ACK.
+async fn report_limit(env: Env) {
+    use rtk_broker::wire::{KeptReports, ReportsRead};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts};
+    let broker = env.start(Start::default()).await;
+    let (author, reader) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let message = send_text(&mut alice, space, 1, b"reported")
+        .await
+        .annotation
+        .statement
+        .message_ref();
+    alice.close().await;
+    let start = now();
+    for offset in (0..8193_u64).step_by(128) {
+        let receipts = (offset..(offset + 128).min(8193))
+            .map(|i| {
+                Signed::sign(
+                    Receipt::new(
+                        ReceiptKind::Validated,
+                        ReceiptSubject::Message(message),
+                        Issuer::Device(reader.device),
+                        start.saturating_add(DurationMs::from_millis(i)),
+                    )
+                    .unwrap(),
+                    &reader.key,
+                )
+                .unwrap()
+            })
+            .collect();
+        open_or_refusal::<Accepted>(&bob.call(&Receipts { receipts }).await).unwrap();
+    }
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let mut taken = 0;
+    let mut count = 0;
+    loop {
+        let page: KeptReports =
+            open_or_refusal(&alice.call(&ReportsRead { space, taken }).await).unwrap();
+        assert_eq!(page.lost_through, Some(1));
+        if page.reports.is_empty() {
+            break;
+        }
+        count += page.reports.len();
+        assert_eq!(page.through, count as u64 + 1);
+        taken = page.through;
+    }
+    assert_eq!(count, 8192);
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// Bob asks to be readmitted, more often than the broker keeps stays apart, and reads nothing meanwhile.
+/// Alice lets him in each time, removes him, adds him, and removes him again after the broker started
+/// anew. He reads each stay up to the commit that ended it, and nothing from between two of them. In
+/// whichever he is, the broker counts the commits that wait for him there, so he takes none for a sign
+/// that his state is an old copy.
+async fn stays_while_away(env: Env) {
+    use rtk_broker::endpoint_state::{DeviceState, StartupEvidence, StartupQuery};
+    let broker = env.start(Start::default()).await;
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    let call = |op: &str, body| Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: op.into(),
+        corr: 900,
+        body,
+    };
+    let state = |epoch| {
+        let state = DeviceState {
+            device: bob_id.device,
+            generation: 1,
+            epochs: vec![(space, epoch)],
+        };
+        Signed::sign(state, &bob_id.key).unwrap()
+    };
+    let register = call("endpoint.register", rtk_codec::to_vec(&state(1)).unwrap());
+    let reply = bob.call_frame(register).await;
+    rtk_codec::from_slice::<()>(&reply.body).unwrap();
+
+    let position = |accepted: SendAccepted| accepted.annotation.statement.seq.0;
+    let mut stays: Vec<(u64, u64, Vec<u64>)> = Vec::new();
+    let mut from = added;
+    let mut first = None;
+    let returns = 67;
+    for epoch in 1..=returns {
+        let said = position(send_text(&mut alice, space, epoch, b"for bob").await);
+        let ask = rtk_broker::wire::JoinRequestSubmit {
+            space,
+            sealed: b"readmit me".to_vec(),
+            request: rtk_types::RequestId::from_bytes(random16()),
+            response: None,
+            recipient: None,
+        };
+        open_or_refusal::<Accepted>(&bob.call(&ask).await).unwrap();
+        let removes = [bob_id.device];
+        let swap = commit(&alice.id, space, epoch, Generation(1), &[&bob_id], &removes);
+        let swap = position(open_or_refusal(&alice.call(&swap).await).unwrap());
+        // His request has a place in the space too.
+        let asked = swap - 1;
+        let read = first.into_iter().chain([said, asked, swap]);
+        stays.push((epoch, from, read.collect()));
+        // The next stay begins with the commit that ends this one.
+        (from, first) = (swap - 1, Some(swap));
+    }
+    bob.close().await;
+    let mut removed = async |alice: &mut Client, epoch, from, first: u64| {
+        let said = position(send_text(alice, space, epoch, b"for bob").await);
+        let gone = commit(
+            &alice.id,
+            space,
+            epoch,
+            Generation(1),
+            &[],
+            &[bob_id.device],
+        );
+        let gone = position(open_or_refusal(&alice.call(&gone).await).unwrap());
+        stays.push((epoch, from, vec![first, said, gone]));
+        gone
+    };
+    let gone = removed(&mut alice, returns + 1, from, first.unwrap()).await;
+    send_text(&mut alice, space, returns + 2, b"not for bob").await;
+    let again = add_members(&mut alice, space, returns + 2, &[&bob_id]).await;
+    alice.close().await;
+    broker.stop().await;
+    env.before_first_audit();
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let end = removed(&mut alice, returns + 3, gone, again).await;
+    send_text(&mut alice, space, returns + 4, b"not for bob").await;
+
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    for (epoch, from, expected) in stays {
+        let query = StartupQuery {
+            nonce: [31; 32],
+            local: state(epoch),
+        };
+        let query = rtk_codec::to_vec(&Signed::sign(query, &bob_id.key).unwrap()).unwrap();
+        let reply = bob.call_frame(call("endpoint.startup", query)).await;
+        let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&reply.body).unwrap();
+        let told = &evidence.verify(&broker.key).unwrap().epochs[0];
+        assert_eq!((told.epoch, told.queued_handshakes), (epoch + 1, 1));
+        let last = *expected.last().unwrap();
+        let page = rtk_proto::CursorRead {
+            space,
+            after: Seq(from),
+            max: 256,
+        };
+        let page = bob.frame(&page);
+        let page = bob.send_frames(vec![page]).await[0];
+        let mut read = Vec::new();
+        for _ in &expected {
+            read.push(Item::from_frame(&bob.response(page).await.unwrap()).unwrap());
+        }
+        assert_seqs(&read, &broker.key, &expected);
+        let end: rtk_proto::CursorEnd = bob.response(page).await.unwrap().open().unwrap();
+        assert_eq!(end.through, Seq(last));
+        resume(&mut bob, space, from).await;
+        let read = items_through(&mut bob, last, WAIT).await;
+        assert_seqs(&read, &broker.key, &expected);
+    }
+    let past = SessionResume {
+        cursors: vec![Cursor {
+            space,
+            after: Seq(end),
+        }],
+    };
+    assert_eq!(refused(&bob.call(&past).await), Outcome::NotFound);
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// Bob is away while Alice removes him and adds him again 66 times, and removes him for good. The space
+/// moves on between any two of his stays, so no two of them can be kept as one. The broker remembers the
+/// 64 oldest and the latest. Bob reads each of those to its end. From the last of the 64 he comes to the
+/// latest, and learns that he is out. The two between he never gets, nor anything from outside a stay.
+async fn separate_stays(env: Env) {
+    const REMEMBERED: usize = 64;
+    let broker = env.start(Start::default()).await;
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, mut joined) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let position = |accepted: SendAccepted| accepted.annotation.statement.seq.0;
+    let mut stays: Vec<[u64; 3]> = Vec::new();
+    for stay in 0..REMEMBERED as u64 + 3 {
+        let epoch = 1 + 2 * stay;
+        if stay > 0 {
+            joined = add_members(&mut alice, space, epoch - 1, &[&bob_id]).await;
+        }
+        let said = position(send_text(&mut alice, space, epoch, b"for bob").await);
+        let gone = commit(
+            &alice.id,
+            space,
+            epoch,
+            Generation(1),
+            &[],
+            &[bob_id.device],
+        );
+        let gone = position(open_or_refusal(&alice.call(&gone).await).unwrap());
+        send_text(&mut alice, space, epoch + 1, b"not for bob").await;
+        stays.push([joined, said, gone]);
+    }
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let latest = stays.pop().unwrap();
+    stays.truncate(REMEMBERED);
+    let mut read = stays[0][0] - 1;
+    for expected in stays.into_iter().chain([latest]) {
+        resume(&mut bob, space, read).await;
+        let got = items_through(&mut bob, expected[2], WAIT).await;
+        assert_seqs(&got, &broker.key, &expected);
+        read = expected[2];
+    }
+    let past = SessionResume {
+        cursors: vec![Cursor {
+            space,
+            after: Seq(read),
+        }],
+    };
+    assert_eq!(refused(&bob.call(&past).await), Outcome::NotFound);
+    alice.close().await;
+    bob.close().await;
     broker.stop().await;
 }
 
@@ -645,6 +972,7 @@ async fn reports_while_away(env: Env) {
     for _ in 0..2 {
         let page = alice.call(&ReportsRead { space, taken: 0 }).await;
         let page: KeptReports = open_or_refusal(&page).unwrap();
+        assert_eq!(page.lost_through, None);
         assert_eq!(page.reports, kept);
         through = page.through;
     }
@@ -667,20 +995,28 @@ async fn reports_while_away(env: Env) {
 }
 
 /// The broker's clock is set back by an hour. What it sequences then is dated no earlier than what
-/// came before it, because members judge an item by its time (§6.13).
+/// came before it, because members judge an item by its time (§6.13). A session opened then lasts by
+/// that clock, and not by the later time the space has reached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clock_set_back_dates_nothing_before_what_it_follows() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
-    let start = Start {
+    let mut start = Start {
         clock: Some(clock.clone()),
         ..Start::default()
     };
+    start.limits.session_ttl_ms = DurationMs::from_hours(3).as_millis();
     let broker = env.start(start).await;
-    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
     let space = create_space(&mut alice).await;
     let mut last = rtk_types::Timestamp::from_millis(0);
-    for (body, hours) in [(b"one", 1), (b"two", 0), (b"six", 2)] {
+    for (body, hours) in [(b"one", 1), (b"two", 0), (b"six", 2), (b"ten", 4)] {
+        if hours == 4 {
+            alice.close().await;
+            clock.set(now().saturating_add(DurationMs::from_hours(hours)));
+            alice = Client::connect(broker.addr, &env.ca, &id).await;
+        }
         clock.set(now().saturating_add(DurationMs::from_hours(hours)));
         let sent = send_text(&mut alice, space, 0, body).await;
         let at = sent.annotation.statement.delivered_at;
@@ -688,6 +1024,13 @@ async fn a_clock_set_back_dates_nothing_before_what_it_follows() {
         last = at;
     }
     assert!(last >= clock.now());
+    alice.close().await;
+
+    clock.set(now());
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    assert!(alice.expires < last);
+    let sent = send_text(&mut alice, space, 0, b"back").await;
+    assert!(sent.annotation.statement.delivered_at >= last);
     alice.close().await;
     broker.stop().await;
 }
@@ -1339,9 +1682,27 @@ async fn burn_after_queueing(env: Env) {
             &[SqlParam::Bytes(space.as_bytes().to_vec())]
         )
         .await,
-        register_rows - 72,
-        "each burn removes its candidate list and retains the journaled history"
+        // Each burn drops its candidates and expiry audience, replaces its recipient
+        // row with history, and keeps a report. All 72 share one new sender range.
+        register_rows - 72 + 1,
+        "burns retire the delivery rows and retain the sender reports"
     );
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    let page: KeptReports =
+        open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    assert_eq!(page.reports.len(), 72);
+    let burned = std::iter::once(&early).chain(&later).chain([&last]);
+    for (report, sent) in page.reports.iter().zip(burned) {
+        let Report::Receipt(signed) = report else {
+            panic!("expected a broker burn receipt");
+        };
+        let receipt = signed.verify(&broker.key).unwrap();
+        assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::Burned);
+        assert_eq!(
+            receipt.subject(),
+            &rtk_proto::ReceiptSubject::Message(sent.annotation.statement.message_ref())
+        );
+    }
 
     if let Some(primary) = &counter {
         primary.take_reads();
@@ -2200,7 +2561,7 @@ async fn acknowledged_queues(env: Env) {
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
-    for _ in 0..12 {
+    for batch_index in 0..12 {
         let mut last = None;
         for _ in 0..8 {
             last = Some(send_text(&mut alice, space, 1, b"bounded queue").await);
@@ -2239,6 +2600,34 @@ async fn acknowledged_queues(env: Env) {
             now(),
         )
         .unwrap();
+        if batch_index == 0 {
+            use rtk_proto::ReceiptKind::*;
+            for kind in [
+                BridgePosted,
+                SecretUsed,
+                OutcomeUnknown,
+                WrittenToPty,
+                NoticeSent,
+                WebhookDelivered,
+            ] {
+                let claim = rtk_proto::Receipt::new(
+                    kind,
+                    receipt.subject().clone(),
+                    receipt.issuer(),
+                    now(),
+                )
+                .unwrap();
+                let claim = if kind == WrittenToPty {
+                    claim.delivered_by(rtk_types::WakeTier::C).unwrap()
+                } else {
+                    claim
+                };
+                let batch = rtk_proto::Receipts {
+                    receipts: vec![Signed::sign(claim, &bob_id.key).unwrap()],
+                };
+                assert_eq!(refused(&bob.call(&batch).await), Outcome::PolicyDenied);
+            }
+        }
         let invalid = rtk_proto::Receipts {
             receipts: vec![Signed::sign(future, &bob_id.key).unwrap()],
         };
@@ -2575,6 +2964,7 @@ async fn hold_before_automatic_expiry(env: Env) {
         rtk_types::RetentionClass::new(DurationMs::from_secs(10), Some(DurationMs::from_secs(10)))
             .unwrap();
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: hold,
     };
@@ -3265,6 +3655,19 @@ async fn pre_schedule_retention_deadlines_are_recovered_without_actor_writes() {
     retention_restart(true).await;
 }
 
+/// How many tasks a broker without traffic keeps. One without peers looks once, after its start, for
+/// proven revocations to apply, and that task ends by itself.
+async fn settled(broker: &TestBroker) -> usize {
+    let (mut tasks, mut unchanged) = (broker.running.tasks(), 0);
+    while unchanged < 5 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = broker.running.tasks();
+        unchanged = if now == tasks { unchanged + 1 } else { 0 };
+        tasks = now;
+    }
+    tasks
+}
+
 async fn retention_restart(pre_schedule: bool) {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
@@ -3273,7 +3676,7 @@ async fn retention_restart(pre_schedule: bool) {
         ..Start::default()
     };
     let (broker, _, _) = counting::start(&env, options()).await;
-    let baseline = broker.running.tasks();
+    let baseline = settled(&broker).await;
     let id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
     let space = create_space(&mut owner).await;
@@ -3293,6 +3696,7 @@ async fn retention_restart(pre_schedule: bool) {
     let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
     policy.generation = rtk_types::Generation(2);
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: rtk_types::RetentionClass::new(
             DurationMs::ZERO,
@@ -3345,7 +3749,7 @@ async fn retention_restart(pre_schedule: bool) {
     let (broker, primary, _) = counting::start(&env, options()).await;
     assert_eq!(env.journal_head(Db::Authority, scope).await, before);
     assert_eq!(
-        broker.running.tasks(),
+        settled(&broker).await,
         baseline,
         "startup must not load a future space actor"
     );
@@ -3960,6 +4364,25 @@ async fn expiry_reports(env: Env) {
             open_or_refusal(&alice.call(&message_with(header, space, 1, body)).await).unwrap();
         messages.push(accepted.annotation.statement.message_ref());
     }
+    // The author is a member but isn't a recipient.
+    let scope = rtk_proto::Scope::Space(space);
+    let before = env.journal_head(Db::Authority, scope).await;
+    let own = Receipt::new(
+        ReceiptKind::Burned,
+        ReceiptSubject::Message(messages[0]),
+        Issuer::Device(author.device),
+        clock.now(),
+    )
+    .unwrap();
+    open_or_refusal::<Accepted>(
+        &alice
+            .call(&Receipts {
+                receipts: vec![Signed::sign(own, &author.key).unwrap()],
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(env.journal_head(Db::Authority, scope).await, before);
     alice.close().await;
     // All three reached the transport. Only the last two have endpoint evidence.
     let _ = items_through(&mut bob, messages[2].seq.0, WAIT).await;
@@ -3992,13 +4415,26 @@ async fn expiry_reports(env: Env) {
             max: 10,
         })
         .await;
+    let first = signed(1, ReceiptKind::Burned);
     open_or_refusal::<Accepted>(
         &bob.call(&Receipts {
-            receipts: vec![signed(1, ReceiptKind::Burned)],
+            receipts: vec![first.clone()],
         })
         .await,
     )
     .unwrap();
+    let after = env.journal_head(Db::Authority, scope).await;
+    clock.advance(DurationMs::from_secs(1));
+    let later = signed(1, ReceiptKind::Burned);
+    assert_ne!(first, later);
+    open_or_refusal::<Accepted>(
+        &bob.call(&Receipts {
+            receipts: vec![later.clone(), later],
+        })
+        .await,
+    )
+    .unwrap();
+    assert_eq!(env.journal_head(Db::Authority, scope).await, after);
     bob.close().await;
     broker.stop().await;
     let broker = env.start(options()).await;
@@ -4031,6 +4467,8 @@ async fn expiry_reports(env: Env) {
                 assert_eq!(id, reader.device);
                 claim.verify(&reader.key.verifying_key()).unwrap();
                 assert_eq!(*target, messages[1]);
+                assert!(!recipient);
+                assert_eq!(claim, first);
                 recipient = true;
             }
         }
@@ -4050,6 +4488,76 @@ async fn expiry_reports(env: Env) {
             (messages[2].seq, vec![]),
         ])
     );
+    // Drain the primary copy, then rebuild from the authority journal.
+    let empty: KeptReports = open_or_refusal(
+        &alice
+            .call(&ReportsRead {
+                space,
+                taken: page.through,
+            })
+            .await,
+    )
+    .unwrap();
+    assert!(empty.reports.is_empty());
+    alice.close().await;
+    broker.stop().await;
+    let scope = SqlParam::Bytes(rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap());
+    for sql in [
+        "DELETE FROM journal_state WHERE kind='authority' AND scope=$1",
+        "DELETE FROM journal_progress WHERE kind='authority' AND scope=$1",
+    ] {
+        env.execute(Db::Primary, sql, std::slice::from_ref(&scope))
+            .await;
+    }
+    let broker = env.start(options()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let replay: KeptReports =
+        open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    assert_eq!(replay.reports.len(), 4);
+    assert!(replay.reports.contains(&Report::Receipt(first)));
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// PRD §13.9. A busy actor is no evidence of lost membership and no
+/// reason to disclose that a private space has an actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_actor_only_delays_members() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let owner = env.org.identity();
+    let member = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &member).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&member]).await;
+    let sent = send_text(&mut alice, space, 1, b"waiting").await;
+    let burn = burn_of(&owner, space, &sent);
+    let (entered, release) = primary.hold_next_authority_append(space);
+    let read = |space| rtk_proto::CursorRead {
+        space,
+        after: sent.annotation.statement.seq,
+        max: 0,
+    };
+    let check = async {
+        entered.await.unwrap();
+        for target in [space, rtk_types::SpaceId::from_bytes(random16())] {
+            assert_eq!(refused(&other.call(&read(target)).await), Outcome::NotFound);
+        }
+        assert_eq!(
+            refused(&bob.call(&read(space)).await),
+            Outcome::TargetUnavailable
+        );
+        release.send(()).unwrap();
+    };
+    let (reply, ()) = tokio::time::timeout(WAIT, async { tokio::join!(alice.call(&burn), check) })
+        .await
+        .unwrap();
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    assert!(bob.call(&read(space)).await.is::<rtk_proto::CursorEnd>());
+    other.close().await;
+    bob.close().await;
     alice.close().await;
     broker.stop().await;
 }

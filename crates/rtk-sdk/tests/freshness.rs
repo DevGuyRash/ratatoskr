@@ -227,6 +227,7 @@ async fn recovery_authority_needs_an_active_devices_signed_binding() {
             principal: alice.principal,
             new_key: replacement.verifying_key(),
             rotated_at: pki.now(),
+            old_key: None,
         },
         &recovery,
     )
@@ -422,4 +423,599 @@ async fn a_replayed_feed_cannot_refresh_kt_age() {
         member.endpoint.automation_paused(space).await.unwrap(),
         "replaying a head must not attest that it is current now"
     );
+}
+
+/// §3.9 and §20. Exercise the catalog through a real space, signed posture and
+/// time passing without a feed update. No observation is supplied by the test.
+#[tokio::test]
+async fn guarantee_failures_follow_posture_and_each_feed_deadline() {
+    use rtk_types::{ControllerSeparation, EnforcementClass, Param};
+
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let member = Member::enroll(&pki, 3521, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+
+    let initial = endpoint.checked_conditions(space).await.unwrap();
+    let host = initial.view("host-confidentiality", None).unwrap();
+    assert_ne!(host.states()["host-independent admission"], Some(true));
+    let report = endpoint
+        .explain_metadata(rtk_explain::explain::Target::Bound(Some(
+            Param::KtMaxStaleness,
+        )))
+        .await
+        .unwrap();
+    let Some(rtk_explain::explain::Item::Bound(bound)) = report.detail() else {
+        panic!("bound report")
+    };
+    assert_eq!(bound.observations[&space], Some(true));
+    assert!(bound.guarantees.is_empty());
+    for (id, condition) in [
+        ("direct-space-lock", "the space remains a direct space"),
+        (
+            "authority",
+            "the endpoint enforcement class supports the operation",
+        ),
+    ] {
+        let view = initial.view(id, None).unwrap();
+        assert_eq!(view.states()[condition], Some(false));
+        assert!(view.is_unavailable());
+    }
+
+    let separation = "controller separation exists for loosening";
+    assert_eq!(
+        initial.view("consent", None).unwrap().states()[separation],
+        Some(true)
+    );
+    let mut posture = pki
+        .posture(endpoint, 2, EnforcementClass::X0)
+        .await
+        .statement;
+    posture.declaration.controller_separation = ControllerSeparation::Cc3;
+    for location in &mut posture.controllers {
+        location.separation = ControllerSeparation::Cc3;
+        location.on_agent_host = true;
+    }
+    endpoint
+        .record_posture(rtk_proto::Signed::sign(posture, &pki.root).unwrap())
+        .await
+        .unwrap();
+    let changed = endpoint.checked_conditions(space).await.unwrap();
+    let consent = changed.view("consent", None).unwrap();
+    assert_eq!(consent.states()[separation], Some(false));
+    assert!(consent.is_unavailable());
+
+    let enrolled = clock.now();
+    for (minutes, parameter, ids) in [
+        (
+            5,
+            Param::RevocationFeedFreshness,
+            &[
+                "secrets-opacity-mediated-key-bound",
+                "secrets-use-policy-and-destination-pinning",
+            ][..],
+        ),
+        (15, Param::BurnSyncMaxStaleness, &["burn-and-expiry"][..]),
+        (
+            60,
+            Param::KtMaxStaleness,
+            &["host-confidentiality", "admission"][..],
+        ),
+    ] {
+        clock.set(enrolled.saturating_add(DurationMs::from_mins(minutes)));
+        let current = endpoint.checked_conditions(space).await.unwrap();
+        assert!(current.parameters[&parameter], "{parameter}");
+        clock.advance(DurationMs::from_millis(1));
+        let stale = endpoint.checked_conditions(space).await.unwrap();
+        for &id in ids {
+            let view = stale.view(id, None).unwrap();
+            assert_eq!(
+                view.states()[&format!("bound:{parameter}")],
+                Some(false),
+                "{id}"
+            );
+            assert_eq!(
+                view.unavailable.unwrap().outcome,
+                Some(Outcome::BoundViolated { parameter }),
+                "{id}"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Journal {
+    Intact,
+    Fork,
+    Gap,
+}
+
+fn offer_head(
+    broker: &common::SqliteBroker,
+    space: rtk_types::SpaceId,
+    through: rtk_types::Seq,
+    at: rtk_types::Timestamp,
+    journal: Journal,
+) {
+    use rtk_proto::{EntryHash, FeedHead, JournalHead, Scope};
+    use rtk_retention::feed::{BurnFeedHead, BurnFeedRecord};
+
+    let mut entries = Vec::new();
+    let position = match journal {
+        Journal::Intact | Journal::Fork => 0,
+        Journal::Gap => {
+            // The signed range skips position one.
+            entries.push(broker.signs(BurnFeedRecord {
+                head: JournalHead {
+                    scope: Scope::Space(space),
+                    position: 2,
+                    generation: rtk_types::Generation(1),
+                    hash: EntryHash([1; 32]),
+                },
+                prev_hash: EntryHash::GENESIS,
+                notice: None,
+                proof: None,
+            }));
+            2
+        }
+    };
+    let hash = if matches!(journal, Journal::Intact) {
+        [0; 32]
+    } else {
+        [1; 32]
+    };
+    broker.burn_sync_page(
+        space,
+        Ok(rtk_broker::burn_feed::Page {
+            query: rtk_broker::burn_feed::Query {
+                space,
+                after: 0,
+                nonce: [0; 32],
+            },
+            entries,
+            head: broker.signs(BurnFeedHead {
+                space,
+                journal: FeedHead { position, hash },
+                through,
+                at,
+            }),
+        }),
+    );
+}
+
+/// §19: the backup contains the first message. The device read both messages and synchronized
+/// burns before the loss. At startup it reads burns again before resuming the message stream.
+async fn return_with_shorter_log(journal: Journal) {
+    use rtk_sdk::{BrokerClient, SpaceState};
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3512, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(common::WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let send = async |text: &str| {
+        let id = endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        client.wait_accepted(id, common::WAIT).await.unwrap()
+    };
+    let backup = send("before backup").await;
+    let held = send("after backup").await;
+    assert!(backup < held);
+    offer_head(&broker, space, held, pki.now(), Journal::Intact);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+
+    broker.end_record(space, Some(backup));
+    offer_head(&broker, space, backup, pki.now(), journal);
+    let startup = BrokerClient::start_bootstrap(endpoint.clone(), broker.connector());
+    startup.connected(common::WAIT).await.unwrap();
+    startup.synchronize_burns().await.unwrap();
+    startup.close().await;
+    let trouble = endpoint.trouble(space).await.unwrap();
+    let conflict = match journal {
+        Journal::Intact => None,
+        Journal::Fork => Some("burn head fork"),
+        Journal::Gap => Some("authority-feed-gap-or-fork"),
+    };
+    if let Some(reason) = conflict {
+        assert_eq!(trouble.contradiction.unwrap().0.kind, reason);
+        assert!(trouble.regressions.is_empty());
+        assert_eq!(
+            endpoint.space_info(space).await.unwrap().state,
+            SpaceState::Contradicted
+        );
+        return;
+    }
+    assert!(trouble.contradiction.is_none(), "{trouble:?}");
+    assert!(endpoint.broker_regressed());
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    common::eventually(endpoint, || async { client.regressed() }).await;
+    let trouble = endpoint.trouble(space).await.unwrap();
+    assert_eq!(
+        trouble.regressions,
+        [(
+            rtk_sdk::Regression {
+                space: Some(space),
+                held: held.0,
+                broker: backup.0,
+            },
+            None
+        )]
+    );
+    assert_eq!(
+        endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn burn_sync_after_restore_reports_the_shorter_log() {
+    return_with_shorter_log(Journal::Intact).await;
+}
+
+#[tokio::test]
+async fn burn_sync_after_restore_still_detects_a_changed_journal() {
+    return_with_shorter_log(Journal::Fork).await;
+}
+
+#[tokio::test]
+async fn burn_sync_after_restore_still_detects_a_gap_in_the_journal() {
+    return_with_shorter_log(Journal::Gap).await;
+}
+
+/// §19: no item at the lost position ever reached this device. It knows only
+/// the length the sequencer signed. A different suffix cannot prove recovery.
+#[tokio::test]
+async fn signed_coverage_survives_restart_replay_and_replacement_messages() {
+    use rtk_sdk::{BrokerClient, ClientStatus, OutboxStatus};
+    use rtk_types::{RequestId, Seq};
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut member = Member::enroll(&pki, 3513, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(common::WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let first = endpoint
+        .send_text(space, thread, "kept".into())
+        .await
+        .unwrap();
+    let backup = client.wait_accepted(first, common::WAIT).await.unwrap();
+    let held = Seq(backup.0 + 1);
+    let offer = |through| offer_head(&broker, space, through, pki.now(), Journal::Intact);
+    offer(held);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+    member.reopen(&pki).await;
+    let endpoint = &member.endpoint;
+    assert_eq!(endpoint.space_info(space).await.unwrap().cursor, backup);
+    let startup = BrokerClient::start_bootstrap(endpoint.clone(), broker.connector());
+    startup.connected(common::WAIT).await.unwrap();
+    offer(backup);
+    startup.synchronize_burns().await.unwrap();
+    assert!(startup.regressed());
+    assert!(endpoint.broker_regressed());
+    startup.close().await;
+    let waiting = endpoint
+        .send_text(space, thread, "keep here".into())
+        .await
+        .unwrap();
+    member.reopen(&pki).await;
+    let endpoint = &member.endpoint;
+    assert!(endpoint.broker_regressed());
+    let loss = rtk_sdk::Regression {
+        space: Some(space),
+        held: held.0,
+        broker: backup.0,
+    };
+    for end in [backup, Seq(held.0 + 1)] {
+        if end > backup {
+            for id in [1, 2] {
+                broker
+                    .sequence_notice(
+                        space,
+                        rtk_broker::wire::Notice::BudgetSettled {
+                            request: RequestId::from_bytes([id; 16]),
+                            ledger: "tokens".into(),
+                            settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+                        },
+                        None,
+                    )
+                    .await;
+            }
+            offer(end);
+        }
+        let client = BrokerClient::start(endpoint.clone(), broker.connector());
+        common::eventually(endpoint, || async { client.regressed() }).await;
+        assert_eq!(
+            *client.status().borrow(),
+            ClientStatus::BrokerRegressed {
+                space,
+                held,
+                broker: backup
+            }
+        );
+        client.synchronize_burns().await.unwrap();
+        client.close().await;
+        let trouble = endpoint.trouble(space).await.unwrap();
+        assert!(trouble.contradiction.is_none());
+        assert_eq!(trouble.regressions, [(loss, None)]);
+        assert_eq!(endpoint.space_info(space).await.unwrap().cursor, backup);
+        assert_eq!(
+            endpoint.outbox_status(waiting).await.unwrap(),
+            OutboxStatus::Queued
+        );
+    }
+    let proposal = endpoint
+        .propose_acknowledgment(rtk_sdk::Acknowledge::Regression(Some(space)))
+        .await
+        .unwrap();
+    let shown = endpoint.proposal(proposal).await.unwrap().text;
+    assert!(
+        shown.contains(&format!("ended at sequence {}", backup.0)),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("up to sequence {}", held.0)),
+        "{shown}"
+    );
+    endpoint
+        .confirm_recovery(proposal, common::confirmed(&member, proposal).await)
+        .await
+        .unwrap();
+    assert!(!endpoint.broker_regressed());
+    assert_eq!(endpoint.loss_holding(waiting).await.unwrap(), Some(loss));
+}
+
+#[tokio::test]
+async fn a_shorter_feed_applied_directly_reports_the_loss_before_native_replay() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3514, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let head = |n| pki.burn_head(space, rtk_types::Seq(n));
+    endpoint
+        .apply_burn_feed(space, vec![], head(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint
+            .apply_burn_feed(space, vec![], head(4))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BrokerRecordRegressed
+    );
+    assert!(endpoint.broker_regressed());
+    offer_head(
+        &broker,
+        space,
+        rtk_types::Seq(3),
+        pki.now(),
+        Journal::Intact,
+    );
+    let client = rtk_sdk::BrokerClient::start_bootstrap(endpoint.clone(), broker.connector());
+    client.connected(common::WAIT).await.unwrap();
+    client.synchronize_burns().await.unwrap();
+    let trouble = endpoint.trouble(space).await.unwrap();
+    assert!(trouble.contradiction.is_none());
+    assert_eq!(
+        trouble.regressions,
+        [(
+            rtk_sdk::Regression {
+                space: Some(space),
+                held: 5,
+                broker: 3
+            },
+            None
+        )]
+    );
+    client.close().await;
+}
+
+/// A person's own space on `broker`, with the messages in it accepted.
+async fn written(
+    pki: &common::Pki,
+    broker: &common::SqliteBroker,
+    member: &Member,
+    texts: &[&str],
+) -> (
+    rtk_sdk::BrokerClient,
+    rtk_types::SpaceId,
+    rtk_types::ThreadId,
+    Vec<rtk_types::Seq>,
+) {
+    let endpoint = &member.endpoint;
+    let client = rtk_sdk::BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(common::WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let mut seqs = Vec::new();
+    for text in texts {
+        let id = endpoint
+            .send_text(space, thread, (*text).into())
+            .await
+            .unwrap();
+        seqs.push(client.wait_accepted(id, common::WAIT).await.unwrap());
+    }
+    (client, space, thread, seqs)
+}
+
+/// The person takes the loss of `space`; the text shown.
+async fn takes_loss(member: &Member, space: rtk_types::SpaceId) -> String {
+    let endpoint = &member.endpoint;
+    let proposal = endpoint
+        .propose_acknowledgment(rtk_sdk::Acknowledge::Regression(Some(space)))
+        .await
+        .unwrap();
+    let shown = endpoint.proposal(proposal).await.unwrap().text;
+    endpoint
+        .confirm_recovery(proposal, common::confirmed(member, proposal).await)
+        .await
+        .unwrap();
+    shown
+}
+
+/// §19: a device that knows only the signed length compares it before it sends anything, also when
+/// it has not read the burns again yet.
+#[tokio::test]
+async fn the_signed_length_holds_a_send_before_the_next_burn_sync() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3522, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let (client, space, thread, seqs) = written(&pki, &broker, &member, &["kept"]).await;
+    let held = rtk_types::Seq(seqs[0].0 + 1);
+    offer_head(&broker, space, held, pki.now(), Journal::Intact);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+    let id = endpoint
+        .send_text(space, thread, "waits".into())
+        .await
+        .unwrap();
+    let client = rtk_sdk::BrokerClient::start(endpoint.clone(), broker.connector());
+    common::eventually(endpoint, || async { client.regressed() }).await;
+    assert_eq!(
+        endpoint.outbox_status(id).await.unwrap(),
+        rtk_sdk::OutboxStatus::Queued
+    );
+    assert_eq!(
+        endpoint.trouble(space).await.unwrap().regressions,
+        [(
+            rtk_sdk::Regression {
+                space: Some(space),
+                held: held.0,
+                broker: seqs[0].0,
+            },
+            None
+        )]
+    );
+    client.close().await;
+}
+
+/// §19: the first report names everything the device knows of, so the shorter signed list that
+/// comes later says nothing new, and a loss the person took is not asked about again.
+#[tokio::test]
+async fn a_loss_the_person_took_is_not_asked_about_again() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3523, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let (client, space, _, seqs) = written(&pki, &broker, &member, &["one", "two"]).await;
+    let signed = rtk_types::Seq(seqs[1].0 + 1);
+    offer_head(&broker, space, signed, pki.now(), Journal::Intact);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+    broker.end_record(space, Some(seqs[0]));
+    let client = rtk_sdk::BrokerClient::start(endpoint.clone(), broker.connector());
+    common::eventually(endpoint, || async { client.regressed() }).await;
+    let shown = takes_loss(&member, space).await;
+    assert!(
+        shown.contains(&format!("up to sequence {}", signed.0)),
+        "{shown}"
+    );
+    // §19: what the acknowledgment means for reading, too.
+    assert!(
+        shown.contains("new messages of others are not shown there"),
+        "{shown}"
+    );
+    assert!(!endpoint.broker_regressed());
+    offer_head(&broker, space, seqs[0], pki.now(), Journal::Intact);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+    let trouble = endpoint.trouble(space).await.unwrap();
+    assert!(!endpoint.broker_regressed(), "{trouble:?}");
+    assert!(trouble.regressions[0].1.is_some());
+}
+
+/// §19: a broker that says itself that it lost messages of a space contradicts nobody. A device
+/// that has nothing more shows it as the server's loss, and sends nothing there until the broker
+/// signs a length again. The rest goes on.
+#[tokio::test]
+async fn a_space_the_server_closed_is_its_loss_and_opens_with_its_record() {
+    use rtk_sdk::OutboxStatus;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3525, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let (client, space, thread, seqs) = written(&pki, &broker, &member, &["kept"]).await;
+    let other = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    offer_head(
+        &broker,
+        other,
+        rtk_types::Seq(0),
+        pki.now(),
+        Journal::Intact,
+    );
+    broker.burn_sync_page(space, Err(Outcome::BrokerRecordRegressed));
+    client.synchronize_burns().await.unwrap();
+    assert!(client.regressed() && endpoint.broker_regressed());
+    let loss = rtk_sdk::Regression {
+        space: Some(space),
+        held: seqs[0].0,
+        broker: seqs[0].0,
+    };
+    let trouble = endpoint.trouble(space).await.unwrap();
+    assert!(trouble.contradiction.is_none(), "{trouble:?}");
+    assert_eq!(trouble.regressions, [(loss, None)]);
+    let waiting = endpoint
+        .send_text(space, thread, "waits".into())
+        .await
+        .unwrap();
+    let elsewhere = endpoint.space_info(other).await.unwrap().main_thread;
+    let sent = endpoint
+        .send_text(other, elsewhere, "goes on".into())
+        .await
+        .unwrap();
+    client.wait_accepted(sent, common::WAIT).await.unwrap();
+    let shown = takes_loss(&member, space).await;
+    assert!(shown.contains("The broker says"), "{shown}");
+    assert!(!endpoint.broker_regressed());
+    client.synchronize_burns().await.unwrap();
+    assert!(!endpoint.broker_regressed(), "taken, and not asked again");
+    assert_eq!(
+        endpoint.outbox_status(waiting).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    offer_head(&broker, space, seqs[0], pki.now(), Journal::Intact);
+    client.synchronize_burns().await.unwrap();
+    assert!(
+        endpoint
+            .trouble(space)
+            .await
+            .unwrap()
+            .regressions
+            .is_empty()
+    );
+    client.wait_accepted(waiting, common::WAIT).await.unwrap();
+    client.close().await;
 }

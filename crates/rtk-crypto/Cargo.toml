@@ -27,6 +27,7 @@ argon2.workspace = true
 zeroize.workspace = true
 subtle.workspace = true
 rand_core.workspace = true
+rand_core_10.workspace = true
 rand_chacha.workspace = true
 opaque-ke = { workspace = true, optional = true }
 ssh-key = { workspace = true, optional = true }

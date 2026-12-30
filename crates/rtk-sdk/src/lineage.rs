@@ -1,28 +1,36 @@
 //! Sender-authenticated lineage on every message and inherited classes on controlled derivations (PRD §14.8, §6.6 and §8.8).
+use std::collections::BTreeSet;
+
 use crate::endpoint::Ctx;
+use crate::receive::MessageRecord;
+use crate::space::SpaceRecord;
+use crate::store::Tx;
 use crate::{Compose, Result, SdkError};
-use rtk_proto::{HeaderBurnClass, MessageLineage, Payload, TrustFloor};
-use rtk_types::Outcome;
+use rtk_proto::{HeaderBurnClass, MessageLineage, Payload, SealedBody, TrustFloor};
+use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, RetentionClass, Timestamp};
+
+/// What `compose` is made of itself. The lineage names the sources of these as well. The target of a
+/// quote is not among them: a reply goes on without an excerpt that ended.
+pub(crate) fn direct(tx: &Tx<'_>, compose: &Compose) -> Result<BTreeSet<MessageRef>> {
+    let mut sources = compose.derived_from.clone();
+    let copied = compose.attachments.iter();
+    sources.extend(copied.filter_map(|attachment| attachment.source));
+    if let Some(parent) = compose.request.as_ref().and_then(|r| r.parent) {
+        sources.insert(crate::request::require(tx, compose.space, parent.0)?.message());
+    }
+    Ok(sources)
+}
 
 pub(crate) fn compose(
     ctx: &mut Ctx<'_>,
-    record: &crate::space::SpaceRecord,
+    record: &SpaceRecord,
     compose: &Compose,
     burn: &mut HeaderBurnClass,
 ) -> Result<MessageLineage> {
-    let mut sources = compose.derived_from.clone();
-    sources.extend(
-        compose
-            .attachments
-            .iter()
-            .filter_map(|attachment| attachment.source),
-    );
+    let mut sources = direct(ctx.tx, compose)?;
     // A bare reply references its target without copying content (§6.7).
     if compose.quote.is_some() {
         sources.extend(compose.reply_to);
-    }
-    if let Some(parent) = compose.request.as_ref().and_then(|r| r.parent) {
-        sources.insert(crate::request::require(ctx.tx, record.space, parent.0)?.message());
     }
     if sources.len() > 1024 {
         return Err(Outcome::Malformed.into());
@@ -46,7 +54,7 @@ pub(crate) fn compose(
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            crate::derivation::send_check(ctx, &compose.payload)?;
+            crate::derivation::check_export(ctx, &compose.payload)?;
         }
         crate::dispatch::retention_gate(ctx, reference)?.map_err(SdkError::Outcome)?;
         let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
@@ -55,12 +63,8 @@ pub(crate) fn compose(
         let source = crate::receive::held_body(ctx.tx, &held)?;
         result.derived_from.extend(source.lineage.derived_from);
         result.trust_floor = result.trust_floor.min(source.lineage.trust_floor);
-        classes.push(rtk_retention::derivatives::SourceClass {
-            source: reference,
-            sequenced_at: held.annotation.statement.delivered_at,
-            burn: held.header.statement.burn_class,
-            retention: held.header.statement.retention_class,
-        });
+        let from = crate::space::load(ctx.tx, reference.space)?;
+        classes.push(crate::space_management::source_class(ctx.tx, &from, &held)?);
     }
     if !classes.is_empty() {
         let at = rtk_retention::derivatives::made_at(&classes, ctx.now);
@@ -68,11 +72,11 @@ pub(crate) fn compose(
         let mut triggers = burn.triggers.triggers().to_vec();
         triggers.extend_from_slice(inherited.triggers());
         if let Some(ceiling) = retention.ceiling() {
-            triggers.push(rtk_types::BurnTrigger::AtTime {
+            triggers.push(BurnTrigger::AtTime {
                 at: at.saturating_add(ceiling),
             });
         }
-        burn.triggers = rtk_types::BurnClass::new(triggers);
+        burn.triggers = BurnClass::new(triggers);
         let envelope = record.policy.envelope()?;
         if envelope.retention.floor() < retention.floor() {
             return Err(Outcome::BurnConflictsRetentionFloor.into());
@@ -82,6 +86,74 @@ pub(crate) fn compose(
         return Err(Outcome::Malformed.into());
     }
     Ok(result)
+}
+
+fn held(tx: &Tx<'_>, source: MessageRef) -> Result<Option<MessageRecord>> {
+    let held = crate::receive::message(tx, source.space, source.seq)?;
+    Ok(held.filter(|held| held.reference() == source))
+}
+
+/// The end that `body` takes from its sources, once more when it is sealed: the ceiling can have come
+/// or fallen while it waited (§8.3, §8.8). A source that is not here any more leaves what was found
+/// when `body` was queued. `made_of` are the [`direct`] ones: without one of them, or the quoted one,
+/// `body` is not sent. `retention` is what its header will name.
+pub(crate) fn renew(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    (body, made_of): (&SealedBody, &BTreeSet<MessageRef>),
+    retention: RetentionClass,
+    burn: &mut HeaderBurnClass,
+) -> Result<()> {
+    if crate::state_control::lasts(&body.payload) {
+        return Ok(());
+    }
+    let signed = crate::space::header_generation(ctx.tx, record)?;
+    let mut end: Option<Timestamp> = None;
+    for source in body.lineage.derived_from.union(made_of) {
+        if made_of.contains(source) && crate::derivation::burned_everywhere(ctx.tx, *source)? {
+            return Err(Outcome::TargetBurned.into());
+        }
+        let Some(held) = held(ctx.tx, *source)? else {
+            continue;
+        };
+        let Some(from) = crate::space::find(ctx.tx, source.space)? else {
+            continue;
+        };
+        let mut rules = vec![from.policy.envelope()?];
+        if source.space == record.space {
+            // The members judge a quote by these, which can be older.
+            rules.extend(crate::space::rules_at(ctx.tx, record, signed)?);
+        }
+        for rules in rules {
+            let header = &held.header.statement;
+            let kept = crate::space_management::envelope_under(ctx.tx, rules, header)?;
+            let Some(ceiling) = kept.retention.ceiling() else {
+                continue;
+            };
+            let at = held
+                .annotation
+                .statement
+                .delivered_at
+                .saturating_add(ceiling);
+            if at > ctx.now {
+                end = Some(end.map_or(at, |end| end.min(at)));
+            } else if made_of.contains(source)
+                || (body.quote.is_some() && body.reply_to == Some(*source))
+            {
+                return Err(Outcome::TargetBurned.into());
+            }
+        }
+    }
+    if let Some(at) = end {
+        let triggers = burn.triggers.triggers().iter().copied();
+        burn.triggers = BurnClass::new(triggers.chain([BurnTrigger::AtTime { at }]));
+        let envelope = rtk_retention::policy::Envelope {
+            retention,
+            ..record.policy.envelope()?
+        };
+        rtk_retention::policy::check_send(&envelope, burn, ctx.now)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check(

@@ -4,7 +4,7 @@
 //! The authority journal alone cannot show that. The broker signs what it says of it, and one that
 //! leaves an entry out signs that nothing is missing. So the device that made a secret says in the
 //! space itself which of its secrets stand and which are over: at once when that changes, and
-//! again every [`RENEWED`] while one stands. A holder uses somebody else's secret only on a word
+//! again every [`RENEWED`] while one stands. A holder uses another device's secret only on a word
 //! that names it and is no older than [`SECRET_WORD_LASTS`].
 //!
 //! * **An entry left out of the journal** changes nothing: the word says the same end, sealed.
@@ -24,11 +24,11 @@
 //! nothing happened, and hides from the holders everything the ending device sends, keeps the secret
 //! in use until it expires. So does one that hides a burn by somebody else from everybody.
 //!
-//! A person's own other devices apply the word and need none to go on using a secret, or a lost device
-//! would take the person's own secrets with it.
+//! Only the device that made the secret can proceed without that word. Losing
+//! that device leaves its copies waiting once its last word runs out.
 use crate::endpoint::Ctx;
 use crate::outbox::{self, EntryState};
-use crate::secret_standing::{self, GivenSecret, SecretEnd, SecretGift};
+use crate::secret_standing::{self, SecretEnd, SecretGift};
 use crate::space::SpaceRecord;
 use crate::store::Tx;
 use crate::{Compose, Endpoint, OutboxId, Result};
@@ -54,6 +54,15 @@ const END_HEARD: &str = "secret-end-heard";
 const GIVEN: &str = "secret-word-given";
 /// The secrets this device ended, whichever device of its principal made them.
 const ENDED_HERE: &str = "secret-ended-here";
+
+/// The parts of a word waiting for a local record to become readable.
+const RETRY: &str = "secret-word-retry";
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Claim {
+    End(Option<Generation>),
+    Stands(Generation, Option<Timestamp>),
+}
 
 /// What one device knows of its principal's secrets in a space.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +110,7 @@ fn ended_key(space: SpaceId, handle: SecretHandleId) -> Vec<u8> {
 
 /// This device came into the space, or founded it: no word of an earlier stay counts.
 pub(crate) fn joined(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete_prefix(RETRY, space.as_bytes())?;
     tx.delete_prefix(HEARD, space.as_bytes())?;
     tx.delete_prefix(END_HEARD, space.as_bytes())?;
     tx.delete(GIVEN, space.as_bytes())
@@ -126,39 +136,72 @@ pub(crate) fn vouched(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<bool> {
 /// Take in the word of `device`, delivered at `delivered`. It ends only what `sender` gave, and
 /// vouches only for what that same device made.
 pub(crate) fn receive(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
-    (sender, device): (PrincipalId, DeviceId),
+    from: (PrincipalId, DeviceId),
     delivered: Timestamp,
     bytes: &[u8],
 ) -> Result<()> {
     let Word { at, state } = rtk_codec::from_slice(bytes)?;
     let ahead = at > delivered.saturating_add(crate::governance::CLOCK_SKEW);
-    let at = at.min(delivered);
-    let given = secret_standing::given_by(ctx, space, sender)?;
-    for (handle, through) in state.ended {
-        if given.contains_key(&handle) {
-            secret_standing::revoked(ctx, space, handle, sender, through)?;
-            ctx.tx
-                .put(END_HEARD, &heard_key(space, handle, device), &through)?;
+    let at = (!ahead).then_some(at.min(delivered));
+    let ended = state
+        .ended
+        .into_iter()
+        .map(|(h, through)| (h, Claim::End(through)));
+    let stands = state
+        .stands
+        .into_iter()
+        .map(|(h, generation)| (h, Claim::Stands(generation, at)));
+    for (handle, claim) in ended.chain(stands) {
+        if crate::secret_proof::apart(ctx, |ctx| hear(ctx, space, from, handle, claim))?.is_none() {
+            let entry = (space, from, handle, claim);
+            let digest = rtk_proto::tagged_digest("ratatoskr.secret.word-retry", &entry)?;
+            let renewal = u8::from(matches!(claim, Claim::Stands(..)));
+            let key = [
+                space.as_bytes().as_slice(),
+                from.1.as_bytes(),
+                &[renewal],
+                &digest,
+            ]
+            .concat();
+            ctx.tx.put(RETRY, &key, &entry)?;
         }
     }
-    for (handle, generation) in state.stands {
-        let made = |given: &GivenSecret| given.gift.device == device;
-        if !given.get(&handle).is_some_and(|all| all.iter().any(made)) {
-            continue;
+    Ok(())
+}
+
+fn hear(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    (sender, device): (PrincipalId, DeviceId),
+    handle: SecretHandleId,
+    claim: Claim,
+) -> Result<()> {
+    let gifts = secret_standing::gifts(ctx, space, handle)?;
+    let mut given = gifts.iter().filter(|row| row.gift.creator == sender);
+    let key = heard_key(space, handle, device);
+    match claim {
+        Claim::End(through) => {
+            if given.next().is_some() {
+                secret_standing::revoked(ctx, space, handle, sender, through)?;
+                ctx.tx.put(END_HEARD, &key, &through)?;
+            }
         }
-        if let Some(before) = generation.0.checked_sub(1).filter(|before| *before > 0) {
-            secret_standing::revoked(ctx, space, handle, sender, Some(Generation(before)))?;
-        }
-        if ahead {
-            continue;
-        }
-        // One read from a bundle may be older than what is known.
-        let key = heard_key(space, handle, device);
-        let known: Option<(Generation, Timestamp)> = ctx.tx.get(HEARD, &key)?;
-        if known.is_none_or(|known| known < (generation, at)) {
-            ctx.tx.put(HEARD, &key, &(generation, at))?;
+        Claim::Stands(generation, at) => {
+            if !given.any(|row| row.gift.device == device) {
+                return Ok(());
+            }
+            if let Some(before) = generation.0.checked_sub(1).filter(|before| *before > 0) {
+                secret_standing::revoked(ctx, space, handle, sender, Some(Generation(before)))?;
+            }
+            if let Some(at) = at {
+                // A bundle or a delayed renewal may be older than what is known.
+                let known: Option<(Generation, Timestamp)> = ctx.tx.get(HEARD, &key)?;
+                if known.is_none_or(|known| known < (generation, at)) {
+                    ctx.tx.put(HEARD, &key, &(generation, at))?;
+                }
+            }
         }
     }
     Ok(())
@@ -170,6 +213,14 @@ pub(crate) fn unread(ctx: &Ctx<'_>, header: &PublicHeader) -> Result<()> {
     if header.kind != Kind::Control || header.audience != Audience::ThreadSubscribers {
         return Ok(());
     }
+    // A delayed renewal of this device must not restore the word the gap invalidated.
+    let prefix = [
+        header.space.as_bytes().as_slice(),
+        header.sender_device.as_bytes(),
+        &[1],
+    ]
+    .concat();
+    ctx.tx.delete_prefix(RETRY, &prefix)?;
     let heard: Vec<(Vec<u8>, (Generation, Timestamp))> =
         ctx.tx.scan(HEARD, header.space.as_bytes())?;
     for (key, _) in heard {
@@ -191,12 +242,20 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         let made_here = newest.device == ctx.inner.device;
         let held_elsewhere = given.iter().any(|given| {
             ctx.now < given.gift.expires
-                && given.recipients.iter().any(|to| *to != given.gift.device)
+                && (given.onward || given.recipients.iter().any(|to| *to != given.gift.device))
         });
         if !held_elsewhere || !made_here && !ctx.tx.exists(ENDED_HERE, &ended_key(space, handle))? {
             continue;
         }
-        match secret_standing::end(ctx, &newest, &given)? {
+        let end = match secret_standing::end(ctx, &newest, &given) {
+            Ok(end) => end,
+            // Nothing is said of it. The ends of the others go out all the same.
+            Err(error) => {
+                tracing::warn!(target: "rtk_sdk", %handle, %error, "whether a given secret stands cannot be told");
+                continue;
+            }
+        };
+        match end {
             Some(SecretEnd::Outside) => {}
             Some(SecretEnd::Revoked { .. }) => {
                 state.ended.insert(handle, None);
@@ -243,7 +302,8 @@ fn due(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Due> {
             return Ok(Due::Nothing);
         }
     }
-    if state.stands.is_empty() || secret_standing::read_lately(ctx, record)? {
+    let recent = secret_standing::read_lately(ctx, record)?;
+    if state.stands.is_empty() || recent {
         return Ok(Due::Now(state));
     }
     // An end waits for nothing.
@@ -311,7 +371,16 @@ impl Endpoint {
     pub async fn vouch_for_secrets(&self) -> Result<Vec<OutboxId>> {
         let given = self
             .run(|ctx| {
-                let mut given = Vec::new();
+                ctx.recover_records(RETRY, |ctx, key| {
+                    let (space, from, handle, claim) =
+                        ctx.tx.require(RETRY, key, "delayed word")?;
+                    hear(ctx, space, from, handle, claim)?;
+                    ctx.tx.delete(RETRY, key)
+                })?;
+                let mut given = crate::secret_proof::keep(ctx)?
+                    .into_iter()
+                    .map(|id| (id, true))
+                    .collect::<Vec<_>>();
                 for space in secret_standing::spaces_given_in(ctx, ctx.principal()?)? {
                     given.extend(give(ctx, space)?);
                 }
@@ -329,6 +398,9 @@ impl Endpoint {
     /// the end of.
     pub async fn vouching_waits(&self) -> Result<bool> {
         self.run(|ctx| {
+            if crate::secret_proof::waits_for_read(ctx)? {
+                return Ok(true);
+            }
             for space in secret_standing::spaces_given_in(ctx, ctx.principal()?)? {
                 if let Some(record) = crate::space::find(ctx.tx, space)?
                     && record.is_operational()

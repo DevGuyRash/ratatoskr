@@ -8,15 +8,15 @@ use rand_core::OsRng;
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_custodian::{
     CellKind,
-    protocol::{GateAnswer, GateCall, GateFacts, UseCall},
+    protocol::{GateAnswer, GateCall, UseCall},
 };
-use rtk_proto::{Signed, UseEffect, UseRequest};
+use rtk_proto::{UseEffect, UseRequest};
 use rtk_secrets::policy::UseClause;
 use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A cell attestation lasts this long and is renewed a minute before it lapses.
-const CELL_LIFETIME: DurationMs = DurationMs::from_mins(15);
+use rtk_sdk::secret_driver::bound::CELL_LIFETIME;
 
 /// The custodian as a use reaches it: the daemon's custodian peer, or a platform transport's
 /// gate.
@@ -52,8 +52,16 @@ pub(crate) async fn require_path(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
     clause: &UseClause,
+    budget: rtk_secrets::budget::BudgetMode,
     path: rtk_types::EnforcementClass,
 ) -> Result<()> {
+    endpoint
+        .require_mechanisms(crate::ops::withdrawal::use_mechanisms(
+            &clause.form,
+            budget,
+        )?)
+        .await
+        .map_err(crate::ops::domain)?;
     require_member(endpoint, space).await?;
     let limits = endpoint
         .secret_delivery_constraints(space)
@@ -89,6 +97,7 @@ pub(crate) async fn require_member(
 }
 
 struct Cell {
+    id: rtk_secrets::CellId,
     key: SigningKey,
     attestation: Vec<u8>,
     valid_until: Timestamp,
@@ -102,26 +111,9 @@ pub(crate) struct BoundUses {
     cells: tokio::sync::Mutex<BTreeMap<rtk_types::PrincipalId, Cell>>,
     /// The generations the custodian was handed in this process; it keeps them across restarts.
     held: tokio::sync::Mutex<BTreeSet<(SecretHandleId, rtk_types::Generation)>>,
-    /// The uses whose controller's grant is on the custodian's record (PRD §7.11 D4).
-    #[cfg(feature = "notify")]
-    granted: std::sync::Mutex<BTreeSet<(SecretHandleId, String)>>,
 }
 
 impl BoundUses {
-    #[cfg(feature = "notify")]
-    pub(crate) fn recorded(&self, use_: &(SecretHandleId, String)) -> bool {
-        self.granted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(use_)
-    }
-    #[cfg(feature = "notify")]
-    pub(crate) fn record(&self, use_: (SecretHandleId, String)) {
-        self.granted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(use_);
-    }
     /// The custodian holds the credential an activation made. Activation leaves the secret
     /// message with this endpoint, and a custodian answers a use only for a handle it was handed
     /// (PRD §7.11 S1: the creator's endpoint delivers the message to its own custodian). Handing
@@ -188,7 +180,7 @@ impl BoundUses {
             })
             .await
             .map_err(|error| Error::refused(error.outcome(), "execution cell"))?;
-        let GateAnswer::Cell { attestation, .. } = answer else {
+        let GateAnswer::Cell { attestation, cell } = answer else {
             return Err(match answer {
                 GateAnswer::Refused(outcome) => Error::refused(outcome, "execution cell"),
                 _ => Error::malformed("execution cell reply"),
@@ -197,12 +189,27 @@ impl BoundUses {
         cells.insert(
             principal,
             Cell {
+                id: cell,
                 key: key.clone(),
                 attestation: attestation.clone(),
                 valid_until,
             },
         );
         Ok((key, attestation))
+    }
+
+    /// A direct use owns these cells until its last possible release. Their
+    /// keys are never reused, even if the custodian is no longer reachable.
+    pub(crate) async fn finish(&self, gate: &impl UseGate) {
+        let cells = std::mem::take(&mut *self.cells.lock().await);
+        for cell in cells.into_values() {
+            if !matches!(
+                gate.ask(GateCall::DestroyCell { cell: cell.id }).await,
+                Ok(GateAnswer::Done)
+            ) {
+                tracing::warn!("secret execution cell cleanup was not confirmed");
+            }
+        }
     }
 
     /// The signed call for one use of the clause `name` of the secret `handle`, with the
@@ -235,8 +242,31 @@ impl BoundUses {
             matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }),
         )?;
         crate::secret_ends::require_standing(&runtime, record.gift).await?;
-        require_path(endpoint, record.space, clause, context.classes.enforcement).await?;
+        require_path(
+            endpoint,
+            record.space,
+            clause,
+            record.policy.budget.mode,
+            context.classes.enforcement,
+        )
+        .await?;
         self.hold(gate, handle, &record).await?;
+        if let Err(error) = crate::secret_reception::carry_feed(
+            &runtime,
+            gate,
+            handle,
+            record.policy.carry_key.as_ref().map(|_| record.gift),
+        )
+        .await
+        {
+            #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+            if error.outcome() == Outcome::PolicyInputStale
+                && let Some(peer) = context.custodian.as_ref()
+            {
+                return Err(peer.refusal(Outcome::PolicyInputStale));
+            }
+            return Err(error);
+        }
         // Once: the lock it takes may be held while something waits for the broker.
         if !record.facts.held_before {
             secret_state::note_held(&context.state_dir, handle, record.policy.generation).await?;
@@ -254,23 +284,19 @@ impl BoundUses {
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
             (record.space, rtk_types::RequestId::from_bytes(id))
         });
-        let passport = Signed::sign(
-            UseRequest {
-                handle,
-                use_name: clause.name.clone(),
-                parameters,
-                space,
-                request_id,
-                effect,
-                clause: clause.name.clone(),
-                nonce,
-                cell_key: key.verifying_key(),
-                attestation,
-                on_behalf_of: behalf,
-            },
-            &key,
-        )
-        .map_err(|error| Error::refused(error.outcome(), "credential passport"))?;
+        let request = UseRequest {
+            handle,
+            use_name: clause.name.clone(),
+            parameters,
+            space,
+            request_id,
+            effect,
+            clause: clause.name.clone(),
+            nonce,
+            cell_key: key.verifying_key(),
+            attestation,
+            on_behalf_of: behalf,
+        };
         let revoked = runtime.revoked_among(record.sources.clone()).await?;
         let token = record.credential(
             runtime.policy_keys(false).await?.as_ref(),
@@ -278,23 +304,17 @@ impl BoundUses {
             key.verifying_key().to_bytes(),
             now,
         )?;
-        let call = UseCall {
-            passport,
+        let call = rtk_sdk::secret_driver::bound::signed_call(
+            &key,
+            request,
+            state,
+            context.classes.enforcement,
+            revoked,
+            record.grant(&clause.name).cloned(),
             token,
-            facts: GateFacts {
-                model_reservation: None,
-                caller_is_agent: state.caller_is_agent,
-                enforcement: context.classes.enforcement,
-                authority_allowed: state.authority_allowed,
-                approvals_satisfied: state.approvals_satisfied,
-                andon_clear: state.andon_clear,
-                revoked: [state.revoked, revoked].concat(),
-                revocation_as_of: state.revocation_as_of,
-                grant: record.grant(&clause.name).cloned(),
-            },
-            content: content.map(Into::into),
-            register: None,
-        };
+            content,
+        )
+        .map_err(crate::ops::domain)?;
         Ok((call, record))
     }
 }
@@ -328,6 +348,8 @@ mod tests {
         let expires = now.saturating_add(DurationMs::from_hours(1));
         let seed = zeroize::Zeroizing::new([2; 32]);
         secret_state::Received {
+            sources: vec![],
+            disclosure: Default::default(),
             gift: rtk_sdk::SecretGift {
                 space,
                 handle,
@@ -394,6 +416,7 @@ mod tests {
                 require_charged: false,
                 require_attested: false,
                 q_l: None,
+                carry_key: None,
                 revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
             },
             payload: Some(rtk_proto::SecretPayload {
@@ -411,12 +434,13 @@ mod tests {
                 authority: None,
             }),
             facts: rtk_custodian::protocol::AcceptFacts {
+                repair: None,
+                standing: None,
                 creator_root: rtk_policy::CapabilityIssuer::from_bytes(&seed)
                     .root()
                     .unwrap(),
                 space,
                 sequencer: None,
-                twin_of: None,
                 origin: rtk_proto::IngestOrigin::Import,
                 relay_signers: Vec::new(),
                 activation: None,
@@ -470,6 +494,7 @@ mod tests {
                     delegate: DelegateClass::D2,
                     basis: rtk_api::dto::ClassBasis::Declared,
                     s2_guidance: None,
+                    x2_unavailable: None,
                     unavailable: vec![],
                 },
                 running: vec![],

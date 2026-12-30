@@ -7,6 +7,9 @@ use rtk_types::{HasOutcome, Outcome, Seq, SpaceId, Timestamp};
 
 /// Burns that could not be judged for good yet, by space and the time they were decided.
 const UNVERIFIED: &str = "burn-unverified";
+/// Last contiguous journal position read with receipts and close statements.
+/// An ordinary page advances the burn feed without carrying this evidence.
+const EVIDENCE_THROUGH: &str = "closed-burn-evidence-through";
 /// Messages said to be burned that no complete pass of the feed settled: nothing discloses them.
 const PENDING: &str = "native-burn-pending";
 /// What is known of a burn in [`UNVERIFIED`], by message.
@@ -39,9 +42,11 @@ enum Judged {
     Contradicted,
 }
 
-/// Judge `entry` by the state here. `reached`: the log is applied up to the burn, so that what is
-/// missing here was missing then.
-fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, reached: bool) -> Result<Judged> {
+/// Judge `entry` by the state here. What is missing where the log is applied up to the burn was
+/// missing then. Where the broker lost a part of the log, what is missing may be in that part: a
+/// burn that cannot be checked then waits, and hides the message until the log is back.
+fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, log: Log) -> Result<Judged> {
+    let reached = log == Log::Reached;
     let Some((tombstone, annotation)) = &entry.statement.proof else {
         return Ok(Judged::Verified(None));
     };
@@ -56,6 +61,13 @@ fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, reached: bool) -> Res
         });
     }
     match crate::facts::verify_tombstone_with(ctx, tombstone, Some(annotation)) {
+        Ok(None)
+            if !reached
+                && (log == Log::Ended || closed(ctx.tx, space)?)
+                && !passed(ctx, space, tombstone.statement.time)? =>
+        {
+            Ok(Judged::Waits)
+        }
         Ok(verified) => Ok(Judged::Verified(verified.map(Box::new))),
         // The log says who may burn. Until it is applied up to the burn, a right given since may
         // be missing here.
@@ -83,6 +95,11 @@ fn refuse(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, seq: Seq) -> Result<
 /// Whether the log is applied past everything decided at `time`.
 pub(crate) fn passed(ctx: &Ctx<'_>, space: SpaceId, time: Timestamp) -> Result<bool> {
     Ok(crate::receive::applied_until(ctx.tx, space)?.is_some_and(|at| at > time))
+}
+
+/// Whether any burn arrived ahead of the log and still waits for it.
+pub(crate) fn any_waiting(tx: &crate::store::Tx<'_>) -> Result<bool> {
+    tx.any_with_prefix(WAITING, &[])
 }
 
 /// Whether a burn that arrived ahead of the log hides this message until the log gets there.
@@ -152,8 +169,7 @@ fn commit(
     if let Some(annotation) = annotation {
         ctx.tx.put("burn-annotation", &key, annotation)?;
     }
-    crate::receive::apply_burn_notice(ctx, &notice)?;
-    ctx.tx.put(kind::BURN, &key, &notice)
+    crate::receive::apply_burn_notice(ctx, &notice)
 }
 
 fn unverified(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, Entry)>> {
@@ -179,19 +195,32 @@ pub(crate) fn catch_up(ctx: &mut Ctx<'_>, space: SpaceId, at: Timestamp) -> Resu
             break;
         }
         // A contradiction stops the space, and the message shows again.
-        let _ = settle_one(ctx, space, &key, &entry, true)?;
+        let _ = settle_one(ctx, space, &key, &entry, Log::Reached)?;
         after = Some(key);
     }
     Ok(())
 }
 
-/// Judge one waiting burn for good if the log got there (`reached`), or if it waited for a day.
+/// How far the log of a space is applied, for a burn that waits for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Log {
+    /// What comes may still say who had the right to burn.
+    GoesOn,
+    /// It is applied up to the burn.
+    Reached,
+    /// All that the broker still has is applied, and it takes nothing new (§19). Nothing that comes
+    /// can say more, so a right this device knows of counts now. One it does not know of may be in
+    /// what the broker lost, and is no contradiction.
+    Ended,
+}
+
+/// Judge one waiting burn for good if the log got there or ended, or if it waited for a day.
 fn settle_one(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     key: &[u8],
     entry: &Entry,
-    reached: bool,
+    log: Log,
 ) -> Result<std::result::Result<(), Outcome>> {
     entry
         .verify(&crate::sequencer::key(ctx, space)?)
@@ -208,10 +237,10 @@ fn settle_one(
             .is_some_and(|waiting| {
                 waiting.authorized && ctx.now >= waiting.since.saturating_add(LONGEST_WAIT)
             });
-        if !reached && !overdue && !passed(ctx, space, tombstone.statement.time)? {
+        if log == Log::GoesOn && !overdue && !passed(ctx, space, tombstone.statement.time)? {
             return Ok(Ok(()));
         }
-        match judge(ctx, space, entry, reached)? {
+        match judge(ctx, space, entry, log)? {
             Judged::Verified(Some(verified)) => commit(ctx, space, &verified, Some(annotation))?,
             Judged::Verified(None) => {}
             Judged::Waits => return Ok(Ok(())),
@@ -230,16 +259,189 @@ fn settle_one(
 }
 
 /// Judge again what waited.
-pub(crate) fn settle(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-) -> Result<std::result::Result<(), Outcome>> {
+fn settle(ctx: &mut Ctx<'_>, space: SpaceId, log: Log) -> Result<std::result::Result<(), Outcome>> {
     for (key, entry) in unverified(ctx, space)? {
-        if let Err(outcome) = settle_one(ctx, space, &key, &entry, false)? {
+        if let Err(outcome) = settle_one(ctx, space, &key, &entry, log)? {
             return Ok(Err(outcome));
         }
     }
     Ok(Ok(()))
+}
+
+/// How long the broker last signed the log of `space` to be, as far as this device keeps it.
+pub(crate) fn signed_length(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Seq> {
+    Ok(tx
+        .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, space.as_bytes())?
+        .and_then(|feed| feed.confirmed_head().map(|head| head.through))
+        .unwrap_or_default())
+}
+
+/// Why the last replay of the burns of `space` failed, if it did.
+const FAILED: &str = "burn-sync-error";
+
+/// Whether burns of `space` may still be unknown here that a later replay brings. A broker that
+/// says that it lost messages there signs no such list any more: nothing is waited for, and the
+/// space itself is held (§19).
+pub(crate) fn unread(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(tx
+        .get::<Outcome>(FAILED, space.as_bytes())?
+        .is_some_and(|outcome| outcome != Outcome::BrokerRecordRegressed))
+}
+
+/// Whether the broker said at the last replay that it lost messages of `space`.
+pub(crate) fn closed(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(tx.get::<Outcome>(FAILED, space.as_bytes())? == Some(Outcome::BrokerRecordRegressed))
+}
+
+/// Judge again what waited, with nothing new to go by but the time.
+pub(crate) fn settle_overdue(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+) -> Result<std::result::Result<(), Outcome>> {
+    settle(ctx, space, Log::GoesOn)
+}
+
+/// The log of `space` was read to its end: carry out the deletions of a space that its broker
+/// closed, for which nothing more comes. Returns whether it did close it.
+pub(crate) fn read_to_end(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let closed = closed(ctx.tx, space)?;
+    if closed {
+        // A contradiction is recorded with the space, like one that a replay finds.
+        let _ = settle(ctx, space, Log::Ended)?;
+    }
+    Ok(closed)
+}
+
+/// One page of a space's deletions, as the broker signed it.
+enum Answer {
+    Whole(rtk_proto::Signed<rtk_broker::burn_feed::Page>),
+    /// The broker lost messages of the space, and signs no length of its log.
+    Closed(rtk_proto::Signed<rtk_broker::burn_feed::ClosedPage>),
+}
+
+/// What both kinds of page say.
+struct Read<'a> {
+    query: &'a rtk_broker::burn_feed::Query,
+    entries: &'a [Entry],
+    journal: rtk_proto::FeedHead,
+    at: Timestamp,
+}
+
+impl Answer {
+    fn read(&self, key: &rtk_crypto::VerifyingKey) -> Result<Read<'_>> {
+        Ok(match self {
+            Self::Whole(page) => {
+                let page = page.verify(key)?;
+                let head = page.head.verify(key)?;
+                Read {
+                    query: &page.query,
+                    entries: &page.entries,
+                    journal: head.journal,
+                    at: head.at,
+                }
+            }
+            Self::Closed(page) => {
+                let page = page.verify(key)?;
+                let head = page.head.verify(key)?;
+                Read {
+                    query: &page.query,
+                    entries: &page.entries,
+                    journal: head.journal,
+                    at: head.at,
+                }
+            }
+        })
+    }
+
+    /// Take what the deletions on this page follow from, where the log that held it is lost. The
+    /// caller has verified the page. It is checked like what comes with the log.
+    fn take_evidence(&self, ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+        use rtk_broker::burn_feed::Evidence;
+        let Self::Closed(page) = self else {
+            return Ok(());
+        };
+        for evidence in &page.statement.evidence {
+            match evidence {
+                Evidence::Acknowledged {
+                    target,
+                    acknowledgments,
+                } => {
+                    if target.space != space {
+                        return Err(Outcome::Malformed.into());
+                    }
+                    // Receipts that seem to be missing contradict nobody: a removal that this
+                    // device cannot have read may explain it. So they stand behind everything.
+                    let behind = Seq(u64::MAX);
+                    let at = page.statement.head.statement.at;
+                    crate::acknowledgment::receive(ctx, behind, at, *target, acknowledgments)?;
+                }
+                Evidence::SpaceClosed { header, annotation } => {
+                    crate::space_close::prove(ctx, space, annotation, header)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The last page was applied: check its head and record a loss it shows.
+    fn finish(
+        &self,
+        ctx: &mut Ctx<'_>,
+        feed: &mut rtk_retention::feed::BurnFeed,
+        key: &rtk_crypto::VerifyingKey,
+    ) -> Result<Option<crate::Regression>> {
+        match self {
+            Self::Whole(page) => finish(ctx, feed, &page.statement.head),
+            Self::Closed(page) => {
+                feed.finish_closed(&page.statement.head, key, ctx.now)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn keep_as_evidence(&self, ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+        match self {
+            Self::Whole(page) => ctx.tx.put("burn-head-conflict", space.as_bytes(), page),
+            Self::Closed(page) => ctx.tx.put("burn-head-conflict", space.as_bytes(), page),
+        }
+    }
+}
+
+/// Commit a verified authority replay even when the ordinary message log is
+/// shorter (§19). Save its loss in the same transaction as the feed cursor.
+pub(crate) fn finish(
+    ctx: &Ctx<'_>,
+    feed: &mut rtk_retention::feed::BurnFeed,
+    head: &rtk_proto::Signed<rtk_retention::feed::BurnFeedHead>,
+) -> Result<Option<crate::Regression>> {
+    let space = feed.space();
+    let key = crate::sequencer::key(ctx, space)?;
+    match feed.finish_sync(head, &key, ctx.now) {
+        Ok(()) => Ok(None),
+        Err(rtk_retention::Error::Refused(Outcome::BrokerRecordRegressed)) => {
+            let old = feed
+                .confirmed_head()
+                .ok_or_else(|| crate::store::corrupt("burn head"))?;
+            crate::contradiction::regressed(
+                ctx,
+                crate::Regression {
+                    space: Some(space),
+                    held: old.through.0,
+                    broker: head.statement.through.0,
+                },
+            )
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// What a complete replay of a space's deletions covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    /// The broker signs how long the log is.
+    Whole,
+    /// The broker lost messages of the space. Every deletion is there.
+    Closed,
 }
 
 impl BrokerClient {
@@ -253,6 +455,7 @@ impl BrokerClient {
                 for record in crate::space::all(ctx.tx)? {
                     if record.is_followed()
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
+                        && !crate::native_broker::is_unpublished(ctx.tx, record.space)?
                     {
                         spaces.push(record.space);
                     }
@@ -266,13 +469,28 @@ impl BrokerClient {
     pub(crate) async fn synchronize_burns_in(&self, spaces: Vec<SpaceId>) -> Result<()> {
         for space in spaces {
             let result = self.synchronize_space_burns(space).await;
-            self.endpoint
+            let told = self
+                .endpoint
                 .run_changed(move |ctx| {
+                    let mut told = None;
                     match result {
-                        Ok(()) => ctx.tx.delete("burn-sync-error", space.as_bytes())?,
+                        Ok(Coverage::Whole) => {
+                            ctx.tx.delete(FAILED, space.as_bytes())?;
+                            crate::contradiction::reopened(ctx, space)?;
+                        }
+                        Ok(Coverage::Closed) => {
+                            let outcome = Outcome::BrokerRecordRegressed;
+                            ctx.tx.put(FAILED, space.as_bytes(), &outcome)?;
+                            told = crate::contradiction::told(ctx, space)?;
+                            // A device that has more than the broker applied all there is.
+                            if ctx.inner.read_to_end.contains(&space, None)
+                                || crate::contradiction::short(ctx.tx, space)?
+                            {
+                                read_to_end(ctx, space)?;
+                            }
+                        }
                         Err(error) => {
-                            ctx.tx
-                                .put("burn-sync-error", space.as_bytes(), &error.outcome())?;
+                            ctx.tx.put(FAILED, space.as_bytes(), &error.outcome())?;
                             if let Some(feed) = ctx.tx.get::<rtk_retention::feed::BurnFeed>(
                                 kind::BURN_FEED,
                                 space.as_bytes(),
@@ -285,14 +503,18 @@ impl BrokerClient {
                             }
                         }
                     }
-                    Ok(())
+                    Ok(told)
                 })
                 .await?;
+            if let (Some(loss), Some(status)) = (told, self.status_tx.upgrade()) {
+                crate::client::publish_regression(&status, space, loss);
+            }
         }
         Ok(())
     }
 
-    async fn synchronize_space_burns(&self, space: rtk_types::SpaceId) -> Result<()> {
+    /// Replay the deletions of one space, and whether the broker signs how long its log is.
+    async fn synchronize_space_burns(&self, space: rtk_types::SpaceId) -> Result<Coverage> {
         let lock = {
             let mut locks = self
                 .endpoint
@@ -312,11 +534,12 @@ impl BrokerClient {
         };
         let _replay = lock.lock().await;
         self.endpoint
-            .run_changed(move |ctx| settle(ctx, space))
+            .run_changed(move |ctx| settle_overdue(ctx, space))
             .await?
             .map_err(SdkError::Outcome)?;
+        let mut coverage = Coverage::Whole;
         loop {
-            let (query, waiting) = self
+            let (query, waiting, start) = self
                 .endpoint
                 .run(move |ctx| {
                     if !ctx
@@ -348,9 +571,20 @@ impl BrokerClient {
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?
                         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(space));
+                    let start = feed.journal_head();
+                    let after = if coverage == Coverage::Closed
+                        && ctx.tx.any_with_prefix(UNVERIFIED, space.as_bytes())?
+                    {
+                        ctx.tx
+                            .get::<u64>(EVIDENCE_THROUGH, space.as_bytes())?
+                            .unwrap_or(0)
+                            .min(start.position)
+                    } else {
+                        start.position
+                    };
                     let query = rtk_broker::burn_feed::Query {
                         space,
-                        after: feed.journal_head().position,
+                        after,
                         nonce: ctx.random(),
                     };
                     // The broker journals a burn before it tells anyone, so its answer covers
@@ -358,63 +592,99 @@ impl BrokerClient {
                     let waiting = ctx
                         .tx
                         .scan::<rtk_proto::BurnNotice>("native-burn-pending", space.as_bytes())?;
-                    Ok((query, waiting))
+                    Ok((query, waiting, start))
                 })
                 .await?;
-            let frame = self
+            let op = match coverage {
+                Coverage::Whole => "burn.sync",
+                Coverage::Closed => rtk_broker::burn_feed::CLOSED,
+            };
+            let answer = self
                 .domain_request(
                     rtk_proto::caps::SIGNATURE_BINDING
                         .parse()
                         .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                    "burn.sync".into(),
+                    op.into(),
                     query.clone(),
                 )
-                .await?;
-            let page: rtk_proto::Signed<rtk_broker::burn_feed::Page> =
-                rtk_codec::from_slice_with_limits(
-                    &frame.body,
-                    rtk_codec::Limits {
-                        max_size: rtk_proto::MAX_FRAME_LEN,
-                        max_depth: 48,
-                        max_seq_len: 65536,
-                    },
-                )?;
-            let complete = self
+                .await;
+            let frame = match answer {
+                Err(error)
+                    if coverage == Coverage::Whole
+                        && error.outcome() == Outcome::BrokerRecordRegressed =>
+                {
+                    coverage = Coverage::Closed;
+                    continue;
+                }
+                answer => answer?,
+            };
+            let limits = rtk_codec::Limits {
+                max_size: rtk_proto::MAX_FRAME_LEN,
+                max_depth: 48,
+                max_seq_len: 65536,
+            };
+            let answer = match coverage {
+                Coverage::Whole => {
+                    Answer::Whole(rtk_codec::from_slice_with_limits(&frame.body, limits)?)
+                }
+                Coverage::Closed => {
+                    Answer::Closed(rtk_codec::from_slice_with_limits(&frame.body, limits)?)
+                }
+            };
+            let (complete, loss) = self
                 .endpoint
                 .run_changed(move |ctx| {
                     let sequencer = crate::sequencer::key(ctx, space)?;
-                    let page = page.verify(&sequencer)?;
+                    let page = answer.read(&sequencer)?;
                     if page.query.space != query.space
                         || page.query.after != query.after
                         || page.query.nonce != query.nonce
                     {
                         return Err(Outcome::SignatureInvalid.into());
                     }
-                    let head = page.head.verify(&sequencer)?;
-                    ctx.inner.observe_clock(&sequencer, head.at);
+                    ctx.inner.observe_clock(&sequencer, page.at);
+                    answer.take_evidence(ctx, space)?;
+                    let log = match &answer {
+                        Answer::Whole(_) => Log::GoesOn,
+                        Answer::Closed(_) => Log::Ended,
+                    };
                     let mut feed: rtk_retention::feed::BurnFeed = ctx
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?
                         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(space));
-                    if feed.journal_head().position != query.after {
+                    if feed.journal_head() != start {
                         return Err(Outcome::CasConflict.into());
                     }
-                    for entry in &page.entries {
+                    let mut through = query.after;
+                    for entry in page.entries {
                         let record = entry.verify(&sequencer)?;
-                        if record.head.position > head.journal.position {
+                        if record.head.position > page.journal.position {
                             return Err(Outcome::Malformed.into());
                         }
+                        if through < start.position {
+                            // Only the additional evidence is new. Never rewind
+                            // the verified feed or apply a deletion twice.
+                            if record.head.scope != start.scope
+                                || record.head.position != through + 1
+                                || (record.head.position == start.position && record.head != start)
+                            {
+                                return Err(Outcome::PolicyDenied.into());
+                            }
+                            through = record.head.position;
+                            continue;
+                        }
+                        through = record.head.position;
                         let proof = &record.proof;
                         let verified = match proof {
                             Some((tombstone, _))
                                 if !crate::facts::has_verified_tombstone(ctx.tx, tombstone)? =>
                             {
                                 // Nothing burned later than the broker says it is now.
-                                if tombstone.statement.time > head.at {
+                                if tombstone.statement.time > page.at {
                                     refuse(ctx, space, entry, tombstone.statement.seq)?;
                                     return Ok(Err(Outcome::PolicyDenied));
                                 }
-                                match judge(ctx, space, entry, false)? {
+                                match judge(ctx, space, entry, log)? {
                                     // Ahead of the log the state here may be older than the one
                                     // the burn was decided under: the message is hidden, and
                                     // judged and deleted when the log gets there.
@@ -467,7 +737,19 @@ impl BrokerClient {
                             crate::facts::record_burn_notice_only(ctx, notice)?;
                         }
                     }
-                    let complete = feed.journal_head().position == head.journal.position;
+                    if coverage == Coverage::Closed
+                        && through > query.after
+                        && ctx
+                            .tx
+                            .get::<u64>(EVIDENCE_THROUGH, space.as_bytes())?
+                            .unwrap_or(0)
+                            == query.after
+                    {
+                        ctx.tx.put(EVIDENCE_THROUGH, space.as_bytes(), &through)?;
+                    }
+                    let complete = through == page.journal.position
+                        && feed.journal_head().position == page.journal.position;
+                    let mut loss = None;
                     if complete {
                         if let Some((old, confirmed)) = ctx.tx.get::<(
                             rtk_proto::JournalHead,
@@ -475,21 +757,26 @@ impl BrokerClient {
                         )>(
                             "native-burn-anchor-floor",
                             space.as_bytes(),
-                        )? && (feed.journal_head().position < old.position
-                            || feed.journal_head().generation < old.generation
-                            || confirmed
-                                .is_some_and(|old| head.through < old.through || head.at < old.at))
-                        {
-                            return Err(Outcome::PolicyInputStale.into());
+                        )? {
+                            if feed.journal_head().position < old.position
+                                || feed.journal_head().generation < old.generation
+                            {
+                                return Err(Outcome::PolicyInputStale.into());
+                            }
+                            if let Some(confirmed) = confirmed {
+                                feed.restore_coverage(confirmed)?;
+                            }
                         }
-                        match feed.finish_sync(&page.head, &sequencer, ctx.now) {
-                            Ok(()) => {}
-                            Err(rtk_retention::Error::Contradicted(reason)) => {
-                                ctx.tx.put("burn-head-conflict", space.as_bytes(), page)?;
+                        match answer.finish(ctx, &mut feed, &sequencer) {
+                            Ok(report) => loss = report,
+                            Err(SdkError::Retention(rtk_retention::Error::Contradicted(
+                                reason,
+                            ))) => {
+                                answer.keep_as_evidence(ctx, space)?;
                                 crate::space::contradict_with(ctx, space, reason)?;
                                 return Ok(Err(Outcome::PolicyDenied));
                             }
-                            Err(error) => return Err(error.into()),
+                            Err(error) => return Err(error),
                         }
                         ctx.tx
                             .delete("native-burn-anchor-floor", space.as_bytes())?;
@@ -505,14 +792,20 @@ impl BrokerClient {
                         return Err(Outcome::PolicyInputStale.into());
                     }
                     ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)?;
-                    Ok(Ok(complete))
+                    Ok(Ok((complete, loss)))
                 })
                 .await?
                 .map_err(SdkError::Outcome)?;
+            if let Some(loss) = loss {
+                tracing::warn!(target: "rtk_sdk", %space, held = loss.held, broker = loss.broker,
+                    "broker-record-regressed: shorter signed burn coverage");
+                if let Some(status) = self.status_tx.upgrade() {
+                    crate::client::publish_regression(&status, space, loss);
+                }
+            }
             if complete {
-                break;
+                return Ok(coverage);
             }
         }
-        Ok(())
     }
 }

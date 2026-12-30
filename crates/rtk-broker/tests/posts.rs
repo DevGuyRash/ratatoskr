@@ -79,6 +79,7 @@ async fn space(
             space,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
@@ -137,6 +138,7 @@ fn remade(
         .encode()
         .unwrap();
     SendMessage {
+        audit: None,
         header,
         mls,
         device_generation: message.device_generation,
@@ -493,6 +495,7 @@ async fn listing(env: Env) {
         space: place,
         epoch: 0,
         policy: policy.clone(),
+        retention: None,
     };
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&alice.call(&created).await).unwrap();
     add_members(&mut alice, place, 0, &[&bob_id]).await;
@@ -1042,5 +1045,35 @@ async fn names(env: Env) {
     for client in [alice, bob, dave] {
         client.close().await;
     }
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn a_listed_search_can_finish_after_the_visibility_check_without_membership() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let author = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &author).await;
+    let mut visitor = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let place = space(
+        &mut owner,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&env.org.identity()],
+    )
+    .await;
+    post(&mut owner, place, text("public post")).await;
+    let search = query(place, "public");
+    let (seen, release) = primary.hold_page(place, rtk_types::Seq(1));
+    let slow = async {
+        tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let _ = release.send(());
+    };
+    let (reply, ()) = tokio::join!(visitor.call(&search), slow);
+    let results: SpaceSearchResults = open_or_refusal(&reply).unwrap();
+    assert_eq!(texts(&results, &[&author]), ["public post"]);
+    owner.close().await;
+    visitor.close().await;
     broker.stop().await;
 }

@@ -47,6 +47,9 @@ pub struct LinkFile {
 pub struct GatewayConfig {
     /// Private directory of everything the gateway keeps for itself.
     pub state: PathBuf,
+    /// Omit for the bundled SC-3 process. Class comes only from signed evidence and KT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian: Option<rtk_sdk::services::custodian::RemoteConfig>,
     pub listen: SocketAddr,
     /// The public `https` origin that delegates use.
     pub origin: String,
@@ -128,14 +131,14 @@ fn tls_identity(config: &GatewayConfig) -> Result<net::tls::TlsIdentity> {
 }
 
 pub async fn run(config: GatewayConfig) -> Result<()> {
-    run_owned(config, None).await
+    run_owned(config, None, None).await
 }
 
 /// Management is available only over the private pipes inherited from the daemon.
 pub async fn run_managed(path: &Path) -> Result<()> {
     let mut parent = crate::management::Parent::open().await?;
     let result = match load(path) {
-        Ok(config) => run_owned(config, Some(&mut parent)).await,
+        Ok(config) => run_owned(config, Some(&mut parent), None).await,
         Err(error) => Err(error),
     };
     if let Err(error) = result {
@@ -153,9 +156,72 @@ pub async fn run_managed(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Only the installed service account uses the supervisor's channel. No file
+/// or command argument selects a custodian class (§17.5).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn installed_state() -> Result<&'static Path> {
+    use rtk_sdk::services::ipc;
+    let uid = ipc::current_user_id();
+    let account = nix::unistd::User::from_name("rtk-gateway")
+        .map_err(|_| Outcome::PolicyDenied)?
+        .ok_or(Outcome::PolicyDenied)?;
+    let state = Path::new("/var/lib/rtk-gateway");
+    if uid == 0 || uid != account.uid.as_raw() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(state)
+}
+
+/// Public recipient keys and conformance digest to be certified by the organization.
+/// This alone makes no class claim. The gateway checks publication at startup.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub async fn installed_evidence() -> Result<serde_json::Value> {
+    evidence(installed_state()?).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn evidence(state: &Path) -> Result<serde_json::Value> {
+    use rtk_sdk::services::custodian::protocol::GateCall;
+    let reply =
+        rtk_sdk::secret_driver::installed::exchange(state, None, GateCall::Conformance).await?;
+    reply.verified.ok_or(Outcome::UnsupportedForRecipient)?;
+    let digest = crate::custodian::verified_digest(&reply.identity, reply.answer, reply.verified)?;
+    Ok(serde_json::json!([reply.identity, digest]))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub async fn installed() -> Result<()> {
+    let state = installed_state()?;
+    tokio::select! {
+        result=run_installed(state,state)=>result,
+        ()=crate::custodian::parent_closed()=>Err(Outcome::TargetUnavailable.into()),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn run_installed(state: &Path, channel: &Path) -> Result<()> {
+    let path = state.join("gateway.json");
+    if !path.try_exists().map_err(|_| Outcome::Failed)? {
+        println!("{}", serde_json::json!({"provisioning":true}));
+        while !path.try_exists().map_err(|_| Outcome::Failed)? {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+    let config = load(&path)?;
+    if config.state != state || config.custodian.is_some() {
+        return Err(Error::new(
+            Outcome::Malformed,
+            "installed gateway requires its own state and service custodian",
+        ));
+    }
+    let peer = crate::CustodianClient::installed(channel).await?;
+    run_owned(config, None, Some(peer)).await
+}
+
 async fn run_owned(
     config: GatewayConfig,
     mut parent: Option<&mut crate::management::Parent>,
+    installed: Option<crate::CustodianClient>,
 ) -> Result<()> {
     setup::declared(&config.state)?;
     let installation = Installation::open(&config).await?;
@@ -279,17 +345,34 @@ async fn run_owned(
         .local_addr()
         .map_err(|_| Error::from(Outcome::Failed))?;
     let operator = control::bind(&config.state).await?;
-    let executable = std::env::current_exe().map_err(|_| Error::from(Outcome::Failed))?;
-    let mut custodian = CustodianProcess::spawn(
-        &executable,
-        &config.state.join("custodian"),
-        identity.principal,
-    )
-    .await?;
+    let separate = if let Some(remote) = config.custodian.clone() {
+        Some(
+            pool.submit(move || crate::CustodianClient::remote(&remote))?
+                .await??,
+        )
+    } else {
+        installed
+    };
+    let (mut child, custodian) = if let Some(peer) = separate {
+        installation.state_gate(&client).await?;
+        peer.refresh(&endpoint, &client).await?;
+        (None, peer)
+    } else {
+        let executable = std::env::current_exe().map_err(|_| Error::from(Outcome::Failed))?;
+        let child = CustodianProcess::spawn(
+            &executable,
+            &config.state.join("custodian"),
+            identity.principal,
+        )
+        .await?;
+        let peer = child.client();
+        (Some(child), peer)
+    };
     let served = serve(
         &config,
         Service {
             installation: &installation,
+            custodian,
             client: client.clone(),
             auth,
             declaration,
@@ -301,11 +384,13 @@ async fn run_owned(
             #[cfg(feature = "acme")]
             renewal,
         },
-        &mut custodian,
+        child.as_mut(),
         parent.as_deref_mut(),
     )
     .await;
-    custodian.shutdown().await;
+    if let Some(child) = child {
+        child.shutdown().await;
+    }
     if let Ok(client) = Arc::try_unwrap(client) {
         client.close().await;
     }
@@ -326,6 +411,7 @@ async fn run_owned(
 /// What a started gateway owns besides its custodian.
 struct Service<'a> {
     installation: &'a Installation,
+    custodian: crate::CustodianClient,
     client: Arc<BrokerClient>,
     auth: AuthStore,
     declaration: crate::Declaration,
@@ -341,7 +427,7 @@ struct Service<'a> {
 async fn serve(
     config: &GatewayConfig,
     service: Service<'_>,
-    custodian: &mut CustodianProcess,
+    child: Option<&mut CustodianProcess>,
     mut parent: Option<&mut crate::management::Parent>,
 ) -> Result<()> {
     let gateway = Arc::new(
@@ -352,7 +438,7 @@ async fn serve(
             service.declaration,
             config.origin.clone(),
             service.installation.clock.clone(),
-            custodian.client(),
+            service.custodian,
             service.installation.pool.clone(),
             service.observer,
         )
@@ -382,6 +468,7 @@ async fn serve(
         let session = (joining.clone(), Some(kt.clone()));
         async move { Some(session) }
     });
+    tasks.spawn(identity_upkeep(gateway.clone(), shutdown.clone()));
     tasks.spawn(upkeep(
         gateway.clone(),
         config.state.join("delegate-handoffs"),
@@ -418,6 +505,8 @@ async fn serve(
                     "reach": "R1",
                     "evidence": "unproven in this build",
                     "enforcement": "X0",
+                    "custodian": gateway.custodian.class(),
+                    "operator_holds_secret_values": true,
                     "wake": "none",
                 })
             );
@@ -436,7 +525,12 @@ async fn serve(
                 .unwrap_or(Ok(Ok(())))
                 .unwrap_or_else(|_| Err(Error::from(Outcome::Failed))),
             _ = stop_requested() => Ok(()),
-            _ = custodian.child.wait() => Err(Error::new(
+            _ = async {
+                match child {
+                    Some(child) => child.child.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => Err(Error::new(
                 Outcome::TargetUnavailable,
                 "required custodian exited",
             )),
@@ -464,8 +558,29 @@ async fn stop_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Journal reads can wait for a partner for every member in the round. Keep
+/// them off the feed timer and drop the outstanding wait when the service stops.
+/// Submitted changes are durable and the broker owns any admitted write.
+async fn identity_upkeep(gateway: Arc<Gateway>, stop: CancellationToken) -> Result<()> {
+    let mut failing = false;
+    loop {
+        let result = tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            result = session::identities(&gateway.endpoint, &gateway.broker) => result,
+        };
+        if !failing && let Err(error) = &result {
+            report("member identities were not refreshed", &error.outcome);
+        }
+        failing = result.is_err();
+        tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            () = tokio::time::sleep(LOG) => {}
+        }
+    }
+}
+
 /// Keep what every decision rests on current: revocations, burns, the transparency log, who
-/// operates the host and who the members are; tell members what changed about the gateway; and
+/// operates the host; tell members what changed about the gateway; and
 /// end the delegates of a space the gateway left. A step that fails is reported and tried again
 /// at its next turn. It never makes old inputs look fresh: the SDK's gates close first.
 async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToken) -> Result<()> {
@@ -488,10 +603,6 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
             }
         }
     };
-    note(
-        "member identities were not refreshed",
-        session::identities(&gateway.endpoint, &gateway.broker).await,
-    );
     loop {
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
@@ -503,6 +614,10 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                     "revocations and burns were not refreshed",
                     gateway.broker.refresh_authority().await.map_err(Error::from),
                 );
+                if let Some(identity) = gateway.custodian.identity() {
+                    note("gateway ledger publication failed",rtk_sdk::secret_driver::drain_uses(&gateway.endpoint,&gateway.custodian,gateway.principal,identity.statement_key).await.map_err(Error::from));
+                    note("gateway secret reception failed", gateway.endpoint.receive_gateway_secrets(&gateway.custodian, identity, &gateway.observer).await.map_err(Error::from));
+                }
                 let placement = gateway.declaration.placement();
                 note(
                     "spaces were not reviewed",
@@ -532,13 +647,10 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                     );
                 }
                 note("key transparency was not refreshed", observed);
+                note("gateway custody was not refreshed", gateway.custodian.refresh(&gateway.endpoint, &gateway.broker).await);
                 note(
                     "the organization's root was not read",
                     session::root(&gateway.endpoint, &gateway.broker).await,
-                );
-                note(
-                    "member identities were not refreshed",
-                    session::identities(&gateway.endpoint, &gateway.broker).await,
                 );
             }
         }

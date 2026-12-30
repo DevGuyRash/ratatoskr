@@ -103,13 +103,39 @@ pub(crate) fn receive(
     settle(ctx, target.space)
 }
 
+/// Indexed by the replacement, even after a later write changes the register again.
+pub(crate) const REPLACED: &str = "register-replaced";
+
+impl crate::Endpoint {
+    /// Messages this acknowledgment may retire here (§8.4, §9.4). The displaced
+    /// value is the one this device held when it applied the replacement.
+    pub async fn acknowledgment_burns(&self, target: MessageRef) -> Result<Vec<MessageRef>> {
+        self.run(move |ctx| {
+            let held = crate::diagnostics::readable_message(ctx, target)?;
+            let mut burns = Vec::new();
+            let key = seq_key(target.space, target.seq);
+            if let Some(seq) = ctx.tx.get::<Seq>(REPLACED, &key)?
+                && let Some(previous) = crate::receive::message(ctx.tx, target.space, seq)?
+                && previous.has_content()
+            {
+                burns.push(previous.reference());
+            }
+            if held.header.statement.burn_class.is_per_principal() || awaits(&held) {
+                burns.push(target);
+            }
+            Ok(burns)
+        })
+        .await
+    }
+}
+
 /// Check the evidence that waits in `space`. A message whose recipients all acknowledged burns
 /// here now, or is hidden until its floor. Evidence that leaves a recipient out, although this
 /// endpoint has applied everything before it, contradicts the space (§8.6).
 pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     for (key, evidence) in ctx.tx.scan::<Evidence>(EVIDENCE, space.as_bytes())? {
         let target = evidence.target;
-        let replaced = ctx.tx.get::<Seq>("register-replaced", &key)?;
+        let replaced = ctx.tx.get::<Seq>(REPLACED, &key)?;
         let Some(held) = crate::receive::message(ctx.tx, space, target.seq)?
             .filter(|held| held.reference() == target && (replaced.is_some() || awaits(held)))
         else {
@@ -206,7 +232,7 @@ fn verify(
         let rtk_proto::Issuer::Device(device) = statement.issuer() else {
             continue;
         };
-        if statement.kind() != rtk_proto::ReceiptKind::AcknowledgedByAgent
+        if !statement.kind().acknowledges()
             || statement.subject() != &rtk_proto::ReceiptSubject::Message(target)
             || issuers.iter().any(|(issuer, ..)| *issuer == device)
         {
@@ -216,6 +242,10 @@ fn verify(
             unknown = true;
             continue;
         };
+        if !crate::activation::authorized_report(ctx, principal, statement.kind())? {
+            unknown = true;
+            continue;
+        }
         let key = match known.get(&device) {
             Some(authority) if receipt.verify(&authority.key).is_ok() => Some(authority.key),
             _ => crate::facts::historical_key(ctx.tx, device, receipt)?,

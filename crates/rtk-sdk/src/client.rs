@@ -62,7 +62,7 @@ use rtk_proto::{
     Overloaded, Receipts, Refused, SendAccepted, SessionClose, SessionId, SessionProof,
     SessionProve, SessionReady, SessionResume, Signed, caps,
 };
-use rtk_types::{CapabilityId, DurationMs, HasOutcome, Outcome, Seq, SpaceId};
+use rtk_types::{CapabilityId, DurationMs, HasOutcome, Outcome, Seq, SpaceId, Timestamp};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -208,6 +208,25 @@ pub enum ClientStatus {
     Closed,
 }
 
+/// Authority frames name the journal, not the optional mechanism. Check
+/// after dequeue so a waiting registration cannot outlive its permission.
+async fn control_allowed(endpoint: &Endpoint, frame: &Frame) -> Result<()> {
+    if frame.is::<rtk_broker::wire::NotifyDeclare>() {
+        endpoint.require_mechanism("bridge.notify.fixed").await?;
+    }
+    // Ping uses the authority envelope. Owners can still inspect, list and remove
+    // their registrations after withdrawal.
+    if frame.is::<rtk_broker::wire::PingHook>()
+        && !matches!(
+            frame.open::<rtk_broker::wire::PingHook>()?.action,
+            rtk_broker::wire::PingHookAction::Inspect(_)
+        )
+    {
+        endpoint.require_mechanism("webhook.ping").await?;
+    }
+    Ok(())
+}
+
 /// The space in which the broker would sequence what `frame` asks for. The outbox holds messages in
 /// a space whose record is short (§19); these take a position there without passing through it.
 fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
@@ -222,6 +241,13 @@ fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
         Some(frame.open::<FloorChange>()?.space)
     } else if frame.is::<ForceClose>() {
         Some(frame.open::<ForceClose>()?.space)
+    } else if frame.is::<rtk_broker::wire::ProjectionBurn>() {
+        Some(
+            frame
+                .open::<rtk_broker::wire::ProjectionBurn>()?
+                .target
+                .space,
+        )
     } else if frame.is::<BurnSubmit>() {
         Some(frame.open::<BurnSubmit>()?.request.statement.target.space)
     } else {
@@ -316,6 +342,8 @@ pub struct BrokerClient {
     /// a place in the bounded command queue from a request that needs an answer.
     flush: Arc<tokio::sync::Notify>,
     status: watch::Receiver<ClientStatus>,
+    // Burn replay also reports losses. Only the driver keeps the channel open.
+    pub(crate) status_tx: std::sync::Weak<watch::Sender<ClientStatus>>,
     pub(crate) endpoint: Endpoint,
     native: bool,
     tasks: JoinSet<()>,
@@ -402,19 +430,28 @@ impl BrokerClient {
 
     /// Send a frame made by [`domain_frame`] and wait for its answer.
     pub(crate) async fn domain(&self, frame: Frame) -> Result<Frame> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(Command::Domain { frame, reply })
-            .map_err(|e| match e {
-                mpsc::error::TrySendError::Full(_) => SdkError::Outcome(Outcome::Overloaded),
-                mpsc::error::TrySendError::Closed(_) => {
-                    SdkError::Outcome(Outcome::TargetUnavailable)
-                }
-            })?;
-        tokio::time::timeout(EVIDENCE_ACK_DEADLINE, response)
-            .await
-            .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
-            .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))?
+        rtk_env::log::observe(
+            rtk_env::log::Step::Broker,
+            Some(EVIDENCE_ACK_DEADLINE),
+            async {
+                let (reply, response) = oneshot::channel();
+                self.commands
+                    .try_send(Command::Domain { frame, reply })
+                    .map_err(|e| match e {
+                        mpsc::error::TrySendError::Full(_) => {
+                            SdkError::Outcome(Outcome::Overloaded)
+                        }
+                        mpsc::error::TrySendError::Closed(_) => {
+                            SdkError::Outcome(Outcome::TargetUnavailable)
+                        }
+                    })?;
+                tokio::time::timeout(EVIDENCE_ACK_DEADLINE, response)
+                    .await
+                    .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+                    .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))?
+            },
+        )
+        .await
     }
 
     /// Start the driver for `endpoint` over connections from `connector`.
@@ -444,8 +481,10 @@ impl BrokerClient {
         let stop = Arc::new(tokio::sync::Notify::new());
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
+        let status_tx = Arc::new(status_tx);
+        let reports = Arc::downgrade(&status_tx);
         let mut tasks = JoinSet::new();
-        tasks.spawn(drive(
+        let driver = drive(
             endpoint.clone(),
             connector,
             Commands {
@@ -453,15 +492,21 @@ impl BrokerClient {
                 stop: stop.clone(),
             },
             flush.clone(),
-            status_tx,
+            status_tx.clone(),
             sending,
             native,
-        ));
+        );
+        tasks.spawn(async move {
+            driver.await;
+            // Whoever waits for the driver's end may open the endpoint anew: all of it is gone now.
+            drop(status_tx);
+        });
         BrokerClient {
             commands,
             stop,
             flush,
             status,
+            status_tx: reports,
             endpoint,
             native,
             tasks,
@@ -520,16 +565,13 @@ impl BrokerClient {
             .endpoint
             .run(|ctx| crate::sequencer::partners(ctx))
             .await?;
-        let followed = futures::future::join_all(
-            partners
-                .into_iter()
-                .map(|partner| async move { (partner, self.follow(partner).await) }),
-        );
-        for (partner, done) in followed.await {
+        let followed =
+            futures::future::join_all(partners.into_iter().map(|partner| self.follow(partner)));
+        for done in followed.await {
             match done {
                 Ok(()) => {}
                 Err(error) if receive::item_error(&error) => {
-                    tracing::info!(target: "rtk_sdk", org = %partner.org, outcome = %error.outcome(), "a partner's server did not answer everything; what is open waits");
+                    rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 }
                 Err(error) => return Err(error),
             }
@@ -672,10 +714,11 @@ impl BrokerClient {
         self.flush();
         let accepted = tokio::time::timeout(timeout, async {
             loop {
-                match self.endpoint.outbox_status(id).await? {
-                    OutboxStatus::Accepted { seq } => return Ok(seq),
-                    OutboxStatus::Failed(outcome) => return Err(SdkError::Outcome(outcome)),
-                    OutboxStatus::Queued | OutboxStatus::Held(_) => {}
+                match self.endpoint.known_status(id).await? {
+                    Some(OutboxStatus::Accepted { seq }) => return Ok(seq),
+                    Some(OutboxStatus::Failed(outcome)) => return Err(SdkError::Outcome(outcome)),
+                    // This session reads the log, which settles what is not known yet.
+                    Some(OutboxStatus::Queued | OutboxStatus::Held(_)) | None => {}
                 }
                 // A change wakes the driver as well, so only a wait without one asks again.
                 if tokio::time::timeout(Duration::from_millis(200), changes.changed())
@@ -690,7 +733,9 @@ impl BrokerClient {
         .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
         match (accepted, self.endpoint.outbox_status(id).await?) {
             // Say what it waits for: a broker that answers does not help it.
-            (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
+            (Err(_), OutboxStatus::Held(outcome) | OutboxStatus::Failed(outcome)) => {
+                Err(SdkError::Outcome(outcome))
+            }
             (accepted, _) => accepted,
         }
     }
@@ -824,41 +869,44 @@ impl BrokerClient {
         body: &B,
         timeout: Duration,
     ) -> Result<R> {
-        let frame = Frame::wrap(0, body)?;
-        if timeout.is_zero() || frame.encode()?.len() > rtk_proto::MAX_FRAME_LEN {
-            return Err(Outcome::Malformed.into());
-        }
-        // Session lifecycle and durable sends belong to this driver, not a control caller.
-        if frame.op.starts_with("session.")
-            || matches!(
-                frame.op.as_str(),
-                "send" | "receipts" | "denial" | "attempt.append"
-            )
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        if !self.status.borrow().in_session() {
-            return Err(Outcome::TargetUnavailable.into());
-        }
-        if let Some(space) = sequenced_in(&frame)? {
-            self.endpoint
-                .run(move |ctx| crate::contradiction::require_whole(ctx.tx, space))
-                .await?;
-        }
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(Command::Control { frame, reply })
-            .map_err(|error| {
-                SdkError::Outcome(match error {
-                    mpsc::error::TrySendError::Full(_) => Outcome::Overloaded,
-                    mpsc::error::TrySendError::Closed(_) => Outcome::TargetUnavailable,
-                })
-            })?;
-        let response = tokio::time::timeout(timeout, response)
-            .await
-            .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
-            .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))??;
-        Ok(response.open()?)
+        rtk_env::log::observe(rtk_env::log::Step::Broker, Some(timeout), async {
+            let frame = Frame::wrap(0, body)?;
+            if timeout.is_zero() || frame.encode()?.len() > rtk_proto::MAX_FRAME_LEN {
+                return Err(Outcome::Malformed.into());
+            }
+            // Session lifecycle and durable sends belong to this driver, not a control caller.
+            if frame.op.starts_with("session.")
+                || matches!(
+                    frame.op.as_str(),
+                    "send" | "receipts" | "denial" | "attempt.append"
+                )
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if !self.status.borrow().in_session() {
+                return Err(Outcome::TargetUnavailable.into());
+            }
+            if let Some(space) = sequenced_in(&frame)? {
+                self.endpoint
+                    .run(move |ctx| crate::contradiction::require_whole(ctx.tx, space))
+                    .await?;
+            }
+            let (reply, response) = oneshot::channel();
+            self.commands
+                .try_send(Command::Control { frame, reply })
+                .map_err(|error| {
+                    SdkError::Outcome(match error {
+                        mpsc::error::TrySendError::Full(_) => Outcome::Overloaded,
+                        mpsc::error::TrySendError::Closed(_) => Outcome::TargetUnavailable,
+                    })
+                })?;
+            let response = tokio::time::timeout(timeout, response)
+                .await
+                .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+                .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))??;
+            Ok(response.open()?)
+        })
+        .await
     }
 
     /// Submit or poll one authenticated admission handoff.  The broker keeps the response
@@ -957,14 +1005,17 @@ impl BrokerClient {
 
     /// Cancel a pending dial or close the established session, then wait for the driver to end.
     pub async fn stop(&self) -> Result<()> {
-        if self.commands.is_closed() {
-            return Err(Outcome::TargetUnavailable.into());
+        let already_closed = self.commands.is_closed();
+        if !already_closed {
+            self.stop.notify_one();
         }
-        self.stop.notify_one();
-        // Closing admission precedes sending session.close. Wait for the driver
-        // to drop its status sender before the last handle can abort it.
+        // Admission closes before session.close is sent. Even a second caller
+        // must wait for the driver to release its endpoint and status sender.
         let mut status = self.status();
         while status.changed().await.is_ok() {}
+        if already_closed {
+            return Err(Outcome::TargetUnavailable.into());
+        }
         Ok(())
     }
 
@@ -1014,10 +1065,14 @@ impl ApplyAttempts {
     fn failed(&mut self, at: (SpaceId, Seq), error: SdkError) -> Result<Option<SessionEnd>> {
         let attempts = count(&mut self.0, at);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "an item was not applied; ending the session so the broker delivers it again");
+            rtk_env::log::retry(
+                rtk_env::log::Step::Delivery,
+                u64::from(attempts),
+                &error.outcome(),
+            );
             return Err(error);
         }
-        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "an item cannot be applied; holding the client with the cursor before it");
+        rtk_env::log::failure(rtk_env::log::Step::Delivery, &error.outcome());
         Ok(Some(SessionEnd::Held {
             space: at.0,
             seq: at.1,
@@ -1061,10 +1116,14 @@ impl SendAttempts {
     fn unsettled(&mut self, id: OutboxId, error: SdkError) -> Result<Option<SessionEnd>> {
         let attempts = count(&mut self.settle, id);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "ending the session to retry refusal settlement");
+            rtk_env::log::retry(
+                rtk_env::log::Step::Outbox,
+                u64::from(attempts),
+                &error.outcome(),
+            );
             return Err(error);
         }
-        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a refusal cannot be recorded; holding the client with the message still queued");
+        rtk_env::log::failure(rtk_env::log::Step::Outbox, &error.outcome());
         Ok(Some(SessionEnd::SendHeld {
             space: None,
             entry: Some(id),
@@ -1077,10 +1136,14 @@ impl SendAttempts {
     fn failed(&mut self, blame: Blame, error: SdkError) -> Result<Option<SessionEnd>> {
         let attempts = count(&mut self.prepare, blame);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a queued message was not prepared; ending the session to prepare it again");
+            rtk_env::log::retry(
+                rtk_env::log::Step::Outbox,
+                u64::from(attempts),
+                &error.outcome(),
+            );
             return Err(error);
         }
-        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a queued message cannot be prepared; holding the client with the message still queued");
+        rtk_env::log::failure(rtk_env::log::Step::Outbox, &error.outcome());
         Ok(Some(SessionEnd::SendHeld {
             space: blame.0,
             entry: blame.1,
@@ -1125,10 +1188,10 @@ impl StepAttempts {
         };
         let attempts = count(&mut self.failed, step);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", ?step, %outcome, attempts, "a step of the session failed; ending the session to take it again");
+            rtk_env::log::retry(rtk_env::log::Step::Session, u64::from(attempts), &outcome);
             return SessionEnd::Lost(Some(outcome));
         }
-        tracing::error!(target: "rtk_sdk", ?step, %outcome, attempts, "a step of the session cannot be taken; holding the client");
+        rtk_env::log::failure(rtk_env::log::Step::Session, &outcome);
         SessionEnd::StepHeld { step, outcome }
     }
 }
@@ -1193,15 +1256,18 @@ async fn drive<C: Connector>(
     mut connector: C,
     mut commands: Commands,
     flush: Arc<tokio::sync::Notify>,
-    status: watch::Sender<ClientStatus>,
+    status: Arc<watch::Sender<ClientStatus>>,
     mut sending: bool,
     native: bool,
 ) {
     let required_proven = connector.required_proven().to_vec();
     let mut backoff = Backoff::new();
+    let mut reconnects = 0u64;
     let mut attempts = ApplyAttempts::default();
     let mut sends = SendAttempts::default();
     let mut steps = StepAttempts::default();
+    let mut report_later = BTreeMap::new();
+    let mut kept_later = BTreeMap::new();
     // Whether the broker just refused a session authenticated with a journaled rotation's new
     // key: KT does not list it yet, so the next session uses the current key.
     let mut rotated_refused = false;
@@ -1238,12 +1304,20 @@ async fn drive<C: Connector>(
             Ok((transport, exporter)) => {
                 let rotated =
                     !rotated_refused && endpoint.rotation_journaled().await.unwrap_or(false);
+                // A new transport gets new correlations and cursors. The broker's
+                // minimum waits still apply to the same reports (§15.2).
+                let mut inflight = Inflight {
+                    report_later,
+                    kept_later,
+                    ..Default::default()
+                };
                 let end = run_session(
                     &endpoint,
                     transport,
                     exporter,
                     &mut commands,
                     &status,
+                    &mut inflight,
                     SessionMode {
                         proof: BrokerProof {
                             required: &required_proven,
@@ -1259,6 +1333,8 @@ async fn drive<C: Connector>(
                     },
                 )
                 .await;
+                report_later = inflight.report_later;
+                kept_later = inflight.kept_later;
                 rotated_refused = false;
                 match end {
                     Ok(end) => end,
@@ -1279,7 +1355,7 @@ async fn drive<C: Connector>(
         match end {
             SessionEnd::Duplicate => {
                 if let Err(error) = endpoint.hold_duplicate().await {
-                    tracing::error!(target:"rtk_sdk", outcome=%error.outcome(), "device held but duplicate record could not be persisted");
+                    rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 }
                 status.send_replace(duplicate);
                 return;
@@ -1317,7 +1393,12 @@ async fn drive<C: Connector>(
                 return;
             }
             SessionEnd::Lost(outcome) => {
-                tracing::info!(target: "rtk_sdk", "broker session lost; reconnecting");
+                reconnects += 1;
+                rtk_env::log::retry(
+                    rtk_env::log::Step::Session,
+                    reconnects,
+                    outcome.as_ref().unwrap_or(&Outcome::TargetUnavailable),
+                );
                 status.send_replace(ClientStatus::Disconnected(outcome));
             }
         }
@@ -1405,7 +1486,9 @@ where
     if op.is_empty() || op.len() > 128 || op.starts_with("session.") {
         return Err(Outcome::Malformed.into());
     }
-    crate::withdrawal::require_usable(ctx.tx, [&cap])?;
+    if !rtk_links::endpoint::ends_serving(cap.as_str(), &op) {
+        crate::withdrawal::require_usable(ctx.tx, [&cap])?;
+    }
     let signed = Signed::sign(request, ctx.inner.keys().signing())?;
     let body = rtk_codec::to_vec(&signed)?;
     if body.len() > 1024 * 1024 {
@@ -1448,7 +1531,7 @@ async fn read_feeds<T: FrameTransport>(
         let answer = loop {
             let Ok(frame) = tokio::time::timeout_at(deadline, session.transport.recv()).await
             else {
-                tracing::info!(target: "rtk_sdk", "the authority feeds did not come in time");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &Outcome::TimedOut);
                 return Ok(others);
             };
             let frame = frame?;
@@ -1463,14 +1546,14 @@ async fn read_feeds<T: FrameTransport>(
         };
         if answer.is::<Refused>() {
             let outcome = answer.open::<Refused>()?.outcome;
-            tracing::info!(target: "rtk_sdk", %outcome, "the authority feeds were refused");
+            rtk_env::log::failure(rtk_env::log::Step::Session, &outcome);
             return Ok(others);
         }
         match take_feeds(endpoint, None, query, &answer).await {
             Ok((FeedRound::Complete, _)) => return Ok(others),
             Ok(_) => {}
             Err(error) if receive::item_error(&error) => {
-                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "the authority feeds were not taken");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 return Ok(others);
             }
             Err(error) => return Err(error),
@@ -1507,11 +1590,13 @@ async fn handshake<T: FrameTransport>(
         nonce,
         offer: CapabilityOffer::local(endpoint.offered_capabilities().await?)?,
     };
+    let hello_at = rtk_env::log::Span::begin(rtk_env::log::Step::Challenge, None);
     transport.send(Frame::wrap(0, &hello)?).await?;
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
     let challenge: Signed<BrokerChallenge> = frame.open()?;
     let statement = challenge.verify(&endpoint.inner.trust.broker)?.clone();
     statement.check(&hello)?;
+    hello_at.finish(None);
     // Check the authenticated selection before signing it or sending credentials.
     if !proof.required.is_empty()
         && let Err(error) = endpoint.require_mechanisms(proof.required.to_vec()).await
@@ -1547,6 +1632,7 @@ async fn handshake<T: FrameTransport>(
         expires: endpoint.now().saturating_add(SESSION_LIFETIME),
     };
     let proof = Signed::sign(proof, keys.signing())?;
+    let proof_at = rtk_env::log::Span::begin(rtk_env::log::Step::Proof, None);
     crate::https::prove(
         endpoint,
         &key,
@@ -1573,6 +1659,7 @@ async fn handshake<T: FrameTransport>(
     if ready.session != statement.session {
         return Err(SdkError::Outcome(Outcome::SignatureInvalid));
     }
+    proof_at.finish(None);
     Ok(Ok(Session {
         transport,
         key,
@@ -1580,6 +1667,39 @@ async fn handshake<T: FrameTransport>(
         batch: 0,
         corr: 0,
     }))
+}
+
+// A session-owned request occupies its place until the first of an
+// answer and expiry. Remove the correlation before retrying so a late
+// answer cannot settle the replacement. Callers own their own timeouts.
+struct Window<T>(BTreeMap<u64, (T, Timestamp)>);
+
+impl<T> Default for Window<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<T> Window<T> {
+    fn insert(&mut self, corr: u64, value: T, now: Timestamp) {
+        self.0
+            .insert(corr, (value, now.saturating_add(RESPONSE_LIMIT)));
+    }
+
+    fn remove(&mut self, corr: &u64) -> Option<T> {
+        self.0.remove(corr).map(|(value, _)| value)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &T> {
+        self.0.values().map(|(value, _)| value)
+    }
+
+    fn expired(&mut self, now: Timestamp) -> Vec<T> {
+        self.0
+            .extract_if(.., |_, (_, until)| *until <= now)
+            .map(|(_, (value, _))| value)
+            .collect()
+    }
 }
 
 /// Where a queued report is stored: its kind and key.
@@ -1626,10 +1746,37 @@ impl AppliedReads {
     }
 }
 
+/// Keep the longest outstanding wait, even when multiple answers for one
+/// space arrive together. Never add a wire duration to a bounded instant.
+struct ReportPause {
+    start: tokio::time::Instant,
+    wait: Duration,
+}
+
+impl ReportPause {
+    fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            wait: Duration::ZERO,
+        }
+    }
+
+    fn extend(&mut self, delay: Duration) {
+        let now = tokio::time::Instant::now();
+        self.wait = delay.max(self.wait.saturating_sub(now.duration_since(self.start)));
+        self.start = now;
+    }
+
+    fn waiting(&self) -> bool {
+        self.start.elapsed() < self.wait
+    }
+}
+
 #[derive(Default)]
 struct Inflight {
     reader: Arc<()>,
     sends: BTreeMap<u64, Admission>,
+    sent_through: Option<SpaceId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
     // A cursor query receives a page of deliveries before its answer.
@@ -1645,11 +1792,11 @@ struct Inflight {
     /// Last durable admission when this session began reading each space.
     before_read: BTreeMap<SpaceId, u64>,
     /// The space each cursor read under way is about.
-    reads: BTreeMap<u64, (SpaceId, rtk_types::Timestamp)>,
+    reads: Window<SpaceId>,
     /// Spaces this session resumed, and where the stay in each began: one that was left and joined again is resumed anew.
     subscribed: BTreeMap<SpaceId, Seq>,
     /// The spaces each resume under way is about.
-    resumes: BTreeMap<u64, Vec<SpaceId>>,
+    resumes: Window<Vec<SpaceId>>,
     /// Start and length of the pause before each individual retry. Keeping them
     /// separate avoids overflowing an instant with a broker-supplied delay.
     resume_later: BTreeMap<SpaceId, (tokio::time::Instant, Duration, Backoff)>,
@@ -1666,26 +1813,34 @@ struct Inflight {
     read_next: BTreeMap<SpaceId, Seq>,
     /// Spaces the broker could not read when last asked, as while their sequencer is away: when to
     /// ask again, and the delays between the tries.
-    read_later: BTreeMap<SpaceId, (tokio::time::Instant, Backoff)>,
+    read_later: BTreeMap<SpaceId, (tokio::time::Instant, Duration, Backoff)>,
     /// Only a transport refusal calls for a new subscription alongside the retry.
     resubscribe: BTreeSet<SpaceId>,
     /// The reports under way, and for which space. Each space has those of one pass at a time.
-    reports: BTreeMap<u64, (Option<SpaceId>, Vec<ReportKey>)>,
+    reports: Window<(Option<SpaceId>, Vec<ReportKey>)>,
     /// Spaces whose reports the broker did not take for now: when to send them again, and the delays
     /// between the tries.
-    report_later: BTreeMap<Option<SpaceId>, (tokio::time::Instant, Backoff)>,
+    report_later: BTreeMap<Option<SpaceId>, (ReportPause, Backoff)>,
     /// Spaces whose kept reports are to be read next, and the last of them this device has.
     kept: BTreeMap<SpaceId, u64>,
     /// The space, and the last report this device had, of each such read under way.
-    kept_reads: BTreeMap<u64, (SpaceId, u64)>,
+    kept_reads: Window<(SpaceId, u64)>,
     /// Those the broker could not answer now, and when they are asked for again.
-    kept_later: BTreeMap<SpaceId, (tokio::time::Instant, u64)>,
+    kept_later: BTreeMap<SpaceId, ReportPause>,
     push: crate::push::Presented,
     /// The spaces this device is leaving, and when it last told their sequencer so.
     leaving: BTreeMap<SpaceId, tokio::time::Instant>,
 }
 
 impl Inflight {
+    fn defer_kept(&mut self, space: SpaceId, taken: u64, minimum: Duration) {
+        self.kept_later
+            .entry(space)
+            .or_insert_with(ReportPause::new)
+            .extend(KEPT_RETRY.max(minimum));
+        self.kept.insert(space, taken);
+    }
+
     // A repair can find an acceptance. It does not renew the budget
     // of a send admitted on this session, even if it finds nothing.
     fn repair(&mut self, endpoint: &Endpoint, space: SpaceId, after: Seq) {
@@ -1698,11 +1853,17 @@ impl Inflight {
     /// The broker could not read `space`. Only that read is tried again, each time later: the
     /// session goes on for the others.
     fn unread(&mut self, space: SpaceId, draw: Option<u64>) {
-        let (due, delays) = self
+        self.unread_for(space, draw, Duration::ZERO);
+    }
+
+    fn unread_for(&mut self, space: SpaceId, draw: Option<u64>, minimum: Duration) {
+        let now = tokio::time::Instant::now();
+        let (start, wait, delays) = self
             .read_later
             .entry(space)
-            .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
-        *due = tokio::time::Instant::now() + delays.wait(draw);
+            .or_insert_with(|| (now, Duration::ZERO, Backoff::new()));
+        *start = now;
+        *wait = delays.wait(draw).max(minimum);
     }
 
     fn resume_waiting(&self, space: &SpaceId) -> bool {
@@ -1726,19 +1887,18 @@ impl Inflight {
     }
 
     /// The broker did not take the reports about `space` for now.
-    fn not_reported(&mut self, space: Option<SpaceId>, draw: Option<u64>) {
-        let (due, delays) = self
+    fn not_reported(&mut self, space: Option<SpaceId>, draw: Option<u64>, minimum: Duration) {
+        let (pause, delays) = self
             .report_later
             .entry(space)
-            .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
-        *due = tokio::time::Instant::now() + delays.wait(draw);
+            .or_insert_with(|| (ReportPause::new(), Backoff::new()));
+        pause.extend(delays.wait(draw).max(minimum));
     }
 
     /// The spaces that no report is sent for now: earlier ones are not answered yet, or wait.
     fn unreported(&self) -> BTreeSet<Option<SpaceId>> {
-        let now = tokio::time::Instant::now();
         let later = self.report_later.iter();
-        let later = later.filter(|(_, (due, _))| *due > now);
+        let later = later.filter(|(_, (pause, _))| pause.waiting());
         let sent = self.reports.values().map(|(space, _)| *space);
         later.map(|(space, _)| *space).chain(sent).collect()
     }
@@ -1746,10 +1906,9 @@ impl Inflight {
     /// Ask again for the spaces whose time has come. One already asked for is not due before its
     /// answer is.
     fn read_again(&mut self) {
-        let now = tokio::time::Instant::now();
-        for (space, (due, _)) in &self.read_later {
-            if *due <= now
-                && !self.reads.values().any(|(asked, _)| asked == space)
+        for (space, (start, wait, _)) in &self.read_later {
+            if start.elapsed() >= *wait
+                && !self.reads.values().any(|asked| asked == space)
                 && let Some(after) = self.read_after.get(space)
             {
                 self.read_next.entry(*space).or_insert(*after);
@@ -1804,6 +1963,7 @@ async fn run_session<T: FrameTransport>(
     exporter: Option<[u8; 32]>,
     commands: &mut Commands,
     status: &watch::Sender<ClientStatus>,
+    inflight: &mut Inflight,
     mode: SessionMode<'_>,
 ) -> Result<SessionEnd> {
     let SessionMode {
@@ -1871,10 +2031,7 @@ async fn run_session<T: FrameTransport>(
             sends.settled(id);
         }
     }
-    let mut inflight = Inflight {
-        initial_spaces,
-        ..Default::default()
-    };
+    inflight.initial_spaces = initial_spaces;
     let mut changes = endpoint.changes();
     // Whether this endpoint's state may hold something the session has not resumed, sent or
     // reported yet. Each pass over it costs several endpoint transactions, so an answer to a
@@ -1890,16 +2047,8 @@ async fn run_session<T: FrameTransport>(
     let mut preparing = BTreeSet::new();
     let mut admitted = 0;
     for frame in early {
-        if let Some(end) = handle_frame(
-            endpoint,
-            &mut inflight,
-            status,
-            attempts,
-            sends,
-            frame,
-            None,
-        )
-        .await?
+        if let Some(end) =
+            handle_frame(endpoint, inflight, status, attempts, sends, frame, None).await?
         {
             return Ok(end);
         }
@@ -1921,22 +2070,21 @@ async fn run_session<T: FrameTransport>(
             if *sending {
                 steps
                     .take(SessionStep::Resume, async {
-                        resume(endpoint, &mut session, &mut inflight, native).await?;
-                        ask_to_leave(endpoint, &mut session, &mut inflight).await
+                        resume(endpoint, &mut session, inflight, native).await?;
+                        ask_to_leave(endpoint, &mut session, inflight).await
                     })
                     .await?;
             }
             if *sending
-                && let Some(end) =
-                    flush(endpoint, &mut session, &mut inflight, native, sends).await?
+                && let Some(end) = flush(endpoint, &mut session, inflight, native, sends).await?
             {
-                fail_evidence(&mut inflight);
+                fail_evidence(inflight);
                 return Ok(end);
             }
             due = steps
                 .take(SessionStep::Reports, async {
-                    let more = flush_reports(endpoint, &mut session, &mut inflight).await?;
-                    read_quorums(endpoint, &mut session, &mut inflight).await?;
+                    let more = flush_reports(endpoint, &mut session, inflight).await?;
+                    read_quorums(endpoint, &mut session, inflight).await?;
                     Ok(more)
                 })
                 .await?;
@@ -1946,21 +2094,28 @@ async fn run_session<T: FrameTransport>(
             let Some((space, after)) = inflight.read_next.pop_first() else {
                 break;
             };
+            // A fresh resume or repair may also queue this cursor. read_again
+            // will queue the latest read_after once its pause has elapsed.
+            if inflight
+                .read_later
+                .get(&space)
+                .is_some_and(|(start, wait, _)| start.elapsed() < *wait)
+            {
+                continue;
+            }
             // What refused the read refused to stream the space, too, whoever asked for the reads.
             // Retry the read independently of a pause on the subscription.
             if inflight.resubscribe.remove(&space) && !inflight.resume_waiting(&space) {
                 let cursors = vec![Cursor { space, after }];
                 let corr = session.corr();
-                inflight.resumes.insert(corr, vec![space]);
+                inflight.resumes.insert(corr, vec![space], endpoint.now());
                 reads.push(Frame::wrap(corr, &SessionResume { cursors })?);
             }
             let corr = session.corr();
             // A fresh resume or a dropped-item repair supersedes any
             // outstanding read of the earlier prefix.
-            inflight.reads.retain(|_, (asked, _)| *asked != space);
-            inflight
-                .reads
-                .insert(corr, (space, endpoint.now().saturating_add(RESPONSE_LIMIT)));
+            inflight.reads.0.retain(|_, (asked, _)| *asked != space);
+            inflight.reads.insert(corr, space, endpoint.now());
             reads.push(Frame::wrap(
                 corr,
                 &CursorRead {
@@ -1972,11 +2127,19 @@ async fn run_session<T: FrameTransport>(
         }
         // What recipients reported while this device was away (§6.4, §9.2). The broker keeps it
         // until the next read says that it is stored here.
-        while inflight.kept_reads.len() < SEND_WINDOW
-            && let Some((space, taken)) = inflight.kept.pop_first()
+        // A completed cursor or burn can queue a space again during a
+        // pause. Check at submission so no source can bypass the delay.
+        let later = &inflight.kept_later;
+        let available = SEND_WINDOW.saturating_sub(inflight.kept_reads.0.len());
+        for (space, taken) in inflight
+            .kept
+            .extract_if(.., |space, _| !later.contains_key(space))
+            .take(available)
         {
             let corr = session.corr();
-            inflight.kept_reads.insert(corr, (space, taken));
+            inflight
+                .kept_reads
+                .insert(corr, (space, taken), endpoint.now());
             let read = rtk_broker::wire::ReportsRead { space, taken };
             reads.push(Frame::wrap(corr, &read)?);
         }
@@ -2009,32 +2172,36 @@ async fn run_session<T: FrameTransport>(
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(error) => {
-                        fail_evidence(&mut inflight);
+                        fail_evidence(inflight);
                         return Ok(SessionEnd::Lost(Some(error.outcome())));
                     }
                 };
                 due |= !inflight.answers(&frame);
                 if let Some(end) =
-                    handle_frame(endpoint, &mut inflight, status, attempts, sends, frame, opening).await?
+                    handle_frame(endpoint, inflight, status, attempts, sends, frame, opening).await?
                 {
-                    fail_evidence(&mut inflight);
+                    fail_evidence(inflight);
                     return Ok(end);
                 }
             }
             command = commands.recv() => match command {
                 None => {
                     let _ = session.send(vec![Frame::wrap(0, &SessionClose { reason: None })?]).await;
-                    fail_evidence(&mut inflight);
+                    fail_evidence(inflight);
                     return Ok(SessionEnd::Closed);
                 }
                 Some(Command::Reconnect) => {
                     let _ = session.send(vec![Frame::wrap(0, &SessionClose { reason: None })?]).await;
-                    fail_evidence(&mut inflight);
+                    fail_evidence(inflight);
                     return Ok(SessionEnd::Lost(None));
                 }
                 Some(Command::Control { mut frame, reply }) => {
                     inflight.control.retain(|_, waiting| !waiting.reply.is_closed());
                     if reply.is_closed() { continue; }
+                    if let Err(error) = control_allowed(endpoint, &frame).await {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
                     if inflight.control.len() >= COMMAND_CAPACITY {
                         let _ = reply.send(Err(Outcome::Overloaded.into()));
                     } else {
@@ -2085,25 +2252,22 @@ async fn run_session<T: FrameTransport>(
                 maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
                 endpoint.run(receive::retry_early).await?;
                 let now = endpoint.now();
-                let mut expired = Vec::new();
-                inflight.reads.retain(|_, (space, until)| {
-                    if *until <= now { expired.push(*space); }
-                    *until > now
-                });
-                for space in expired {
+                for spaces in inflight.resumes.expired(now) {
+                    inflight.not_resumed(spaces, jitter(endpoint).await, Duration::ZERO);
+                }
+                for (space, _) in inflight.reports.expired(now) {
+                    // The signed receipts and denials remain in durable storage.
+                    inflight.not_reported(space, jitter(endpoint).await, Duration::ZERO);
+                }
+                for (space, taken) in inflight.kept_reads.expired(now) {
+                    inflight.defer_kept(space, taken, Duration::ZERO);
+                }
+                for space in inflight.reads.expired(now) {
                     inflight.resubscribe.insert(space);
                     inflight.unread(space, jitter(endpoint).await);
                 }
                 inflight.read_again();
-                let now = tokio::time::Instant::now();
-                let kept = &mut inflight.kept;
-                inflight.kept_later.retain(|space, (due, taken)| {
-                    let wait = *due > now;
-                    if !wait {
-                        kept.insert(*space, *taken);
-                    }
-                    wait
-                });
+                inflight.kept_later.retain(|_, pause| pause.waiting());
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
                 inflight.control.retain(|_, waiting| !waiting.reply.is_closed());
                 inflight.domains.retain(|_, waiting| !waiting.is_closed());
@@ -2163,6 +2327,7 @@ async fn resume<T: FrameTransport>(
                     || !crate::sequencer::followed(ctx, record.space)?
                     || crate::secret_gate::feeds_first(ctx, record.space)?
                     || !crate::device_rotation::resumable(ctx, &record)?
+                    || crate::native_broker::is_unpublished(ctx.tx, record.space)?
                 {
                     continue;
                 }
@@ -2178,17 +2343,25 @@ async fn resume<T: FrameTransport>(
                 }
                 let lost = crate::contradiction::lost_from(ctx.tx, record.space)?;
                 let after = read_from(record.cursor, record.joined_at, lost);
+                let partner = crate::sequencer::partner(ctx.tx, record.space)?.is_some();
+                // A signed list of deletions can say how long the log is before the messages come.
+                // Every end this read finds has to reach as far, before anything is sent.
+                let held = match partner {
+                    true => record.cursor,
+                    false => record
+                        .cursor
+                        .max(crate::burn_sync::signed_length(ctx.tx, record.space)?),
+                };
                 // All that is asked together gets one answer, which would hide that a partner's broker
                 // refused its space (§18.1).
-                let alone = again.contains(&record.space)
-                    || crate::sequencer::partner(ctx.tx, record.space)?.is_some();
+                let alone = again.contains(&record.space) || partner;
                 cursors.push((
                     Cursor {
                         space: record.space,
                         after,
                     },
                     (
-                        record.cursor,
+                        held,
                         record.joined_at,
                         crate::transmission::generation(ctx.tx, record.space)?,
                     ),
@@ -2210,7 +2383,12 @@ async fn resume<T: FrameTransport>(
     // The first one says that this session listens, also when it names nothing.
     let first = !std::mem::replace(&mut inflight.resumed, true);
     for (cursor, (held, joined_at, generation), _) in &cursors {
-        inflight.before_read.insert(cursor.space, *generation);
+        // Retrying a silent subscription is still the same connection.
+        // Only a new session may renew an exhausted transmission.
+        inflight
+            .before_read
+            .entry(cursor.space)
+            .or_insert(*generation);
         endpoint
             .inner
             .read_to_end
@@ -2231,7 +2409,7 @@ async fn resume<T: FrameTransport>(
     for cursors in together.into_iter().chain(alone.map(|cursor| vec![cursor])) {
         let corr = session.corr();
         let spaces = cursors.iter().map(|cursor| cursor.space).collect();
-        inflight.resumes.insert(corr, spaces);
+        inflight.resumes.insert(corr, spaces, endpoint.now());
         frames.push(Frame::wrap(corr, &SessionResume { cursors })?);
     }
     session.send(frames).await
@@ -2264,10 +2442,10 @@ async fn flush<T: FrameTransport>(
 ) -> Result<Option<SessionEnd>> {
     let (retired, ready, unqueued) = match endpoint
         .prepare_sends(
-            SEND_WINDOW * 2,
             SEND_WINDOW,
             inflight.sends.values().copied().collect(),
             outbox::Reading {
+                after: inflight.sent_through,
                 applied: inflight
                     .subscribed
                     .iter()
@@ -2317,6 +2495,7 @@ async fn flush<T: FrameTransport>(
             }
         }
         inflight.sends.insert(corr, admission);
+        inflight.sent_through = Some(space);
         inflight.ids.insert(id);
     }
     session.send(frames).await?;
@@ -2346,8 +2525,8 @@ async fn send_frame(
         crate::space_management::self_remove_frame(endpoint, id, &message, corr).await?
     {
         Ok(frame)
-    } else if native {
-        crate::native_broker::outbox_frame(endpoint, id, message, corr).await
+    } else if native || message.header.statement.op_class == rtk_types::OpClass::Membership {
+        crate::native_broker::outbox_frame(endpoint, id, message, corr, native).await
     } else {
         Ok(Frame::wrap(corr, &message)?)
     }
@@ -2395,7 +2574,7 @@ async fn read_quorums<T: FrameTransport>(
     let mut frames = Vec::new();
     // Each is asked about anew, so an answer that never came is not waited for.
     inflight.quorums.clear();
-    for watch in endpoint.run(crate::quorum::due).await? {
+    for watch in endpoint.run_changed(crate::quorum::due).await? {
         let corr = session.corr();
         inflight.quorums.insert(corr, watch.id);
         frames.push(Frame::wrap(corr, &watch)?);
@@ -2434,16 +2613,26 @@ async fn flush_reports<T: FrameTransport>(
     for (space, (keys, receipts)) in by_space {
         let corr = session.corr();
         frames.push(Frame::wrap(corr, &Receipts { receipts })?);
-        inflight.reports.insert(corr, (space, keys));
+        inflight.reports.insert(corr, (space, keys), endpoint.now());
     }
     for (key, denial) in denials {
         let corr = session.corr();
         frames.push(Frame::wrap(corr, &denial)?);
         let about = (Some(denial.message.space), vec![(kind::DENIAL_OUT, key)]);
-        inflight.reports.insert(corr, about);
+        inflight.reports.insert(corr, about, endpoint.now());
     }
     session.send(frames).await?;
     Ok(more)
+}
+
+/// The broker's minimum pause on a resume, report or cursor read (§15.2).
+fn retry_minimum(frame: &Frame) -> Result<Duration> {
+    if frame.is::<Overloaded>() {
+        let delay = frame.open::<Overloaded>()?.retry_after;
+        Ok(Duration::from_millis(delay.as_millis()))
+    } else {
+        Ok(Duration::ZERO)
+    }
 }
 
 /// Whether the broker may take a report later that it answered with `outcome`: it was busy, had trouble of
@@ -2522,17 +2711,35 @@ async fn handle_frame(
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
-        let notice: rtk_broker::wire::NoticeDeliver = frame.open()?;
-        let at = (
-            notice.annotation.statement.space,
-            notice.annotation.statement.seq,
-        );
-        // The burn and sender's signed report commit together. Read it even if the
-        // sender stayed online through expiry, racing an earlier empty report page.
-        if matches!(notice.notice, rtk_broker::wire::Notice::Burn(_)) {
-            inflight.kept.entry(at.0).or_insert(0);
-        }
-        match endpoint.apply_initial_broker_notice(notice).await {
+        use rtk_broker::wire::{Notice, NoticeDeliver};
+        let (at, result) = match frame.open::<NoticeDeliver>() {
+            Ok(notice) => {
+                let at = (
+                    notice.annotation.statement.space,
+                    notice.annotation.statement.seq,
+                );
+                // The burn and sender's signed report commit together. Read it even if the
+                // sender stayed online through expiry, racing an earlier empty report page.
+                if matches!(notice.notice, Notice::Burn(_)) {
+                    inflight.kept.entry(at.0).or_insert(0);
+                }
+                (at, endpoint.apply_initial_broker_notice(notice).await)
+            }
+            Err(error @ rtk_proto::ProtoError::Codec(rtk_codec::Error::UnknownVariant(_))) => {
+                let annotation = NoticeDeliver::unknown_position(&frame).ok_or(error)?;
+                let at = (annotation.statement.space, annotation.statement.seq);
+                let item = receive::Sequenced::UnknownNotice {
+                    annotation,
+                    frame: Box::new(frame),
+                };
+                let result = endpoint
+                    .run_changed(move |ctx| receive::take(ctx, item).map(drop))
+                    .await;
+                (at, result)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match result {
             Ok(()) => {
                 attempts.applied(at);
                 inflight.came(at);
@@ -2555,7 +2762,7 @@ async fn handle_frame(
                 Ok(()) => inflight.came(at),
                 Err(error) if !receive::item_error(&error) => return attempts.failed(at, error),
                 Err(error) => {
-                    tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "Welcome not compared");
+                    rtk_env::log::failure(rtk_env::log::Step::Delivery, &error.outcome());
                 }
             }
         }
@@ -2584,7 +2791,7 @@ async fn handle_frame(
             // the bound on attempts is spent.
             Err(error) if !receive::item_error(&error) => return attempts.failed(at, error),
             Err(error) => {
-                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not processed");
+                rtk_env::log::failure(rtk_env::log::Step::Delivery, &error.outcome());
             }
         }
     } else if frame.is::<SendAccepted>() {
@@ -2630,12 +2837,31 @@ async fn handle_frame(
         };
         if let Some(admission) = inflight.sends.remove(&frame.corr) {
             let id = admission.id;
+            if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
+                inflight.ids.remove(&id);
+                if let Some((space, after)) =
+                    endpoint.run(move |ctx| admission.reconcile(ctx)).await?
+                {
+                    inflight.repair(endpoint, space, after);
+                }
+                return Ok(None);
+            }
             let wait = if frame.is::<Overloaded>() {
                 frame.open::<Overloaded>()?.retry_after
             } else {
                 DurationMs::ZERO
             };
-            match refuse(endpoint, admission, outcome, wait).await {
+            let closed = outcome == Outcome::BrokerRecordRegressed;
+            let refused = refuse(endpoint, admission, outcome, wait).await;
+            if closed
+                && refused.is_ok()
+                && let Some(loss) = endpoint
+                    .run_changed(move |ctx| crate::contradiction::told(ctx, admission.space()))
+                    .await?
+            {
+                publish_regression(status, admission.space(), loss);
+            }
+            match refused {
                 Ok(true) => {
                     inflight.ids.remove(&id);
                     sends.settled(id);
@@ -2652,21 +2878,16 @@ async fn handle_frame(
         } else if let Some(spaces) = inflight.resumes.remove(&frame.corr) {
             // Where the broker does not know this device, a read says so, and what follows from it.
             if outcome != Outcome::NotFound && !spaces.is_empty() {
-                tracing::info!(target: "rtk_sdk", spaces = spaces.len(), %outcome, "spaces are resumed again later");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &outcome);
                 let draw = jitter(endpoint).await;
-                let minimum = if frame.is::<Overloaded>() {
-                    Duration::from_millis(frame.open::<Overloaded>()?.retry_after.as_millis())
-                } else {
-                    Duration::ZERO
-                };
-                inflight.not_resumed(spaces, draw, minimum);
+                inflight.not_resumed(spaces, draw, retry_minimum(&frame)?);
             }
-        } else if let Some((space, _)) = inflight.reads.remove(&frame.corr) {
+        } else if let Some(space) = inflight.reads.remove(&frame.corr) {
             if outcome != Outcome::NotFound {
-                tracing::info!(target: "rtk_sdk", %space, %outcome, "a space can't be read now");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &outcome);
                 let draw = jitter(endpoint).await;
                 inflight.resubscribe.insert(space);
-                inflight.unread(space, draw);
+                inflight.unread_for(space, draw, retry_minimum(&frame)?);
                 return Ok(None);
             }
             // The last authorized page can end with our own removal.
@@ -2696,9 +2917,9 @@ async fn handle_frame(
             }
         } else if let Some((space, keys)) = inflight.reports.remove(&frame.corr) {
             if report_waits(&outcome) {
-                tracing::info!(target: "rtk_sdk", %outcome, "receipts are sent again later");
+                rtk_env::log::failure(rtk_env::log::Step::Delivery, &outcome);
                 let draw = jitter(endpoint).await;
-                inflight.not_reported(space, draw);
+                inflight.not_reported(space, draw, retry_minimum(&frame)?);
             } else {
                 reported(endpoint, keys).await?;
             }
@@ -2706,8 +2927,7 @@ async fn handle_frame(
             // A space this device is no member of any more has nothing left for it, and an older
             // broker keeps nothing.
             if report_waits(&outcome) {
-                let due = tokio::time::Instant::now() + KEPT_RETRY;
-                inflight.kept_later.insert(space, (due, taken));
+                inflight.defer_kept(space, taken, retry_minimum(&frame)?);
             }
         } else if let Some(id) = inflight.quorums.remove(&frame.corr) {
             endpoint
@@ -2719,7 +2939,14 @@ async fn handle_frame(
             inflight.resume_later.remove(&space);
         }
         if let Some((space, keys)) = inflight.reports.remove(&frame.corr) {
-            inflight.report_later.remove(&space);
+            // A sibling denial can be accepted while the receipts still wait.
+            if inflight
+                .report_later
+                .get(&space)
+                .is_some_and(|(pause, _)| !pause.waiting())
+            {
+                inflight.report_later.remove(&space);
+            }
             reported(endpoint, keys).await?;
         }
     } else if frame.is::<AttemptAck>() {
@@ -2732,7 +2959,7 @@ async fn handle_frame(
         let space = end.space;
         // An unrelated (or already timed-out) caller can also read this
         // space. Its last page says nothing about the session's own read.
-        let Some((asked, _)) = inflight.reads.remove(&frame.corr) else {
+        let Some(asked) = inflight.reads.remove(&frame.corr) else {
             return Ok(None);
         };
         if asked != space {
@@ -2791,18 +3018,14 @@ async fn handle_frame(
             return Ok(None);
         }
         // By now this device holds every message of its own that a report can be about.
-        inflight.kept.insert(space, 0);
+        inflight.kept.entry(space).or_insert(0);
         let again = inflight.again.remove(&space).unwrap_or_default();
         if end.through < held {
             report_regression(endpoint, status, space, held, end.through).await?;
         } else if let Some(broker) = lost {
-            let (recovered, holds) = endpoint
-                .run_changed(move |ctx| {
-                    let recovered = crate::contradiction::recovered(ctx, space, &again)?;
-                    Ok((recovered, crate::contradiction::held(ctx.tx)?))
-                })
+            let recovered = endpoint
+                .run_changed(move |ctx| crate::contradiction::recovered(ctx, space, &again))
                 .await?;
-            endpoint.set_regressed(holds);
             if recovered {
                 // A new session reads what came after, and sends what was held.
                 return Ok(Some(SessionEnd::Lost(None)));
@@ -2816,14 +3039,23 @@ async fn handle_frame(
                 inflight.subscribed.get(&space).copied(),
             );
         }
+        if endpoint
+            .run(move |ctx| crate::burn_sync::read_to_end(ctx, space))
+            .await?
+        {
+            endpoint.notify();
+        }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
-        take_reports(endpoint, receipts, Vec::new()).await?;
+        take_reports(endpoint, receipts, Vec::new(), None).await?;
     } else if frame.is::<rtk_broker::wire::KeptReports>() {
         let page: rtk_broker::wire::KeptReports = frame.open()?;
         let Some((space, taken)) = inflight.kept_reads.remove(&frame.corr) else {
             return Ok(None);
         };
+        if page.space != space || page.lost_through.is_some_and(|lost| lost > page.through) {
+            return Err(Outcome::Malformed.into());
+        }
         let more = !page.reports.is_empty() && page.through > taken;
         let (mut receipts, mut denials) = (Vec::new(), Vec::new());
         for report in page.reports {
@@ -2835,7 +3067,10 @@ async fn handle_frame(
                 rtk_broker::wire::Report::Denial(_) => {}
             }
         }
-        take_reports(endpoint, Receipts { receipts }, denials).await?;
+        // An older primary can reuse report numbers. Never suppress an
+        // explicit eviction because an earlier connection reached that number.
+        let gap = page.lost_through.map(|lost| (space, lost));
+        take_reports(endpoint, Receipts { receipts }, denials, gap).await?;
         if more {
             inflight.kept.insert(space, page.through);
         }
@@ -2849,7 +3084,7 @@ async fn handle_frame(
         let none = Receipts {
             receipts: Vec::new(),
         };
-        take_reports(endpoint, none, vec![denial]).await?;
+        take_reports(endpoint, none, vec![denial], None).await?;
     } else if frame.is::<SessionClose>() {
         let close: SessionClose = frame.open()?;
         return Ok(Some(match close.reason {
@@ -2860,17 +3095,26 @@ async fn handle_frame(
     Ok(None)
 }
 
+pub(crate) const REPORT_GAP: &str = "reports-missing-through";
 const ACTIVATION_OVERLOAD: &str = "activation-overload";
 
 /// Take in what recipients reported of this device's messages, as it comes or from what the broker
 /// kept. Taking the same again changes nothing.
-async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Denial>) -> Result<()> {
-    if receipts.receipts.is_empty() && denials.is_empty() {
+async fn take_reports(
+    endpoint: &Endpoint,
+    receipts: Receipts,
+    denials: Vec<Denial>,
+    gap: Option<(SpaceId, u64)>,
+) -> Result<()> {
+    if receipts.receipts.is_empty() && denials.is_empty() && gap.is_none() {
         return Ok(());
     }
     endpoint.quorum_receipts(&receipts).await?;
     endpoint
         .run_changed(move |ctx| {
+            if let Some((space, lost)) = gap {
+                ctx.tx.put(REPORT_GAP, space.as_bytes(), &lost)?;
+            }
             for denial in denials {
                 // Slot pressure is historical, never a refusal or the outcome of a request.
                 // Replaying it must not overwrite a refusal from this or another recipient.
@@ -2883,9 +3127,7 @@ async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Deni
                     continue;
                 }
                 // A late individual refusal cannot undo the broker's final pool decision.
-                if crate::client::denial(ctx.tx, denial.message)?
-                    == Some(Outcome::NoWillingExecutor)
-                {
+                if crate::client::denial(ctx, denial.message)? == Some(Outcome::NoWillingExecutor) {
                     continue;
                 }
                 ctx.tx.put(
@@ -2913,19 +3155,32 @@ async fn report_regression(
         held: held.0,
         broker: broker.0,
     };
-    if endpoint
+    if let Some(loss) = endpoint
         .run_changed(move |ctx| crate::contradiction::regressed(ctx, of))
         .await?
     {
-        tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
-        endpoint.set_regressed(true);
-        status.send_replace(ClientStatus::BrokerRegressed {
-            space,
-            held,
-            broker,
-        });
+        rtk_env::log::failure(rtk_env::log::Step::Session, &Outcome::BrokerRecordRegressed);
+        publish_regression(status, space, loss);
     }
     Ok(())
+}
+
+pub(crate) fn publish_regression(
+    status: &watch::Sender<ClientStatus>,
+    space: SpaceId,
+    loss: crate::Regression,
+) {
+    status.send_if_modified(|current| {
+        if !current.in_session() {
+            return false;
+        }
+        *current = ClientStatus::BrokerRegressed {
+            space,
+            held: Seq(loss.held),
+            broker: Seq(loss.broker),
+        };
+        true
+    });
 }
 
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is
@@ -2983,19 +3238,39 @@ impl Endpoint {
     /// The typed denial a recipient returned for one of this endpoint's messages.
     /// It carries no signature: that a recipient returned it is the broker's word.
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
-        self.run(move |ctx| denial(ctx.tx, message)).await
+        self.run(move |ctx| denial(ctx, message)).await
+    }
+
+    /// Test support: refuse `message` with `outcome`, whatever this device knows of it, as a careless
+    /// recipient would.
+    #[cfg(feature = "test-support")]
+    pub async fn refuse(&self, message: rtk_types::MessageRef, outcome: Outcome) -> Result<()> {
+        self.run_changed(move |ctx| crate::receive::queue_denial(ctx.tx, message, outcome))
+            .await
     }
 }
 
-/// The typed denial a recipient returned for this endpoint's `message`.
+/// The typed denial a recipient returned for this endpoint's `message`, as [`crate::request::became`]
+/// reads it where that is a request.
 pub(crate) fn denial(
-    tx: &crate::store::Tx<'_>,
+    ctx: &crate::endpoint::Ctx<'_>,
     message: rtk_types::MessageRef,
 ) -> Result<Option<Outcome>> {
-    tx.get(
-        kind::DENIAL,
-        &crate::store::seq_key(message.space, message.seq),
-    )
+    let key = crate::store::seq_key(message.space, message.seq);
+    let Some(outcome) = ctx.tx.get(kind::DENIAL, &key)? else {
+        return Ok(None);
+    };
+    let asked = match crate::receive::message(ctx.tx, message.space, message.seq)? {
+        Some(sent) => {
+            let request = sent.header.statement.request_id;
+            crate::request::load(ctx.tx, message.space, request)?
+        }
+        None => None,
+    };
+    Ok(Some(match asked.filter(|held| held.message() == message) {
+        Some(held) => crate::request::became(ctx, &held, outcome),
+        None => outcome,
+    }))
 }
 
 #[cfg(test)]

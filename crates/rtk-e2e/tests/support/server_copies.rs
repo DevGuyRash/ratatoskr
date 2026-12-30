@@ -200,9 +200,8 @@ fn a_copy_never_becomes_the_whole_server_by_a_final_backup() {
     assert!(!washed.exists() && !path("washed.partial").exists());
     let restored = Server {
         machine: Machine {
-            disk: tempfile::tempdir().unwrap(),
             state: restored.join("operator"),
-            id: None,
+            ..Machine::new()
         },
         directory: restored,
         fingerprint: server.fingerprint.clone(),
@@ -417,9 +416,8 @@ fn an_interrupted_move_is_finished_by_the_same_command() {
     assert!(said.contains("as it was when it was stopped"), "{said}");
     let moved = Server {
         machine: Machine {
-            disk: tempfile::tempdir().unwrap(),
             state: new.join("operator"),
-            id: None,
+            ..Machine::new()
         },
         directory: new,
         fingerprint: server.fingerprint.clone(),
@@ -479,6 +477,49 @@ fn a_server_runs_once_and_is_not_moved_while_any_part_of_it_runs() {
     running.stop();
     assert!(!last.exists());
     succeeds(machine, "backup", directory, &away);
+}
+
+/// §4.4, §5.1. A copy of an installation is not a second device. Even starting
+/// the embedded broker by hand must not create two independent sequencers.
+#[test]
+fn a_personal_copy_on_another_machine_explains_why_it_cannot_run() {
+    let original = Machine::with_id("a");
+    let daemon = original.daemon();
+    assert_eq!(original.done(&["up"])["embedded_broker"], true);
+    daemon.stop();
+
+    let copy = Machine::with_id("b");
+    cp(&original.state, &copy.state);
+    let daemon = original.daemon();
+    let said = refuses(
+        &copy,
+        rtk(),
+        &["--state-dir", text(&copy.state), "daemon", "run"],
+    );
+    assert!(
+        said.contains("another machine") && said.contains("separate device"),
+        "{said}"
+    );
+
+    // Redirect the copied config to the copied folder, as the daemon would.
+    let config = copy.state.join("broker/broker.toml");
+    let contents = std::fs::read_to_string(&config).unwrap();
+    let updated = contents.replace(text(&original.state), text(&copy.state));
+    assert_ne!(contents, updated);
+    std::fs::write(&config, updated).unwrap();
+    let said = refuses(&copy, rtkd(), &["broker", "--config", text(&config)]);
+    assert!(
+        said.contains("another machine") && said.contains("separate device"),
+        "{said}"
+    );
+    original.done(&[
+        "space",
+        "create",
+        "--name",
+        "still here",
+        "--without-separation",
+    ]);
+    daemon.stop();
 }
 
 /// Nothing moves a person's own installation as a whole, so its broker makes no claim (§5.1).
@@ -594,4 +635,56 @@ fn of_two_restores_at_once_one_makes_the_server() {
         }
     }
     assert_eq!(whole, 1);
+}
+
+fn unmarked_primary(directory: &Path) -> PathBuf {
+    let primary = directory.join("broker/primary.db");
+    rusqlite::Connection::open(&primary)
+        .unwrap()
+        .execute_batch("DROP TABLE rtk_primary_layout")
+        .unwrap();
+    primary
+}
+
+#[test]
+fn an_old_primary_stops_the_broker_and_the_whole_server() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    server.run().stop();
+    let primary = unmarked_primary(&server.directory);
+    let before = std::fs::read(&primary).unwrap();
+    let config = server.directory.join("broker/broker.toml");
+    for arguments in [
+        &["broker", "--config", text(&config)][..],
+        &["broker", "--config", text(&config), "--restored"][..],
+        &["server", "run", "--dir", text(&server.directory)][..],
+    ] {
+        let said = refuses(&server.machine, rtkd(), arguments);
+        assert!(
+            said.contains("development build") && said.contains("Set it up anew"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), before);
+    }
+}
+
+#[test]
+fn an_old_primary_does_not_consume_a_final_backup() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    server.run().stop();
+    let machine = &server.machine;
+    let last = machine.disk.path().join("last");
+    succeeds(
+        machine,
+        "backup",
+        &server.directory,
+        &["--final", "--to", text(&last)],
+    );
+    let primary = unmarked_primary(&last);
+    let before = std::fs::read(&primary).unwrap();
+    let destination = machine.disk.path().join("new");
+    let (done, said) = step(machine, "restore", &destination, &["--from", text(&last)]);
+    assert!(!done && said.contains("development build"), "{said}");
+    assert!(last.join("final").is_file());
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(primary).unwrap(), before);
 }

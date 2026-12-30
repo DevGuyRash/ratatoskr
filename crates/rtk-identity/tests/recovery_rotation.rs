@@ -48,6 +48,7 @@ fn signed_rotation(
         principal,
         new_key: next.verifying_key(),
         rotated_at: Timestamp::from_millis(time),
+        old_key: None,
     };
     let approval = device
         .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &statement)
@@ -120,9 +121,10 @@ fn recovery_rotation_requires_both_current_signers_and_refuses_replay_and_reuse(
     // Device-key continuity must use the current key, never a retired device signer.
     set.apply_device_key_rotation(
         DeviceKeyRotation::sign(
+            principal,
             device,
             &key,
-            outsider.verifying_key(),
+            &outsider,
             Timestamp::from_millis(2),
         )
         .unwrap(),
@@ -237,12 +239,15 @@ fn recovery_code_admits_a_device_then_rotates_with_its_cosignature() {
         admitted_by: Admitter::RecoverySigner(principal),
         issued_at: Timestamp::from_millis(3),
     };
+    let issued = Signed {
+        signature: old.sign(&candidate).unwrap(),
+        statement: candidate.clone(),
+    };
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &key).unwrap();
     set.admit_certificate(
-        Signed {
-            signature: old.sign(&candidate).unwrap(),
-            statement: candidate.clone(),
-        },
+        issued,
         &old.verifying_key(),
+        &evidence,
         Timestamp::from_millis(3),
     )
     .unwrap();
@@ -266,13 +271,16 @@ fn recovery_code_admits_a_device_then_rotates_with_its_cosignature() {
         issued_at: Timestamp::from_millis(5),
         ..candidate
     };
+    let issued = Signed {
+        signature: old.sign(&candidate).unwrap(),
+        statement: candidate,
+    };
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &key).unwrap();
     assert_eq!(
         set.admit_certificate(
-            Signed {
-                signature: old.sign(&candidate).unwrap(),
-                statement: candidate
-            },
+            issued,
             &old.verifying_key(),
+            &evidence,
             Timestamp::from_millis(5)
         )
         .unwrap_err()
@@ -281,4 +289,27 @@ fn recovery_code_admits_a_device_then_rotates_with_its_cosignature() {
         "not-admitted"
     );
     assert_eq!(set, before);
+}
+
+#[test]
+fn order_review_predecessor_free_rotation_retains_its_wire_bytes() {
+    #[derive(serde::Serialize)]
+    struct Original {
+        principal: PrincipalId,
+        new_key: VerifyingKey,
+        rotated_at: Timestamp,
+    }
+    let mut rng = SeededRng::from_u64(31_120);
+    let original = Original {
+        principal: PrincipalId::from_bytes([42; 16]),
+        new_key: RecoveryCode::generate(&mut rng).verifying_key(),
+        rotated_at: Timestamp::from_millis(110),
+    };
+    let bytes = rtk_codec::to_vec(&original).unwrap();
+    let read: RecoveryKeyRotation = rtk_codec::from_slice(&bytes).unwrap();
+    assert_eq!(read.old_key, None);
+    assert_eq!(read.new_key, original.new_key);
+    assert_eq!(read.principal, original.principal);
+    assert_eq!(read.rotated_at, original.rotated_at);
+    assert_eq!(rtk_codec::to_vec(&read).unwrap(), bytes);
 }

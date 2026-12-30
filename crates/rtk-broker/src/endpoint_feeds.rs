@@ -4,13 +4,9 @@
 //! refresh costs what was journaled since the last one. Burns are carried as their burn-feed
 //! notices; secret revocations as their handles.
 use crate::{BrokerError, BrokerResult, context::Shared};
-use rtk_crypto::{KeyClass, StatementClass};
-use rtk_proto::{
-    AuthorityEvent, BurnNotice, EntryHash, FeedHead, Frame, KtTreeHead, Scope, Signed, Statement,
-};
+use rtk_proto::{AuthorityEvent, EntryHash, FeedHead, Frame, KtTreeHead, Scope, Signed};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, Seq, SpaceId, Timestamp};
-use serde::{Deserialize, Serialize};
+use rtk_types::{Outcome, SpaceId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -21,112 +17,82 @@ use std::{
 pub const MAX_FEED_ENTRIES: usize = 4096;
 const PAGE: usize = 128;
 
-/// One authority-journal scope that an endpoint has applied through `position`, with an opaque
-/// broker-keyed entry anchor in `hash`. A scope without a cursor is read from its first entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FeedCursor {
-    pub scope: Scope,
-    pub position: u64,
-    pub hash: EntryHash,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct FeedQuery {
-    pub nonce: [u8; 32],
-    pub device: DeviceId,
-    pub spaces: Vec<SpaceId>,
-    /// The endpoint's durable cursors, one per scope at most, positions above zero.
-    pub cursors: Vec<FeedCursor>,
-}
-impl Statement for FeedQuery {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.authority-feed-query", KeyClass::Device)
-    }
-}
-
-/// Wire-compatible with the SDK's existing feed document. Values are never feed data.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct AuthorityFeeds {
-    pub revocation_head: Option<(FeedHead, Timestamp)>,
-    pub revoked_tokens: Vec<Vec<u8>>,
-    pub burn_head: Option<(FeedHead, Timestamp)>,
-    pub tombstones: Vec<Signed<rtk_proto::Tombstone>>,
-    pub kt_head: Option<KtTreeHead>,
-    pub kt_at: Option<Timestamp>,
-}
-impl Statement for AuthorityFeeds {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.authority-feeds/2", KeyClass::Broker)
-    }
-}
-/// A revocation of a secret as the authority journal holds it. The broker does not know whose
-/// secret it is, so it says who asked: a holder counts it only from the creator its policy
-/// names, in the space the secret was created in (§7.11).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct RevokedSecret {
-    pub space: SpaceId,
-    pub handle: SecretHandleId,
-    /// The principal whose verified credential the request carried.
-    pub issuer: rtk_types::PrincipalId,
-    /// Only the generations up to this one ended; none means the secret, for good.
-    pub through: Option<Generation>,
-}
-#[derive(Serialize, Deserialize)]
-pub struct FeedSnapshot {
-    pub nonce: [u8; 32],
-    pub device: DeviceId,
-    pub spaces: Vec<SpaceId>,
-    /// The query's cursors this snapshot continues from.
-    pub after: Vec<FeedCursor>,
-    /// Where each scope was read through; the endpoint persists them as its next cursors.
-    pub cursors: Vec<FeedCursor>,
-    /// Signed heads, present only when every scope was read through its head. A partial
-    /// snapshot claims no freshness: the endpoint persists its cursors and asks again.
-    pub feeds: Option<Signed<AuthorityFeeds>>,
-    /// Secret revocations journaled after the cursors.
-    pub revoked_secrets: Vec<RevokedSecret>,
-    /// Burn-feed notices journaled in the queried spaces after the cursors (§8.5).
-    pub burns: Vec<BurnNotice>,
-    /// The last sequenced position of each queried space's log, read after the time the signed
-    /// heads carry: who has applied the log up to there has missed no removal and no rotation
-    /// sequenced by that time (§3.9, §4.7).
-    pub logs: Vec<(SpaceId, Seq)>,
-}
-impl Statement for FeedSnapshot {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.authority-feed-snapshot", KeyClass::Broker)
-    }
-}
+pub use rtk_proto::endpoint_feeds::{
+    AuthorityFeeds, FeedCursor, FeedQuery, FeedSnapshot, RevokedSecret,
+};
 
 /// After settlement, cap both feeds before observing the roster. A removal
 /// racing this read must never expose entries committed after the device left.
 pub(crate) async fn member_head<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: DeviceId,
+    caller: &crate::Caller,
 ) -> BrokerResult<rtk_store::JournalHead>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let head = shared.journals.authority.head(Scope::Space(space)).await?;
-    let bytes = shared
-        .journals
-        .primary
-        .read_register(space, crate::space::roster_key())
-        .await?
-        .ok_or_else(BrokerError::not_found)?;
-    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-    if !roster.members.contains_key(&device) {
+    if !is_member(shared, space, caller).await? {
         return Err(BrokerError::not_found());
     }
+    rtk_env::failpoints::rendezvous("broker.member_head").await;
     Ok(head)
+}
+
+/// How long the identity authority beside this broker may take to state the head of its log.
+const HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The head of the log that members pinned (§5.1), which with an identity authority beside this broker is
+/// the authority's. The log of this broker is another one then, and its head would look to every
+/// endpoint like a step back of the one it follows. `None` while the head cannot be stated.
+async fn pinned_log_head<P, J>(shared: &Shared<P, J>) -> Option<rtk_kt::LogHead>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(service) = &shared.enrollment else {
+        shared.kt.require_complete().ok()?;
+        return Some(shared.kt.head());
+    };
+    tokio::time::timeout(HEAD_WAIT, service.feed_head())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// While KT still lists the previous key, the device must sync burns and revocations
+/// before processing the space log that confirms its rotation. Give that reader the
+/// same time to finish a slow lookup as any other member.
+pub(crate) async fn is_member<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+    caller: &crate::Caller,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let register = crate::space::roster_key();
+    let Some(bytes) = shared
+        .journals
+        .primary
+        .read_register(space, register)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
+    Ok(roster.members.get(&caller.device).is_some_and(|entry| {
+        entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
+    }))
 }
 
 pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
     frame: &Frame,
+    visibility: &crate::session::Visibility,
 ) -> BrokerResult<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -141,12 +107,12 @@ where
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     // The timestamp precedes all observations: later concurrent commits remain within the
     // PRD freshness bound, and cannot be mislabeled as having preceded this snapshot.
-    let at = shared.now();
+    let mut at = shared.now();
     let mut logs = Vec::with_capacity(query.spaces.len());
     let mut scopes = BTreeMap::from([
         (Scope::Principal(caller.principal), None),
@@ -156,7 +122,8 @@ where
     for space in &query.spaces {
         let scope = Scope::Space(*space);
         shared.journals.settle(scope).await?;
-        let head = member_head(shared, *space, caller.device).await?;
+        // Establish the common time before observing any signed head. On rollback
+        // a later space may already have witnessed a higher timestamp.
         let state: crate::journal::SpaceState = crate::wire::decode(
             &shared
                 .journals
@@ -165,8 +132,18 @@ where
                 .await?
                 .ok_or_else(BrokerError::not_found)?,
         )?;
-        logs.push((*space, Seq(state.next_seq.0.saturating_sub(1))));
-        scopes.insert(scope, Some(head));
+        at = state.time(at);
+    }
+    for space in &query.spaces {
+        let head = member_head(shared, *space, caller).await?;
+        scopes.insert(Scope::Space(*space), Some(head));
+    }
+    visibility.established().await;
+    for space in &query.spaces {
+        let observed = crate::space::observe(shared, *space, at).await?;
+        if let Some(through) = observed.through {
+            logs.push((*space, through));
+        }
     }
     let mut after = BTreeMap::new();
     for cursor in &query.cursors {
@@ -263,26 +240,8 @@ where
                 };
                 match event {
                     AuthorityEvent::Revocation { target, .. } => {
-                        let (space, handle, through) = match target {
-                            rtk_proto::RevocationTarget::Secret { space, handle } => {
-                                (space, handle, None)
-                            }
-                            rtk_proto::RevocationTarget::SecretThrough {
-                                space,
-                                handle,
-                                through,
-                            } => (space, handle, Some(through)),
-                            _ => continue,
-                        };
-                        if scope == Scope::Space(space)
-                            && let Some(credential) = data.credential
-                        {
-                            revoked_secrets.insert(RevokedSecret {
-                                space,
-                                handle,
-                                issuer: credential.statement.principal_id,
-                                through,
-                            });
+                        if let Some(end) = crate::authority::secret_end(scope, target, &data) {
+                            revoked_secrets.insert(end);
                         }
                     }
                     AuthorityEvent::Burn(notice) if scope == Scope::Space(notice.space) => {
@@ -302,11 +261,7 @@ where
             position,
             hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
         };
-        let kt = shared
-            .kt
-            .require_complete()
-            .is_ok()
-            .then(|| shared.kt.head());
+        let kt = pinned_log_head(shared).await;
         Some(Signed::sign(
             AuthorityFeeds {
                 revocation_head: Some((head, at)),

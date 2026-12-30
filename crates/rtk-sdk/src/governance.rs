@@ -19,7 +19,7 @@
 use crate::endpoint::Ctx;
 use crate::space::{self, SpacePolicy, SpaceRecord};
 use crate::state_control::{Author, Effect};
-use crate::store::{Tx, kind};
+use crate::store::{Tx, kind, seq_key};
 use crate::{Endpoint, Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_policy::{Constraint, GrantTarget, OperationRegistry, Right, ScopedGrant};
@@ -512,7 +512,10 @@ impl Endpoint {
                 return Err(SdkError::Outcome(Outcome::Malformed));
             }
             let until = ctx.now.saturating_add(LONGEST_TOKEN);
-            remember_revoked(ctx, ids.iter().map(|id| (id.clone(), until)))?;
+            forget_expired_marks(ctx)?;
+            for id in &ids {
+                ctx.tx.put(kind::GRANT_REVOKED, id, &until)?;
+            }
             let signed = rtk_proto::Signed::sign(
                 GrantRevocation {
                     space,
@@ -619,6 +622,12 @@ impl Endpoint {
         .await
     }
 
+    /// Local starting point for a restriction, even when signing a public
+    /// consent artifact is disabled (§12.9, §23.4).
+    pub async fn consent_for_narrowing(&self) -> Result<ConsentManifest> {
+        self.run(|ctx| in_force(ctx)).await
+    }
+
     /// Replace this endpoint's consent manifest with a device-authorized monotone narrowing.
     pub async fn narrow_consent(&self, manifest: ConsentManifest) -> Result<()> {
         self.run_changed(move |ctx| {
@@ -629,6 +638,7 @@ impl Endpoint {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
+            crate::consent_review::narrows(ctx, &manifest)?;
             crate::identity_bindings::retain_manifest(ctx, &old)?;
             let denied = crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
             crate::blocks::decided(ctx, &denied)?;
@@ -724,6 +734,7 @@ pub(crate) fn apply_grant_revocation(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     author: &Author,
+    seq: Seq,
     bytes: &[u8],
 ) -> Result<()> {
     let at = ctx.now;
@@ -764,11 +775,18 @@ pub(crate) fn apply_grant_revocation(
         if own.len() > MAX_UNSEQUENCED {
             return Err(Outcome::Overloaded.into());
         }
-        remember_revoked(ctx, new.into_iter().map(|id| (id, until)))?;
+        remember_revoked(ctx, (space, seq), new.into_iter().map(|id| (id, until)))?;
         current.policy.unsequenced.retain(|_, own| !own.is_empty());
     } else {
-        retire(ctx, &mut current.policy, named, at)?;
+        let ended = retire(&mut current.policy, named, at);
+        remember_revoked(ctx, (space, seq), ended.into_iter())?;
         crate::dispatch::realign_windows(ctx, &current)?;
+    }
+    if value.issuer == ctx.inner.device {
+        // From here on its place in the log decides, as for everybody else's.
+        for id in &value.ids {
+            ctx.tx.delete(kind::GRANT_REVOKED, id)?;
+        }
     }
     space::store(ctx.tx, &current)
 }
@@ -778,43 +796,106 @@ const LONGEST_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(2
 
 /// End `grants` at `at`: their identifiers stay revoked in the space until no token they name can be
 /// live. There is always room, because they were reserved when the grant was sequenced
-/// ([`SpacePolicy::reserved`]): a tightening is never refused for a limit.
+/// ([`SpacePolicy::reserved`]): a tightening is never refused for a limit. That is all that is kept of
+/// a grant that ended because something else changed: where that change is undone, so is this. What
+/// somebody revoked is for the caller to remember, which gets the identifiers back.
+///
+/// What was made of one capability shares its first identifier. So all grants of it end together, also
+/// where one comes after its revocation ([`retire_with`]), and the space never holds a grant beside its own
+/// revocation ([`verify_held`]).
 fn retire(
-    ctx: &Ctx<'_>,
     policy: &mut SpacePolicy,
     grants: Vec<Signed<GrantIssuance>>,
     at: Timestamp,
-) -> Result<()> {
+) -> Vec<(Vec<u8>, Timestamp)> {
     policy.forget_expired(at);
-    let ended: Vec<_> = grants
+    let ids: BTreeSet<_> = (grants.iter())
+        .flat_map(|grant| grant.statement.revocation.iter().cloned())
+        .collect();
+    let (shared, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut policy.grants)
         .into_iter()
+        .partition(|grant| grant.statement.revocation.iter().any(|id| ids.contains(id)));
+    policy.grants = kept;
+    let mut ended = BTreeMap::new();
+    for (id, expiry) in grants
+        .into_iter()
+        .chain(shared)
         .map(|grant| grant.statement)
         .flat_map(|grant| {
             let expiry = first_expiry(&grant);
             grant.revocation.into_iter().map(move |id| (id, expiry))
         })
         .filter(|(_, expiry)| *expiry > at)
-        .collect();
-    remember_revoked(ctx, ended.iter().cloned())?;
-    policy.revoked.extend(ended);
-    Ok(())
+    {
+        let until = ended.entry(id).or_insert(expiry);
+        *until = expiry.max(*until);
+    }
+    policy.revoked.extend(ended.clone());
+    ended.into_iter().collect()
 }
 
-/// Remember revoked identifiers at this endpoint, where every boundary reads them beside the
-/// authority's revocation feed, until no token they name can be live.
-pub(crate) fn remember_revoked(
+/// End what shares the capability of `late`, a grant that was revoked before it came, as if it had come
+/// before that. Its first identifier stays revoked, so that nothing made of that capability counts later
+/// either. That takes room only where no grant of it is held, and is refused like another grant if there
+/// is none.
+fn retire_with(
+    policy: &mut SpacePolicy,
+    late: &GrantIssuance,
+    at: Timestamp,
+) -> Result<Vec<(Vec<u8>, Timestamp)>> {
+    let (shared, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut policy.grants)
+        .into_iter()
+        .partition(|grant| {
+            let ids = &grant.statement.revocation;
+            ids.iter().any(|id| late.revocation.contains(id))
+        });
+    policy.grants = kept;
+    let mut ended = retire(policy, shared, at);
+    let (Some(first), until) = (late.revocation.first(), first_expiry(late)) else {
+        return Err(Outcome::Malformed.into());
+    };
+    let known = (policy.all_revoked()).any(|(id, held)| id == first && *held >= until);
+    if until > at && !known {
+        if !policy.revoked.contains_key(first) && policy.reserved() >= MAX_REVOKED {
+            return Err(Outcome::Overloaded.into());
+        }
+        policy.revoked.insert(first.clone(), until);
+        ended.push((first.clone(), until));
+    }
+    Ok(ended)
+}
+
+/// Remember the identifiers that somebody revoked in the log of a space at a position, until no token they
+/// name can be live. Every boundary reads them beside the authority's revocation feed.
+fn remember_revoked(
     ctx: &Ctx<'_>,
+    (space, seq): (SpaceId, Seq),
     ids: impl Iterator<Item = (Vec<u8>, Timestamp)>,
 ) -> Result<()> {
-    for (id, until) in ctx.tx.scan::<Timestamp>(kind::GRANT_REVOKED, &[])? {
-        if until <= ctx.now {
-            ctx.tx.delete(kind::GRANT_REVOKED, &id)?;
-        }
-    }
+    forget_expired_marks(ctx)?;
     for (id, until) in ids {
-        ctx.tx.put(kind::GRANT_REVOKED, &id, &until)?;
+        let key = [seq_key(space, seq).as_slice(), &id].concat();
+        ctx.tx.put(kind::GRANT_REVOKED_AT, &key, &until)?;
     }
     Ok(())
+}
+fn forget_expired_marks(ctx: &Ctx<'_>) -> Result<()> {
+    for of in [kind::GRANT_REVOKED, kind::GRANT_REVOKED_AT] {
+        for (key, until) in ctx.tx.scan::<Timestamp>(of, &[])? {
+            if until <= ctx.now {
+                ctx.tx.delete(of, &key)?;
+            }
+        }
+    }
+    Ok(())
+}
+/// Every identifier revoked by this device, or by somebody in the log of a space it read.
+pub(crate) fn revoked_here(tx: &Tx<'_>) -> Result<BTreeSet<Vec<u8>>> {
+    let own = tx.scan::<Timestamp>(kind::GRANT_REVOKED, &[])?;
+    let read = tx.scan::<Timestamp>(kind::GRANT_REVOKED_AT, &[])?;
+    // Behind the space and the position.
+    let read = read.into_iter().map(|(key, _)| key[24..].to_vec());
+    Ok(own.into_iter().map(|(id, _)| id).chain(read).collect())
 }
 
 /// The capability of a live, unrevoked sequenced grant to `principal` in `record`'s space whose
@@ -905,6 +986,9 @@ fn audit_key(space: SpaceId, role: &str, version: Generation) -> Vec<u8> {
     .concat()
 }
 
+/// Where this device read each version of a role, by space, role and version.
+const ROLE_BINDING: &str = "role-binding-seq";
+
 /// The sequenced edit itself, where this member saw it rather than joining later.
 pub(crate) fn binding_seq(
     tx: &Tx<'_>,
@@ -912,7 +996,7 @@ pub(crate) fn binding_seq(
     name: &str,
     version: Generation,
 ) -> Result<Option<Seq>> {
-    tx.get("role-binding-seq", &audit_key(space, name, version))
+    tx.get(ROLE_BINDING, &audit_key(space, name, version))
 }
 
 /// A role's current version.
@@ -1160,10 +1244,10 @@ pub(crate) fn apply_role_edit(
     let roster = space::roster(ctx, space)?;
     let audit = check_role_edit(ctx, &record, &roster, edit, prior.as_ref(), &postures)?;
     // What an issuer stopped holding before this position (a role that expired) is cut first.
-    prune_grants(ctx, &mut record.policy, ctx.now)?;
+    prune_grants(&mut record.policy, ctx.now);
     keep_audit(ctx.tx, edit, &audit)?;
     ctx.tx.put(
-        "role-binding-seq",
+        ROLE_BINDING,
         &audit_key(space, &edit.role, edit.version),
         &seq,
     )?;
@@ -1225,7 +1309,7 @@ pub(crate) fn apply_role_edit(
                 .intersect(&cap);
         }
     }
-    prune_grants(ctx, &mut record.policy, ctx.now)?;
+    prune_grants(&mut record.policy, ctx.now);
     crate::dispatch::realign_windows(ctx, &record)?;
     space::store(ctx.tx, &record)?;
     Ok(match audit.kind() {
@@ -1238,7 +1322,7 @@ pub(crate) fn apply_role_edit(
 /// longer holds `grant:issue` and every right it granted at `at` is dropped, and its capability
 /// revoked, at this sequenced position at every member. A later loosening does not restore it;
 /// only a grant issued afterward has the loosened authority.
-pub(crate) fn prune_grants(ctx: &Ctx<'_>, policy: &mut SpacePolicy, at: Timestamp) -> Result<()> {
+pub(crate) fn prune_grants(policy: &mut SpacePolicy, at: Timestamp) {
     let mut kept = Vec::with_capacity(policy.grants.len());
     let mut ended = Vec::new();
     for signed in std::mem::take(&mut policy.grants) {
@@ -1252,8 +1336,8 @@ pub(crate) fn prune_grants(ctx: &Ctx<'_>, policy: &mut SpacePolicy, at: Timestam
         }
     }
     policy.grants = kept;
+    retire(policy, ended, at);
     remember_wake_bounds(policy, at);
-    retire(ctx, policy, ended, at)
 }
 
 /// A later role edit cannot undo an earlier tightening of an outstanding
@@ -1417,19 +1501,18 @@ fn capability_of(issuance: &GrantIssuance) -> Result<rtk_policy::CapabilityToken
 }
 
 /// The claims of the capability a grant carries, signed by `issuer`, which must be the grant's: the
-/// space's root for the creator, or the issuer's own certified key.
+/// space's root for the creator, or the key that the issuer's own device certified.
 fn grant_claims(
     record: &SpaceRecord,
     issuance: &GrantIssuance,
     issuer: crate::capability::Issuer,
 ) -> Result<rtk_policy::CapabilityClaims> {
     let token = capability_of(issuance)?;
-    if issuer
-        .member
-        .map_or(record.policy.creator, |(member, _)| member)
-        != issuance.issuer
-        || token.revocation_ids(issuer.root)? != issuance.revocation
-    {
+    let its_own = match issuer.member {
+        Some(member) => member == (issuance.issuer, issuance.device),
+        None => record.policy.creator == issuance.issuer,
+    };
+    if !its_own || token.revocation_ids(issuer.root)? != issuance.revocation {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(token.claims(issuer.root)?)
@@ -1455,6 +1538,7 @@ pub(crate) fn apply_grant_issuance(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     author: &Author,
+    seq: Seq,
     bytes: &[u8],
 ) -> Result<()> {
     let Conferral {
@@ -1468,26 +1552,41 @@ pub(crate) fn apply_grant_issuance(
     }
     author.made(&signed, issuance.issuer, issuance.device)?;
     let roster = space::roster(ctx, space)?;
-    let issuer = crate::capability::certified(&record, &capability_of(issuance)?)?;
+    let issuer = crate::capability::certified(&record, &capability_of(issuance)?);
+    // The certificate of the key may be what this device went on without, or an earlier one by which
+    // this one was void for the others. Nothing certifies the space's own key. Where the issuer may not
+    // grant this, it is void whoever certified the key.
+    let (own, certified) = match &issuer {
+        Ok(issuer) => match issuer.member {
+            None => (true, None),
+            Some(member) if member == (issuance.issuer, issuance.device) => {
+                let at = crate::capability::certified_at(ctx.tx, space, issuance.device)?;
+                (false, at)
+            }
+            Some(_) => (false, None),
+        },
+        Err(_) => (false, None),
+    };
+    if !own
+        && record.policy.stands_behind(issuance, ctx.now)
+        && crate::missed::lacks_key_of(ctx.tx, space, (issuance.device, certified), seq)?
+    {
+        ctx.unjudged.set(true);
+    }
+    let issuer = issuer?;
     check_grant_issuance(ctx, &record, &roster, issuance, issuer, &postures)?;
     record.policy.forget_expired(ctx.now);
     // A grant that can never count again is not carried: expired at this sequenced position, or
     // revoked in this space already. Every member decides this from the same sequenced inputs.
     let at = ctx.now;
-    let revoked = &record.policy.revoked;
-    record.policy.grants.retain(|held| {
-        first_expiry(&held.statement) > at
-            && !held
-                .statement
-                .revocation
-                .iter()
-                .any(|id| revoked.contains_key(id))
-    });
-    if issuance
-        .revocation
-        .iter()
-        .any(|id| record.policy.revoked.contains_key(id))
-        || first_expiry(issuance) <= at
+    let grants = &mut record.policy.grants;
+    grants.retain(|held| first_expiry(&held.statement) > at);
+    if record.policy.revokes(issuance) {
+        let ended = retire_with(&mut record.policy, issuance, at)?;
+        remember_revoked(ctx, (space, seq), ended.into_iter())?;
+        return space::store(ctx.tx, &record);
+    }
+    if first_expiry(issuance) <= at
         || record
             .policy
             .grants
@@ -1572,6 +1671,10 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
     }
     for signed in &policy.grants {
         let issuance = &signed.statement;
+        // No member holds both: whichever came later ended the grant.
+        if policy.revokes(issuance) {
+            return Err(mismatch());
+        }
         if !signed_by(ctx, issuance.issuer, |key| {
             Ok(signed.verify(key).map(|_| ())?)
         })? {
@@ -1588,6 +1691,207 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
         }
     }
     crate::join_link::verify_held(ctx, space, policy)
+}
+
+/// Whether the state `now` can have come from what this device knew of the same space when it stopped:
+/// nothing in it is older, and whoever signed a role or a policy new to this device held the right to,
+/// in a state it knew or by documents already accepted here. Grants are not asked for that: the members
+/// keep one whose issuer's right ran out, and it counts only while its issuer could give it
+/// ([`SpacePolicy::stands_behind`]). By the same rule a grant in `now` shows that whoever got it was
+/// entitled, if it is for the whole space and nobody took it back.
+///
+/// That is the state it `held`. Where it had a hole, it may have taken a change for valid that lost
+/// against the missing one, and what followed from that: a new authority generation, or that somebody's
+/// grants ended. So `now` may refute what is held, by other content under the same number, though never by
+/// a lower one. Then the last state that the device `shared` with the others counts in its place
+/// ([`crate::missed::shared`]).
+///
+/// A device that returns to a space takes its state from one member. What the log would have shown
+/// it, who was entitled to each change, it cannot see any more, so this member could hand itself a
+/// role. A chain whose middle nobody holds any more (a role somebody entitled gave, changed again by
+/// its holder) is refused as well: then the device stays stopped.
+pub(crate) fn continues(
+    ctx: &Ctx<'_>,
+    shared: Option<(&SpacePolicy, &Signed<space::PolicyStatement>)>,
+    (held, read): (&SpacePolicy, &Signed<space::PolicyStatement>),
+    (new, statement): (&SpacePolicy, &Signed<space::PolicyStatement>),
+) -> Result<bool> {
+    let at = ctx.now;
+    let (old, last) = shared.unwrap_or((held, read));
+    if new.generation < held.generation
+        || held.roles.iter().any(|(name, role)| {
+            new.roles
+                .get(name)
+                .is_none_or(|new| new.statement.version < role.statement.version)
+        })
+        || held.authority.iter().any(|(principal, snapshot)| {
+            new.authority
+                .get(principal)
+                .is_none_or(|new| new.statement.generation < snapshot.statement.generation)
+        })
+    {
+        return Ok(false);
+    }
+    let newer = |old: Generation, new: Generation, same: bool| new > old || new == old && same;
+    let ended = |id: &Vec<u8>| new.all_revoked().any(|(held, _)| held == id);
+    if new.creator != old.creator
+        || new.capability_root != old.capability_root
+        || new.generation < old.generation
+        || new.authority_generation() < old.authority_generation()
+        || old
+            .all_revoked()
+            .any(|(id, until)| *until > at && !ended(id))
+        || !old.roles.iter().all(|(name, held)| {
+            new.roles.get(name).is_some_and(|role| {
+                newer(held.statement.version, role.statement.version, role == held)
+            })
+        })
+        || !old.authority.iter().all(|(principal, held)| {
+            new.authority.get(principal).is_some_and(|snapshot| {
+                newer(
+                    held.statement.generation,
+                    snapshot.statement.generation,
+                    snapshot == held,
+                )
+            })
+        })
+    {
+        return Ok(false);
+    }
+    // Nor may a departure be forgotten: what a member that left held by name would count again.
+    let remembers = |old: &SpacePolicy| {
+        old.departed.snapshots.iter().all(|principal| {
+            new.departed.snapshots.contains(principal)
+                || new.authority.get(principal) != old.authority.get(principal)
+        }) && old.departed.roles.iter().all(|(role, left)| {
+            let kept = new.departed.roles.get(role);
+            new.roles.get(role) != old.roles.get(role)
+                || kept.is_some_and(|kept| kept.is_superset(left))
+        })
+    };
+    if !remembers(old) || !remembers(held) {
+        return Ok(false);
+    }
+    // Snapshots are the creator's alone, and were checked to be. Whoever joined since has a
+    // member's default rights until a document says otherwise.
+    // What anybody revoked shows nothing, whether this device read it or the state says it.
+    let mut revoked = crate::facts::marks_in(ctx, statement.statement.space)?.revoked;
+    revoked.extend(
+        [old, new]
+            .iter()
+            .flat_map(|of| of.all_revoked().map(|(id, _)| id.clone())),
+    );
+    let stands = |grant: &Signed<GrantIssuance>| {
+        let ids = &grant.statement.revocation;
+        !ids.iter().any(|id| revoked.contains(id))
+    };
+    let given = |grant: &&Signed<GrantIssuance>| {
+        let mut grants = grant.statement.grants.iter();
+        stands(grant)
+            && grants.all(|grant| grant.authority_generation >= new.authority_generation())
+    };
+    // What this device holds counts, unless the new state refutes it: a role of the same version with other
+    // content was an edit that lost. Then the shared one counts. A grant that such an edit ended here needs
+    // no such step, because the new state still has it.
+    let mut base = space::load(ctx.tx, statement.statement.space)?;
+    base.policy = held.clone();
+    for (name, role) in &held.roles {
+        let new = new.roles.get(name);
+        if new == Some(role) || new.is_none_or(|new| new.statement.version > role.statement.version)
+        {
+            continue;
+        }
+        base.policy.roles.remove(name);
+        if let Some(role) = old.roles.get(name) {
+            base.policy.roles.insert(name.clone(), role.clone());
+            let left = old.departed.roles.get(name).into_iter().flatten();
+            let known = base.policy.departed.roles.entry(name.clone()).or_default();
+            known.extend(left);
+        }
+    }
+    base.policy.authority = new.authority.clone();
+    for principal in new.rights.keys() {
+        arrived(&mut base.policy, *principal, None);
+    }
+    base.policy.grants.retain(stands);
+    let grants = new.grants.iter().filter(given);
+    base.policy.grants.extend(grants.cloned());
+    // No older grant counts any more.
+    let current = held.authority_generation().min(new.authority_generation());
+    // Somebody may have been entitled by what counted before, or by what counts now: a later document may
+    // have ended the right an earlier one was written under. The second of these is what is shown so far.
+    let mut states = [base.clone(), base];
+    let mut roles: Vec<_> = new.roles.iter().collect();
+    roles.retain(|(name, role)| held.roles.get(*name) != Some(*role));
+    let entitled = |states: &mut [SpaceRecord; 2], principal, right, under: Generation| {
+        let right = Right::new(right).map_err(|_| Outcome::Malformed)?;
+        for state in states {
+            state.policy.replacement = Some(Replacement {
+                generation: under.max(current),
+                since: Seq(0),
+                stop: BTreeSet::new(),
+            });
+            if crate::authority::may(ctx, state, principal, &right)? {
+                return Ok(true);
+            }
+        }
+        Ok::<_, SdkError>(false)
+    };
+    while !roles.is_empty() {
+        let mut left = Vec::new();
+        for (name, role) in &roles {
+            let edit = &role.statement;
+            // Nor does a grant older than the generation the edit was made under. A replacement is made
+            // under the one before it.
+            let mut under = edit.authority_generation;
+            if edit.mutation == RoleMutation::ReplaceAuthority {
+                under = Generation(under.0.saturating_sub(1));
+            }
+            if entitled(&mut states, edit.editor, edit.mutation.right(), under)? {
+                let shown = &mut states[1].policy.roles;
+                shown.insert((*name).clone(), (*role).clone());
+            } else {
+                left.push((*name, *role));
+            }
+        }
+        if left.len() == roles.len() {
+            return Ok(false);
+        }
+        roles = left;
+    }
+    states[1].policy.departed = new.departed.clone();
+    if statement != last && statement != read {
+        let device = statement.statement.creator_device;
+        let later = statement.statement.generation > last.statement.generation;
+        let Some(author) = crate::facts::principal_of(ctx.tx, device)?.filter(|_| later) else {
+            return Ok(false);
+        };
+        return entitled(&mut states, author, "space:admin", current);
+    }
+    Ok(true)
+}
+
+/// This device took `new` for what it `held`, and knew `shared` from before its first hole. Forget where
+/// it read each version of a role since that is another one now: it read an edit that lost.
+pub(crate) fn forget_bindings(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    (shared, held): (&SpacePolicy, &SpacePolicy),
+    new: &SpacePolicy,
+) -> Result<()> {
+    for (name, role) in &held.roles {
+        if new.roles.get(name) == Some(role) {
+            continue;
+        }
+        let from = shared
+            .roles
+            .get(name)
+            .map_or(0, |role| role.statement.version.0);
+        for version in from.saturating_add(1)..=role.statement.version.0 {
+            tx.delete(ROLE_BINDING, &audit_key(space, name, Generation(version)))?;
+        }
+    }
+    Ok(())
 }
 
 /// The audited record of a role version this endpoint applied or was given.
@@ -1802,6 +2106,12 @@ impl SpacePolicy {
             .chain(self.unsequenced.values().flatten())
     }
 
+    /// Whether somebody revoked what `grant` carries, before it came or after.
+    fn revokes(&self, grant: &GrantIssuance) -> bool {
+        self.all_revoked()
+            .any(|(id, _)| grant.revocation.contains(id))
+    }
+
     fn forget_expired(&mut self, at: Timestamp) {
         self.revoked.retain(|_, until| *until > at);
         for own in self.unsequenced.values_mut() {
@@ -1858,17 +2168,17 @@ impl SpacePolicy {
 }
 
 /// Follow the roster after a commit that took out the leaves in `removes` (§12.2). A device whose
-/// leaf is gone certifies no key any more, and the grants it issued under that key end with it;
+/// leaf is gone certifies no key any more, and the grants it issued under that key end with it, also
+/// where its principal made the space: only what stands under the space's own key stays;
 /// one readmitted with a fresh leaf (§4.6) certifies a key anew. A principal that lost its last
 /// device leaves the table of members, the grants to it end, and what roles and an authority
 /// snapshot conferred on it by name lapses.
 pub(crate) fn follow_roster(
-    ctx: &Ctx<'_>,
     policy: &mut SpacePolicy,
     roster: &[DeviceCertificate],
     removes: &[DeviceCertificate],
     at: Timestamp,
-) -> Result<()> {
+) {
     policy.issuers.retain(|device, _| {
         roster.iter().any(|member| member.device == *device)
             && removes.iter().all(|removed| removed.device != *device)
@@ -1885,20 +2195,19 @@ pub(crate) fn follow_roster(
         lapse(policy, *principal);
         policy.rights.remove(principal);
     }
-    let creator = policy.creator;
-    let issuers = &policy.issuers;
     let (kept, ended): (Vec<_>, Vec<_>) =
         std::mem::take(&mut policy.grants)
             .into_iter()
             .partition(|grant| {
                 let grant = &grant.statement;
-                (grant.issuer == creator || issuers.contains_key(&grant.device))
+                (policy.issuers.contains_key(&grant.device)
+                    || crate::capability::under_space(policy, grant))
                     && grant
                         .grantee()
                         .is_none_or(|grantee| !left.contains(&grantee))
             });
     policy.grants = kept;
-    retire(ctx, policy, ended, at)
+    retire(policy, ended, at);
 }
 
 /// `principal` joins, with the rights a member has by default unless it is one already. With a
@@ -1970,11 +2279,19 @@ fn signatures(
     set: &ControllerSet,
     statement: &SignedControllerStatement,
 ) -> Result<usize> {
+    Ok(signers(ctx, set, statement)?.len())
+}
+
+fn signers(
+    ctx: &Ctx<'_>,
+    set: &ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<Vec<rtk_proto::ControllerKeyId>> {
     // The statement is of now, so a revoked key signs none, whatever later date a clock that ran
     // ahead gave the revocation (§4.7).
     let mut bindings = crate::identity_bindings::live(ctx, statement.statement.principal)?;
     bindings.retain(|binding| binding.revocation().is_none());
-    Ok(rtk_identity::valid_controller_signature_count(
+    Ok(rtk_identity::valid_controller_signers(
         set,
         statement,
         &bindings,
@@ -2038,25 +2355,92 @@ fn in_force(ctx: &Ctx<'_>) -> Result<ConsentManifest> {
         }))
 }
 
+/// F3 requires a separated key among those that actually signed the
+/// opt-in. The deployment declaration binds each location to a key ID.
+pub(crate) fn bridge_signer(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
+    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent {
+        return Ok(());
+    }
+    match statement.statement.body.opened() {
+        ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
+            crate::consent_review::bounded_opt_in(ctx, target, *expiry)?
+        }
+        ControllerStatementBody::ConsentReplace(next)
+        | ControllerStatementBody::ConsentLoosen(next)
+        | ControllerStatementBody::ConsentReset { manifest: next, .. } => {
+            let old = in_force(ctx)?;
+            let mut added = false;
+            for rule in &next.rules {
+                if rule.decision() == rtk_proto::ConsentDecision::Allow
+                    && let Some(target) = rule.bridge()
+                    && !old.rules.contains(rule)
+                {
+                    crate::consent_review::bounded_opt_in(
+                        ctx,
+                        target,
+                        rule.expiry().ok_or(Outcome::PolicyDenied)?,
+                    )?;
+                    added = true;
+                }
+            }
+            if !added {
+                return Ok(());
+            }
+        }
+        _ => return Ok(()),
+    }
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
+        .ok_or(Outcome::SeparationRequired)?;
+    // Applying a journal entry already runs inside settle. Replay only
+    // the controller facts here, without applying the entry again.
+    let set = crate::identity_journal::state_of(ctx, ctx.principal()?)?
+        .controller_set
+        .ok_or(Outcome::SeparationRequired)?;
+    let signed = signers(ctx, &set, statement)?;
+    if !posture.controllers.iter().any(|location| {
+        !location.on_agent_host
+            && matches!(
+                location.separation,
+                rtk_types::ControllerSeparation::Cc1 | rtk_types::ControllerSeparation::Cc2
+            )
+            && location.key.id().is_ok_and(|id| signed.contains(&id))
+    }) {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(())
+}
+
 /// Refuse a statement whose local effect could not apply now: a loosening or replacement that
 /// was made from another decision than the one in force fails its compare-and-set before it is
 /// journaled (§12.9), and an agent's allowance or opt-in that lasts too long is no version at all.
 pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
-    match &statement.statement.body {
+    bridge_signer(ctx, statement)?;
+    match statement.statement.body.opened() {
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
             crate::consent_review::replacement(ctx, manifest)?;
         }
+        ControllerStatementBody::ConsentReset { follows, manifest } => {
+            if *follows != crate::identity_journal::last_consent(ctx, ctx.principal()?, None)? {
+                return Err(Outcome::CasConflict.into());
+            }
+            crate::consent_review::starts_anew(ctx, manifest, ctx.now)?;
+        }
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
         }
-        // The one is decided in the order of its space, the other at this endpoint alone, and neither
-        // in the identity journal ([`Endpoint::widen_derivative_consent`],
-        // [`Endpoint::accept_mention_pull`]).
-        ControllerStatementBody::DerivativeLoosen { .. }
-        | ControllerStatementBody::MentionPull { .. } => {
-            return Err(Outcome::PolicyDenied.into());
+        ControllerStatementBody::DerivativeLoosen { space, base, value } => {
+            crate::derivation::check_base(ctx, *space, *base, *value)?;
         }
+        ControllerStatementBody::DerivativeRelax { target, .. } => {
+            let held = crate::receive::message(ctx.tx, target.space, target.seq)?
+                .ok_or(Outcome::NotFound)?;
+            if held.sender != ctx.principal()? || held.reference() != *target || !held.has_content()
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+        ControllerStatementBody::MentionPull { .. } => return Err(Outcome::PolicyDenied.into()),
         _ => {}
     }
     Ok(())
@@ -2067,7 +2451,8 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
 /// effect through the replayed controller set, a role binding through the binding store, and a
 /// reveal through the secret path that verifies its window; none has another local effect.
 pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
-    match &statement.statement.body {
+    bridge_signer(ctx, statement)?;
+    match statement.statement.body.opened() {
         ControllerStatementBody::ConsentNarrow(manifest) => {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, manifest)?;
@@ -2077,12 +2462,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
             let next = crate::consent_review::replacement(ctx, manifest)?;
-            let next = crate::consent_review::keep_denials(ctx, statement, next)?;
-            if let Some(old) = crate::ops::consent_config(ctx.tx)?.0 {
-                crate::identity_bindings::retain_manifest(ctx, &old)?;
-            }
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
-            crate::consent_review::reviewed(ctx, &next, statement.statement.signed_at)?;
+            put_in_force(ctx, statement, next)?;
         }
         ControllerStatementBody::BridgeOptIn {
             target,
@@ -2114,24 +2494,85 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             next.rules.push(rule);
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
         }
-        ControllerStatementBody::DerivativeRelax { target, policy } => {
-            ctx.tx.put(
-                kind::DERIVATIVE_RELAX,
-                &rtk_proto::tagged_digest("ratatoskr.derivative-relax", target)?,
-                policy,
-            )?;
+        ControllerStatementBody::DerivativeRelax { .. }
+        | ControllerStatementBody::DerivativeLoosen { .. } => {
+            crate::derivation::schedule(ctx, statement)?;
         }
         ControllerStatementBody::RoleBinding(_) => {
             crate::identity_bindings::install_authorized(ctx, statement)?;
         }
+        // The one is not known here, and the other counts by its place in the journal ([`start_anew`]).
+        ControllerStatementBody::ConsentSealed(_)
+        | ControllerStatementBody::ConsentReset { .. } => {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         ControllerStatementBody::ControllerChange { .. }
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
-        | ControllerStatementBody::DerivativeLoosen { .. }
         | ControllerStatementBody::MentionPull { .. }
         | ControllerStatementBody::Reveal { .. } => {}
     }
     Ok(())
+}
+
+/// Put `next` in force as `statement`, with the denials that its controller cannot have seen. What it
+/// replaces is kept, also where that is no version yet: a statement that turns out to be signed with a
+/// compromised key leads back to it (§4.11).
+fn put_in_force(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+    next: ConsentManifest,
+) -> Result<()> {
+    let next = crate::consent_review::keep_denials(ctx, statement, next)?;
+    crate::identity_bindings::retain_manifest(ctx, &in_force(ctx)?)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
+    crate::consent_review::reviewed(ctx, &next, statement.statement.signed_at)
+}
+
+/// A late opening after rollback can only add restrictions (§4.11).
+pub(crate) fn restore_refusals(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<()> {
+    let held = in_force(ctx)?;
+    let mut next = held.clone();
+    for rule in &signed.rules {
+        if rule.decision() == rtk_proto::ConsentDecision::Deny && !next.rules.contains(rule) {
+            next.rules.push(rule.clone());
+        }
+    }
+    if next.rules != held.rules {
+        next.base_version = Some(held.version);
+        next.version = held.version.saturating_add(1);
+        next.issued_at = ctx.now;
+        crate::identity_bindings::retain_manifest(ctx, &held)?;
+        ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
+    }
+    Ok(())
+}
+
+/// How many versions fit between two that start anew.
+const VERSIONS_AFTER: u32 = 20;
+
+/// Put `manifest` in force, with which `statement`, journaled at `position` at the time `at`, starts
+/// this principal's consent anew (§12.9). Its signer could not name the version before it, and devices
+/// may have counted differently until then. The place in the journal gives them all the same number to
+/// go on from, above any they had.
+pub(crate) fn start_anew(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+    manifest: &ConsentManifest,
+    position: u64,
+    at: rtk_types::Timestamp,
+) -> Result<()> {
+    bridge_signer(ctx, statement)?;
+    crate::consent_review::starts_anew(ctx, manifest, at)?;
+    let held = in_force(ctx)?.version;
+    let next = ConsentManifest {
+        version: position
+            .saturating_mul(1 << VERSIONS_AFTER)
+            .max(held.saturating_add(1)),
+        base_version: Some(held),
+        ..manifest.clone()
+    };
+    put_in_force(ctx, statement, next)
 }
 
 pub(crate) const NARROWING_CONTROL: &str = "rtk-sdk.derivative-narrowing";
@@ -2204,7 +2645,7 @@ pub(crate) fn highest_narrowing(ctx: &Ctx<'_>, principal: PrincipalId) -> Result
 }
 pub(crate) fn apply_narrowing(
     ctx: &Ctx<'_>,
-    space: SpaceId,
+    at: rtk_types::MessageRef,
     sender: PrincipalId,
     device: DeviceId,
     bytes: &[u8],
@@ -2212,6 +2653,7 @@ pub(crate) fn apply_narrowing(
     let projection: rtk_proto::Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
     crate::facts::sent(ctx, sender, device, &projection)?;
     let manifest = &projection.statement;
+    let space = at.space;
     if manifest.principal != sender || manifest.rules != derivative_rules(manifest, space) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2231,6 +2673,14 @@ pub(crate) fn apply_narrowing(
         }
         if prior == projection {
             return Ok(());
+        }
+        // A copy that came after a later narrowing. If that one was made of this, it says all of it.
+        // If not, the others refused it, and what counts for them cannot be told from the two.
+        if last_said(ctx.tx, space, sender, Said::Narrowing)? > at.seq {
+            let mut later = prior.statement.clone();
+            later.base_version = Some(manifest.version);
+            let made_of_it = rtk_policy::validate_narrowing(manifest, &later);
+            return Ok(made_of_it.inspect_err(|_| ctx.unjudged.set(true))?);
         }
         let mut next = manifest.clone();
         next.base_version = Some(prior.statement.version);
@@ -2267,12 +2717,72 @@ impl Endpoint {
         .await
     }
 }
+/// What an author says about derivatives of its messages: what holds for the space in general, or the
+/// rules that narrow it, for a thread for example. Neither takes the place of the other.
+#[derive(Clone, Copy)]
+pub(crate) enum Said {
+    Decision,
+    Narrowing,
+}
+/// Where the newest statement of each kind was sequenced that this device read, by space, author, kind
+/// and the author's device.
+const CONSENT_SAID: &str = "derivative-consent-said-by";
+fn said_key(space: SpaceId, author: PrincipalId, said: Said) -> Vec<u8> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(author.as_bytes());
+    key.push(said as u8);
+    key
+}
+pub(crate) fn consent_said(
+    tx: &Tx<'_>,
+    at: rtk_types::MessageRef,
+    author: PrincipalId,
+    device: DeviceId,
+    said: Said,
+) -> Result<()> {
+    let mut key = said_key(at.space, author, said);
+    key.extend_from_slice(device.as_bytes());
+    let before: Option<Seq> = tx.get(CONSENT_SAID, &key)?;
+    let newest = before.map_or(at.seq, |before| before.max(at.seq));
+    tx.put(CONSENT_SAID, &key, &newest)
+}
+fn last_said(tx: &Tx<'_>, space: SpaceId, author: PrincipalId, said: Said) -> Result<Seq> {
+    let of_all = tx.scan::<Seq>(CONSENT_SAID, &said_key(space, author, said))?;
+    Ok(of_all.into_iter().map(|(_, at)| at).max().unwrap_or(Seq(0)))
+}
+/// Whether `author` said both anew after `missed`, a control of its `device` that this one never read.
+/// It cannot tell which of the two that was. Only the device that sent it is sure to have known it: the
+/// author's others may have spoken before they read it, or renewed a permission by themselves.
+pub(crate) fn said_anew(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    author: PrincipalId,
+    device: DeviceId,
+    missed: Seq,
+) -> Result<bool> {
+    for said in [Said::Decision, Said::Narrowing] {
+        let mut key = said_key(space, author, said);
+        key.extend_from_slice(device.as_bytes());
+        let at: Option<Seq> = tx.get(CONSENT_SAID, &key)?;
+        if at.is_none_or(|at| at < missed) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// Whether the narrowing `author` published allows a copy of a message in `thread`, which `leaves` the
+/// space or stays in it.
 pub(crate) fn derivative_narrowing_gate(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     author: PrincipalId,
     thread: rtk_types::ThreadId,
+    leaves: bool,
 ) -> Result<()> {
+    // The author may have narrowed it, and this device never read that.
+    if crate::missed::may_have_forbidden_copies(ctx.tx, record.space, author, leaves)? {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     if let Some(projection) = ctx.tx.get::<rtk_proto::Signed<ConsentManifest>>(
         NARROWING_PROJECTION,
         &rtk_codec::to_vec(&(record.space, author))?,
@@ -2288,15 +2798,15 @@ pub(crate) fn derivative_narrowing_gate(
         }
         let world = crate::consent::world(ctx, record, ctx.principal()?, Some(thread))?;
         // With no matching restriction this projection adds nothing to the derivative decision.
-        let decision = rtk_policy::evaluate_private_consent(
+        let decision = rtk_policy::ruled_consent(
             ctx.now,
-            Some(&projection.statement),
+            &projection.statement,
             rtk_proto::ConsentAction::Derivatives,
             &world,
             rtk_proto::PrincipalKind::Human,
             None,
         );
-        if !decision.is_allow() {
+        if decision.is_some_and(|rule| !rule.is_allow()) {
             return Err(Outcome::DeclinedByRecipientPolicy.into());
         }
     }

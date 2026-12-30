@@ -96,7 +96,8 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
             let evidence = context.config.verified_evidence(&context.state_dir).await?;
-            guarantees(&runtime, space, guarantee, evidence.as_ref()).await?
+            let observed = super::diagnostics::diagnostic_endpoint(context, endpoint).await;
+            guarantees(&observed, space, guarantee, evidence.as_ref()).await?
         }
     })
 }
@@ -395,7 +396,7 @@ async fn secret(
         .chain(&panel.advice)
         .cloned()
         .collect();
-    let echoed = panel.ledger.iter().any(|e| e.statement.echo_detected);
+    let echoed = panel.echoed;
     let answer = SecurityAnswer::secret(ux::SecretAnswer {
         handle,
         mode: kebab(&panel.mode)?,
@@ -599,6 +600,10 @@ async fn controller(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
         });
     }
     let state = endpoint.identity_state().await.map_err(domain)?;
+    let unread = endpoint.unread_consent().await.map_err(domain)?;
+    if !unread.is_empty() {
+        unknown.push(crate::consent::unread_notice(&unread));
+    }
     let pending = state
         .pending()
         .filter_map(|record| match &record.state {
@@ -631,8 +636,11 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
             binding_expiry: None,
         }],
         external_status: ux::ExternalKeyStatus::NotApplicable,
+        forge_advisories: Vec::new(),
+        external_status_warning: None,
         revoked,
         two_way_attested: None,
+        attestations: Vec::new(),
     };
     let facts = endpoint
         .identity_facts(runtime.principal())
@@ -649,6 +657,15 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
                 .any(|removal| removal.removal.statement.device == certificate.device),
         );
         line.material = format!("Ed25519 (device {})", certificate.device);
+        if facts
+            .chain
+            .first()
+            .is_some_and(|first| first.certificate.statement.device == certificate.device)
+            && let Some(kind) = facts.credential.statement.enrollment_passkey
+        {
+            line.material
+                .push_str(&format!(" enrolled with a {}", kind.disclosure()));
+        }
         lines.push(line);
     }
     if let Some(key) = &facts.recovery_key {
@@ -681,6 +698,7 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
         for binding in &view.bindings {
             let binding = binding.decode().map_err(domain)?;
             let role = match binding.role {
+                rtk_proto::BindingRole::IdentityAttestation => continue,
                 rtk_proto::BindingRole::Controller => ux::KeyRole::Controller,
                 rtk_proto::BindingRole::RecoverySigner => ux::KeyRole::RecoverySigner,
                 rtk_proto::BindingRole::MailEncryption => ux::KeyRole::MailEncryption,
@@ -692,22 +710,30 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
                 binding_expiry: Some(binding.expiry),
             });
         }
-        let key = hex(id.as_bytes());
+        let key = view
+            .fingerprint
+            .clone()
+            .unwrap_or_else(|| hex(id.as_bytes()));
         if external && !view.revoked && view.external_status_checked_at.is_none() {
             unknown.push(format!(
                 "whether key {key} was revoked by its own issuer: no status was ever read"
             ));
         }
         lines.push(ux::KeyMaterialView {
-            material: match material {
-                rtk_proto::KeyMaterial::Ed25519(_) => "Ed25519",
-                rtk_proto::KeyMaterial::ExternalEd25519(_) => "external Ed25519",
-                rtk_proto::KeyMaterial::Ssh(_) => "SSH",
-                rtk_proto::KeyMaterial::OpenPgp { .. } => "OpenPGP",
-                rtk_proto::KeyMaterial::Passkey { .. } => "passkey",
-                rtk_proto::KeyMaterial::X509 { .. } => "S/MIME",
-            }
-            .into(),
+            material: view.signer_disclosure.unwrap_or_else(|| {
+                match material {
+                    rtk_proto::KeyMaterial::Ed25519(_) => "Ed25519",
+                    rtk_proto::KeyMaterial::CloudKms { .. }
+                    | rtk_proto::KeyMaterial::ExternalEd25519(_) => "external Ed25519",
+                    rtk_proto::KeyMaterial::Ssh(_) => "SSH",
+                    rtk_proto::KeyMaterial::OpenPgp { .. } => "OpenPGP",
+                    rtk_proto::KeyMaterial::Passkey { .. } => "passkey",
+                    rtk_proto::KeyMaterial::X509 { .. } => "S/MIME",
+                }
+                .into()
+            }),
+            forge_advisories: view.forge_advisories,
+            external_status_warning: view.external_status_warning,
             external_status: match view.external_status_checked_at {
                 _ if !external => ux::ExternalKeyStatus::NotApplicable,
                 Some(at) => ux::ExternalKeyStatus::CheckedAt(at),
@@ -715,7 +741,8 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
             },
             revoked: view.revoked,
             // A binding is installed only after both directions verified (§4.11).
-            two_way_attested: external.then_some(!view.bindings.is_empty()),
+            two_way_attested: external.then_some(!view.attestations.is_empty()),
+            attestations: view.attestations,
             roles,
             key,
         });
@@ -778,21 +805,14 @@ pub(super) async fn revocation_observations(
             });
             match diagnostics::secret_panel(context, *handle).await {
                 Ok(panel) => {
-                    let used = panel
-                        .ledger
-                        .iter()
-                        .filter(|entry| {
-                            matches!(entry.statement.event, rtk_custodian::LedgerEvent::Use)
-                                && entry.statement.outcome.is_none()
-                        })
-                        .count();
+                    let used = panel.performed;
                     if used > 0 {
                         escaped.push(format!("{used} uses already performed with it here"));
                     }
                     let contained = panel.handle.uses().iter().any(|entry| {
                         entry.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
                     });
-                    let echoed = panel.ledger.iter().any(|e| e.statement.echo_detected);
+                    let echoed = panel.echoed;
                     if contained || echoed {
                         rotate.push(*handle);
                     }
@@ -919,35 +939,23 @@ async fn recovery_loss(
 }
 
 async fn guarantees(
-    runtime: &EndpointRuntime,
+    endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
     selected: Option<String>,
     evidence: Option<&rtk_labels::VerifiedManifest>,
 ) -> Result<SecurityAnswer> {
-    use rtk_labels::guarantees::{Bounds, catalog, evaluate, lookup};
-    let rtk_sdk::CheckedConditions { conditions, bounds } = runtime
-        .endpoint()
-        .checked_conditions(space)
-        .await
-        .map_err(domain)?;
-    let bounds = Bounds::violated(bounds);
+    use rtk_labels::guarantees::{catalog, lookup};
+    let facts = endpoint.checked_conditions(space).await.map_err(domain)?;
+
     let entries = match &selected {
         Some(id) => vec![lookup(id).ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?],
         None => catalog().collect(),
     };
     let mut views = Vec::new();
-    let withdrawn = runtime.endpoint().withdrawals().await.map_err(domain)?;
+    let withdrawn = endpoint.withdrawals().await.map_err(domain)?;
     for entry in entries {
         let id = entry.id;
-        let view = evaluate(id, &bounds, &BTreeSet::new(), None).map_err(domain)?;
-        let unmet = view
-            .record
-            .conditions
-            .iter()
-            .filter(|condition| conditions.get(&condition.name) == Some(&false))
-            .map(|condition| condition.id.clone())
-            .collect();
-        let mut view = evaluate(id, &bounds, &unmet, evidence).map_err(domain)?;
+        let mut view = facts.view(id, evidence).map_err(domain)?;
         if let Some(statement) = withdrawn.iter().find(|w| {
             entry
                 .capabilities
@@ -967,6 +975,11 @@ async fn guarantees(
     }
     Ok(SecurityAnswer::guarantee(
         &views,
-        &conditions.into_keys().collect(),
+        &views
+            .iter()
+            .flat_map(|v| v.record.conditions.iter())
+            .filter(|c| c.holds.is_some())
+            .map(|c| c.name.clone())
+            .collect(),
     ))
 }

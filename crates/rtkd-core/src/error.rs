@@ -1,4 +1,4 @@
-use rtk_types::{HasOutcome, Outcome, ProposalId};
+use rtk_types::{DurationMs, HasOutcome, Outcome, ProposalId};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -21,6 +21,13 @@ pub enum Error {
     /// A refusal that says why in words of its own (see [`HasOutcome::explanation`]).
     #[error("{outcome}: {reason}")]
     Explained { outcome: Outcome, reason: String },
+    /// One of those that the same request may overcome (see [`HasOutcome::retry_after`]).
+    #[error("{outcome}: {reason}")]
+    Passing {
+        outcome: Outcome,
+        reason: String,
+        retry_after: DurationMs,
+    },
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("IPC: {0}")]
@@ -63,7 +70,9 @@ impl Error {
     /// Why, as an answer to the person who asked says it.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Agents(reason) | Self::Explained { reason, .. } => Some(reason),
+            Self::Agents(reason)
+            | Self::Explained { reason, .. }
+            | Self::Passing { reason, .. } => Some(reason),
             _ => self.context(),
         }
     }
@@ -71,7 +80,9 @@ impl Error {
     pub fn context(&self) -> Option<&'static str> {
         match self {
             Self::Refused { context, .. } => Some(context),
-            Self::Ceremony(_) | Self::Agents(_) | Self::Explained { .. } => None,
+            Self::Ceremony(_) | Self::Agents(_) | Self::Explained { .. } | Self::Passing { .. } => {
+                None
+            }
             Self::Io(_) => Some("this daemon's input or output"),
             Self::Ipc(rtk_ipc::IpcError::UnexpectedEof) => {
                 Some("another process of this daemon closed its connection")
@@ -83,7 +94,9 @@ impl Error {
 impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Refused { outcome, .. } | Self::Explained { outcome, .. } => outcome.clone(),
+            Self::Refused { outcome, .. }
+            | Self::Explained { outcome, .. }
+            | Self::Passing { outcome, .. } => outcome.clone(),
             Self::Ceremony(_) => Outcome::CeremonyRequired,
             Self::Agents(_) => Outcome::TargetUnavailable,
             Self::Io(_) => Outcome::Failed,
@@ -98,7 +111,13 @@ impl HasOutcome for Error {
     }
     fn explanation(&self) -> Option<String> {
         match self {
-            Self::Explained { reason, .. } => Some(reason.clone()),
+            Self::Explained { reason, .. } | Self::Passing { reason, .. } => Some(reason.clone()),
+            _ => None,
+        }
+    }
+    fn retry_after(&self) -> Option<DurationMs> {
+        match self {
+            Self::Passing { retry_after, .. } => Some(*retry_after),
             _ => None,
         }
     }

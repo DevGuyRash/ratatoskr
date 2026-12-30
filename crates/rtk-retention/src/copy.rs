@@ -80,6 +80,23 @@ impl RecipientCopy {
         !self.is_deleted() && self.pending.is_none()
     }
 
+    /// Keep the source decision when a destination cannot yet establish
+    /// its deletion time. Never replace a stronger, global cause.
+    pub fn defer_source_burn(&mut self) {
+        if self.pending.is_none() {
+            self.hide(BurnCause::SourceBurn);
+        }
+    }
+
+    fn hide(&mut self, cause: BurnCause) {
+        self.pending = Some(cause);
+        // There is no Sequenced -> Hidden transition. Withhold delivery
+        // and burn undelivered copies at the floor.
+        if self.delivered && !self.is_deleted() {
+            self.state = CopyState::Hidden;
+        }
+    }
+
     /// Invoke under the same sequencer lock as `deliver`; persist the returned deletion
     /// effects before acknowledging a burn. Replaying a terminal burn is idempotent.
     pub fn evaluate(
@@ -129,14 +146,7 @@ impl RecipientCopy {
         let mut sender_outcome = None;
         match burn {
             BurnDecision::Keep => {}
-            BurnDecision::Hide { cause, .. } => {
-                self.pending = Some(cause);
-                // The PRD has no Sequenced -> Hidden transition. Keep the queue record,
-                // withhold delivery, and delete it as BurnedBeforeDelivery at the floor.
-                if self.delivered && !deleted {
-                    self.state = CopyState::Hidden;
-                }
-            }
+            BurnDecision::Hide { cause, .. } => self.hide(cause),
             BurnDecision::Delete(cause) => {
                 self.pending = Some(cause);
                 self.global_burn |= cause.scope() == policy::BurnScope::Global;
@@ -290,7 +300,7 @@ pub struct ReadClaims {
     attempts: u32,
     owner: Option<DeviceId>,
     recorded: bool,
-    receipts: std::collections::BTreeSet<[u8; 32]>,
+    receipts: Vec<rtk_proto::Signed<rtk_proto::Receipt>>,
     last_attempt: Option<Timestamp>,
 }
 
@@ -350,6 +360,10 @@ impl ReadClaims {
             ..Default::default()
         }
     }
+    /// The signed attempts in counter order, including views on sibling devices (§8.6).
+    pub fn views(&self) -> &[rtk_proto::Signed<rtk_proto::Receipt>] {
+        &self.receipts
+    }
     pub fn attempts(&self) -> u32 {
         self.attempts
     }
@@ -391,9 +405,7 @@ impl ReadClaims {
         Ok(self
             .last_attempt
             .is_some_and(|at| receipt.statement.observed_at() < at)
-            || self
-                .receipts
-                .contains(&crate::integrity::receipt_digest(receipt)?))
+            || self.receipts.contains(receipt))
     }
     pub fn record_attempt(
         &mut self,
@@ -407,7 +419,6 @@ impl ReadClaims {
             .get(&device)
             .ok_or(Error::Unverifiable("read signer unavailable"))?;
         let receipt = signed.verify(&authority.key)?;
-        let digest = crate::integrity::receipt_digest(signed)?;
         if receipt.kind() != rtk_proto::ReceiptKind::DispatchAttempted
             || receipt.subject() != &rtk_proto::ReceiptSubject::Message(self.target)
             || authority.principal != self.principal
@@ -418,7 +429,7 @@ impl ReadClaims {
         if self.owner != Some(device) || self.recorded || self.attempts >= self.limit {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        self.receipts.insert(digest);
+        self.receipts.push(signed.clone());
         self.last_attempt = Some(receipt.observed_at());
         self.attempts += 1;
         self.recorded = true;
@@ -479,7 +490,7 @@ fn recipient_receipt(
         .ok_or(Error::Unverifiable("receipt device unavailable"))?;
     let receipt = signed.verify(&authority.key)?;
     if authority.principal != principal
-        || receipt.kind() != kind
+        || (receipt.kind() != kind && !(kind.acknowledges() && receipt.kind().acknowledges()))
         || receipt.subject() != &rtk_proto::ReceiptSubject::Message(target)
     {
         return Err(Error::Refused(Outcome::PolicyDenied));

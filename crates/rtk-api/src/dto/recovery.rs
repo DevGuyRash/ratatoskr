@@ -94,9 +94,9 @@ pub struct EvidenceGapView {
 pub struct RecoveredFromView {
     #[schemars(with = "Via<SpaceId>")]
     pub source: SpaceId,
-    /// The member who can't be admitted, where the evidence named one.
-    #[schemars(with = "Option<Via<PrincipalId>>")]
-    pub excluded: Option<PrincipalId>,
+    /// Every member barred from admission by the recovery plan.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub excluded: Vec<PrincipalId>,
     /// The last position of the source both sides agreed on.
     #[schemars(with = "Via<Seq>")]
     pub agreed: Seq,

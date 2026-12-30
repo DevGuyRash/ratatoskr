@@ -50,6 +50,7 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
                 device: bob.certificate.device,
                 public_key: bob.certificate.device_key,
                 key_package: Some(kp.reference()),
+                made_at: w.now,
             })
             .unwrap();
         let signed = bob

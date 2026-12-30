@@ -40,6 +40,18 @@ pub struct ScenarioResult {
 }
 /// Run the permanent catalogue. Missing, extra or empty scenarios fail the meta check.
 pub fn run_scenarios(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
+    // The catalogue drives nested service futures on a current-thread runtime.
+    // Give libtest and CLI callers the same stack regardless of their own thread.
+    std::thread::Builder::new()
+        .name("standing-rehearsal".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || catalogue(seed))
+        .map_err(|_| Error::Worker)?
+        .join()
+        .map_err(|_| Error::Worker)?
+}
+
+fn catalogue(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
     let mut results = crate::suite::run(seed)?;
     use CommitFault::{AfterAppend, AfterApply, BeforeAppend, DuringApply};
     use E3Stance::{AtLeastOnce, AtMostOnce};

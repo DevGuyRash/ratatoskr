@@ -63,6 +63,7 @@ impl Device {
 
 /// An org with its identity authority and its log, which the log's operator dates.
 struct Org {
+    second: SigningKey,
     root: SigningKey,
     id: OrgId,
     authority: SigningKey,
@@ -73,6 +74,7 @@ struct Org {
 impl Org {
     fn new() -> Self {
         Self {
+            second: key(KeyClass::Controller),
             root: key(KeyClass::OrgRoot),
             id: OrgId::from_bytes([7; 16]),
             authority: key(KeyClass::IdentityAuthority),
@@ -153,13 +155,20 @@ impl Org {
             controller_set: Some(
                 ControllerSet::new(
                     1,
-                    vec![KeyMaterial::Ed25519(controller.verifying_key())],
-                    1,
+                    vec![
+                        KeyMaterial::Ed25519(controller.verifying_key()),
+                        KeyMaterial::Ed25519(self.second.verifying_key()),
+                    ],
+                    2,
                     1,
                 )
                 .unwrap(),
             ),
-            attributes: vec![],
+            attributes: devices
+                .iter()
+                .filter(|d| d.custodian.is_none())
+                .map(|d| rtk_kt::KtAttribute::DecidingDevice(d.id))
+                .collect(),
         };
         self.log
             .append(LookupIdentifier::Principal(principal), entry, now)
@@ -186,6 +195,7 @@ impl Org {
             panic!("the principal is not in the log");
         };
         KeyEvidence {
+            acceptance: None,
             authority: IdentityAuthorityKeyCertificate::sign(
                 self.id,
                 self.authority.verifying_key(),
@@ -196,6 +206,8 @@ impl Org {
             .unwrap(),
             named: Signed::sign(
                 NamedDevice {
+                    kind: Some(rtk_proto::PrincipalKind::Human),
+                    controller_set: lookup.entry.controller_set.clone(),
                     principal,
                     device: device.id,
                     key: device.key.verifying_key(),
@@ -264,11 +276,11 @@ impl Reveals<'_> {
         controller: &SigningKey,
         evidence: Option<KeyEvidence>,
     ) -> RevealCall {
-        let recipient = self.creator.principal;
+        let recipient = self.policy.recipients[0].principal;
         let grant = Signed::sign(
             ControllerGrant {
                 kind: ControllerGrantKind::Reveal,
-                creator: recipient,
+                creator: self.creator.principal,
                 handle: self.policy.handle,
                 generation: self.policy.generation,
                 recipient,
@@ -339,7 +351,9 @@ async fn refused(custodian: &Custodian, call: RevealCall) -> Outcome {
 #[tokio::test]
 async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     let env = Env::new();
-    let custodian = env.open().await;
+    let mut config = env.config();
+    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let me = creator.principal;
     let now = env.now();
@@ -472,17 +486,38 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     );
     drop(custodian);
     env.closed().await;
-    let custodian = env.open().await;
+    let mut config = env.config();
+    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    let custodian = Custodian::open(config).await.unwrap();
     custodian.pin_keys(org.pins());
     assert_eq!(
         refused(&custodian, on_phone(Some(good))).await,
         Outcome::PolicyInputStale
     );
 
-    let (sealed, _) = custodian
-        .reveal(on_phone(Some(newer.clone())))
-        .await
-        .unwrap();
+    assert_eq!(
+        refused(&custodian, on_phone(Some(newer.clone()))).await,
+        Outcome::CeremonyRequired
+    );
+    let newer = org.names(me, &phone, &[&controller, &org.second], now);
+    let mut quorum = on_phone(Some(newer.clone()));
+    let mut second = quorum.grants[0].clone();
+    second.key = org.second.verifying_key();
+    second.grant = Signed::sign(second.grant.statement, &org.second).unwrap();
+    quorum.grants.push(second);
+    let mut confirmation = quorum.confirmation.statement;
+    let signed: Vec<_> = quorum
+        .grants
+        .iter()
+        .map(|facts| facts.grant.clone())
+        .collect();
+    confirmation.rendered =
+        rtk_custodian::reveal::reveal_digest(&policy, me, phone.id, &shown.public_key(), &signed);
+    quorum.confirmation = Signed::sign(confirmation, &phone.key).unwrap();
+    #[cfg(feature = "remote-custodian")]
+    let (sealed, _) = remote_reveal(&env, &custodian, quorum).await;
+    #[cfg(not(feature = "remote-custodian"))]
+    let (sealed, _) = custodian.reveal(quorum).await.unwrap();
     let opened = rtk_crypto::hpke_open(
         &shown,
         rtk_custodian::reveal::REVEAL_INFO,
@@ -491,6 +526,20 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     )
     .unwrap();
     assert_eq!(opened.as_slice(), value.as_slice());
+
+    // The device now serves agents. The same certificate, controllers
+    // and unexpired authority name do not make it a deciding device.
+    let mut changed = newer.lookup.entry.clone();
+    changed.attributes.clear();
+    org.log
+        .append(LookupIdentifier::Principal(me), changed, now)
+        .unwrap();
+    let mut current = org.names(me, &phone, &[&controller], now);
+    current.named = newer.named.clone();
+    assert_eq!(
+        refused(&custodian, on_phone(Some(current))).await,
+        Outcome::SeparationRequired
+    );
 
     // The person moved their controllers: the old name still stands, and counts for nothing.
     let replaced = key(KeyClass::Controller);
@@ -528,7 +577,8 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
     let mut org = Org::new();
     org.publish(me, &[&laptop, &desktop, &phone], &controller, now);
 
-    let policy = own_policy(&creator, target, now);
+    let mut policy = own_policy(&creator, target, now);
+    policy.recipients[0].device = Some(desktop.id);
     let value = token();
     let request = |origin, len| {
         let mut request = creator.request(&policy, origin, target, len, now);
@@ -561,7 +611,7 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
             GenerateSpec::Token { bytes: 32 },
         )
         .await;
-    assert_eq!(made, IngestAnswer::Refused(Outcome::CapabilityAbsent));
+    assert_eq!(made, IngestAnswer::Refused(Outcome::CeremonyRequired));
     assert!(matches!(
         put().await,
         IngestAnswer::PendingActivation { .. }
@@ -593,7 +643,43 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
         &[],
         now,
     );
+    // The carrier can explain a missing publication before asking the
+    // custodian, but must not treat a different signer or device as lag.
+    let root = org.pins().root;
+    let missing = swapped
+        .check_publication(&root, me, desktop.id, now)
+        .unwrap_err();
+    assert_eq!(missing.outcome, Outcome::PolicyInputStale);
+    assert!(missing.reason.contains("custodian"));
+    for (principal, id) in [(me, laptop.id), (principal(66), desktop.id)] {
+        assert_eq!(
+            swapped
+                .check_publication(&root, principal, id, now)
+                .unwrap_err()
+                .outcome,
+            Outcome::PolicyDenied
+        );
+    }
+    let mut wrong = swapped.clone();
+    wrong.named = Signed::sign(wrong.named.statement, &key(KeyClass::IdentityAuthority)).unwrap();
+    assert_eq!(
+        wrong
+            .check_publication(&root, me, desktop.id, now)
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyDenied
+    );
+    to_desktop
+        .check_publication(&root, me, desktop.id, now)
+        .unwrap();
     let both = [by_phone.clone(), to_desktop.clone()];
+    let mut different = policy.clone();
+    different.recipients[0].device = Some(laptop.id);
+    let other = creator.confirm_with_grants(&phone.key, &different, &[], now);
+    assert_eq!(
+        activate(&other, &both).await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    );
     // The bare confirmation does not show whom it goes to.
     let bare = creator.confirm(&phone.key, policy.handle, policy.generation, now);
     assert_eq!(
@@ -617,10 +703,125 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
         activate(&whole, &[reached, to_desktop]).await,
         IngestAnswer::Refused(Outcome::SeparationRequired)
     );
-    let payload = sealed(activate(&whole, &both).await);
+    let mut bridge = both.clone();
+    let mut service = bridge[1].named.statement.clone();
+    service.kind = Some(rtk_proto::PrincipalKind::Service);
+    bridge[1].named = Signed::sign(service, &org.authority).unwrap();
+    assert_eq!(
+        activate(&whole, &bridge).await,
+        IngestAnswer::Refused(Outcome::UnsupportedForRecipient)
+    );
+    // The same device certifies a successor after the person saw the original key.
+    let successor = X25519Secret::generate(&mut OsRng).public_key();
+    let mut desktop = desktop;
+    desktop.custodian = Some(successor);
+    org.publish(me, &[&laptop, &desktop, &phone], &controller, now);
+    let current = || {
+        [
+            org.names(me, &phone, &[&controller], now),
+            org.names(me, &desktop, &[], now),
+        ]
+    };
+    assert_eq!(
+        activate(&whole, &current()).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    let mut changed = current()[1].lookup.entry.clone();
+    changed
+        .attributes
+        .push(rtk_kt::KtAttribute::CustodianConformance {
+            custodian_key: successor,
+            statement_key: desktop.key.verifying_key(),
+            earlier: vec![target],
+            digest: [7; 32],
+        });
+    org.log
+        .append(LookupIdentifier::Principal(me), changed, now)
+        .unwrap();
+    let after = [
+        org.names(me, &phone, &[&controller], now),
+        org.names(me, &desktop, &[], now),
+    ];
+    let payload = sealed(activate(&whole, &after).await);
     assert_eq!(payload.envelopes.len(), 1);
-    assert_eq!(payload.envelopes[0].custodian_key, target);
+    assert_eq!(payload.envelopes[0].custodian_key, successor);
     assert_eq!(payload.envelopes[0].device, desktop.id);
+    // Now the desk rotates again while the sealed copy is in flight. No new
+    // confirmation, generation, grant, or transfer can be issued by this call.
+    let id = payload.envelopes[0].delivery_id().unwrap();
+    custodian
+        .finish_import(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    let next = X25519Secret::generate(&mut OsRng).public_key();
+    desktop.custodian = Some(next);
+    org.publish(me, &[&laptop, &desktop, &phone], &controller, now);
+    let proof = org.names(me, &desktop, &[], now);
+    assert_eq!(
+        custodian
+            .redeliver(id, next, Some(&proof))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyInputStale
+    );
+    let mut entry = proof.lookup.entry;
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::CustodianConformance {
+            custodian_key: next,
+            statement_key: desktop.key.verifying_key(),
+            earlier: vec![target, successor],
+            digest: [8; 32],
+        });
+    org.log
+        .append(LookupIdentifier::Principal(me), entry, now)
+        .unwrap();
+    let proof = org.names(me, &desktop, &[], now);
+    for _ in 0..2 {
+        let copy = custodian.redeliver(id, next, Some(&proof)).await.unwrap();
+        assert_eq!(copy.device, desktop.id);
+        assert_eq!(copy.custodian_key, next);
+    }
+    let receipt = rtk_proto::SecretReceipt {
+        delivery: id,
+        principal: me,
+        device: desktop.id,
+    };
+    assert!(
+        custodian
+            .delivered(
+                &Signed::sign(receipt.clone(), &phone.key).unwrap(),
+                Some(&proof)
+            )
+            .await
+            .is_err()
+    );
+    custodian.redeliver(id, next, Some(&proof)).await.unwrap();
+    custodian
+        .delivered(&Signed::sign(receipt, &desktop.key).unwrap(), Some(&proof))
+        .await
+        .unwrap();
+    assert_eq!(
+        custodian
+            .redeliver(id, next, Some(&proof))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
+    custodian
+        .retire(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    assert_eq!(
+        custodian
+            .redeliver(id, next, Some(&proof))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
 }
 
 /// The policy the person confirms says the value is theirs, and the request beside it names another
@@ -677,4 +878,561 @@ async fn a_custodian_confirmed_as_ones_own_is_not_somebody_elses() {
         )
         .await;
     assert_eq!(answer, IngestAnswer::Refused(Outcome::PolicyDenied));
+}
+
+/// §17.5. The same device evidence must survive the actual remote gate codec.
+#[cfg(feature = "remote-custodian")]
+async fn remote_reveal(
+    env: &Env,
+    custodian: &Custodian,
+    call: RevealCall,
+) -> (
+    rtk_proto::SecretEnvelope,
+    Signed<rtk_custodian::UseLedgerEntry>,
+) {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let broker = key(KeyClass::Broker);
+    custodian.pin_feed(broker.verifying_key()).unwrap();
+    let (client, stop, task) = remote_pair(env, custodian).await;
+    let published = Some(custodian.statement().unwrap().statement.digest().unwrap());
+    let mut missing = call.clone();
+    missing.evidence = None;
+    let (answer, seen) = client
+        .call(GateCall::Reveal(Box::new(missing)), published)
+        .await
+        .unwrap();
+    assert!(seen.checks_keys);
+    assert_eq!(answer, GateAnswer::Refused(Outcome::PolicyInputStale));
+    let (stale, _) = client
+        .call(GateCall::Reveal(Box::new(call.clone())), published)
+        .await
+        .unwrap();
+    assert_eq!(stale, GateAnswer::Refused(Outcome::PolicyInputStale));
+    fixture_feed(custodian, call.handle, &broker, env.now()).await;
+    let (answer, _) = client
+        .call(GateCall::Reveal(Box::new(call)), published)
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let GateAnswer::Revealed { envelope, ledger } = answer else {
+        panic!("expected a sealed reveal")
+    };
+    (envelope, ledger)
+}
+
+/// A share needs the named recipient's own answer to this offer (§7.11, §12.9).
+#[tokio::test]
+async fn import_to_another_principal_requires_its_devices_signed_consent() {
+    share(false).await;
+}
+#[tokio::test]
+async fn partner_consent_uses_its_own_log_and_cannot_name_the_certifier() {
+    share(true).await;
+}
+async fn share(across: bool) {
+    let env = Env::new();
+    let now = env.now();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let other = principal(66);
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let target = X25519Secret::generate(&mut OsRng).public_key();
+    let desk = Device::new(67, Some(target));
+    let mut org = Org::new();
+    org.publish(creator.principal, &[&phone], &controller, now);
+    custodian.pin_keys(org.pins());
+    let mut partner = Org::new();
+    partner.id = OrgId::from_bytes([8; 16]);
+    if across {
+        let other_device = Device::new(68, Some(custodian.identity().custodian_key));
+        partner.publish(
+            other,
+            &[&desk, &other_device],
+            &key(KeyClass::Controller),
+            now,
+        );
+        custodian
+            .pin_feed(key(KeyClass::Broker).verifying_key())
+            .unwrap();
+        custodian
+            .pin_partners(
+                org.id,
+                vec![(key(KeyClass::Broker).verifying_key(), partner.pins())],
+            )
+            .unwrap();
+        assert!(
+            custodian
+                .provision_named_device(&partner.names(other, &other_device, &[], now), &[])
+                .await
+                .is_err()
+        );
+    } else {
+        org.publish(other, &[&desk], &key(KeyClass::Controller), now);
+    }
+    let mut policy = own_policy(&creator, target, now);
+    policy.recipients[0].principal = other;
+    policy.recipients[0].device = Some(desk.id);
+    let value = token();
+    let mut request = creator.request(
+        &policy,
+        IngestOrigin::ImportFromDevice,
+        target,
+        value.len(),
+        now,
+    );
+    request.recipients = vec![CustodianRecipient {
+        principal: other,
+        device: desk.id,
+        custodian_key: target,
+    }];
+    let consent = rtk_proto::SecretAcceptance {
+        sender: creator.principal,
+        custodian_key: Some(target),
+        creator: creator.principal,
+        recipient: other,
+        device: desk.id,
+        space: request.space,
+        handle: policy.handle,
+        generation: policy.generation,
+        uses: policy
+            .uses
+            .iter()
+            .map(|u| (u.name.clone(), u.class))
+            .collect(),
+        at: now,
+    };
+    assert!(matches!(
+        custodian
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let signed = creator.confirm_with_grants(&phone.key, &policy, &[], now);
+    let activate = async |acceptance| {
+        let mut recipient = (if across { &partner } else { &org }).names(other, &desk, &[], now);
+        recipient.acceptance = acceptance;
+        custodian
+            .activate_named(
+                &creator.context(),
+                policy.handle,
+                &signed,
+                &phone.key.verifying_key(),
+                &[],
+                &[
+                    org.names(creator.principal, &phone, &[&controller], now),
+                    recipient,
+                ],
+            )
+            .await
+    };
+    assert_eq!(
+        activate(None).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    let mut wrong_key = consent.clone();
+    wrong_key.custodian_key = Some(custodian.identity().custodian_key);
+    let mut different = consent.clone();
+    different.uses.clear();
+    for proof in [
+        Signed::sign(different, &desk.key).unwrap(),
+        Signed::sign(wrong_key, &desk.key).unwrap(),
+        Signed::sign(consent.clone(), &phone.key).unwrap(),
+    ] {
+        assert_eq!(
+            activate(Some(proof)).await,
+            IngestAnswer::Refused(Outcome::DeclinedByRecipientPolicy)
+        );
+    }
+    let payload = sealed(activate(Some(Signed::sign(consent, &desk.key).unwrap())).await);
+    assert_eq!(payload.envelopes[0].device, desk.id);
+}
+
+#[cfg(feature = "remote-custodian")]
+async fn remote_pair(
+    env: &Env,
+    custodian: &Custodian,
+) -> (
+    rtk_custodian::remote::RemoteClient,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<rtk_custodian::Result<()>>,
+) {
+    use rtk_custodian::remote::{RemoteClient, serve_remote};
+    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
+    let ca = rtk_testkit::TestCa::new();
+    let server = ca.issue_localhost();
+    let gate = ca.issue_client("gate.test");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve_remote(
+        custodian.clone(),
+        listener,
+        TlsIdentity::from_pkcs8(
+            server.chain(),
+            Zeroizing::new(server.key_der().secret_der().to_vec()),
+        )
+        .unwrap(),
+        TrustRoots::Private(vec![ca.cert_der()]),
+        vec![SpkiPin::from_certificate(&gate.chain()[0]).unwrap()],
+        |name| rtk_identity::HostMark::new(name, Some(b"custody"), None),
+        async {
+            let _ = done.await;
+        },
+    ));
+    let mut client = RemoteClient::new(
+        network(&ca, &[&url], env.clock.clone()),
+        &url,
+        &TlsIdentity::from_pkcs8(
+            gate.chain(),
+            Zeroizing::new(gate.key_der().secret_der().to_vec()),
+        )
+        .unwrap(),
+        SpkiPins::new(
+            SpkiPin::from_certificate(&server.chain()[0]).unwrap(),
+            vec![SpkiPin([18; 32])],
+        )
+        .unwrap(),
+        custodian.identity(),
+        |name| rtk_identity::HostMark::new(name, Some(b"endpoint"), None),
+    )
+    .unwrap();
+    pin_fixture(&mut client, &gate.chain()[0], custodian, b"custody");
+    (client, stop, task)
+}
+
+#[cfg(feature = "remote-custodian")]
+#[tokio::test]
+async fn only_the_logged_certifier_rotates_and_the_old_publication_stops_working() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let env = Env::new();
+    let mut config = env.config();
+    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    let custodian = Custodian::open(config).await.unwrap();
+    let old = custodian.identity().custodian_key;
+    let device = Device::new(20, Some(old));
+    let principal = principal(20);
+    let mut org = Org::new();
+    org.publish(principal, &[&device], &key(KeyClass::Controller), env.now());
+    custodian.pin_keys(org.pins());
+    let evidence = org.names(principal, &device, &[], env.now());
+    let (client, stop, task) = remote_pair(&env, &custodian).await;
+    let published = Some(custodian.statement().unwrap().statement.digest().unwrap());
+    let ask = |rotation| GateCall::RotateCustodian {
+        evidence: Box::new(evidence.clone()),
+        rotations: vec![],
+        rotation,
+    };
+    let (GateAnswer::NextCustodianKey(next), _) = client.call(ask(None), published).await.unwrap()
+    else {
+        panic!("missing proposal")
+    };
+    let rotate = |key: &SigningKey| {
+        let certificate = |custodian_key| {
+            Signed::sign(
+                CustodianKeyCertificate {
+                    device: device.id,
+                    custodian_key,
+                    custodian_class: CustodianClass::Sc1,
+                    issued_at: env.now(),
+                },
+                key,
+            )
+            .unwrap()
+        };
+        ask(Some(Box::new(rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
+            old: certificate(old),
+            new: certificate(next),
+            device_key: key.verifying_key(),
+        })))
+    };
+    assert!(matches!(
+        client
+            .call(rotate(&device_key()), published)
+            .await
+            .unwrap()
+            .0,
+        GateAnswer::Refused(_)
+    ));
+    assert_eq!(custodian.identity().custodian_key, old);
+    assert_eq!(
+        client.call(rotate(&device.key), published).await.unwrap().0,
+        GateAnswer::Done
+    );
+    let (answer, seen) = client.call(ask(None), published).await.unwrap();
+    assert_eq!(
+        answer,
+        GateAnswer::Refused(Outcome::UnsupportedForRecipient)
+    );
+    assert_eq!(seen.identity.custodian_key, next);
+    assert_eq!(seen.identity.earlier, vec![old]);
+    assert_ne!(seen.accepted_digest().ok(), published);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_recipients_reveal_is_sealed_to_their_phone_and_recorded_for_the_giver() {
+    let env = Env::new();
+    let now = env.now();
+    let mut config = env.config();
+    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    let custodian = Custodian::open(config).await.unwrap();
+    let giver = Creator::new(1);
+    let recipient = Creator::new(AGENT);
+    let me = recipient.principal;
+    let own = custodian.identity().custodian_key;
+    let mut policy = own_policy(&giver, own, now);
+    policy.recipients[0].principal = me;
+    let value = token();
+    let payload = import_payload(&custodian, &giver, &policy, &value, now).await;
+    let laptop = Device::new(AGENT, Some(own));
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let shown = X25519Secret::generate(&mut OsRng);
+    let mut org = Org::new();
+    org.publish(me, &[&laptop, &phone], &controller, now);
+    custodian.pin_keys(org.pins());
+    let evidence = org.names(me, &phone, &[&controller, &org.second], now);
+    let mut call = Reveals {
+        creator: &giver,
+        policy: &policy,
+        payload: &payload,
+        to: shown.public_key(),
+        now,
+    }
+    .on(phone.id, &phone.key, &controller, Some(evidence));
+    call.accept.recipient_root = Some(recipient.root);
+    call.token = rtk_secrets::policy::PolicyCredential::mint_received(
+        policy.clone(),
+        me,
+        &recipient.issuer,
+        call.holder,
+        now,
+        policy
+            .expires
+            .min(now.saturating_add(DurationMs::from_mins(30))),
+        &mut OsRng,
+    )
+    .unwrap()
+    .token()
+    .to_bytes();
+    assert_eq!(
+        refused(&custodian, call.clone()).await,
+        Outcome::CeremonyRequired
+    );
+    let mut second = call.grants[0].clone();
+    second.key = org.second.verifying_key();
+    second.grant = Signed::sign(second.grant.statement, &org.second).unwrap();
+    call.grants.push(second);
+    let grants: Vec<_> = call.grants.iter().map(|g| g.grant.clone()).collect();
+    let mut confirmation = call.confirmation.statement;
+    confirmation.rendered =
+        rtk_custodian::reveal::reveal_digest(&policy, me, phone.id, &shown.public_key(), &grants);
+    call.confirmation = Signed::sign(confirmation, &phone.key).unwrap();
+    #[cfg(feature = "remote-custodian")]
+    let (sealed, ledger) = remote_reveal(&env, &custodian, call).await;
+    #[cfg(not(feature = "remote-custodian"))]
+    let (sealed, ledger) = custodian.reveal(call).await.unwrap();
+    assert_eq!(ledger.statement.readers, [me, giver.principal].into());
+    let opened = rtk_crypto::hpke_open(
+        &shown,
+        rtk_custodian::reveal::REVEAL_INFO,
+        &rtk_custodian::reveal::reveal_aad(&policy, me, phone.id),
+        &sealed.envelope,
+    )
+    .unwrap();
+    assert_eq!(opened.as_slice(), value.as_slice());
+}
+
+#[tokio::test]
+async fn generation_for_another_device_requires_the_exact_activation() {
+    let env = Env::new();
+    let now = env.now();
+    let home = env.open().await;
+    let creator = Creator::new(1);
+    let me = creator.principal;
+    let target = X25519Secret::generate(&mut OsRng).public_key();
+    let desk = Device::new(20, Some(target));
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let mut org = Org::new();
+    org.publish(me, &[&desk, &phone], &controller, now);
+    home.pin_keys(org.pins());
+    let mut policy = own_policy(&creator, target, now);
+    policy.recipients[0].device = Some(desk.id);
+    let mut request = creator.request(&policy, IngestOrigin::Generate, target, 0, now);
+    request.recipients = vec![CustodianRecipient {
+        principal: me,
+        device: desk.id,
+        custodian_key: target,
+    }];
+    let generate = async |shown: &UsePolicy| {
+        let mut signed = creator
+            .confirm_with_grants(&phone.key, shown, &[], now)
+            .statement;
+        signed.class = CeremonyClass::SecretActivation;
+        let authorization = rtk_custodian::ingest::CreationApproval {
+            confirmation: Signed::sign(signed, &phone.key).unwrap(),
+            device_key: phone.key.verifying_key(),
+            grants: vec![],
+            delivery: rtk_custodian::ingest::Delivery {
+                named: vec![
+                    org.names(me, &phone, &[&controller], now),
+                    org.names(me, &desk, &[], now),
+                ],
+                local: vec![],
+            },
+        };
+        home.generate_confirmed(
+            &creator.context(),
+            request.clone(),
+            GenerateSpec::Token { bytes: 32 },
+            Some(&authorization),
+        )
+        .await
+    };
+    let mut different = policy.clone();
+    different.recipients[0].device = Some(phone.id);
+    assert_eq!(
+        generate(&different).await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    );
+    let payload = sealed(generate(&policy).await);
+    assert_eq!(payload.envelopes.len(), 1);
+    assert_eq!(payload.envelopes[0].custodian_key, target);
+}
+
+/// A signed snapshot from a listed server is insufficient without the two brokers'
+/// completed admission for the device and space inside this delivery.
+#[tokio::test]
+async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    use rtk_proto::admission::{AdmissionReceipt, JournalPermission, ValidatedAdmission};
+    let env = Env::new();
+    let c = env.open().await;
+    let creator = Creator::new(1);
+    // The receipt counts between two servers only for a person whose ID names the home (§18.1).
+    let org = OrgId::from_bytes([2; 16]);
+    let nonce = [7; 16];
+    let recipient = rtk_proto::PrincipalCredential::id_for_home(org, nonce);
+    let mut policy = own_policy(&creator, c.identity().custodian_key, env.now());
+    policy.recipients[0].principal = recipient;
+    let handle = policy.handle;
+    let payload = import_payload(&c, &creator, &policy, &token(), env.now()).await;
+    let home = key(KeyClass::Broker);
+    let peer = key(KeyClass::Broker);
+    c.pin_feed(home.verifying_key()).unwrap();
+    c.pin_partners(org, vec![(peer.verifying_key(), Org::new().pins())])
+        .unwrap();
+    let mut facts = creator.facts(IngestOrigin::Import);
+    facts.sequencer = Some(peer.verifying_key());
+    c.accept(payload, facts).await.unwrap();
+    let GateAnswer::Feed(q) = answer_gate(&c, GateCall::Feed { handle }).await else {
+        panic!("missing query")
+    };
+    let proof = |space, device, validator: &SigningKey, sequencer: &SigningKey| {
+        let signer = device_key();
+        let principal = recipient;
+        let certificate = Signed::sign(
+            DeviceCertificate {
+                device,
+                principal,
+                device_key: signer.verifying_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::Device(device),
+                issued_at: START,
+            },
+            &signer,
+        )
+        .unwrap();
+        let permission = Signed::sign(
+            JournalPermission {
+                device,
+                principal,
+                org,
+                space,
+                sequencer: rtk_proto::BrokerId::from_key(&sequencer.verifying_key()),
+                expires: START.saturating_add(DurationMs::from_hours(1)),
+                consent: None,
+            },
+            &signer,
+        )
+        .unwrap();
+        let validation = Signed::sign(
+            ValidatedAdmission {
+                home_nonce: Some(nonce),
+                certificate,
+                permission,
+            },
+            validator,
+        )
+        .unwrap();
+        Box::new(
+            Signed::sign(
+                AdmissionReceipt {
+                    validation,
+                    generation: rtk_types::Generation(1),
+                    joined_at: rtk_types::Seq(1),
+                    accepted_at: START,
+                },
+                sequencer,
+            )
+            .unwrap(),
+        )
+    };
+    let apply = |admission, signer: &SigningKey| GateCall::ApplyFeed {
+        handle,
+        snapshot: fixture_snapshot(q.clone(), signer, env.now()),
+        admission,
+    };
+    for invalid in [
+        apply(None, &peer),
+        apply(None, &home),
+        apply(Some(proof(space(), q.device, &peer, &peer)), &peer),
+        apply(Some(proof(space(), q.device, &home, &home)), &peer),
+        apply(
+            Some(proof(
+                rtk_types::SpaceId::from_bytes([99; 16]),
+                q.device,
+                &home,
+                &peer,
+            )),
+            &peer,
+        ),
+        apply(
+            Some(proof(space(), DeviceId::from_bytes([99; 16]), &home, &peer)),
+            &peer,
+        ),
+        apply(Some(proof(space(), q.device, &home, &peer)), &home),
+    ] {
+        assert!(matches!(
+            answer_gate(&c, invalid).await,
+            GateAnswer::Refused(_)
+        ));
+    }
+    assert_eq!(
+        answer_gate(
+            &c,
+            apply(Some(proof(space(), q.device, &home, &peer)), &peer)
+        )
+        .await,
+        GateAnswer::Done
+    );
+    drop(c);
+    let reopened = env.open().await;
+    reopened.pin_feed(home.verifying_key()).unwrap();
+    assert_eq!(
+        answer_gate(&reopened, GateCall::Feed { handle }).await,
+        GateAnswer::Refused(Outcome::NotAdmitted)
+    );
 }

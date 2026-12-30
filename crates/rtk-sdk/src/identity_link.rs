@@ -24,8 +24,6 @@ use crate::{Endpoint, Result, SdkError, TypedDecision};
 pub(crate) const DEVICE_SET_CONTROL: &str = "rtk-sdk.device-set";
 /// How long a link invitation can be answered.
 const INVITATION_LIFETIME: DurationMs = DurationMs::from_mins(15);
-/// How long the approving human has to compare the codes and confirm.
-const PROPOSAL_LIFETIME: DurationMs = DurationMs::from_hours(1);
 const NOTICE_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_size: 16 * 1024,
     max_depth: 16,
@@ -111,42 +109,57 @@ pub(crate) fn complete_link(
         },
         ctx.inner.keys().signing(),
     )?;
-    set.admit_certificate_linked(certificate.clone(), &own_key, &approved, ctx.now)?;
+    rtk_identity::verify_link_offer(invitation, offer, ctx.now)?;
+    let proof = rtk_identity::DeviceProof::link(invitation, offer);
+    set.admit_certificate_linked(certificate.clone(), &own_key, &approved, &proof, ctx.now)?;
     let entry = ChainEntry {
+        proof,
         certificate: certificate.clone(),
         signer: own_key,
     };
+    let change = rtk_identity::DeviceSetChange::Admitted {
+        proof: entry.proof.clone(),
+        certificate: entry.certificate.clone(),
+        signer: own_key,
+    };
+    facts.require_room(&change)?;
     facts.chain.push(entry.clone());
     crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
     crate::transparency::expect_device(ctx, &certificate.statement)?;
-    crate::identity_journal::journal_device_set(
-        ctx,
-        rtk_identity::DeviceSetChange::Admitted {
-            certificate: entry.certificate.clone(),
-            signer: own_key,
-        },
-    )?;
+    crate::identity_journal::journal_device_set(ctx, change)?;
     let body = rtk_codec::to_vec(&DeviceSetNotice { entry })?;
     crate::identity_journal::broadcast(ctx, DEVICE_SET_CONTROL, &body)?;
-    // The new device is not told of a code that nobody confirmed. It meets that in the journal, and
-    // says so there as this one does.
-    if crate::first_code::foreign(ctx)?.is_some() && facts.recovery_changes.is_empty() {
-        facts.recovery_key = None;
-        facts.recovery_binding = None;
-    }
-    let approval = LinkApproval {
-        certificate,
-        certificate_signer: own_key,
-        credential: identity.credential,
-        authority: identity.authority,
-        facts: rtk_codec::to_vec(&facts)?,
-    };
-    ctx.tx
-        .put(kind::LINK_APPROVAL, &offer_key(offer)?, &approval)?;
+    let approval = link_approval(ctx, facts, certificate, own_key)?;
+    ctx.tx.put(
+        kind::LINK_APPROVAL,
+        offer.statement.device.as_bytes(),
+        &(offer_key(offer)?, &approval),
+    )?;
     ctx.tx
         .delete(kind::LINK_INVITATION, &invitation.digest()?)?;
     tracing::info!(target: "rtk_sdk", device = %offer.statement.device, "device linked");
     Ok(approval)
+}
+
+/// Carry the current credential and the facts it belongs to, even on a delayed repeat.
+fn link_approval(
+    ctx: &Ctx<'_>,
+    mut facts: crate::PrincipalFacts,
+    certificate: Signed<DeviceCertificate>,
+    certificate_signer: rtk_crypto::VerifyingKey,
+) -> Result<LinkApproval> {
+    // An unconfirmed first code comes from the journal alone.
+    if crate::first_code::foreign(ctx)?.is_some() && facts.recovery_changes.is_empty() {
+        facts.recovery_key = None;
+        facts.recovery_binding = None;
+    }
+    Ok(LinkApproval {
+        facts: rtk_codec::to_vec(&facts)?,
+        credential: facts.credential,
+        authority: facts.authority,
+        certificate,
+        certificate_signer,
+    })
 }
 
 /// A device-set notice delivered in a space by a device of `sender`: the principal's chain
@@ -159,9 +172,10 @@ pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Resul
     if principal != sender {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::identity_journal::apply_device_set(
+    crate::device_history::hear(
         ctx,
-        &rtk_identity::DeviceSetChange::Admitted {
+        rtk_identity::DeviceSetChange::Admitted {
+            proof: notice.entry.proof,
             certificate: notice.entry.certificate,
             signer: notice.entry.signer,
         },
@@ -227,30 +241,66 @@ impl Endpoint {
         offer: Signed<LinkOffer>,
     ) -> Result<LinkProposal> {
         self.run(move |ctx| {
-            if let Some(approval) = ctx
-                .tx
-                .get::<LinkApproval>(kind::LINK_APPROVAL, &offer_key(&offer)?)?
+            // Only the original signed offer can collect its approval after expiry.
+            // A restarted exchange first proves possession again with a fresh invitation.
+            let kept = ctx.tx.get::<([u8; 32], LinkApproval)>(
+                kind::LINK_APPROVAL,
+                offer.statement.device.as_bytes(),
+            )?;
+            let digest = offer_key(&offer)?;
+            if kept
+                .as_ref()
+                .is_none_or(|(original, _)| *original != digest)
             {
-                return Ok(LinkProposal::Approved(Box::new(approval)));
+                let issued: LinkInvitation = ctx
+                    .tx
+                    .get(kind::LINK_INVITATION, &invitation.digest()?)?
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                if issued != invitation || invitation.approving_device != ctx.inner.device {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                rtk_identity::verify_link_offer(&invitation, &offer, ctx.now)?;
             }
-            let issued: LinkInvitation = ctx
-                .tx
-                .get(kind::LINK_INVITATION, &invitation.digest()?)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if issued != invitation || invitation.approving_device != ctx.inner.device {
-                return Err(Outcome::PolicyDenied.into());
+            if let Some((_, approval)) = kept {
+                let principal = ctx.principal()?;
+                crate::identity_journal::require_not_ended(ctx, principal)?;
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+                let certificate = &approval.certificate.statement;
+                if invitation.digest()? != offer.statement.invitation
+                    || certificate.principal != principal
+                    || certificate.device != offer.statement.device
+                    || certificate.device_key != offer.statement.device_key
+                    || certificate.admitted_by != Admitter::Device(ctx.inner.device)
+                    || approval.certificate_signer != invitation.approving_key
+                    || !set.device(certificate.device).is_some_and(|device| {
+                        device.is_active()
+                            && device.certificate() == certificate
+                            && device.current_key() == certificate.device_key
+                    })
+                {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                let refreshed = link_approval(
+                    ctx,
+                    facts,
+                    approval.certificate,
+                    approval.certificate_signer,
+                )?;
+                return Ok(LinkProposal::Approved(Box::new(refreshed)));
             }
-            rtk_identity::verify_link_offer(&invitation, &offer, ctx.now)?;
             let principal = ctx.principal()?;
             crate::identity_journal::require_not_ended(ctx, principal)?;
             if crate::facts::principal_of(ctx.tx, offer.statement.device)?.is_some() {
                 return Err(Outcome::DeviceDuplicate.into());
             }
+            let expiry = invitation.expires;
             let proposal = crate::ceremony::proposal(
                 principal,
                 &TypedDecision::Identity(IdentityDecision::LinkDevice { invitation, offer }),
                 ctx.now,
-                ctx.now.saturating_add(PROPOSAL_LIFETIME),
+                expiry,
             )?;
             if crate::ceremony::pending(ctx.tx, proposal.id)?.is_none() {
                 crate::ceremony::keep(ctx.tx, &proposal)?;

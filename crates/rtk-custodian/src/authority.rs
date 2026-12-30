@@ -188,6 +188,9 @@ impl Custodian {
     pub async fn run_authority_monitor(&self, stop: impl Future<Output = ()>) {
         tokio::pin!(stop);
         loop {
+            if let Err(error) = self.discard_closed_issuance().await {
+                tracing::warn!(outcome = %error.outcome, "closed issuance cleanup deferred");
+            }
             if let Err(error) = self.monitor_authority().await {
                 tracing::warn!(outcome = %error.outcome, "AF5 authority pass did not run");
             }
@@ -303,6 +306,9 @@ impl Custodian {
                     .handles
                     .get(&handle)
                     .ok_or_else(|| Error::denied("handle no longer held"))?;
+                let now = self.now();
+                self.check_feed(record, now)?;
+                record.state.live(&record.bundle.policy, now, now)?;
                 Ok((
                     record
                         .envelope
@@ -363,6 +369,9 @@ impl Custodian {
                 txn.record(
                     keys,
                     UseLedgerEntry {
+                        receipt: None,
+                        readers: Default::default(),
+                        scope: None,
                         seq: 0,
                         use_class: None,
                         handle,

@@ -8,6 +8,13 @@ use rtk_proto::{
 use rtk_types::{EffectClass, Generation, Outcome, RequestId, SpaceId};
 
 on_both! {
+    a_policy_follows_the_repaired_settlement => repaired_policy;
+    a_secret_end_follows_the_repaired_settlement => repaired_end;
+    a_burn_can_follow_a_settlement_in_the_other_journal => settlement_before_burn;
+    a_settlement_at_an_occupied_position_closes_only_one_space => conflicting_settlement;
+    a_settlement_cannot_take_a_burned_position_in_a_backup => settled_over_burn_in_backup;
+    a_settlement_cannot_take_a_burned_position_in_the_original => settled_over_burn_in_original;
+    a_missing_reservation_before_a_settlement_closes_the_space => missing_reservation;
     concurrent_attempts_cannot_consume_one_approval_twice => consume_once;
     approval_consumption_survives_a_crash_before_apply => crash_consumption;
     e1_settlement_and_consumption_have_one_winner => e1_contention;
@@ -350,4 +357,300 @@ async fn e1_crashes(env: Env) {
         client.close().await;
         process.stop().await;
     }
+}
+
+async fn missing_reservation(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    client.close().await;
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let request = reserve(&mut client, &id, space).await;
+    let operation = e1_settle(space, request, ApprovalDigest([7; 32]));
+    let settled =
+        open_or_refusal::<rtk_broker::wire::BudgetSettled>(&client.call(&operation).await).unwrap();
+    client.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    // Only this space stops: some member may hold the reservation the primary lacks.
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    let missing = settled.seq.0 - 1;
+    assert_eq!(
+        broker.report.closed_spaces,
+        [(space, rtk_types::Seq(missing))]
+    );
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    assert_eq!(
+        refused(&client.call(&operation).await),
+        Outcome::BrokerRecordRegressed
+    );
+    client.close().await;
+    broker.stop().await;
+}
+
+async fn settlement_before_burn(env: Env) {
+    use rtk_broker::wire::BudgetSettled;
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    let request = reserve(&mut client, &id, space).await;
+    client.close().await;
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let operation = e1_settle(space, request, ApprovalDigest([9; 32]));
+    let settled = open_or_refusal::<BudgetSettled>(&client.call(&operation).await).unwrap();
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let sent = message(&id, space, 0, &spec, b"after settlement");
+    let sent = open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+    assert_eq!(sent.annotation.statement.seq.0, settled.seq.0 + 1);
+    delete_message(&mut client, &sent).await;
+    client.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let page = feed_page(&mut client, &broker.key, space).await;
+    assert_eq!(
+        page.head.verify(&broker.key).unwrap().through.0,
+        settled.seq.0 + 2
+    );
+    let retry = open_or_refusal::<BudgetSettled>(&client.call(&operation).await).unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(retry.seq, settled.seq);
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let next = message(&id, space, 0, &spec, b"after restore");
+    let next = open_or_refusal::<SendAccepted>(&client.call(&next).await).unwrap();
+    assert_eq!(next.annotation.statement.seq.0, settled.seq.0 + 3);
+    client.close().await;
+    broker.stop().await;
+}
+
+/// PRD §19: the settlement was made on a restored copy, at a position where the server it was
+/// taken from holds a message. That server keeps the message and closes only this space.
+async fn conflicting_settlement(env: Env) {
+    use rtk_broker::wire::BudgetSettled;
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    let request = reserve(&mut client, &id, space).await;
+    let other = create_space(&mut client).await;
+    client.close().await;
+    broker.stop().await;
+    let copy = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let sent = message(&id, space, 0, &spec, b"original");
+    let sent = open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+    let occupied = sent.annotation.statement.seq;
+    client.close().await;
+    broker.stop().await;
+    let broker = env
+        .start_with(&copy, env.seed, Start::default(), None)
+        .await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let operation = e1_settle(space, request, ApprovalDigest([9; 32]));
+    let settled = open_or_refusal::<BudgetSettled>(&client.call(&operation).await).unwrap();
+    assert_eq!(settled.seq, occupied);
+    client.close().await;
+    broker.stop().await;
+
+    let broker = env.start(Start::default()).await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    assert_eq!(broker.report.closed_spaces, [(space, occupied)]);
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND NOT burned AND length(ciphertext)>0",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(occupied.0.try_into().unwrap()),
+            ],
+        )
+        .await,
+        1
+    );
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut client, other, 0, b"unaffected").await;
+    client.close().await;
+    broker.stop().await;
+}
+
+async fn settled_over_burn_in_backup(env: Env) {
+    settled_over_burn(env, true).await;
+}
+async fn settled_over_burn_in_original(env: Env) {
+    settled_over_burn(env, false).await;
+}
+
+/// PRD §19: the server deleted a message, and a copy that did not know of it settled at the same
+/// position. No content is left there to compare, neither in the server's own store nor in a
+/// `backup` from before the message.
+async fn settled_over_burn(env: Env, backup: bool) {
+    use rtk_broker::wire::BudgetSettled;
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    let request = reserve(&mut client, &id, space).await;
+    let other = create_space(&mut client).await;
+    client.close().await;
+    broker.stop().await;
+    let main = Stores::main(&env);
+    let restored = older_primary(&env).await;
+    // The copy has an authority journal of its own, and shares the evidence.
+    let copy = Stores {
+        primary: snapshot_store(&env, &main.primary, "copy_primary").await,
+        authority: snapshot_store(&env, &main.authority, "copy_authority").await,
+        state: "copy".into(),
+        ..main.clone()
+    };
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let sent = message(&id, space, 0, &spec, b"deleted");
+    let sent = open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+    let burned = sent.annotation.statement.seq;
+    delete_message(&mut client, &sent).await;
+    client.close().await;
+    broker.stop().await;
+
+    let seed = [random16(), random16()].concat().try_into().unwrap();
+    let broker = env.start_with(&copy, seed, Start::default(), None).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let operation = e1_settle(space, request, ApprovalDigest([9; 32]));
+    // Each refused attempt takes a later generation, until it passes the server's.
+    let mut settled = Err(Outcome::Fenced);
+    for _ in 0..8 {
+        settled = open_or_refusal::<BudgetSettled>(&client.call(&operation).await);
+        if settled.is_ok() {
+            break;
+        }
+    }
+    assert_eq!(settled.unwrap().seq, burned);
+    client.close().await;
+    broker.stop().await;
+
+    let stores = if backup { restored } else { main };
+    let broker = env
+        .start_with(&stores, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    assert_eq!(broker.report.closed_spaces, [(space, burned)]);
+    assert_eq!(
+        env.query_count_in(
+            &stores,
+            Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND NOT burned",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(burned.0.try_into().unwrap()),
+            ],
+        )
+        .await,
+        0
+    );
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut client, other, 0, b"unaffected").await;
+    client.close().await;
+    broker.stop().await;
+}
+
+async fn repaired_policy(env: Env) {
+    repaired_settlement(env, false).await;
+}
+async fn repaired_end(env: Env) {
+    repaired_settlement(env, true).await;
+}
+
+/// No intervening command may refresh the actor between the failed apply
+/// and the authority decision that repairs it.
+async fn repaired_settlement(env: Env, secret: bool) {
+    use rtk_broker::wire::{
+        AuthorityAck, BudgetSettled, PolicyChange, RevokeSubmit, SecretRevocationAck,
+    };
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    let id = env.org.identity();
+    let process = Process::spawn(&config, None, false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    let request = reserve(&mut client, &id, space).await;
+    client.close().await;
+    process.stop().await;
+    let backup = older_primary(&env).await;
+    let process = Process::spawn(&config, Some("journal.after_append=error"), false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &id).await;
+    let operation = e1_settle(space, request, ApprovalDigest([9; 32]));
+    assert!(open_or_refusal::<BudgetSettled>(&client.call(&operation).await).is_err());
+    if secret {
+        let revoke = RevokeSubmit {
+            id: rtk_proto::RevocationId::from_bytes(random16()),
+            target: rtk_proto::RevocationTarget::Secret {
+                space,
+                handle: rtk_types::SecretHandleId::from_bytes(random16()),
+            },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        open_or_refusal::<SecretRevocationAck>(&client.call(&revoke).await).unwrap();
+    } else {
+        let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+        policy.generation = Generation(3);
+        policy.budgets.insert(
+            "compute".into(),
+            rtk_broker::budget::BudgetSlice {
+                ceiling: 1000,
+                concurrency: 64,
+            },
+        );
+        open_or_refusal::<AuthorityAck>(&client.call(&PolicyChange { space, policy }).await)
+            .unwrap();
+    }
+    let observed = async |client: &mut Client| {
+        let settled = open_or_refusal::<BudgetSettled>(&client.call(&operation).await).unwrap();
+        assert!(settled.deduplicated);
+        resume(client, space, settled.seq.0).await;
+        let delivered = items(client, 1, WAIT).await;
+        assert!(matches!(delivered.first(), Some(Item::Notice(_))));
+        assert_eq!(delivered[0].seq(), settled.seq.0 + 1);
+        delivered[0].annotation().statement.clone()
+    };
+    let live = observed(&mut client).await;
+    client.close().await;
+    process.stop().await;
+    let config = write_config_for(&env, &state, &backup, &[&env.org.anchor], "");
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    let mut client = Client::connect(process.addr, &env.ca, &id).await;
+    let restored = observed(&mut client).await;
+    assert!(live.same_item(&restored), "{live:?} and {restored:?}");
+    client.close().await;
+    process.stop().await;
 }

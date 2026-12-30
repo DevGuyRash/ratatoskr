@@ -30,6 +30,48 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 /// by principal.
 const ADMITTED: &str = "recovery-admitted";
 
+/// A lost reply proves nothing. Retire a pending admission only when replay
+/// accepted another spend of its signer, including dependent grants made here.
+pub(crate) fn overtaken(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    read: &rtk_identity::history::History<'_>,
+) -> Result<Vec<IdentityRecord>> {
+    let Some(mut pending) = ctx
+        .tx
+        .get::<Vec<IdentityRecord>>(ADMITTED, principal.as_bytes())?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut lost = Vec::new();
+    let mut ended = Vec::new();
+    pending.retain(|record| {
+        let IdentityRecord::Recovery {
+            code: Some(code), ..
+        } = record
+        else {
+            return true;
+        };
+        if read.has(record)
+            || !(ended.contains(&code.signer)
+                || read
+                    .facts
+                    .recovery_changes
+                    .iter()
+                    .any(|held| held.rotation.verify(&code.signer).is_ok()))
+        {
+            return true;
+        }
+        ended.push(code.rotation.statement.new_key);
+        lost.push(record.clone());
+        false
+    });
+    if !lost.is_empty() {
+        ctx.tx.put(ADMITTED, principal.as_bytes(), &pending)?;
+    }
+    Ok(lost)
+}
+
 /// The settlement this device signed and journals, by the device it removes.
 const SETTLING: &str = "recovery-settling";
 
@@ -129,9 +171,15 @@ fn checked(
     if set.device(certificate.device).is_some() {
         return Err(Outcome::DeviceDuplicate.into());
     }
+    facts.require_room(&rtk_identity::DeviceSetChange::Admitted {
+        proof: rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement.clone())),
+        certificate: admission.certificate.clone(),
+        signer,
+    })?;
     let announced = admission.announced(signer, ctx.now)?;
     let facts = recovered(
         facts.clone(),
+        &admission.announcement,
         admission.certificate.clone(),
         signer,
         admission.rotation.clone(),
@@ -159,6 +207,14 @@ pub(crate) struct Ignored {
 impl Ignored {
     /// `record`, where that is a recovery and something before it in the journal may be missing here.
     pub(crate) fn unread(record: &IdentityRecord) -> Option<Self> {
+        Self::of(
+            record,
+            "its journal is not read as far as this yet".to_owned(),
+        )
+    }
+
+    /// `record`, where that is a recovery, and `why`.
+    pub(crate) fn of(record: &IdentityRecord, why: String) -> Option<Self> {
         let IdentityRecord::Recovery {
             certificate: Some(certificate),
             ..
@@ -169,7 +225,7 @@ impl Ignored {
         Some(Self {
             principal: certificate.statement.principal,
             device: certificate.statement.device,
-            why: "its journal is not read as far as this yet".to_owned(),
+            why,
         })
     }
 
@@ -179,24 +235,10 @@ impl Ignored {
     }
 }
 
-/// The change to the next recovery code that `record` makes with the one in force, if it makes one.
-pub(crate) fn change_of_code(record: &IdentityRecord) -> Option<&Signed<RecoveryKeyRotation>> {
-    match record {
-        IdentityRecord::Recovery {
-            code: Some(code), ..
-        } => Some(&code.rotation),
-        IdentityRecord::Settlement(settlement) => Some(&settlement.rotation),
-        IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::RecoveryRotated {
-            rotation,
-            ..
-        }) => Some(rotation),
-        _ => None,
-    }
-}
-
 /// `facts` with the device that `signer`, the recovery code, admitted, and with the next code.
 fn recovered(
     mut facts: PrincipalFacts,
+    announcement: &Signed<RecoveryAnnouncement>,
     certificate: Signed<DeviceCertificate>,
     signer: rtk_crypto::VerifyingKey,
     rotation: Signed<RecoveryKeyRotation>,
@@ -204,6 +246,7 @@ fn recovered(
 ) -> PrincipalFacts {
     let device_key = certificate.statement.device_key;
     facts.chain.push(ChainEntry {
+        proof: rtk_identity::DeviceProof::Recovery(Box::new(announcement.clone())),
         certificate,
         signer,
     });
@@ -217,7 +260,7 @@ fn recovered(
 }
 
 /// The device set of `facts` as it would be with every recovery in `journal` that waits beyond
-/// `through` ([`crate::identity_journal::learn_device_set`]) and checks against what is held; `None`
+/// `through` ([`crate::device_history::derive`]) and checks against what is held; `None`
 /// where there is none. It lets nobody in. It is what the objection window is judged by (§4.6): the
 /// person can object, and members withhold, from when the recovery is heard of.
 pub(crate) fn with_waiting(
@@ -231,6 +274,7 @@ pub(crate) fn with_waiting(
     let mut shown: Option<(PrincipalFacts, rtk_identity::DeviceSet)> = None;
     for entry in journal.iter().filter(|entry| entry.position > through) {
         let rtk_identity::IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement,
             certificate: Some(certificate),
             code: Some(code),
             ..
@@ -245,6 +289,7 @@ pub(crate) fn with_waiting(
         }
         let tried = recovered(
             known.clone(),
+            announcement,
             certificate.clone(),
             code.signer,
             code.rotation.clone(),
@@ -255,90 +300,6 @@ pub(crate) fn with_waiting(
         }
     }
     Ok(shown.map(|(_, set)| set))
-}
-
-/// A recovery announced in a principal's journal: record the device the recovery signer
-/// admitted in this endpoint's view of the principal's device set, checked against the
-/// recovery signer that view holds (§4.3: a device certificate is signed by a device in the set
-/// or by the recovery signer), and put the next code in force with it. A certificate or a change of
-/// the code that does not check is left out, and the other with it, and the reason is returned. It
-/// can still count once more of the journal is read.
-pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<Option<Ignored>> {
-    let Ok(Some(rtk_identity::IdentityEvent::Record(IdentityRecord::Recovery {
-        announcement,
-        certificate: Some(certificate),
-        controllers,
-        code: Some(code),
-        ..
-    }))) = rtk_identity::IdentityEvent::from_authority(event)
-    else {
-        return Ok(None);
-    };
-    let (principal, device) = (
-        certificate.statement.principal,
-        certificate.statement.device,
-    );
-    let ignored = |why: &str| {
-        Ok(Some(Ignored {
-            principal,
-            device,
-            why: why.to_owned(),
-        }))
-    };
-    // One that announces something else opens no window, so it lets nobody in either.
-    if code.check(&certificate).is_err()
-        || certificate.statement.admitted_by != Admitter::RecoverySigner(principal)
-        || RecoveryAnnouncement::of_recovered(
-            &announcement,
-            &certificate.statement,
-            controllers.as_ref(),
-        )
-        .is_err()
-    {
-        return ignored("what it announces does not fit together");
-    }
-    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
-        return ignored("this device does not know that identity");
-    };
-    // It counts already, also where the device was removed since.
-    if facts
-        .chain
-        .iter()
-        .any(|entry| entry.certificate == certificate)
-    {
-        return Ok(None);
-    }
-    let set = match crate::receive::verdict(facts.device_set_with_trust(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-    ))? {
-        Ok(set) => set,
-        Err(_) => return ignored("the devices of that identity could not be checked here"),
-    };
-    let Some(signer) = set.recovery_key().filter(|_| set.device(device).is_none()) else {
-        return ignored(match set.device(device) {
-            Some(_) => "the identity has that device already",
-            None => crate::first_code::why_none(ctx, &facts)?,
-        });
-    };
-    if crate::first_code::contradicted(ctx, &facts)? {
-        return ignored("its journal names another first recovery code than this device was told");
-    }
-    let facts = recovered(
-        facts,
-        certificate,
-        signer,
-        code.rotation,
-        code.device_signature,
-    );
-    let recorded = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts);
-    match crate::receive::verdict(recorded)? {
-        Ok(()) => Ok(None),
-        Err(outcome) => ignored(&format!(
-            "it does not check against the recovery code in force: {outcome}"
-        )),
-    }
 }
 
 /// This principal's facts and its recovery code in force, where this device may agree to a change of
@@ -698,6 +659,8 @@ impl Endpoint {
                     rotation: proof.rotation,
                 };
                 settlement.check(&set, &code)?;
+                let [rotation, _] = settlement.changes();
+                facts.require_room(&rotation)?;
                 // Both changes are tried together before anything is journaled.
                 let mut tried = facts;
                 let after_certificates = tried.chain.len();
@@ -711,6 +674,7 @@ impl Endpoint {
                     after_certificates,
                     removal: settlement.removal.clone(),
                     signer: settlement.signer,
+                    signed_after: None,
                 });
                 let after = tried.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust);
                 let next = crate::receive::verdict(after)?
@@ -762,6 +726,25 @@ impl Endpoint {
         .await
     }
 
+    /// Whether the code brought by this exact rotation still counts for recovery and backups
+    /// in the synchronized journal. A successful repeat alone only proves it once counted.
+    pub async fn recovery_rotation_current(
+        &self,
+        principal: PrincipalId,
+        rotation: Signed<RecoveryKeyRotation>,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let signer = rotation.statement.new_key;
+            if !rotated(ctx, principal, &rotation)?
+                || crate::recovery_handoff::in_force(ctx, principal)? != Some(signer)
+            {
+                return Ok(false);
+            }
+            crate::recovery_handoff::usable(ctx, principal, signer)
+        })
+        .await
+    }
+
     /// Hand over to the next recovery code with `rotation`, which the recovery client signed with the
     /// one it uses up; this device agrees to it. Nothing changes here before the principal's journal
     /// holds it, because a recovery with the old code may be there first. The same rotation again goes
@@ -791,10 +774,16 @@ impl Endpoint {
                 let device_signature = keys
                     .signing()
                     .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation.statement)?;
+                let change = rtk_identity::DeviceSetChange::RecoveryRotated {
+                    rotation: rotation.clone(),
+                    device_signature,
+                    signer,
+                };
+                tried.require_room(&change)?;
                 tried.recovery_changes.push(RecoveryChange {
                     after_certificates: tried.chain.len(),
                     signer,
-                    rotation: rotation.clone(),
+                    rotation,
                     device_signature,
                 });
                 let after = tried.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust);
@@ -805,11 +794,7 @@ impl Endpoint {
                 {
                     return Err(Outcome::NotAdmitted.into());
                 }
-                Ok(Some(rtk_identity::DeviceSetChange::RecoveryRotated {
-                    rotation,
-                    device_signature,
-                    signer,
-                }))
+                Ok(Some(change))
             })
             .await?;
         let Some(change) = change else {

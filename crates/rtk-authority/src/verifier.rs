@@ -835,7 +835,8 @@ fn transition_quorum(
     }
     Ok(())
 }
-fn transition_witness_policy(
+/// Joint A3 exclusions for a handover, also used by dedicated HTTPS verifiers.
+pub fn transition_witness_policy(
     old: &VerifierConfiguration,
     successor: &VerifierConfiguration,
 ) -> Result<(rtk_kt::WitnessPolicy, rtk_kt::TransparencyPublicKey)> {
@@ -887,7 +888,15 @@ fn verify_transition_anchor(
     if head != evidence.witnessed.journal_head {
         return Err(denied());
     }
-    rtk_kt::check_journal_mirror(&evidence.witnessed, &head, &policy, log.name(), &log, now)?;
+    rtk_kt::check_journal_mirror(
+        rtk_kt::JournalKind::Authority,
+        &evidence.witnessed,
+        &head,
+        &policy,
+        log.name(),
+        &log,
+        now,
+    )?;
     if policy.count_independent(
         &evidence.witnessed.checkpoint,
         now,
@@ -896,7 +905,7 @@ fn verify_transition_anchor(
     {
         return Err(Error::Refused(Outcome::PolicyInputStale));
     }
-    let record: Transaction = crate::persistence::decode(evidence.entry.body())?;
+    let record = crate::persistence::transaction(evidence.entry.body())?;
     let state_key = key("verifier-state", &())?;
     let frozen_state: VerifierState = record
         .changes
@@ -918,7 +927,7 @@ fn verify_transition_anchor(
         return Err(denied());
     }
     for entry in &evidence.suffix {
-        let record: Transaction = crate::persistence::decode(entry.body())?;
+        let record = crate::persistence::transaction(entry.body())?;
         for change in &record.changes {
             let Some(bytes) = &change.after else {
                 continue;

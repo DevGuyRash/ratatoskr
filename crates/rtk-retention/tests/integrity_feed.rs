@@ -184,6 +184,7 @@ fn all_seven_tombstone_authorizations_reject_forgery() {
     let close_digest = close_header.digest().unwrap();
     let accept_digest = accept_header.digest().unwrap();
     let mut close = RequestClosure {
+        authenticated: Default::default(),
         request: f.header.statement.request_id,
         transitions: vec![close_digest],
         acceptance_or_lapse: None,
@@ -336,6 +337,7 @@ fn sender_chain_detects_dropped_middle_and_withheld_final_across_burns() {
     append_chain(&mut verifier, Seq(1), &headers[0], &f).unwrap();
     assert_contradicted(append_chain(&mut verifier, Seq(3), &headers[2], &f));
     let checkpoint = Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(4),
         chain_heads: vec![chain.head()],
@@ -398,6 +400,7 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
     let mut chain = SenderChain::new(space(), device(1));
     chain.append_tombstone(&t, &f.devices).unwrap();
     let checkpoint = Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],
@@ -721,6 +724,7 @@ fn compaction_does_not_admit_a_signed_header_from_a_different_chain_branch() {
     let mut chain = SenderChain::new(space(), device(1));
     append_chain(&mut chain, Seq(1), &f.header, &f).unwrap();
     let checkpoint = Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],
@@ -807,6 +811,7 @@ fn incomplete_verification_inputs_and_clock_skew_are_stale_not_contradicted() {
     assert!(!feed.catch_up_ready());
     let checkpoint = Signed::sign(
         Checkpoint {
+            readmission: None,
             space: space(),
             position: Seq(1),
             chain_heads: vec![],
@@ -831,6 +836,7 @@ fn checkpoint_comparison_uses_the_covered_prefix_of_a_live_chain() {
     let mut chain = SenderChain::new(space(), device(1));
     append_chain(&mut chain, Seq(1), &f.header, &f).unwrap();
     let checkpoint = Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],
@@ -905,11 +911,54 @@ fn feed_resumes_after_its_cursor_and_preserves_the_confirmed_high_water_mark() {
         )
         .unwrap()
     };
-    assert_contradicted(resumed.finish_sync(&signed(Seq(9)), &f.broker_public, day(1)));
+    assert_eq!(
+        resumed.finish_sync(&signed(Seq(9)), &f.broker_public, day(1)),
+        Err(Error::Refused(Outcome::BrokerRecordRegressed))
+    );
+    assert_eq!(resumed.confirmed_head(), Some(&first_head.statement));
+    assert!(!resumed.catch_up_ready());
     resumed
         .finish_sync(&signed(Seq(11)), &f.broker_public, day(1))
         .unwrap();
     assert!(resumed.catch_up_ready());
+    assert_eq!(
+        resumed.finish_sync(&signed(Seq(10)), &f.broker_public, day(1)),
+        Err(Error::Refused(Outcome::BrokerRecordRegressed))
+    );
+    assert!(!resumed.catch_up_ready());
+    assert_contradicted(resumed.finish_sync(&signed(Seq(0)), &f.broker_public, day(1)));
+}
+
+/// §19: a broker that lost messages of a space says that its deletions are complete, and nothing
+/// about the length. That opens no gate, and moves no floor.
+#[test]
+fn the_head_of_a_closed_space_completes_the_deletions_and_opens_nothing() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let (t, first) = burn_entry(&f);
+    let mut feed = BurnFeed::new(space());
+    let closed = |hash, at| {
+        let head = ClosedFeedHead {
+            space: space(),
+            journal: FeedHead { position: 1, hash },
+            at,
+        };
+        Signed::sign(head, &f.broker).unwrap()
+    };
+    let head = closed(first.hash().0, day(1));
+    assert!(matches!(
+        feed.finish_closed(&head, &f.broker_public, day(1)),
+        Err(Error::Unverifiable(_))
+    ));
+    feed.apply(&first, Some(&t), false).unwrap();
+    assert_contradicted(feed.finish_closed(&closed([9; 32], day(1)), &f.broker_public, day(1)));
+    assert_contradicted(feed.finish_closed(
+        &closed(first.hash().0, time(0)),
+        &f.broker_public,
+        day(1),
+    ));
+    feed.finish_closed(&head, &f.broker_public, day(1)).unwrap();
+    assert!(!feed.catch_up_ready());
+    assert_eq!(feed.confirmed_head(), None);
 }
 
 #[test]

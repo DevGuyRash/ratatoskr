@@ -29,6 +29,16 @@ pub type ApplyFuture<'a> = Pin<Box<dyn Future<Output = StoreResult<()>> + Send +
 
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait ApplyTxn: Send {
+    /// Keep the primary transaction alive while this task drives journal I/O.
+    /// The outer error means we lost the transaction and cancelled the I/O.
+    /// In particular an append may already have reached the journal.
+    fn journal_io<R: Send>(
+        &mut self,
+        io: impl Future<Output = R> + Send,
+    ) -> impl Future<Output = StoreResult<R>> + Send {
+        async move { Ok(io.await) }
+    }
+
     /// Before journal I/O, release a shard-wide writer while retaining the scope
     /// fence. Called only before any domain writes. A row lock stays in place.
     fn release_writer(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
@@ -77,6 +87,11 @@ pub trait ApplyTxn: Send {
     ) -> impl Future<Output = StoreResult<()>> + Send;
     fn put_claim(&mut self, claim: crate::SeqClaim)
     -> impl Future<Output = StoreResult<()>> + Send;
+    /// Read the surviving item under the same scope lock as its replay.
+    fn ciphertext(
+        &mut self,
+        seq: rtk_types::Seq,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
     /// Removes ciphertext and pointers, retaining the dedup tombstone and sequence boundary.
     fn burn_ciphertext(
         &mut self,
@@ -136,6 +151,8 @@ pub trait ApplyTxn: Send {
         value: Vec<u8>,
     ) -> impl Future<Output = StoreResult<()>> + Send;
     fn delete(&mut self, key: DedupKey) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Index a principal revocation in the same transaction as its application (§19).
+    fn index_revocation(&mut self, position: u64) -> impl Future<Output = StoreResult<()>> + Send;
     fn record_applied(
         &mut self,
         entry: &JournalEntry,
@@ -145,6 +162,15 @@ pub trait ApplyTxn: Send {
 
 pub trait JournalApplier: PrimaryStore {
     type ApplyTxn: ApplyTxn + 'static;
+    /// §19. Lock the space first, then the deployment's evidence progress through
+    /// commit. Read the completion key under that lock, before looking at claims.
+    fn begin_gap_mark(
+        &self,
+        _space: rtk_types::SpaceId,
+        _key: DedupKey,
+    ) -> impl Future<Output = StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)>> + Send {
+        async { Err(StoreError::Refused(rtk_types::Outcome::CapabilityAbsent)) }
+    }
     /// A live scope transaction. Commit callers supply a lease; replay takes the scope lock
     /// without impersonating the historical holder. Space transactions lock sequencer first.
     fn begin_apply(
@@ -153,6 +179,13 @@ pub trait JournalApplier: PrimaryStore {
         scope: Scope,
         lease: Option<SequencerLease>,
     ) -> impl Future<Output = StoreResult<Self::ApplyTxn>> + Send;
+    /// Applied revocations in commit order (cursor, authority scope, journal position).
+    /// With no cursor, return only the newest row to establish a replay boundary.
+    fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> impl Future<Output = StoreResult<Vec<(u64, Scope, u64)>>> + Send;
     fn applied_head(
         &self,
         kind: JournalKind,
@@ -227,9 +260,8 @@ where
         let entries = match &mut staged {
             Some(suffix) => suffix.next().await?,
             None => {
-                journal
-                    .read_from(head.scope, start.position + 1, 128)
-                    .await?
+                tx.journal_io(journal.read_from(head.scope, start.position + 1, 128))
+                    .await??
             }
         };
         if entries.is_empty() {
@@ -274,7 +306,7 @@ where
 {
     let mut tx = primary.begin_apply(kind, scope, None).await?;
     tx.release_writer().await?;
-    let head = journal.head(scope).await?;
+    let head = tx.journal_io(journal.head(scope)).await??;
     apply_to_head(&mut tx, journal, head, apply).await?;
     tx.commit().await
 }
@@ -302,8 +334,8 @@ where
     let (mut tx, head, prior) = loop {
         let mut tx = primary.begin_apply(kind, scope, Some(lease)).await?;
         tx.release_writer().await?;
-        let head = journal.head(scope).await?;
-        let prior = journal.find_dedup(scope, key).await?;
+        let head = tx.journal_io(journal.head(scope)).await??;
+        let prior = tx.journal_io(journal.find_dedup(scope, key)).await??;
         let behind = tx.head().position < head.position;
         let catchup_failure = |error| match (prior.is_some(), error) {
             (true, _) => StoreError::CommitUnknown,
@@ -340,9 +372,10 @@ where
         .position
         .checked_add(1)
         .ok_or_else(|| StoreError::Invalid("journal position overflow".into()))?;
-    let outcome = journal
-        .append_cas(scope, position, lease, head.hash, key, body)
-        .await?;
+    let outcome = tx
+        .journal_io(journal.append_cas(scope, position, lease, head.hash, key, body))
+        .await
+        .map_err(|_| StoreError::CommitUnknown)??;
     rtk_env::failpoint!("journal.after_append").map_err(|_| StoreError::CommitUnknown)?;
     let committed_head = match &outcome {
         AppendOutcome::Committed(head) => *head,

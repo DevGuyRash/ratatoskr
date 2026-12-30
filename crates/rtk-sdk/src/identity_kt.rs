@@ -89,6 +89,38 @@ fn later_set(
     }
 }
 
+/// The certificate that started this principal's device history, for
+/// publication and for the owner's independent monitoring baseline (§7.6).
+pub(crate) fn include_enrollment(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: rtk_types::PrincipalId,
+    attributes: &mut Vec<KtAttribute>,
+) -> Result<()> {
+    if !attributes
+        .iter()
+        .any(|a| matches!(a, KtAttribute::EnrollmentCertificate(_)))
+        && let Some(first) =
+            crate::facts::load(ctx.tx, principal)?.and_then(|facts| facts.chain.into_iter().next())
+    {
+        attributes.push(KtAttribute::EnrollmentCertificate(Box::new(
+            first.certificate,
+        )));
+    }
+    Ok(())
+}
+
+/// The signature follows the active credential when it is renewed or reissued.
+/// Use the locally held credential for the owner's comparison, just as the issuer
+/// uses its own signed copy to construct the directory entry.
+pub(crate) fn include_credential_signature(entry: &mut KtEntry, signature: rtk_crypto::Signature) {
+    entry
+        .attributes
+        .retain(|a| !matches!(a, KtAttribute::CredentialSignature(_)));
+    entry
+        .attributes
+        .push(KtAttribute::CredentialSignature(signature));
+}
+
 /// The attributes of `principal`'s KT entry, given the entry the log holds (`current`) and the
 /// log's size: the role bindings installed here for it, keeping every other attribute the log
 /// carries.
@@ -112,13 +144,30 @@ fn attributes(
         .filter(|attribute| !matches!(attribute, KtAttribute::ExternalKeyRole(_)))
         .cloned()
         .collect();
+    include_enrollment(ctx, principal, &mut attributes)?;
     let (installed, voided_keys) = crate::identity_bindings::publication(ctx, principal)?;
     let voided = voided_keys
         .iter()
         .map(|(key, role)| (key.as_bytes().to_vec(), *role))
         .collect::<Vec<_>>();
+    attributes.retain(|attribute| {
+        let KtAttribute::AttestedKey { key, purpose, .. } = attribute else {
+            return true;
+        };
+        !installed
+            .iter()
+            .any(|b| b.key() == key && b.role() == *purpose)
+            && !voided_keys
+                .iter()
+                .any(|(id, role)| *role == *purpose && key.id().is_ok_and(|k| k == *id))
+    });
     let mut held = Vec::new();
     for binding in &installed {
+        attributes.extend(KtAttribute::attested_key(
+            binding.key(),
+            binding.role(),
+            !binding.status_sources().is_empty(),
+        ));
         let fingerprint = binding.key().id()?.as_bytes().to_vec();
         let previous = published.iter().find(|published| {
             published.key_fingerprint == fingerprint && published.role == binding.role().kt_name()
@@ -143,6 +192,21 @@ fn attributes(
             .map(KtAttribute::ExternalKeyRole),
     );
     Ok(attributes)
+}
+
+/// Publish current deciding devices alongside custodian certificates. Never
+/// copy an earlier decision into a head computed from a later journal.
+fn publish_custody(ctx: &crate::endpoint::Ctx<'_>, entry: &mut KtEntry) -> Result<()> {
+    let (records, active) = crate::identity_journal::custody(ctx, entry.principal)?;
+    entry.set_deciding_devices(|device, set| records.decides(device, set, &active));
+    for (device, custodian) in &records.custodians {
+        crate::custodian_kt::publish(
+            entry,
+            *device,
+            Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
+        );
+    }
+    Ok(())
 }
 
 /// Whether the replay reverted a controller change as signed inside a suspect range (§4.11).
@@ -241,16 +305,11 @@ impl Endpoint {
                 credentials: vec![facts.credential.statement],
                 attributes: attributes(ctx, principal, current.as_ref(), size)?,
             };
+            include_credential_signature(&mut entry, facts.credential.signature);
             // The custodians its devices certified and journaled (§7.11, §25 F2).
-            for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
-                .0
-                .custodians
-            {
-                crate::custodian_kt::publish(
-                    &mut entry,
-                    *device,
-                    Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
-                );
+            publish_custody(ctx, &mut entry)?;
+            if entry.devices.is_empty() {
+                entry.custodian_keys.clear();
             }
             Ok((current.as_ref() != Some(&entry)).then_some(entry))
         })
@@ -302,16 +361,7 @@ impl Endpoint {
             };
             // The custodians its other devices certified and journaled (§7.11, §25 F2), then this
             // one's, which its journal may not say yet.
-            for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
-                .0
-                .custodians
-            {
-                crate::custodian_kt::publish(
-                    &mut entry,
-                    *device,
-                    Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
-                );
-            }
+            publish_custody(ctx, &mut entry)?;
             crate::custodian_kt::publish(
                 &mut entry,
                 ctx.inner.device,
@@ -535,25 +585,7 @@ fn fresh_entry(
     principal: rtk_types::PrincipalId,
 ) -> Result<KtEntry> {
     let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
-    let trust = &log.kt;
-    let freshness = rtk_kt::evaluate_freshness(
-        &proof.checkpoint,
-        None,
-        &[],
-        &trust.witnesses,
-        ctx.now,
-        rtk_types::defaults::KT_MAX_STALENESS,
-        &trust.origin,
-        &trust.log_key,
-    )?;
-    Ok(rtk_kt::principal_entry_at_fresh_head(
-        &freshness,
-        &proof.lookup,
-        trust.vrf,
-        principal,
-        ctx.now,
-    )?
-    .clone())
+    Ok(log.principal_entry(ctx, principal, proof)?.clone())
 }
 
 impl crate::Endpoint {
@@ -576,6 +608,16 @@ impl crate::Endpoint {
         principal: rtk_types::PrincipalId,
         source: Option<&crate::KtSource>,
     ) -> Result<crate::KtProof> {
+        if let Some(source) = source
+            && self
+                .run(move |ctx| {
+                    Ok(crate::facts::load(ctx.tx, principal)?.is_none()
+                        && !crate::partner::orgs(ctx.tx)?.is_empty())
+                })
+                .await?
+        {
+            return Ok(self.proof_of_stranger(source, principal).await?.1);
+        }
         let read = match source {
             Some(source) => {
                 let source = self.log_source(source, principal).await?;
@@ -600,11 +642,6 @@ impl crate::Endpoint {
                 Some(proof) => proof,
                 None => held_proof(ctx, principal)?,
             };
-            let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
-            if crate::verification::kt_conflict(ctx.tx, &log, &proof.checkpoint, ctx.now)?.is_some()
-            {
-                return Err(rtk_kt::KtError::Contradicted.into());
-            }
             fresh_entry(ctx, &proof, principal)?;
             Ok(proof)
         })

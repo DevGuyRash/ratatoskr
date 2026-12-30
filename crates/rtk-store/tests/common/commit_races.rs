@@ -49,6 +49,9 @@ impl<P: JournalApplier> PrimaryStore for Watch<'_, P> {
     async fn ensure_space(&self, s: SpaceId) -> StoreResult<()> {
         self.primary.ensure_space(s).await
     }
+    async fn generation(&self, s: SpaceId) -> StoreResult<Generation> {
+        self.primary.generation(s).await
+    }
     async fn advance_generation(&self, s: SpaceId, g: Generation, h: BrokerId) -> StoreResult<()> {
         self.primary.advance_generation(s, g, h).await
     }
@@ -77,6 +80,13 @@ impl<P: JournalApplier> JournalApplier for Watch<'_, P> {
     ) -> StoreResult<Self::ApplyTxn> {
         self.begin.notify_one();
         self.primary.begin_apply(k, s, l).await
+    }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        self.primary.revocations(after, limit).await
     }
     async fn applied_head(&self, k: JournalKind, s: Scope) -> StoreResult<JournalHead> {
         self.primary.applied_head(k, s).await

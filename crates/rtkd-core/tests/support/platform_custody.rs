@@ -170,7 +170,7 @@ impl Custody {
     }
     /// The custodian as a daemon reaches a remote one (PRD §17.5), whose KT entry carries its
     /// statement: `elsewhere`, for which this process stands in, or on the daemon's own machine.
-    #[cfg(feature = "test-support")]
+    #[cfg(all(feature = "test-support", feature = "remote-custodian"))]
     #[allow(dead_code)]
     pub async fn remote(
         &self,
@@ -219,6 +219,24 @@ impl Custody {
             ],
             custodian_key: hex(&identity.custodian_key.to_bytes()),
             statement_key: hex(&identity.statement_key.to_bytes()),
+            ownership: Some(
+                rtk_custodian::Ownership::sign(
+                    rtk_custodian::Placement::at(
+                        SpkiPin::from_certificate(&client.chain()[0]).unwrap().0,
+                        identity.statement_key,
+                        |id| rtk_identity::HostMark::new(id, Some(b"another"), None),
+                    )
+                    .unwrap(),
+                    ["fixture-a".into(), "fixture-b".into()],
+                    &rtk_crypto::SigningKey::generate(
+                        &mut rtk_crypto::OsRng,
+                        rtk_crypto::KeyClass::OrgRoot,
+                    ),
+                )
+                .unwrap()
+                .encode()
+                .unwrap(),
+            ),
             client_certificate: file("custodian-client.der", client.chain()[0].as_ref()),
             client_key: file("custodian-client.key", client.key_der().secret_der()),
         };
@@ -279,6 +297,11 @@ impl Custody {
         budget: BudgetPolicy,
     ) -> SecretHandleId {
         let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        if self.custodian.statement().unwrap().statement.claimed == CustodianClass::Sc1 {
+            self.custodian
+                .pin_feed(owner.endpoint.secret_sequencer_key())
+                .unwrap();
+        }
         let identity = self.custodian.identity();
         let random = || {
             let mut bytes = [0u8; 16];
@@ -303,6 +326,7 @@ impl Custody {
                 production: false,
             },
             recipients: vec![Recipient {
+                device: None,
                 principal: owner.principal,
                 agent: owner
                     .endpoint
@@ -330,6 +354,7 @@ impl Custody {
             require_charged: false,
             require_attested: false,
             q_l: None,
+            carry_key: None,
             revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
         };
         let mut seed = Zeroizing::new([0u8; 32]);
@@ -369,6 +394,7 @@ impl Custody {
                     origin: IngestOrigin::Import,
                     declared_entropy_bits: Some(128),
                     policy: PolicyBundle {
+                        pair: None,
                         policy: policy.clone(),
                         root: None,
                         relays: vec![],
@@ -541,6 +567,13 @@ fn record(
     recipients: Vec<CustodianRecipient>,
     statement: Signed<rtk_proto::SecretAuthority>,
 ) {
+    #[derive(Default, serde::Serialize)]
+    struct Disclosure {
+        reveal: Option<Proposal>,
+        revealed: Option<SecretEnvelope>,
+        pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
+        revealed_at: Option<rtk_types::Seq>,
+    }
     #[derive(serde::Serialize)]
     struct Record<'a> {
         space: SpaceId,
@@ -551,10 +584,7 @@ fn record(
         payload: Option<SecretPayload>,
         activation: Option<Signed<CeremonyConfirmation>>,
         grants: Vec<GrantFacts>,
-        reveal: Option<Proposal>,
-        revealed: Option<SecretEnvelope>,
-        pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
-        revealed_at: Option<rtk_types::Seq>,
+        disclosure: Disclosure,
         // A record is read only as it is written: with every field the first release had, the empty
         // ones too, and without an empty one that is newer.
         signers: Vec<()>,
@@ -609,10 +639,7 @@ fn record(
         payload: Some(payload),
         activation: Some(confirmation),
         grants,
-        reveal: None,
-        revealed: None,
-        pending_ledger: None,
-        revealed_at: None,
+        disclosure: Disclosure::default(),
         signers: Vec::new(),
         recipients,
         authority: Some(statement),

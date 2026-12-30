@@ -29,6 +29,7 @@ struct ApiState {
     /// While set, an accepted chat completion's answer waits until the test releases it.
     hold: std::sync::atomic::AtomicBool,
     accepted: tokio::sync::Notify,
+    disconnected: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
@@ -62,6 +63,7 @@ impl CredentialApi {
             completions: std::sync::Mutex::new(Vec::new()),
             hold: std::sync::atomic::AtomicBool::new(false),
             accepted: tokio::sync::Notify::new(),
+            disconnected: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
         });
         let router = Router::new()
@@ -76,6 +78,10 @@ impl CredentialApi {
             .route("/oauth/token", post(token))
             .route("/oauth/settle", post(settle))
             .route("/v1/chat/completions", post(chat_completion))
+            .route(
+                "/repos/acme/widgets/actions/runs/42/cancel",
+                post(cancel_run),
+            )
             .with_state(state.clone());
         Self {
             server: HttpsServer::start(ca, router).await,
@@ -109,19 +115,23 @@ impl CredentialApi {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
-    /// Hold the answer of the next accepted chat completion: the provider has done the work,
+    /// Hold the answer of the next accepted chat completion or workflow cancellation: the provider has done the work,
     /// and the caller hears of it only after [`Self::release_completion`].
     pub fn hold_completion(&self) {
         self.state.hold.store(true, Ordering::SeqCst);
     }
-    /// Wait until a held chat completion has been accepted.
+    /// Wait until a held request has been accepted.
     pub async fn completion_accepted(&self) {
         self.state.accepted.notified().await;
     }
-    /// Let the held chat completion answer.
+    /// The client disconnected while the response was still held.
+    pub async fn completion_disconnected(&self) {
+        self.state.disconnected.notified().await;
+    }
+    /// Let the held request answer.
     pub fn release_completion(&self) {
         self.state.hold.store(false, Ordering::SeqCst);
-        self.state.release.notify_one();
+        self.state.release.notify_waiters();
     }
     /// From now on the token endpoint's answers are lost: it issues, and answers 500.
     pub fn lose_tokens(&self) {
@@ -164,9 +174,29 @@ async fn chat_completion(
         });
         (StatusCode::OK, body.to_string())
     });
-    if answer.0 == StatusCode::OK && state.hold.load(Ordering::SeqCst) {
+    hold_answer(&state, answer).await
+}
+
+async fn cancel_run(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
+    let answer = acme(&state, &headers, || (StatusCode::ACCEPTED, "{}".into()));
+    hold_answer(&state, answer).await
+}
+
+async fn hold_answer(state: &ApiState, answer: Json) -> Json {
+    let release = state.release.notified();
+    if answer.0.is_success() && state.hold.load(Ordering::SeqCst) {
+        struct Waiting<'a>(Option<&'a tokio::sync::Notify>);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if let Some(disconnected) = self.0 {
+                    disconnected.notify_one();
+                }
+            }
+        }
+        let mut waiting = Waiting(Some(&state.disconnected));
         state.accepted.notify_one();
-        state.release.notified().await;
+        release.await;
+        waiting.0 = None;
     }
     answer
 }

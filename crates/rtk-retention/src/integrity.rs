@@ -37,9 +37,12 @@ pub(crate) fn verify_sender<'a>(
 
 /// Lifecycle decision supplied by the request driver, not deserializable client evidence.
 /// That driver owns acceptance/lapse, authorization, disputes and resolution. This verifier
-/// additionally checks every referenced signed header and its sequencer timestamp.
+/// additionally checks the signed headers sequenced during this membership.
 #[derive(Clone, Debug)]
 pub struct RequestClosure {
+    /// Transitions authenticated by the driver from the confirmed admission
+    /// state, a verified force-close notice or a signed ancestor cancellation.
+    pub authenticated: BTreeMap<HeaderDigest, Timestamp>,
     pub request: RequestId,
     pub transitions: Vec<HeaderDigest>,
     pub acceptance_or_lapse: Option<HeaderDigest>,
@@ -331,6 +334,10 @@ fn verify_authorization(
                 BurnTrigger::AfterNReads { n: limit }
             });
         }
+        BurnAuthorization::Projection(end) => {
+            end.authorizes(&t.signed_header)?;
+            cause = BurnCause::Explicit;
+        }
         BurnAuthorization::Explicit(request) => {
             let d = c
                 .devices
@@ -402,16 +409,22 @@ fn verify_authorization(
             let mut operational = false;
             for digest in transitions {
                 require(unique.insert(*digest), "duplicate transition")?;
+                if let Some(at) = close.authenticated.get(digest) {
+                    require(*at <= closed_at, "future request transition")?;
+                    operational |=
+                        transitions.first() == Some(digest) && *at == close.operational_closed_at;
+                    continue;
+                }
                 let m = verify_state_message(*digest, h.space, &state_index, c)?;
                 require(
                     m.header.statement.subject_request() == h.subject_request()
                         && m.annotation.statement.delivered_at <= closed_at,
                     "transition belongs to another request or future",
                 )?;
-                // The driver's independently derived timeline binds the final decline.
-                // A standalone decline never opens a deletion path.
+                // Only the independently derived timeline can establish that the
+                // holder declined last or the queued cancellation found no holder.
                 operational |= match m.header.statement.claimed_state_change {
-                    Some(StateChange::Decline) => {
+                    Some(StateChange::Decline | StateChange::CancelDescendants) => {
                         transitions.first() == Some(digest)
                             && m.annotation.statement.delivered_at == close.operational_closed_at
                     }
@@ -429,19 +442,20 @@ fn verify_authorization(
                         && *window_end == close.window_end,
                     "dispute proof mismatch",
                 )?;
-                let record = verify_state_message(
-                    acceptance_or_lapse.ok_or(Error::Contradicted("missing acceptance/lapse"))?,
-                    h.space,
-                    &state_index,
-                    c,
-                )?;
+                let digest =
+                    acceptance_or_lapse.ok_or(Error::Contradicted("missing acceptance/lapse"))?;
                 let end = window_end.ok_or(Error::Contradicted("missing dispute window"))?;
-                require(
-                    record.header.statement.subject_request() == h.subject_request()
-                        && record.annotation.statement.delivered_at <= end
-                        && end <= closed_at,
-                    "dispute window not closed",
-                )?;
+                let at = if let Some(at) = close.authenticated.get(&digest) {
+                    *at
+                } else {
+                    let record = verify_state_message(digest, h.space, &state_index, c)?;
+                    require(
+                        record.header.statement.subject_request() == h.subject_request(),
+                        "acceptance belongs to another request",
+                    )?;
+                    record.annotation.statement.delivered_at
+                };
+                require(at <= end && end <= closed_at, "dispute window not closed")?;
             } else {
                 require(
                     triggers.contains(&BurnTrigger::OnOperationalClose)
@@ -503,7 +517,7 @@ fn resolve_receipts(
             .ok_or(Error::Unverifiable("unknown receipt device"))?;
         let r = receipt.verify(&authority.key)?;
         require(
-            r.kind() == kind
+            (r.kind() == kind || (kind.acknowledges() && r.kind().acknowledges()))
                 && r.subject() == &ReceiptSubject::Message(target)
                 && window.contains(&r.observed_at()),
             "receipt binding",

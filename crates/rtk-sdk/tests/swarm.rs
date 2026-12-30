@@ -376,6 +376,7 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
                 device: Some(alice.device),
                 approving_device: None,
                 removed_device: None,
+                replacement: None,
                 org: Some(pki.org),
                 controller_set: None,
                 proposed_at: now,

@@ -44,6 +44,7 @@ impl Pings {
                     space,
                     epoch: 0,
                     policy,
+                    retention: None,
                 })
                 .await,
         )
@@ -160,11 +161,13 @@ impl Pings {
                             let status: PingHookStatus =
                                 open_or_refusal(&client.call(&inspect).await).unwrap();
                             if let Some(receipt) = status.last_delivery
-                                && receipt.verify(&broker.key).unwrap().subject()
-                                    == &(ReceiptSubject::Ping {
-                                        registration,
-                                        event: post.headers["webhook-id"].to_str().unwrap().into(),
-                                    })
+                                && let ReceiptSubject::Ping {
+                                    registration: owner,
+                                    event,
+                                    ..
+                                } = receipt.verify(&broker.key).unwrap().subject()
+                                && *owner == registration
+                                && event == post.headers["webhook-id"].to_str().unwrap()
                             {
                                 break;
                             }

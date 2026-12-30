@@ -146,7 +146,7 @@ pub fn snapshot() -> PolicySnapshot {
         },
         combinations: rtk_labels::ConfigFacts::default(),
         bounds: rtk_labels::Bounds::ok(),
-        unmet_conditions: BTreeMap::new(),
+        observations: Default::default(),
         approvals: rtk_delivery::ApprovalBook::default(),
         projections: ProjectionStore::default(),
         claims: BTreeMap::new(),

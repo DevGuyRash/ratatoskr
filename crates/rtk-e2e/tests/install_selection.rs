@@ -17,3 +17,11 @@ fn the_full_proof_requires_the_wake_and_restart_journey() {
         ["waking"]
     );
 }
+
+#[test]
+fn the_partner_bridge_has_its_own_guest() {
+    assert_eq!(
+        install_parts::select(&["partner-bridge"]).unwrap(),
+        ["partner-bridge"]
+    );
+}

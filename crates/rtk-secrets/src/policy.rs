@@ -214,6 +214,10 @@ pub struct Acknowledgments {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipient {
+    /// The device shown in the signed activation (§20.1). An older policy
+    /// without it can still name a held key, but cannot authorize a new share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<rtk_types::DeviceId>,
     pub principal: PrincipalId,
     pub agent: bool,
     pub custodian: CustodianId,
@@ -236,6 +240,10 @@ impl UsePolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsePolicy {
+    /// S1 outside the creation space. The seal authenticates this verifier
+    /// through the policy digest, even when the carrier supplies the facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carry_key: Option<Box<VerifyingKey>>,
     pub handle: SecretHandleId,
     pub lineage: rtk_types::LineageId,
     pub creator: PrincipalId,
@@ -329,7 +337,9 @@ impl UsePolicy {
                     domains.insert(domain);
                 }
                 (UseForm::Contained { form, position, .. }, UseClass::Mediated(MraClass::Mra4)) => {
-                    if position.is_empty() || u.rate.is_none() {
+                    // These forms select a fixed input, with no caller-supplied field name.
+                    let fixed = matches!(form, ContainedForm::Stdin | ContainedForm::HttpBasic);
+                    if (!fixed && position.is_empty()) || u.rate.is_none() {
                         return Err(Error::policy("contained-use-without-rate-or-position"));
                     }
                     if self.high_value || self.evidence.hard_floor() {
@@ -450,6 +460,7 @@ impl UsePolicy {
         let immutable = child.handle == self.handle
             && child.lineage == self.lineage
             && child.creator == self.creator
+            && child.carry_key == self.carry_key
             && child.generation == self.generation
             && child.evidence == self.evidence
             && child.high_value == self.high_value
@@ -654,7 +665,7 @@ impl PolicyCredential {
                 .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
             if cert.parent_digest != parent.digest()?
                 || !parent.recipients.iter().any(|r| r.custodian == cert.source)
-                || cert.at > now
+                || cert.at.is_ahead_of(now)
                 || cert.child.depth
                     != parent
                         .depth
@@ -891,6 +902,8 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// signs this only after persisting `UseState::relay` and the lineage slice transfer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCertificate {
+    /// The relaying principal's view of the creating space when it transferred the slice.
+    pub after: rtk_types::Seq,
     pub source: CustodianId,
     pub parent_digest: [u8; 32],
     pub child: UsePolicy,

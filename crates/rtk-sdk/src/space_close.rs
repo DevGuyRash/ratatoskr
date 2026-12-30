@@ -29,6 +29,8 @@ use crate::{Result, SpaceKind};
 /// The sealed body beside the statement. It says nothing the header does not.
 pub(crate) const CONTROL: &str = "rtk-sdk.space-close";
 const CLOSURE: &str = "space-closure";
+/// A close statement that came with the deletions of a space whose log the broker lost a part of.
+const PROOF: &str = "space-closure-proof";
 const OUTGOING: &str = "outgoing-space-close";
 
 /// The sequenced statement that closed a space, kept to check the burns it authorizes.
@@ -60,6 +62,63 @@ pub(crate) fn load(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Closure>> {
     tx.get(CLOSURE, space.as_bytes())
 }
 
+/// The statement that the burns with `space` follow from.
+pub(crate) fn proof(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Closure>> {
+    match load(tx, space)? {
+        Some(closure) => Ok(Some(closure)),
+        None => tx.get(PROOF, space.as_bytes()),
+    }
+}
+
+/// Keep a close statement that stood in the part of the log the broker lost (§19), to check the
+/// burns it authorizes. The space itself is held as the broker's loss, and not closed by this: the
+/// log may come back.
+pub(crate) fn prove(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+) -> Result<()> {
+    let device = header.statement.sender_device;
+    if header.statement.space != space
+        || annotation.statement.space != space
+        || annotation.statement.header_digest != header.digest()?
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    let Some(sender) = crate::facts::principal_of(ctx.tx, device)? else {
+        return Ok(());
+    };
+    if is_statement(header)
+        && crate::receive::sender_signed(ctx, header, sender, device, None)?
+        && let Some(closure) = checked(ctx, annotation, header, sender)?
+    {
+        ctx.tx.put(PROOF, space.as_bytes(), &closure)?;
+    }
+    Ok(())
+}
+
+/// The closure by `header`, if its `sender` may close the space.
+fn checked(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    sender: PrincipalId,
+) -> Result<Option<Closure>> {
+    let space = header.statement.space;
+    let annotated = crate::sequencer::verify_item(ctx, annotation)?;
+    let record = space::load(ctx.tx, space)?;
+    if !may_close(&record, sender, annotated.delivered_at) {
+        tracing::warn!(target: "rtk_sdk", %space, "a member without the right to it sent a close statement");
+        return Ok(None);
+    }
+    Ok(Some(Closure {
+        header: header.clone(),
+        annotation: annotation.clone(),
+        closer: sender,
+    }))
+}
+
 /// Who closed `space` and when, once it is closed.
 pub(crate) fn view(tx: &Tx<'_>, space: SpaceId) -> Result<Option<SpaceClosure>> {
     Ok(load(tx, space)?.map(|closure| SpaceClosure {
@@ -86,6 +145,13 @@ fn is_statement(header: &SignedHeader) -> bool {
         && header.burn_class == HeaderBurnClass::default()
 }
 
+/// Whether `header` and `payload` are a close and nothing else: the statement says everything, and
+/// nothing about the payload makes it void.
+pub(crate) fn closes(header: &SignedHeader, payload: &Payload) -> bool {
+    is_statement(header)
+        && matches!(payload, Payload::Control(ControlPayload::Domain { name, .. }) if name == CONTROL)
+}
+
 /// Close the space if the sequenced item `header` is a statement of a member that may. The caller
 /// has authenticated the header as `sender`'s.
 pub(crate) fn apply(
@@ -98,26 +164,15 @@ pub(crate) fn apply(
         return Ok(());
     }
     let space = header.statement.space;
-    let annotated = crate::sequencer::verify_item(ctx, annotation)?;
-    let mut record = space::load(ctx.tx, space)?;
-    if record.state == SpaceState::Removed || load(ctx.tx, space)?.is_some() {
+    if space::load(ctx.tx, space)?.state == SpaceState::Removed || load(ctx.tx, space)?.is_some() {
         return Ok(());
     }
-    if !may_close(&record, sender, annotated.delivered_at) {
-        tracing::warn!(target: "rtk_sdk", %space, "a member without the right to it sent a close statement");
+    let Some(closure) = checked(ctx, annotation, header, sender)? else {
         return Ok(());
-    }
-    ctx.tx.put(
-        CLOSURE,
-        space.as_bytes(),
-        &Closure {
-            header: header.clone(),
-            annotation: annotation.clone(),
-            closer: sender,
-        },
-    )?;
+    };
+    ctx.tx.put(CLOSURE, space.as_bytes(), &closure)?;
     outbox::cancel_space_sends(ctx, space)?;
-    record = space::load(ctx.tx, space)?;
+    let mut record = space::load(ctx.tx, space)?;
     // A conflict stays visible: closing the space does not settle it (§7.7).
     if record.state != SpaceState::Contradicted {
         record.state = SpaceState::Closed;

@@ -1624,6 +1624,10 @@ async fn spaces_that_keep_failing_to_be_read_hold_the_client_after_the_bound() {
         alice.endpoint.outbox_status(id).await.unwrap(),
         OutboxStatus::Queued
     );
+    assert_eq!(
+        alice.endpoint.sent_ref(id).await.unwrap_err().outcome(),
+        Outcome::DurablyQueued
+    );
 
     damage.lift();
     let b = BrokerClient::start(alice.endpoint.clone(), broker.connector());

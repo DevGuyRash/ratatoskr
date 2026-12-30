@@ -78,8 +78,20 @@ async fn an_agents_replies_stop_at_the_depth_cap_until_a_person_directs_one() {
         let reason = refused["reason"].as_str().unwrap();
         assert!(reason.contains("Ask your controller"), "{reason}");
     }
+    daemon.restart().await;
+    daemon.cli(&["up"], None).await;
+    let list = ["approval", "list", "--args", r#"{"limit":32}"#];
+    let waiting = daemon.cli(&list, None).await.1;
+    let items = waiting["reply"]["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["reply_review"], true);
+    assert_eq!(items[0]["message"], serde_json::to_value(target).unwrap());
     let directed = ["--reply-to", &to, "--directed"];
     say(&daemon, space, "carry on", &directed).await;
+    assert_eq!(
+        daemon.cli(&list, None).await.1["reply"]["result"]["items"],
+        json!([])
+    );
     // A new message is no reply, so nothing stops it.
     say(&daemon, space, "something else", &[]).await;
 }

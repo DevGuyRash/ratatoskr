@@ -512,7 +512,12 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let held = crate::request::require(ctx.tx, space, request)?;
-            if !begin(ctx, held.message())? {
+            // Of what burned that is said, however old it is.
+            let begun = begin(ctx, held.message())?;
+            if crate::dispatch::is_agent(ctx)? {
+                crate::dispatch::require_asked_since(ctx, &held)?;
+            }
+            if !begun {
                 if in_handling(ctx, held.message())? {
                     return Err(SdkError::HandlingBegun);
                 }

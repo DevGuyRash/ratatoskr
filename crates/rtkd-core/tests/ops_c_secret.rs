@@ -146,6 +146,7 @@ async fn starts_as_written(state: &Path, named: &str) {
 
 struct Daemon {
     child: Child,
+    owner: rtk_ipc::BearerToken,
     client: LocalClient,
 }
 
@@ -197,7 +198,11 @@ impl Daemon {
         let mut client =
             LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
         client.set_token(token.authorization_header());
-        let mut daemon = Self { child, client };
+        let mut daemon = Self {
+            child,
+            client,
+            owner: token.authorization_header(),
+        };
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
                 if daemon.child.try_wait().unwrap().is_some() {
@@ -363,6 +368,7 @@ async fn seed(
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: key.into(),
@@ -408,6 +414,7 @@ async fn seed(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(
@@ -420,6 +427,7 @@ async fn seed(
     )
     .unwrap();
     let policy = PolicyBundle {
+        pair: None,
         policy,
         root: None,
         relays: Vec::new(),
@@ -467,10 +475,11 @@ async fn seed(
         .accept(
             payload,
             AcceptFacts {
+                repair: None,
+                standing: None,
                 creator_root: creator.root,
                 space,
                 sequencer: None,
-                twin_of: None,
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,
@@ -501,6 +510,10 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
     let actual = result.handle.decode().unwrap();
     assert_eq!(actual.id(), handle);
     assert_eq!(actual.display_name(), "metadata-only fixture");
+    let bound = |label: &str| {
+        label.contains("72 hours") && label.contains("until expiry") && label.contains("slow clock")
+    };
+    assert_eq!(actual.labels().iter().filter(|l| bound(l)).count(), 1);
     assert_eq!(actual.kind(), SecretKind::Opaque);
     assert_eq!(actual.expiry(), expiry);
     assert_eq!(actual.uses().len(), 1);
@@ -532,6 +545,15 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
     };
     let trace = explanation.secret.as_ref().unwrap();
     assert_eq!(trace.handle.decode().unwrap().id(), handle);
+    assert!(
+        trace
+            .handle
+            .decode()
+            .unwrap()
+            .labels()
+            .iter()
+            .any(|l| bound(l))
+    );
     assert_eq!(trace.mode, SecretMode::Contained);
     assert_eq!(trace.budget_mode, SecretBudgetMode::None);
     assert_eq!(trace.spending, 0);
@@ -554,6 +576,7 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
             .contains("never given to your agent, but not secret from it if it tries"),
         "{answer:?}"
     );
+    assert!(bound(answer.text()));
     let rtk_labels::TypedAnswer::Secret(panel) = answer.answer() else {
         panic!("UX-8")
     };
@@ -608,7 +631,16 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
         preview.secrets[0].use_class,
         Some(UseClass::Mediated(MraClass::Mra4))
     );
-    assert!(preview.secrets[0].outcome.is_none());
+    assert_eq!(
+        preview.secrets[0].outcome,
+        Some(Outcome::UnsupportedForRecipient)
+    );
+    assert!(
+        preview
+            .unknown
+            .iter()
+            .any(|item| item.contains("reservation"))
+    );
     daemon.stop().await;
     assert!(!state.path().join("api/rtkd.sock").exists());
 }
@@ -740,6 +772,50 @@ async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
     let handle = upload(&daemon, import_metadata(&up)).await;
+    let socket = state.path().join("api/rtkd.sock");
+    let uid = rtk_ipc::current_user_id();
+    let agent = rtkd_core::api::mint_local_agent(&socket, uid, &daemon.owner)
+        .await
+        .unwrap();
+    let mut client = LocalClient::new(socket, uid);
+    client.set_token(agent.authorization);
+    assert_eq!(
+        reported(
+            client
+                .call::<ops::DaemonStop>(
+                    &DaemonRequest {
+                        role: DaemonRole::Custodian
+                    },
+                    DEADLINE
+                )
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    // Even a local record from a different principal (for example after a
+    // restore) is not authority to end that principal's handle.
+    let agent = std::fs::read_dir(state.path().join("agents"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let records = agent.join("secret-policies");
+    rtk_ipc::ensure_secure_socket_dir(&records).unwrap();
+    let name = format!("{}.rce", handle.to_bare_string());
+    std::fs::copy(
+        state.path().join("secret-policies").join(&name),
+        records.join(name),
+    )
+    .unwrap();
+    assert_eq!(
+        reported(
+            client
+                .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
     let revoke = async || {
         completed(
             daemon
@@ -1023,6 +1099,36 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
     let outside = Outcome::SecretUseDenied {
         reason: Some(SecretUseDeniedReason::OutsideAdapter),
     };
+    // A new direct API call on this SC-3 installation refuses before disclosing
+    // the policy reason. The tool session below has its own, more specific refusal.
+    let call = SecretUseRequest {
+        space: up.solo.space,
+        request: RequestId::from_bytes([98; 16]),
+        handle: held,
+        use_name: "contained-0".into(),
+        args: serde_json::json!({"request":{"method":"GET","path":"/resource"}}),
+        deadline: mixed.policy.expiry,
+    };
+    let preview = PreflightRequest {
+        action: PreflightAction::SecretUse(call.clone()),
+        cached_only: true,
+    };
+    let response = bridge
+        .client
+        .call::<ops::Preflight>(&preview, DEADLINE)
+        .await
+        .unwrap();
+    let Reply::Completed { result } = response.reply else {
+        panic!("bridge secret use preview: {:?}", response.reply);
+    };
+    assert_eq!(result.secrets.len(), 1);
+    assert_eq!(result.secrets[0].mode, SecretMode::Contained);
+    assert_eq!(
+        result.secrets[0].outcome,
+        Some(Outcome::UnsupportedForRecipient)
+    );
+    let used = bridge.client.call::<ops::SecretUse>(&call, DEADLINE).await;
+    assert_eq!(reported(used), Outcome::UnsupportedForRecipient);
     if cfg!(target_os = "linux") {
         for (destination, answer) in [
             ("https://example.org", &outside),
@@ -1288,10 +1394,8 @@ fn reported<T: std::fmt::Debug>(answer: Result<Response<T>, rtk_api::ApiError>) 
 /// `secret.relay` needs `secret:share` (§7.11) under fresh authority before any policy or
 /// recipient check, and the note-to-self space never grants it (§6.11): a relayable secret
 /// there is refused for that right, and an unknown handle is not found.
-/// No secret is handed onward in this version, whatever its creator allowed (`secret_sharing`), and
-/// a relay says so before it looks at the secret.
 #[tokio::test]
-async fn a_secret_is_not_relayed_though_its_policy_allows_it() {
+async fn a_relay_requires_share_authority_and_an_existing_handle() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
@@ -1300,7 +1404,10 @@ async fn a_secret_is_not_relayed_though_its_policy_allows_it() {
     metadata.policy.relay_to = vec![target.clone()];
     metadata.policy.max_relay_depth = 1;
     let handle = upload(&daemon, metadata).await;
-    for handle in [handle, SecretHandleId::from_bytes([67; 16])] {
+    for (handle, expected) in [
+        (handle, Outcome::PolicyDenied),
+        (SecretHandleId::from_bytes([67; 16]), Outcome::NotFound),
+    ] {
         let request = SecretRelayRequest {
             relay: RelayInput {
                 handle,
@@ -1317,7 +1424,7 @@ async fn a_secret_is_not_relayed_though_its_policy_allows_it() {
             .unwrap();
         assert_eq!(
             refused.reply.outcome(),
-            Some(&Outcome::CapabilityAbsent),
+            Some(&expected),
             "relay: {:?}",
             refused.reply
         );
@@ -1347,6 +1454,85 @@ async fn up(daemon: &Daemon) -> UpResult {
 /// Prepare an import through the daemon and stream its value straight to the custodian's
 /// ingest socket; the import is then pending its activation ceremony.
 async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleId {
+    uploaded_policy(daemon, metadata).await.handle
+}
+
+#[tokio::test]
+async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let mut metadata = import_metadata(&up(&daemon).await);
+    metadata.policy.contained_uses.clear();
+    metadata.policy.bound_uses = ["health", "create", "lookup", "delete"]
+        .into_iter()
+        .map(|operation| {
+            serde_json::from_value(serde_json::json!({
+                "adapter":"shlink","operation":operation,"charged":false,
+                "parameters":{
+                    "hosting":{"kind":"enumeration","values":["shared-operator"]},
+                    "identity_pin":{"kind":"enumeration","values":["ab".repeat(32)]}
+                },
+                "destination":{"kind":"origin","origin":"https://short.example"},
+                "rate":{"uses":10,"per":60000}
+            }))
+            .unwrap()
+        })
+        .collect();
+    let policy = uploaded_policy(&daemon, metadata.clone()).await;
+    for operation in ["health", "create", "lookup", "delete"] {
+        let clause = policy.clause(&format!("bound:shlink:{operation}")).unwrap();
+        assert_eq!(
+            clause.destination,
+            Destination::Origin {
+                origin: "https://short.example".into(),
+                identity_pin: [0xab; 32]
+            }
+        );
+        assert!(!clause.parameters.contains_key("identity_pin"));
+
+        assert!(
+            matches!(clause.parameters.get("hosting"), Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) if modes.len()==1 && modes.contains("shared-operator"))
+        );
+    }
+
+    // A different operator pin cannot silently replace the creator's.
+    let provision = rtkd_core::custody::NetworkProvision {
+        ca: rtk_testkit::TestCa::new().cert_der().as_ref().to_vec(),
+        destinations: vec![rtkd_core::custody::PinnedDestination {
+            origin: "https://short.example".into(),
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            spki: [0xcd; 32],
+        }],
+        postgres: None,
+    };
+    std::fs::write(
+        state.path().join("custodian-network.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+    metadata.display_name = "conflicting server".into();
+    assert_eq!(
+        reported(
+            daemon
+                .client
+                .call::<ops::SecretPut>(
+                    &SecretPutRequest {
+                        source: Default::default(),
+                        metadata,
+                        generate: None,
+                        exchange: None,
+                        rotates: None,
+                    },
+                    DEADLINE
+                )
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    daemon.stop().await;
+}
+
+async fn uploaded_policy(daemon: &Daemon, metadata: SecretMetadataInput) -> UsePolicy {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
     let Reply::Completed {
@@ -1423,9 +1609,7 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
         rtk_proto::CeremonyClass::SecretActivation,
         "an import is activated by its own ceremony class (§7.11)"
     );
-    rtk_codec::from_slice::<UsePolicy>(&proposal.decision)
-        .unwrap()
-        .handle
+    rtk_codec::from_slice::<UsePolicy>(&proposal.decision).unwrap()
 }
 
 /// The deterministic, single-line 32-byte fixture preserves the declared length and avoids
@@ -1755,6 +1939,8 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     })
     .await
     .unwrap();
+    let recovery = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    custodian.pin_remote_backup(recovery.public_key()).unwrap();
     let ca = rtk_testkit::TestCa::new();
     let server = ca.issue_localhost();
     let client = ca.issue_client("rtkd.test");
@@ -1787,9 +1973,22 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     )
     .unwrap();
     let identity = custodian.identity();
+    let ownership = rtk_custodian::Ownership::sign(
+        rtk_custodian::Placement::at(
+            SpkiPin::from_certificate(&client.chain()[0]).unwrap().0,
+            identity.statement_key,
+            |id| rtk_identity::HostMark::new(id, Some(b"another"), None),
+        )
+        .unwrap(),
+        ["fixture-a".into(), "fixture-b".into()],
+        &rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::OrgRoot),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
     let configure = |port: u16, pin: [u8; 32]| {
         let toml = format!(
-            "[custodian]\nendpoint = \"https://127.0.0.1:{port}\"\naddresses = [\"127.0.0.1\"]\nca = \"{ca}\"\nspki = [\"{pin}\", \"{backup}\"]\ncustodian_key = \"{key}\"\nstatement_key = \"{statement}\"\nclient_certificate = \"{certificate}\"\nclient_key = \"{client_key}\"\n",
+            "[custodian]\nownership = \"{ownership}\"\nendpoint = \"https://127.0.0.1:{port}\"\naddresses = [\"127.0.0.1\"]\nca = \"{ca}\"\nspki = [\"{pin}\", \"{backup}\"]\ncustodian_key = \"{key}\"\nstatement_key = \"{statement}\"\nclient_certificate = \"{certificate}\"\nclient_key = \"{client_key}\"\n",
             ca = files.path().join("ca.der").display(),
             pin = data_encoding::HEXLOWER.encode(&pin),
             backup = "17".repeat(32),
@@ -1949,6 +2148,90 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
             .unwrap_or(true),
         "a refused put leaves no secret record"
     );
+    // Only a backup for the locally pinned recovery key can leave, even with an opt-in.
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let cfg = rtkd_core::config::DaemonConfig::from_toml(
+        &std::fs::read_to_string(state.path().join("daemon.toml")).unwrap(),
+    )
+    .unwrap();
+    let (gate, _) = cfg.remote_custodian().unwrap().open().unwrap();
+    let digest = Some(custodian.statement().unwrap().statement.digest().unwrap());
+    let ask = |recovery| GateCall::BackupCustody {
+        recovery,
+        declaration: rtk_custodian::keys::BACKUP_DECLARATION.into(),
+        standing: [(up.principal, handle, Generation(1))]
+            .into_iter()
+            .collect(),
+    };
+    let other = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    assert_eq!(
+        gate.call(ask(other.public_key()), digest).await.unwrap().0,
+        GateAnswer::Refused(Outcome::CapabilityAbsent)
+    );
+    let (GateAnswer::CustodyBackup(snapshot), _) =
+        gate.call(ask(recovery.public_key()), digest).await.unwrap()
+    else {
+        panic!("sealed backup")
+    };
+    let (backup, coverage) = *snapshot;
+    assert_eq!(
+        coverage.included,
+        vec![(up.principal, handle, up.solo.space)]
+    );
+    assert!(rtk_custodian::backup::unwrap_key(&backup, &other).is_err());
+    let seed = rtk_custodian::backup::unwrap_key(&backup, &recovery).unwrap();
+    let package = files.path().join("backup");
+    std::fs::write(
+        &package,
+        data_encoding::BASE64.encode(&rtk_codec::to_vec(&backup).unwrap()),
+    )
+    .unwrap();
+    let key_file = files.path().join("recovery.key");
+    std::io::Write::write_all(
+        &mut rtk_crypto::private_fs::create(&key_file).unwrap(),
+        seed.as_slice(),
+    )
+    .unwrap();
+    let fresh = rtk_testkit::private_tempdir().unwrap();
+    let binary = daemon_binary().await;
+    let restore = || {
+        Command::new(&binary)
+            .args(["remote-custodian", "restore", "--state-dir"])
+            .arg(fresh.path())
+            .arg("--backup")
+            .arg(&package)
+            .arg("--key-file")
+            .arg(&key_file)
+            .output()
+            .unwrap()
+    };
+    let restored = restore();
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert!(
+        !restore().status.success(),
+        "a second restore cannot overwrite custody"
+    );
+    let initialized = Command::new(&binary)
+        .args(["remote-custodian", "init", "--state-dir"])
+        .arg(fresh.path())
+        .args(["--url", "https://localhost:8443", "--address", "127.0.0.1"])
+        .output()
+        .unwrap();
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&initialized.stdout).unwrap();
+    assert_eq!(
+        report["custodian_key"],
+        data_encoding::HEXLOWER.encode(&identity.custodian_key.to_bytes())
+    );
+    assert_eq!(report["states"], "SC-3");
     daemon.stop().await;
     let _ = stop.send(());
     serving.await.unwrap().unwrap();
@@ -1986,6 +2269,7 @@ async fn remote_secret(
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: key.into(),
@@ -2031,6 +2315,7 @@ async fn remote_secret(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(
@@ -2043,6 +2328,7 @@ async fn remote_secret(
     )
     .unwrap();
     let bundle = PolicyBundle {
+        pair: None,
         policy,
         root: None,
         relays: Vec::new(),
@@ -2086,10 +2372,11 @@ async fn remote_secret(
         .accept(
             payload,
             AcceptFacts {
+                repair: None,
+                standing: None,
                 creator_root: creator.root,
                 space,
                 sequencer: None,
-                twin_of: None,
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,
@@ -2100,4 +2387,41 @@ async fn remote_secret(
         .await
         .unwrap();
     (handle, expires)
+}
+
+/// §7.11 MRA-2. Naming a twin is never an opt-in to an unreviewed read.
+#[tokio::test]
+async fn a_twin_without_signed_release_acceptance_is_absent() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let mut metadata = import_metadata(&up(&daemon).await);
+    metadata.policy.contained_uses.clear();
+    metadata.policy.bound_uses = vec![
+        serde_json::from_value(serde_json::json!({
+            "adapter":"shlink","operation":"health","parameters":{},"charged":false,
+            "twin":SecretHandleId::from_bytes([9;16]),
+            "destination":{"kind":"origin","origin":"https://short.example"},
+            "rate":{"uses":10,"per":60000}
+        }))
+        .unwrap(),
+    ];
+    assert_eq!(
+        reported(
+            daemon
+                .client
+                .call::<ops::SecretPut>(
+                    &SecretPutRequest {
+                        source: Default::default(),
+                        metadata,
+                        generate: None,
+                        exchange: None,
+                        rotates: None,
+                    },
+                    DEADLINE
+                )
+                .await
+        ),
+        Outcome::CapabilityAbsent
+    );
+    daemon.stop().await;
 }

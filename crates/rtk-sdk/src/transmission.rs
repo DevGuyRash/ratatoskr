@@ -17,6 +17,20 @@ pub(crate) fn exported(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
     tx.put(EXPORTED, &id.0, &())
 }
 
+// The broker did not answer an earlier budget of tries, and the entry got a new one.
+const RENEWED: &str = "outbox-earlier-tries";
+
+/// Whether the entry may have left before its present budget of tries: through another transport, or
+/// in a try of an earlier budget.
+fn left_before(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
+    Ok(handed_on(tx, id)? || tx.exists(RENEWED, &id.0)?)
+}
+
+/// Whether another transport than the broker's session was given the entry.
+pub(crate) fn handed_on(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
+    tx.exists(EXPORTED, &id.0)
+}
+
 const EXHAUSTED_AT: &str = "outbox-transmission-exhausted-at";
 
 #[derive(Serialize, Deserialize)]
@@ -51,9 +65,7 @@ fn current(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Retry>> {
         retry.exhausted = true;
         ctx.tx.put(RETRY, &id.0, &retry)?;
     }
-    if retry.exhausted
-        && exhausted_at.is_none()
-        && (retry.attempts > 0 || ctx.tx.exists(EXPORTED, &id.0)?)
+    if retry.exhausted && exhausted_at.is_none() && (retry.attempts > 0 || left_before(ctx.tx, id)?)
     {
         // Also backfill an exhausted row from an older endpoint, using when it exhausted,
         // rather than the later time at which this endpoint first observed it.
@@ -104,6 +116,19 @@ pub(crate) fn decision(
     })
 }
 
+/// This session read the space of `entry` to its end after the last try, and the broker does not have
+/// it. Another transport may still bring a copy, so one that was given out stays uncertain.
+pub(crate) fn absent(
+    ctx: &Ctx<'_>,
+    entry: &crate::outbox::OutboxEntry,
+    before_read: Option<u64>,
+) -> Result<()> {
+    if before_read == Some(generation(ctx.tx, entry.space)?) && !handed_on(ctx.tx, entry.id)? {
+        settled(ctx.tx, entry.id)?;
+    }
+    Ok(())
+}
+
 /// A silent connection must eventually release its slots. Only the
 /// durable retry policy decides whether those bytes can go out again.
 pub(crate) const RESPONSE_LIMIT: DurationMs = DurationMs::from_secs(30);
@@ -111,12 +136,16 @@ pub(crate) const RESPONSE_LIMIT: DurationMs = DurationMs::from_secs(30);
 #[derive(Clone, Copy)]
 pub(crate) struct Admission {
     pub id: OutboxId,
-    space: SpaceId,
+    pub space: SpaceId,
     generation: u64,
     until: Timestamp,
 }
 
 impl Admission {
+    pub fn space(self) -> SpaceId {
+        self.space
+    }
+
     pub fn latest(self, tx: &Tx<'_>) -> Result<bool> {
         Ok(generation(tx, self.space)? == self.generation)
     }
@@ -126,18 +155,24 @@ impl Admission {
         ctx: &Ctx<'_>,
         reread: &mut Vec<(SpaceId, rtk_types::Seq)>,
     ) -> Result<bool> {
-        if !self.latest(ctx.tx)? || !ctx.tx.exists(RETRY, &self.id.0)? {
-            return Ok(false);
-        }
         if ctx.now < self.until {
-            return Ok(true);
+            return Ok(self.latest(ctx.tx)? && ctx.tx.exists(RETRY, &self.id.0)?);
         }
-        if let Some(record) = crate::space::find(ctx.tx, self.space)?
+        reread.extend(self.reconcile(ctx)?);
+        Ok(false)
+    }
+
+    /// Both silence and an explicit unknown answer leave the attempt
+    /// charged. Check the log before allowing a later transmission.
+    pub fn reconcile(self, ctx: &Ctx<'_>) -> Result<Option<(SpaceId, rtk_types::Seq)>> {
+        if self.latest(ctx.tx)?
+            && ctx.tx.exists(RETRY, &self.id.0)?
+            && let Some(record) = crate::space::find(ctx.tx, self.space)?
             && (record.is_followed() || record.state == crate::SpaceState::Leaving)
         {
-            reread.push((self.space, record.cursor));
+            return Ok(Some((self.space, record.cursor)));
         }
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -168,6 +203,16 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>
         .ok_or(Outcome::Overloaded)?;
     ctx.tx.put(GENERATION, entry.space.as_bytes(), &next)?;
     retry.attempts += 1;
+    rtk_env::log::Context::for_request(entry.meta.request_id).enter(|| {
+        rtk_env::log::link(Some(entry.meta.request_id), None, None);
+        if retry.attempts > 1 {
+            rtk_env::log::retry(
+                rtk_env::log::Step::Outbox,
+                u64::from(retry.attempts - 1),
+                &Outcome::OutcomeUnknown { reason: None },
+            );
+        }
+    });
     let refused = refusals(ctx.tx, id)?;
     policy.max_attempts = u32::MAX;
     retry.due = match ctx.retry_after(
@@ -239,14 +284,14 @@ pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(current(ctx, id)?.is_some_and(|r| r.exhausted))
 }
 
-/// The broker does not have `id`: give the same bytes a new budget. They were handed to a transport
+/// The broker does not have `id`: give the same bytes a new budget. They were handed to the broker
 /// before, so they stay what they are ([`may_have_left`]).
 fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let due = current(ctx, id)?.map_or(ctx.now, |previous| previous.due.max(ctx.now));
     clear(ctx.tx, id)?;
     // Keep the earlier uncertainty separate from the fresh attempt
     // count. Even a one-attempt budget must allow one actual retry.
-    exported(ctx.tx, id)?;
+    ctx.tx.put(RENEWED, &id.0, &())?;
     ctx.tx.put(
         RETRY,
         &id.0,
@@ -264,11 +309,12 @@ pub(crate) fn settled(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
     tx.delete(EXHAUSTED_AT, &id.0)?;
     tx.delete(ANSWER, &id.0)?;
     tx.delete(EXPORTED, &id.0)?;
+    tx.delete(RENEWED, &id.0)?;
     clear(tx, id)
 }
 
 pub(crate) fn may_have_left(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
-    Ok(ctx.tx.exists(EXPORTED, &id.0)? || attempted(ctx, id)?)
+    Ok(left_before(ctx.tx, id)? || attempted(ctx, id)?)
 }
 
 /// A local cancellation or replacement must leave every still-usable
@@ -327,13 +373,14 @@ pub(crate) fn answer(
     let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
         return Ok(false);
     };
-    if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
-        // Keep the original bytes, idempotency key and unanswered-attempt count.
-        return Ok(true);
-    }
     // A later routing failure says nothing about an earlier unanswered
     // attempt. Overload spends time but no ambiguous-attempt allowance.
     let retry = match outcome {
+        // The message waits as for any other loss, until the broker has its record again.
+        Outcome::BrokerRecordRegressed => {
+            crate::contradiction::told(ctx, entry.space)?;
+            crate::contradiction::lost(ctx.tx, entry.space)?
+        }
         Outcome::TargetUnavailable => {
             let retry = retry_unavailable(ctx, id)?;
             if !retry && unanswered_before(ctx, id)? {
@@ -411,16 +458,16 @@ fn definite_refusal(
 
 // With zero jitter, a first admission and exhaustion can share a
 // timestamp. The budget itself records a manual redrive. Automatic
-// recovery retains the previous uncertainty as an exported copy.
+// recovery records the earlier tries beside it.
 fn prior_budget(tx: &Tx<'_>, id: OutboxId, retry: &Retry) -> Result<bool> {
-    Ok(retry.manual || tx.exists(EXPORTED, &id.0)?)
+    Ok(retry.manual || left_before(tx, id)?)
 }
 
 /// Whether a try of `id` before the one the broker just answered went without an answer, so that the
 /// broker may have it. Answered tries are taken off the count again ([`definite_refusal`]).
 fn unanswered_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     let Some(retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? else {
-        return ctx.tx.exists(EXPORTED, &id.0);
+        return left_before(ctx.tx, id);
     };
     Ok(retry.attempts > 1 || prior_budget(ctx.tx, id, &retry)?)
 }

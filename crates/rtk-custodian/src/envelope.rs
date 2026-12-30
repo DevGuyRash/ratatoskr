@@ -11,9 +11,10 @@ use crate::value::SecretValue;
 use rtk_crypto::X25519Public;
 use rtk_proto::{CustodianRecipient, SecretEnvelope, Signed};
 use rtk_secrets::policy::{RelayCertificate, UsePolicy};
-use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, SecretKind};
+use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, SecretKind, SpaceId};
 use serde::{Deserialize, Serialize};
 
+const ENVELOPE_INFO_V3: &[u8] = b"ratatoskr.secret.envelope/v3";
 const ENVELOPE_INFO: &[u8] = b"ratatoskr.secret.envelope/v1";
 const ENVELOPE_INFO_V2: &[u8] = b"ratatoskr.secret.envelope/v2";
 
@@ -22,6 +23,9 @@ const ENVELOPE_INFO_V2: &[u8] = b"ratatoskr.secret.envelope/v2";
 /// child the owner's root policy and the custodian-signed relay chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyBundle {
+    /// A signed, inseparable twin delivery (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<Box<crate::pair::Delivery>>,
     /// The policy in force for this envelope (the relay chain's tip for a child).
     pub policy: UsePolicy,
     /// The owner's original policy, for a relayed child.
@@ -71,6 +75,35 @@ impl PolicyBundle {
         )
         .map_err(|_| Error::malformed("policy bundle"))
     }
+    /// §25 D4: the grant itself is the exposure, including before first use.
+    pub fn with_grant_labels(&self, handle: rtk_types::SecretHandle) -> rtk_types::SecretHandle {
+        let mut labels = handle.labels().to_vec();
+        for recipient in self.policy.recipients.iter().filter(|r| r.agent) {
+            if self.grants.iter().any(|g| {
+                g.statement.kind == rtk_secrets::policy::ControllerGrantKind::PassThrough
+                    && g.statement.handle == self.policy.handle
+                    && g.statement.generation == self.policy.generation
+                    && g.statement.recipient == recipient.principal
+            }) {
+                let label = format!("revealed by equivalence to {}", recipient.principal);
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+        }
+        if labels == handle.labels() {
+            return handle;
+        }
+        rtk_types::SecretHandle::new(
+            handle.id(),
+            handle.display_name().to_owned(),
+            handle.kind(),
+            handle.uses().to_vec(),
+            handle.budget_remaining(),
+            handle.expiry(),
+            labels,
+        )
+    }
     /// Encode for a `secret` message.
     pub fn encode(&self) -> Result<Vec<u8>> {
         Ok(rtk_codec::to_vec(self)?)
@@ -103,18 +136,36 @@ pub(crate) fn seal(
     value: &SecretValue,
     policy: &UsePolicy,
     recipient: &CustodianRecipient,
+    space: SpaceId,
+) -> Result<SecretEnvelope> {
+    seal_scoped(value, policy, recipient, Some(space))
+}
+
+fn seal_scoped(
+    value: &SecretValue,
+    policy: &UsePolicy,
+    recipient: &CustodianRecipient,
+    space: Option<SpaceId>,
 ) -> Result<SecretEnvelope> {
     let aad = binding(policy, recipient.custodian_key, recipient.device)?;
     // Carry the source's conservative H inside the authenticated envelope. Receipt
     // or relay can lower it, never replace a creator's lower declaration with a
     // higher estimate. This buffer, including its value bytes, is always zeroizing.
-    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(4 + value.expose().len()));
+    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(20 + value.expose().len()));
+    // The space selects the revocation journal. Authenticate it before
+    // accepting any assertion by the carrier about which feed to follow.
+    let info = if let Some(space) = space {
+        plain.extend_from_slice(space.as_bytes());
+        ENVELOPE_INFO_V3
+    } else {
+        ENVELOPE_INFO_V2
+    };
     plain.extend_from_slice(&value.entropy().unwrap_or(0).to_be_bytes());
     plain.extend_from_slice(value.expose());
     Ok(SecretEnvelope {
         device: recipient.device,
         custodian_key: recipient.custodian_key,
-        envelope: rtk_crypto::hpke_seal(&recipient.custodian_key, ENVELOPE_INFO_V2, &aad, &plain)?,
+        envelope: rtk_crypto::hpke_seal(&recipient.custodian_key, info, &aad, &plain)?,
     })
 }
 
@@ -126,14 +177,16 @@ pub(crate) fn reseal(
     policy: &UsePolicy,
     next: X25519Public,
 ) -> Result<SecretEnvelope> {
-    seal(
-        &open(keys, envelope, policy)?,
+    let (space, value) = open_scoped(keys, envelope, policy)?;
+    seal_scoped(
+        &value,
         policy,
         &CustodianRecipient {
             principal: policy.creator,
             device: envelope.device,
             custodian_key: next,
         },
+        space,
     )
 }
 
@@ -144,6 +197,14 @@ pub(crate) fn open(
     envelope: &SecretEnvelope,
     policy: &UsePolicy,
 ) -> Result<SecretValue> {
+    Ok(open_scoped(keys, envelope, policy)?.1)
+}
+
+pub(crate) fn open_scoped(
+    keys: &CustodianKeys,
+    envelope: &SecretEnvelope,
+    policy: &UsePolicy,
+) -> Result<(Option<SpaceId>, SecretValue)> {
     let recipient = keys.recipient();
     if envelope.custodian_key != recipient.public() {
         return Err(Error::new(
@@ -152,14 +213,27 @@ pub(crate) fn open(
         ));
     }
     let aad = binding(policy, envelope.custodian_key, envelope.device)?;
-    if let Ok(plain) =
-        rtk_crypto::hpke_open(recipient.hpke(), ENVELOPE_INFO_V2, &aad, &envelope.envelope)
-    {
+    for info in [ENVELOPE_INFO_V3, ENVELOPE_INFO_V2] {
+        let Ok(plain) = rtk_crypto::hpke_open(recipient.hpke(), info, &aad, &envelope.envelope)
+        else {
+            continue;
+        };
+        let (space, plain) = if info == ENVELOPE_INFO_V3 {
+            let (id, rest) = plain
+                .split_first_chunk::<16>()
+                .ok_or_else(|| Error::from(Outcome::DecryptFailed))?;
+            (Some(SpaceId::from_bytes(*id)), rest)
+        } else {
+            (None, plain.as_slice())
+        };
         let (entropy, value) = plain
             .split_first_chunk::<4>()
             .ok_or_else(|| Error::new(Outcome::DecryptFailed, "invalid envelope metadata"))?;
-        return Ok(SecretValue::new(zeroize::Zeroizing::new(value.to_vec()))
-            .with_entropy(u32::from_be_bytes(*entropy)));
+        return Ok((
+            space,
+            SecretValue::new(zeroize::Zeroizing::new(value.to_vec()))
+                .with_entropy(u32::from_be_bytes(*entropy)),
+        ));
     }
     // Historical envelopes remain readable; without source evidence a new
     // deployment cannot grant them a high-entropy budget.
@@ -170,5 +244,5 @@ pub(crate) fn open(
                 "envelope does not open for this policy",
             )
         })?;
-    Ok(SecretValue::new(plain))
+    Ok((None, SecretValue::new(plain)))
 }

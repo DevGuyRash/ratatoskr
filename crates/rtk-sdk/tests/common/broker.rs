@@ -53,8 +53,17 @@ struct SpaceLog {
     senders: BTreeMap<Seq, DeviceId>,
     effects: BTreeMap<RequestId, EffectClass>,
     claims: BTreeMap<RequestId, ClaimCoordinator>,
+    /// The connected devices of those a request names that have not declined it (§6.6).
+    willing: BTreeMap<RequestId, BTreeSet<DeviceId>>,
     last_at: rtk_types::Timestamp,
     wake_starts: BTreeMap<DeviceId, rtk_types::Timestamp>,
+}
+
+#[derive(Default)]
+struct HeldAnswers {
+    page: Option<(rtk_types::PrincipalId, u64)>,
+    space: Option<SpaceId>,
+    answers: Vec<(u64, Frame)>,
 }
 
 struct SessionHandle {
@@ -81,6 +90,7 @@ fn routed(deliver: &Deliver, principal: rtk_types::PrincipalId) -> Deliver {
 
 #[derive(Default)]
 struct State {
+    send_audit: BTreeMap<rtk_types::HeaderDigest, rtk_proto::SendAudit>,
     spaces: BTreeMap<SpaceId, SpaceLog>,
     sessions: BTreeMap<u64, SessionHandle>,
 }
@@ -88,7 +98,17 @@ struct State {
 /// What a broker that lost or changed part of a space's record says instead of what it sequenced.
 #[derive(Default)]
 struct Told {
+    omit_resume: bool,
+    resumes: usize,
+    omit_report: Option<Seq>,
+    kept_reads: Vec<u64>,
+    kept_probe: Option<OverloadProbe<u64>>,
+    silent_kept: bool,
+    lost_through: Option<u64>,
+    kept_denials: Vec<Denial>,
     silent_reads: bool,
+    report_probe: Option<(DeviceId, Seq, OverloadProbe<()>)>,
+    read_probe: Option<OverloadProbe<rtk_proto::CursorRead>>,
     omit_next_read: bool,
     readers: BTreeSet<u64>,
     departed: Option<(DeviceId, Seq)>,
@@ -132,9 +152,31 @@ fn delivery_frame(
 
 type BlobChunkKey = (SpaceId, [u8; 32], u32);
 
-struct ResumeProbe {
+struct OverloadProbe<T> {
     retry_after: Option<DurationMs>,
-    attempts: mpsc::Sender<(std::time::Instant, SessionResume)>,
+    attempts: mpsc::Sender<(std::time::Instant, T)>,
+}
+
+impl<T> OverloadProbe<T> {
+    fn new(delay: DurationMs) -> (Self, mpsc::Receiver<(std::time::Instant, T)>) {
+        let (attempts, rx) = mpsc::channel(SESSION_QUEUE);
+        (
+            Self {
+                retry_after: Some(delay),
+                attempts,
+            },
+            rx,
+        )
+    }
+
+    fn observe(&mut self, request: T) -> Option<Overloaded> {
+        self.attempts
+            .try_send((std::time::Instant::now(), request))
+            .unwrap();
+        self.retry_after
+            .take()
+            .map(|retry_after| Overloaded { retry_after })
+    }
 }
 
 struct Inner<P, J> {
@@ -167,7 +209,7 @@ struct Inner<P, J> {
     gaps: StdMutex<BTreeSet<rtk_types::RequestId>>,
     /// What it shows endpoints in place of its evidence journal.
     shown_journal: StdMutex<Option<Vec<rtk_proto::JournalEntry>>>,
-    after_attempt: StdMutex<Option<(rtk_env::ManualClock, DurationMs)>>,
+    after_attempt: StdMutex<Option<(super::OffClock, DurationMs)>>,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
@@ -193,7 +235,7 @@ struct Inner<P, J> {
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     /// How many more resumes of a space are refused, with everything else they name.
     busy: StdMutex<BTreeMap<SpaceId, u64>>,
-    resume_probe: StdMutex<Option<ResumeProbe>>,
+    resume_probe: StdMutex<Option<OverloadProbe<SessionResume>>>,
     /// Reports to refuse, by the space they are about.
     unreported: StdMutex<BTreeMap<SpaceId, (u64, Outcome)>>,
     denial_refusals: StdMutex<BTreeMap<MessageRef, u64>>,
@@ -207,7 +249,8 @@ struct Inner<P, J> {
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
     /// The principals whose identity journals were read, in order, with the org each read named
     /// and the position it read after.
-    identity_reads: StdMutex<Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>, u64)>>,
+    identity_reads: StdMutex<Vec<rtk_broker::wire::IdentityLogRead>>,
+    held_answers: StdMutex<HeldAnswers>,
     /// The key that signs identity-journal receipts and pages, when not this broker's.
     identity_signer: StdMutex<Option<SigningKey>>,
     /// The identity-journal pages this broker answers with.
@@ -225,15 +268,26 @@ struct Inner<P, J> {
 /// as a broker on the way that does not hold the journal could change it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalPage {
+    /// One delayed signed answer from the home, then normal service.
+    SlowOnce,
     /// The page, its progress signed.
     Genuine,
+    EmptyProgress,
+    /// Leave the second request pending so that a caller can cancel the read.
+    StallAfterFirst,
     /// No entries and no progress, claiming to cover through `through`.
-    EmptyUnsigned { through: u64 },
+    EmptyUnsigned {
+        through: u64,
+    },
     /// The page claiming to cover through `through`, under its own signed progress.
-    Inflated { through: u64 },
+    Inflated {
+        through: u64,
+    },
     /// The page claiming to cover through `through`, under progress for that signed with a key
     /// nobody names.
-    Forged { through: u64 },
+    Forged {
+        through: u64,
+    },
     /// What the devices of one principal submitted, in that order. Only here this broker takes any of
     /// it, and like the shipped one it does not judge whether a change counts.
     Kept,
@@ -326,6 +380,7 @@ where
                 refused_removals: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
                 identity_reads: StdMutex::new(Vec::new()),
+                held_answers: Default::default(),
                 identity_signer: StdMutex::new(None),
                 journal_pages: StdMutex::new(JournalPage::Genuine),
                 kept_journal: StdMutex::new(Vec::new()),
@@ -391,6 +446,11 @@ where
                 entries.push(entry);
             }
         }
+        self.show_journal(entries);
+    }
+
+    /// Show endpoints `entries` as the whole journal.
+    pub fn show_journal(&self, entries: Vec<rtk_proto::JournalEntry>) {
         *self.inner.shown_journal.lock().unwrap() = Some(entries);
     }
 
@@ -438,6 +498,7 @@ where
                     head,
                     at: self.inner.clock.now(),
                     claims: self.claim_generations(query.space).await,
+                    gaps: self.inner.gaps.lock().unwrap().clone(),
                 },
                 &self.inner.key,
             )
@@ -473,7 +534,41 @@ where
     pub fn take_identity_reads(
         &self,
     ) -> Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>, u64)> {
+        self.take_log_requests()
+            .into_iter()
+            .map(|r| (r.principal, r.org, r.after))
+            .collect()
+    }
+
+    pub fn take_log_requests(&self) -> Vec<rtk_broker::wire::IdentityLogRead> {
         std::mem::take(&mut *self.inner.identity_reads.lock().unwrap())
+    }
+
+    /// Keep only the selected member response and optional space acceptance.
+    /// The session continues processing other frames until release.
+    pub fn hold_answers(
+        &self,
+        principal: rtk_types::PrincipalId,
+        after: u64,
+        space: Option<SpaceId>,
+    ) {
+        let mut held = self.inner.held_answers.lock().unwrap();
+        held.page = Some((principal, after));
+        held.space = space;
+    }
+
+    pub fn held_answers(&self) -> usize {
+        self.inner.held_answers.lock().unwrap().answers.len()
+    }
+
+    pub async fn release_answers(&self) {
+        let held = std::mem::take(&mut *self.inner.held_answers.lock().unwrap());
+        for (number, frame) in held.answers {
+            let outbound = self.inner.state.lock().await.sessions[&number]
+                .outbound
+                .clone();
+            outbound.send(frame).await.unwrap();
+        }
     }
 
     /// Answer identity-journal reads with `pages` from now on.
@@ -493,8 +588,13 @@ where
         *self.inner.kept_journal.lock().unwrap() = entries.collect();
     }
 
+    /// What it holds of that journal, as it serves it to everybody.
+    pub fn journal(&self) -> Vec<rtk_broker::wire::IdentityLogEntry> {
+        self.inner.kept_journal.lock().unwrap().clone()
+    }
+
     /// Journal `event` behind what it holds. The same event again gets its first receipt.
-    fn keep_event(
+    pub fn keep_event(
         &self,
         event: rtk_proto::AuthorityEvent,
     ) -> Option<Signed<rtk_broker::wire::IdentitySequenced>> {
@@ -542,6 +642,8 @@ where
             .unwrap()
             .iter()
             .filter(|held| held.receipt.statement.position > shown_after)
+            // As many as a broker's page has.
+            .take(128)
             .cloned()
             .collect();
         let through = entries
@@ -549,6 +651,7 @@ where
             .map_or(after, |last| last.receipt.statement.position);
         let progress = Signed::sign(
             rtk_broker::wire::IdentityLogProgress {
+                read_at: Some(self.inner.clock.now()),
                 principal,
                 after,
                 through,
@@ -586,7 +689,7 @@ where
     }
 
     /// Advance decision time at the journal commit, before returning its acknowledgment.
-    pub fn advance_after_next_attempt(&self, clock: rtk_env::ManualClock, by: DurationMs) {
+    pub fn advance_after_next_attempt(&self, clock: super::OffClock, by: DurationMs) {
         *self.inner.after_attempt.lock().unwrap() = Some((clock, by));
     }
 
@@ -749,6 +852,10 @@ where
         self.inner.fence_next.store(count, Ordering::SeqCst);
     }
 
+    pub fn remaining_quorum_answers(&self) -> usize {
+        self.inner.quorum_answers.lock().unwrap().len()
+    }
+
     pub fn answer_quorums(
         &self,
         answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,
@@ -861,11 +968,43 @@ where
         &self,
         delay: DurationMs,
     ) -> mpsc::Receiver<(std::time::Instant, SessionResume)> {
-        let (attempts, rx) = mpsc::channel(SESSION_QUEUE);
-        *self.inner.resume_probe.lock().unwrap() = Some(ResumeProbe {
-            retry_after: Some(delay),
-            attempts,
-        });
+        let (probe, rx) = OverloadProbe::new(delay);
+        *self.inner.resume_probe.lock().unwrap() = Some(probe);
+        rx
+    }
+
+    /// Refuse the first frame reporting this message, and timestamp each attempt.
+    pub fn overload_report(
+        &self,
+        device: DeviceId,
+        message: MessageRef,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, ())> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(message.space)
+            .or_default()
+            .report_probe = Some((device, message.seq, probe));
+        rx
+    }
+
+    /// Overload one space's first cursor read and observe its retries.
+    pub fn overload_read(
+        &self,
+        space: SpaceId,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, rtk_proto::CursorRead)> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .read_probe = Some(probe);
         rx
     }
 
@@ -946,6 +1085,102 @@ where
             except: None,
             broker: self.clone(),
         }
+    }
+
+    pub fn omit_resume(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .omit_resume = true;
+    }
+
+    pub fn resumes(&self, space: SpaceId) -> usize {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .map_or(0, |t| t.resumes)
+    }
+
+    pub fn omit_report(&self, space: SpaceId, seq: Seq) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .omit_report = Some(seq);
+    }
+
+    pub fn report_omitted(&self, space: SpaceId) -> bool {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .is_some_and(|t| t.omit_report.is_none())
+    }
+
+    pub fn overload_kept(
+        &self,
+        space: SpaceId,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, u64)> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .kept_probe = Some(probe);
+        rx
+    }
+
+    pub fn silence_kept(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .silent_kept = true;
+    }
+
+    pub fn lose_reports(&self, space: SpaceId, through: u64) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .lost_through = Some(through);
+    }
+
+    pub fn keep_denial(&self, denial: Denial) {
+        let space = denial.message.space;
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .kept_denials
+            .push(denial);
+    }
+
+    pub fn kept_reads(&self, space: SpaceId) -> Vec<u64> {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .map(|t| t.kept_reads.clone())
+            .unwrap_or_default()
     }
 
     pub fn omit_next_read(&self, space: SpaceId) {
@@ -1053,6 +1288,8 @@ where
         Signed::sign(
             DeliveryAnnotation {
                 wake_window: None,
+                readmitted: None,
+                claim_exhausted: false,
                 space,
                 seq,
                 generation: Generation(1),
@@ -1212,6 +1449,16 @@ where
     }
 
     /// The messages and commits sequenced in a space, in order.
+    pub async fn send_audit(&self, message: rtk_types::MessageRef) -> Option<rtk_proto::SendAudit> {
+        self.inner
+            .state
+            .lock()
+            .await
+            .send_audit
+            .get(&message.header_digest)
+            .copied()
+    }
+
     pub async fn log(&self, space: SpaceId) -> Vec<Deliver> {
         self.inner
             .primary
@@ -1244,6 +1491,7 @@ where
         let claims = self.claim_generations(space).await;
         let proof = Signed::sign(
             rtk_sdk::EvidenceHead {
+                gaps: Default::default(),
                 space,
                 nonce,
                 head,
@@ -1347,7 +1595,7 @@ where
     /// Sequence a raw send as if a session of `device` had submitted it (a hostile or
     /// non-SDK sender). Returns the broker's answer.
     pub async fn sequence_raw(&self, device: DeviceId, send: SendMessage) -> Frame {
-        self.sequence(None, device, 0, send).await
+        self.sequence(None, device, 0, send, None).await
     }
 
     async fn ensure_space(&self, state: &mut State, space: SpaceId) -> Result<(), StoreError> {
@@ -1379,6 +1627,7 @@ where
                 senders: BTreeMap::new(),
                 effects: BTreeMap::new(),
                 claims: BTreeMap::new(),
+                willing: BTreeMap::new(),
                 last_at: rtk_types::Timestamp::from_millis(0),
                 wake_starts: BTreeMap::new(),
             },
@@ -1529,8 +1778,53 @@ where
         if let Some(answer) = self.inner.answers.lock().unwrap().get(frame.op.as_str()) {
             let key = *self.inner.keys.lock().unwrap().get(&device)?;
             return Some(vec![match answer(device, key, &frame) {
+                Ok(body) if frame.is::<rtk_broker::wire::OrgRootRead>() => {
+                    let reply: rtk_broker::wire::OrgRoots = rtk_codec::from_slice(&body).ok()?;
+                    Frame::wrap(frame.corr, &reply).ok()?
+                }
+                Ok(body) if frame.is::<rtk_broker::wire::OwnPings>() => Frame {
+                    body,
+                    op: rtk_broker::wire::ops::OWN_PINGS_RESULT.into(),
+                    ..frame
+                },
+                Ok(body) if frame.is::<rtk_broker::wire::IdentityMembership>() => {
+                    let reply: rtk_broker::wire::IdentityMembershipAccepted =
+                        rtk_codec::from_slice(&body).ok()?;
+                    Frame::wrap(frame.corr, &reply).ok()?
+                }
+                Ok(body) if frame.is::<rtk_broker::wire::CheckProjection>() => Frame::wrap(
+                    frame.corr,
+                    &rtk_codec::from_slice::<rtk_broker::wire::ProjectionStatus>(&body).ok()?,
+                )
+                .ok()?,
                 Ok(body) => Frame { body, ..frame },
                 Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
+            }]);
+        }
+        if frame.op == rtk_broker::burn_feed::CLOSED {
+            // Of a space whose feed is refused as lost: a journal without any decision.
+            let query: Signed<rtk_broker::burn_feed::Query> =
+                rtk_codec::from_slice(&frame.body).ok()?;
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            let query = query.verify(&key).ok()?.clone();
+            let genesis = rtk_proto::JournalHead::genesis(Scope::Space(query.space));
+            let head = self.signs(rtk_retention::feed::ClosedFeedHead {
+                space: query.space,
+                journal: rtk_proto::FeedHead {
+                    position: genesis.position,
+                    hash: genesis.hash.0,
+                },
+                at: self.inner.clock.now(),
+            });
+            let page = self.signs(rtk_broker::burn_feed::ClosedPage {
+                query,
+                evidence: Vec::new(),
+                entries: Vec::new(),
+                head,
+            });
+            return Some(vec![Frame {
+                body: rtk_codec::to_vec(&page).ok()?,
+                ..frame
             }]);
         }
         if frame.op == "burn.sync" {
@@ -1624,41 +1918,21 @@ where
                 handle.cursor_reads.insert(read.space);
                 (handle.principal, handle.selected_e1)
             };
-            self.inner
-                .told
-                .lock()
-                .unwrap()
-                .entry(read.space)
-                .or_default()
-                .readers
-                .insert(session);
-            if self
-                .inner
-                .told
-                .lock()
-                .unwrap()
-                .get(&read.space)
-                .is_some_and(|told| told.silent_reads)
-            {
-                return Some(Vec::new());
-            }
-            if self
-                .inner
-                .told
-                .lock()
-                .unwrap()
-                .get_mut(&read.space)
-                .is_some_and(|t| std::mem::take(&mut t.omit_next_read))
-            {
-                return None;
-            }
-            let departed = self
-                .inner
-                .told
-                .lock()
-                .unwrap()
-                .get(&read.space)
-                .and_then(|t| t.departed);
+            let departed = {
+                let mut told = self.inner.told.lock().unwrap();
+                let info = told.entry(read.space).or_default();
+                info.readers.insert(session);
+                if let Some(overload) = info.read_probe.as_mut().and_then(|p| p.observe(read)) {
+                    return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+                }
+                if info.silent_reads {
+                    return Some(Vec::new());
+                }
+                if std::mem::take(&mut info.omit_next_read) {
+                    return None;
+                }
+                info.departed
+            };
             if departed.is_some_and(|(who, until)| who == device && read.after >= until) {
                 let outcome = Outcome::NotFound;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
@@ -1729,20 +2003,58 @@ where
             out.push(Frame::wrap(frame.corr, &end).ok()?);
             return Some(out);
         }
+        if frame.is::<rtk_broker::wire::ReportsRead>() {
+            use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+            let ReportsRead { space, taken } = frame.open().ok()?;
+            let mut told = self.inner.told.lock().unwrap();
+            let state = told.entry(space).or_default();
+            state.kept_reads.push(taken);
+            if let Some(overload) = state
+                .kept_probe
+                .as_mut()
+                .and_then(|probe| probe.observe(taken))
+            {
+                return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+            }
+            if state.silent_kept {
+                return None;
+            }
+            let reports: Vec<_> = state
+                .kept_denials
+                .iter()
+                .filter(|_| taken == 0)
+                .cloned()
+                .map(Report::Denial)
+                .collect();
+            let through = taken.max(state.lost_through.unwrap_or_default()) + reports.len() as u64;
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &KeptReports {
+                        lost_through: state.lost_through,
+                        space,
+                        reports,
+                        through,
+                    },
+                )
+                .ok()?,
+            ]);
+        }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
+            for cursor in &resume.cursors {
+                let mut told = self.inner.told.lock().unwrap();
+                let state = told.entry(cursor.space).or_default();
+                state.resumes += 1;
+                if std::mem::take(&mut state.omit_resume) {
+                    return None;
+                }
+            }
             if !resume.cursors.is_empty()
                 && let Some(probe) = self.inner.resume_probe.lock().unwrap().as_mut()
+                && let Some(overload) = probe.observe(resume.clone())
             {
-                probe
-                    .attempts
-                    .try_send((std::time::Instant::now(), resume.clone()))
-                    .unwrap();
-                if let Some(retry_after) = probe.retry_after.take() {
-                    return Some(vec![
-                        Frame::wrap(frame.corr, &Overloaded { retry_after }).ok()?,
-                    ]);
-                }
+                return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
             }
             let refused = resume.cursors.iter().any(|cursor| {
                 let mut busy = self.inner.busy.lock().unwrap();
@@ -1784,10 +2096,21 @@ where
                 };
                 out.push(Frame::wrap(0, &end).ok()?);
             }
+            out.push(
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: None,
+                    },
+                )
+                .ok()?,
+            );
             return Some(out);
         }
         // A commit that says whom it adds and removes is sequenced like any other: who may make it
         // the members decide, and the real broker's checks have their own tests.
+        let mut readmitted = None;
         let frame = if frame.is::<rtk_broker::wire::MembershipCommit>() {
             let commit: rtk_broker::wire::MembershipCommit = frame.open().ok()?;
             let kept = self.inner.kept.lock().unwrap().clone();
@@ -1796,7 +2119,9 @@ where
                 let outcome = Outcome::PolicyDenied;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
             }
+            readmitted = rtk_broker::wire::readmitted_device(&commit.adds, &commit.removes);
             let send = SendMessage {
+                audit: None,
                 header: commit.header,
                 mls: commit.mls,
                 device_generation: commit.device_generation,
@@ -1856,7 +2181,16 @@ where
                 }
             }
             let (header, mls) = (send.header.clone(), send.mls.clone());
-            let reply = self.sequence(Some(session), device, frame.corr, send).await;
+            let reply = self
+                .sequence(Some(session), device, frame.corr, send, readmitted)
+                .await;
+            if reply.is::<SendAccepted>() {
+                let mut held = self.inner.held_answers.lock().unwrap();
+                if held.space == Some(header.statement.space) {
+                    held.answers.push((session, reply));
+                    return None;
+                }
+            }
             if reply.is::<SendAccepted>()
                 && self
                     .inner
@@ -1911,23 +2245,33 @@ where
             }
             if frame.is::<rtk_broker::wire::IdentityLogRead>() {
                 let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
+                self.inner.identity_reads.lock().unwrap().push(read.clone());
                 let after = match pages {
                     JournalPage::Withheld => u64::MAX,
                     _ => read.after,
                 };
                 let log = self.kept_after(read.principal, read.after, after)?;
-                return Some(vec![Frame::wrap(frame.corr, &log).ok()?]);
+                let answer = Frame::wrap(frame.corr, &log).ok()?;
+                let mut held = self.inner.held_answers.lock().unwrap();
+                if read.authority.is_none() && held.page == Some((read.principal, read.after)) {
+                    held.answers.push((session, answer));
+                    return None;
+                }
+                return Some(vec![answer]);
             }
         }
         // Every principal's identity journal holds one more controller statement than any read
         // reaches: a journal that never runs out.
         if frame.is::<rtk_broker::wire::IdentityLogRead>() {
             let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
-            self.inner
-                .identity_reads
-                .lock()
-                .unwrap()
-                .push((read.principal, read.org, read.after));
+            self.inner.identity_reads.lock().unwrap().push(read.clone());
+            if pages == JournalPage::StallAfterFirst && read.after != 0 {
+                return Some(Vec::new());
+            }
+            if pages == JournalPage::SlowOnce {
+                self.serve_journal_pages(JournalPage::Genuine);
+                tokio::time::sleep(std::time::Duration::from_secs(21)).await;
+            }
             let position = read.after + 1;
             let at = rtk_types::Timestamp::from_millis(position);
             let event = rtk_proto::AuthorityEvent::ControllerSetChange(
@@ -1964,10 +2308,15 @@ where
                 &signer,
             )
             .ok()?;
-            let entries = vec![rtk_broker::wire::IdentityLogEntry { receipt, event }];
+            let entries = if pages == JournalPage::EmptyProgress {
+                vec![]
+            } else {
+                vec![rtk_broker::wire::IdentityLogEntry { receipt, event }]
+            };
             let progress = |through: u64, signer: &SigningKey| {
                 Signed::sign(
                     rtk_broker::wire::IdentityLogProgress {
+                        read_at: Some(self.inner.clock.now()),
                         principal: read.principal,
                         after: read.after,
                         through,
@@ -1981,7 +2330,10 @@ where
             let log = match pages {
                 // Answered above.
                 JournalPage::Kept | JournalPage::Withheld => return None,
-                JournalPage::Genuine => rtk_broker::wire::IdentityLog {
+                JournalPage::Genuine
+                | JournalPage::SlowOnce
+                | JournalPage::EmptyProgress
+                | JournalPage::StallAfterFirst => rtk_broker::wire::IdentityLog {
                     progress: Some(progress(position, &signer)?),
                     entries,
                     through: position,
@@ -2035,6 +2387,31 @@ where
                     }
                 });
                 let about: Vec<_> = about.collect();
+                // Several receipts for the same message in one frame are one attempt.
+                if let Some((space, _)) = about.first()
+                    && let Some((who, target, probe)) = self
+                        .inner
+                        .told
+                        .lock()
+                        .unwrap()
+                        .get_mut(space)
+                        .and_then(|info| info.report_probe.as_mut())
+                    && *who == device
+                    && about.iter().any(|(_, reported)| *reported == *target)
+                    && let Some(overload) = probe.observe(())
+                {
+                    return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+                }
+                if about.iter().any(|(space, seq)| {
+                    self.inner
+                        .told
+                        .lock()
+                        .unwrap()
+                        .get_mut(space)
+                        .is_some_and(|t| t.omit_report.take_if(|target| *target == *seq).is_some())
+                }) {
+                    return None;
+                }
                 let spaces = about.iter().map(|(space, _)| *space);
                 if let Some(outcome) = self.report_refused(spaces) {
                     return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
@@ -2353,6 +2730,43 @@ where
             &apply_nothing::<P::ApplyTxn>,
         )
         .await;
+        if let Ok(AppendOutcome::Committed(_)) = &result {
+            match &append.event {
+                EvidenceEvent::Reconciliation(record) => {
+                    self.inner
+                        .gaps
+                        .lock()
+                        .unwrap()
+                        .remove(&record.statement.request_id);
+                }
+                EvidenceEvent::Outcome(outcome)
+                    if outcome.statement.status == rtk_proto::OutcomeStatus::Done
+                        && self
+                            .inner
+                            .gaps
+                            .lock()
+                            .unwrap()
+                            .contains(&outcome.statement.request_id) =>
+                {
+                    let entries = self.evidence_entries(append.space).await;
+                    if entries.iter().any(|entry| {
+                        matches!(
+                            EvidenceEvent::from_body(entry.body()),
+                            Ok(EvidenceEvent::Attempt(a))
+                                if a.record().statement.effect_class == rtk_types::EffectClass::E2
+                                    && outcome.statement.matches_attempt(&a.record().statement)
+                        )
+                    }) {
+                        self.inner
+                            .gaps
+                            .lock()
+                            .unwrap()
+                            .remove(&outcome.statement.request_id);
+                    }
+                }
+                _ => {}
+            }
+        }
         if result.is_ok()
             && matches!(append.event, EvidenceEvent::Attempt(_))
             && let Some((clock, by)) = self.inner.after_attempt.lock().unwrap().take()
@@ -2403,6 +2817,7 @@ where
         device: DeviceId,
         corr: u64,
         send: SendMessage,
+        readmitted: Option<DeviceId>,
     ) -> Frame {
         let refuse = |outcome| Frame::wrap(corr, &Refused { outcome }).unwrap();
         let header = send.header.statement.clone();
@@ -2429,6 +2844,18 @@ where
         let mut state = self.inner.state.lock().await;
         if self.ensure_space(&mut state, header.space).await.is_err() {
             return refuse(Outcome::TargetUnavailable);
+        }
+        let named: BTreeSet<_> = match &header.audience {
+            rtk_proto::Audience::Principals(named) if header.kind == rtk_types::Kind::Request => {
+                let of = state.sessions.values();
+                of.filter(|session| named.contains(&session.principal))
+                    .map(|session| session.device)
+                    .collect()
+            }
+            _ => BTreeSet::new(),
+        };
+        if let Some(action) = send.audit {
+            state.send_audit.insert(digest, action);
         }
         let log = state.spaces.get_mut(&header.space).unwrap();
         let request = SendRequest {
@@ -2525,6 +2952,15 @@ where
         {
             log.effects.insert(header.request_id, class);
         }
+        if !named.is_empty() {
+            log.willing.insert(header.request_id, named);
+        }
+        // As the broker does: it alone says that whoever was asked has declined.
+        let claim_exhausted = header.claimed_state_change == Some(StateChange::Decline)
+            && log
+                .willing
+                .get_mut(&header.request_id)
+                .is_some_and(|willing| willing.remove(&device) && willing.is_empty());
         // As the broker does: no item is dated before the one it follows.
         let now = now.max(log.last_at);
         log.last_at = now;
@@ -2552,6 +2988,8 @@ where
                         }
                         (*start, duration)
                     }),
+                readmitted,
+                claim_exhausted,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,

@@ -19,12 +19,14 @@
 
 pub mod ci;
 pub mod claims;
+pub mod contracts;
 pub mod deps;
 pub mod evidence;
 pub mod forbid_unsafe;
 pub mod inventory;
 pub mod layouts;
 pub mod license;
+pub mod logging;
 pub mod minimal;
 pub mod notices;
 pub mod package;

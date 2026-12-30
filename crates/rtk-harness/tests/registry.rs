@@ -1,5 +1,12 @@
-use rtk_harness::{Coverage, run_scenarios, scenario_registry};
+#[path = "../examples/support/stack.rs"]
+mod stack;
+use rtk_harness::{Coverage, ScenarioResult, scenario_registry};
 use rtk_types::EvidenceStatus;
+
+fn run_scenarios(seed: u64) -> stack::CoverageResult<Vec<ScenarioResult>> {
+    stack::on_coverage_stack(move || Ok(rtk_harness::run_scenarios(seed)?))
+}
+
 #[test]
 fn all_102_standing_scenarios_execute_and_pass() {
     let report = run_scenarios(19).unwrap();

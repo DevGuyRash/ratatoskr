@@ -242,7 +242,30 @@ fn inapplicable_outcomes_are_rejected_by_constructor_and_decoder() {
         reply,
     };
     assert!(serde_json::to_vec(&response).is_err());
-    assert_eq!(ops::Inbox::spec().schema_id().as_str(), "cli.json.inbox/5");
+    assert_eq!(ops::Inbox::spec().schema_id().as_str(), "cli.json.inbox/9");
+}
+
+#[test]
+fn secret_use_reports_budget_and_rate_refusals_under_revision_four() {
+    let spec = ops::SecretUse::spec();
+    for outcome in [
+        Outcome::BudgetDenied,
+        Outcome::BudgetUnboundable,
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::RateLimit),
+        },
+    ] {
+        let response = ops::SecretUse::response(Reply::refused(outcome).unwrap()).unwrap();
+        let mut wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["schema"], "cli.json.secret.use/4");
+        spec.validate_response(&serde_json::to_vec(&wire).unwrap())
+            .unwrap();
+        wire["schema"] = json!("cli.json.secret.use/3");
+        assert!(
+            spec.validate_response(&serde_json::to_vec(&wire).unwrap())
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -415,4 +438,63 @@ fn canonical_artifacts_preserve_record_version_refusals() {
         rtk_api::dto::Rce::<rtk_labels::inventory::OrgEgressAttestation>::from_bytes(unsupported)
             .unwrap_err();
     assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+}
+
+#[test]
+fn join_preserves_an_unlisted_ticket_origin_refusal() {
+    assert!(
+        rtk_api::OperationId::Join
+            .spec()
+            .allows(&rtk_types::Outcome::TargetMismatch)
+    );
+}
+
+#[test]
+fn resolving_a_handle_reports_a_name_whose_proof_fails() {
+    assert!(
+        rtk_api::OperationId::HandleResolve
+            .spec()
+            .allows(&rtk_types::Outcome::SignatureInvalid)
+    );
+}
+
+#[test]
+fn confirm_reports_an_unsupported_secret_recipient() {
+    assert!(
+        rtk_api::OperationId::Confirm
+            .spec()
+            .allows(&rtk_types::Outcome::UnsupportedForRecipient)
+    );
+}
+
+#[test]
+fn decoder_locates_bad_arguments_without_printing_values() {
+    let spec = ops::MessageSearch::spec();
+    assert_eq!(
+        spec.invalid_argument_path(br#"{"query":"q","page":{"limit":2,"limit\u0060old":3}}"#)
+            .as_deref(),
+        Some("/page/limit`old")
+    );
+    assert_eq!(
+        spec.invalid_argument_path(br#"{"query":"q","page":{"~/`, expected bad":3}}"#)
+            .as_deref(),
+        Some("/page/~0~1`, expected bad")
+    );
+    assert_eq!(
+        spec.invalid_argument_path(br#"{"query":"q","page":{"old":1,"limit":2,"old":3}}"#)
+            .as_deref(),
+        Some("/page/old")
+    );
+    for bytes in [
+        br#"{"query":"q","page":{"limit":"private"}}"#.as_slice(),
+        b"{\n  \"query\":\"q\",\n  \"page\":{}\n}",
+        br#"{"query":"q","page":{"limit":257  }}"#,
+        br#"{"query":"q","page":{"limit":"bad"},"page":{"limit":2}}"#,
+    ] {
+        assert_eq!(
+            spec.invalid_argument_path(bytes).as_deref(),
+            Some("/page/limit"),
+            "input {bytes:?}"
+        );
+    }
 }

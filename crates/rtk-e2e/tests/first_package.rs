@@ -1,4 +1,6 @@
 //! First public package and operator curation through the offline installer (§7.8, §25 A2).
+#[path = "../../rtk-kt/tests/support/review.rs"]
+mod review;
 #[path = "support/release.rs"]
 mod support;
 
@@ -10,9 +12,13 @@ use rtkd_core::release::{Genesis, ReleaseConfiguration, ReleaseRecord};
 use support::{ORIGIN, key};
 
 fn witnessed(log: &RecordLog<MemoryStore>, at: Timestamp) -> CheckpointNote {
+    signed_head(log, at, &[1, 2, 4, 5])
+}
+
+fn signed_head(log: &RecordLog<MemoryStore>, at: Timestamp, seeds: &[u8]) -> CheckpointNote {
     let signer = TransparencySigningKey::from_seed(ORIGIN, NoteRole::Log, &[9; 32]).unwrap();
     let mut note = log.checkpoint(&signer).unwrap();
-    for seed in [1, 2, 4] {
+    for &seed in seeds {
         let witness = TransparencySigningKey::from_seed(
             format!("release-w{seed}"),
             NoteRole::Witness,
@@ -32,43 +38,17 @@ fn reviewed(witness: WitnessRecord, history: &[CheckpointNote; 2]) -> CuratedPoo
         match witness.name.as_str() {
             "release-w1" => 11,
             "release-w2" => 12,
-            _ => 14,
+            "release-w4" => 14,
+            _ => 15,
         },
         KeyClass::Broker,
     );
-    let statement = OperatorStatement {
-        operator: witness.declared_operator.clone(),
-        jurisdiction: "test jurisdiction".into(),
-        independence: witness.independence.clone(),
-        client_ip_retention: "none".into(),
-        session_log_retention: "none".into(),
-        audit_log_retention: "none".into(),
-        delivery_record_retention: "none".into(),
-        link_webhook_log_retention: "none".into(),
-        join_request_retention: "none".into(),
-        call_metadata_retention: "none".into(),
-        roles: [OperatorRole::KtWitness].into(),
-        at_rest_encryption: "volume".into(),
-        backup_retention_ms: Some(0),
-        legal_demand_policy: "published".into(),
-        transparency_report_cadence: "annual".into(),
-        gateway_configs: vec![],
-    };
-    let mut member = CuratedPoolMember {
+    review::reviewed(
         witness,
-        operator_statement: sign_operator_statement(statement, &operator).unwrap(),
-        operator_key: operator.verifying_key(),
-        identity_review_record: "identity reviewed".into(),
-        durable_state_review_record: "rollback protection reviewed".into(),
-        release_history: history.clone(),
-        consistency_proof: vec![],
-        signatures: vec![],
-    };
-    member.signatures = [7, 8]
-        .into_iter()
-        .map(|seed| sign_pool_curation(&key(seed, KeyClass::ReleaseSigner), &member).unwrap())
-        .collect();
-    member
+        history,
+        operator,
+        [7, 8].map(|seed| key(seed, KeyClass::ReleaseSigner)),
+    )
 }
 
 #[test]
@@ -168,4 +148,58 @@ fn only_a_witnessed_package_under_the_reviewed_genesis_reaches_disk() {
     );
     assert_eq!(std::fs::read(path("verified")).unwrap(), b"public package");
     assert!(!run(&config, &record, &package.artifact).status.success());
+
+    // A real list change, logged under the old quorum. The package that follows it
+    // needs the newcomer to reach quorum. Only the signed review varies across attempts.
+    std::fs::remove_file(path("verified")).unwrap();
+    let previous = &config.trust;
+    let mut next = previous.clone();
+    let newcomer = support::witness(5);
+    next.witnesses.witnesses[1] = newcomer.clone();
+    let index = log
+        .append(TrustChange::leaf(previous, &next).unwrap())
+        .unwrap();
+    let change = TrustChange {
+        previous: previous.clone(),
+        signatures: [7, 8]
+            .into_iter()
+            .map(|seed| {
+                sign_trust_change(&key(seed, KeyClass::ReleaseSigner), previous, &next).unwrap()
+            })
+            .collect(),
+        next,
+        reviews: vec![],
+        log_index: index,
+        inclusion_proof: log.inclusion(index).unwrap(),
+        checkpoint: signed_head(&log, now, &[1, 2]),
+    };
+    let later = support::package(&mut log, 4, b"after the change", None);
+    record.update = later.update;
+    record.update.checkpoint = signed_head(&log, now, &[1, 5]);
+    record.trust_changes.push(change);
+    let refused = |record: &ReleaseRecord| {
+        assert!(!run(&config, record, &later.artifact).status.success());
+        assert!(!path("verified").exists());
+    };
+    refused(&record);
+    record.trust_changes[0].reviews = vec![reviewed(newcomer.clone(), &short)];
+    refused(&record);
+    record.trust_changes[0].reviews = vec![reviewed(support::witness(4), &history)];
+    refused(&record);
+    let valid = reviewed(newcomer, &history);
+    let mut unsigned = valid.clone();
+    unsigned.signatures.pop();
+    record.trust_changes[0].reviews = vec![unsigned];
+    refused(&record);
+    record.trust_changes[0].reviews = vec![valid];
+    let accepted = run(&config, &record, &later.artifact);
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert_eq!(
+        std::fs::read(path("verified")).unwrap(),
+        b"after the change"
+    );
 }

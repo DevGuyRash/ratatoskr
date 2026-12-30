@@ -232,6 +232,7 @@ async fn an_operator_statement_starts_history_at_the_first_item_that_observes_it
         join_request_retention: "30 days".into(),
         call_metadata_retention: "none".into(),
         roles: BTreeSet::from([rtk_kt::OperatorRole::Proxy]),
+        encryption_layer: None,
         at_rest_encryption: "encrypted disk".into(),
         backup_retention_ms: None,
         legal_demand_policy: "published".into(),

@@ -75,6 +75,7 @@ impl World {
             confidentiality: rtk_types::Confidentiality::Sealed,
             discoverability: rtk_types::Discoverability::Private,
             verified_within: None,
+            default_burn: None,
             retention: None,
             group: GroupPolicy {
                 history: HistoryPolicy::Archive {
@@ -355,6 +356,16 @@ async fn a_custodians_second_device_fetches_what_the_first_archived() {
     let archive = world.answered(&second, &bob, &seats, space).await;
     assert!(archive.complete);
     assert_eq!(texts(&second, space).await, ["first"]);
+    // Only the imported entry should be readable. A retained receiving key
+    // would also open the entire page in history after that entry burns.
+    let discarded: bool = entries(&second)
+        .query_row(
+            "SELECT secret IS NULL FROM sdk_records WHERE kind = 'space-archive-fetch' AND key = ?1",
+            [space.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(discarded, "the answered request still opens its page");
     for client in [a, b, s] {
         close_broker_client(client).await;
     }
@@ -499,9 +510,12 @@ async fn an_archived_message_names_the_delegate_that_wrote_it() {
     let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
     world.answered(&carol, &bob, &seats, space).await;
     for member in [&bob, &carol] {
-        let held = member.endpoint.archived_messages(space, Seq(0), 64).await;
+        let held = member
+            .endpoint
+            .archived_messages(space, Seq(0), 64)
+            .await
+            .unwrap();
         let writers: Vec<_> = held
-            .unwrap()
             .iter()
             .map(|held| (held.sender, held.on_behalf_of))
             .collect();
@@ -509,6 +523,24 @@ async fn an_archived_message_names_the_delegate_that_wrote_it() {
             writers,
             [(alice.principal, None), (alice.principal, Some(delegate))]
         );
+        #[cfg(feature = "surface")]
+        {
+            use rtk_api::dto::CopyAttribution;
+            let copies: Vec<_> = held
+                .into_iter()
+                .map(|message| {
+                    let view = member.endpoint.archived_view(message.into()).unwrap();
+                    (view.on_behalf_of, view.copy_attribution)
+                })
+                .collect();
+            assert_eq!(
+                copies,
+                [
+                    (None, Some(CopyAttribution::Unknown)),
+                    (Some(delegate), Some(CopyAttribution::AuthorSigned)),
+                ]
+            );
+        }
     }
     for client in [a, b, c] {
         close_broker_client(client).await;

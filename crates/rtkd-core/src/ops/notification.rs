@@ -85,31 +85,31 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::QuorumArrange, Request::QuorumArrange(input)) => {
-            let client = runtime.sequencer().await?;
-            let record = endpoint
-                .arrange_quorum(
-                    &client,
-                    rtk_sdk::QuorumWakeSpec {
-                        space: input.space,
-                        id: input.quorum,
-                        target: match input.target {
-                            rtk_api::dto::QuorumTarget::Message(message) => {
-                                rtk_sdk::QuorumTarget::Message(message)
-                            }
-                            rtk_api::dto::QuorumTarget::Request(request) => {
-                                rtk_sdk::QuorumTarget::Request(request)
-                            }
-                        },
-                        required: input.required,
-                        participants: input.participants.into_iter().collect(),
-                        deadline: input.deadline,
-                        wake_targets: input.wake_targets.into_iter().collect(),
-                        wake: input.wake,
-                        text: input.text,
-                    },
-                )
-                .await
-                .map_err(domain)?;
+            let spec = rtk_sdk::QuorumWakeSpec {
+                space: input.space,
+                id: input.quorum,
+                target: match input.target {
+                    rtk_api::dto::QuorumTarget::Message(message) => {
+                        rtk_sdk::QuorumTarget::Message(message)
+                    }
+                    rtk_api::dto::QuorumTarget::Request(request) => {
+                        rtk_sdk::QuorumTarget::Request(request)
+                    }
+                },
+                required: input.required,
+                participants: input.participants.into_iter().collect(),
+                deadline: input.deadline,
+                wake_targets: input.wake_targets.into_iter().collect(),
+                wake: input.wake,
+                text: input.text,
+            };
+            let record = if input.private {
+                endpoint.arrange_private_quorum(spec).await
+            } else {
+                let client = runtime.sequencer().await?;
+                endpoint.arrange_quorum(&client, spec).await
+            }
+            .map_err(domain)?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
@@ -124,6 +124,13 @@ pub(super) async fn dispatch(
                 .map(quorum_view)
                 .collect();
             crate::api::completed(operation, super::thread::page(items, &input)?)
+        }
+        (OperationId::AddressedOnly, Request::AddressedOnly(input)) => {
+            endpoint
+                .respond_only_when_addressed(input.space, input.enabled)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, rtk_api::dto::Empty {})
         }
         (OperationId::QuietHoursSet, Request::QuietHoursSet(input)) => {
             set_quiet_hours(operation, input, &runtime, &context).await
@@ -267,6 +274,7 @@ pub(super) async fn dispatch(
 fn quorum_view(record: rtk_sdk::QuorumRecord) -> rtk_api::dto::QuorumView {
     use rtk_sdk::QuorumProgress;
     rtk_api::dto::QuorumView {
+        private: record.private,
         space: record.watch.space,
         quorum: record.watch.id,
         target: match record.watch.target {

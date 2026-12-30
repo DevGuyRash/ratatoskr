@@ -21,14 +21,7 @@ pub enum HeldVisibility {
     ListingPending,
 }
 
-/// What an endpoint found of the catalog's conditions and bounds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckedConditions {
-    /// Each condition that was checked, and whether it holds.
-    pub conditions: std::collections::BTreeMap<String, bool>,
-    /// The bounds that do not hold.
-    pub bounds: std::collections::BTreeSet<rtk_types::Param>,
-}
+pub use rtk_labels::guarantees::Observations as CheckedConditions;
 
 impl Endpoint {
     /// How `device` came to act for its principal, from the principal's authenticated device-set
@@ -106,7 +99,14 @@ impl Endpoint {
                 // An agent's own policy decides a growth; a refused one holds its sends.
                 answer.paused = !space::agent_policy_validates(ctx, &record)?;
             }
+            answer.paused |= !crate::egress::agent_allows(ctx, &record)?;
             for growth in unseen_growth(ctx, space)? {
+                for path in &growth.paths {
+                    answer.changes.push(format!(
+                        "Member {} on device {} added {path}.",
+                        growth.member, growth.device
+                    ));
+                }
                 for destination in growth.added.values() {
                     let name = destination.display_name();
                     answer.changes.push(format!(
@@ -244,6 +244,11 @@ impl Endpoint {
                 }
             }
             let mut answer = DisclosureAnswer::new(&entries, ledger.broker_observation_views());
+            if crate::derivation::pending_deletion(ctx,message)? {
+                answer.limits.push("Projection deletion is pending. No destination burn has been verified here. After a change of source sequencer the projector can confirm the burn using its checked source history.".into());
+            } else if crate::derivation::check_failed(ctx,message)? {
+                answer.limits.push("The projection source could not be checked. The last verified answer expires on its original schedule.".into());
+            }
             if unknown_link_scope {
                 answer.limits.push("It is unknown whether this message was included in a link whose source selection is unavailable here.".into());
             }
@@ -435,49 +440,106 @@ fn unseen_growth(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<crate::EgressGrowt
     Ok(growth)
 }
 
-pub(crate) fn observed_bounds(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-) -> Result<std::collections::BTreeMap<rtk_types::Param, bool>> {
-    use rtk_types::Param;
-    let policy = space::load(ctx.tx, space)?.policy;
-    let marks = crate::facts::marks_in(ctx, space)?;
-    let fresh =
-        |at: Option<rtk_types::Timestamp>, bound| at.is_some_and(|at| at.is_fresh(ctx.now, bound));
-    let kt = fresh(marks.kt_at, policy.kt_max_staleness);
-    let witnessed = marks.kt_witnesses >= policy.witness_k;
-    let burns = fresh(
-        marks.burn.map(|(_, at)| at),
-        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
-    );
-    Ok(std::collections::BTreeMap::from([
-        (Param::KtMaxStaleness, kt),
-        (Param::KtWitnessK, witnessed),
-        (Param::BurnSyncMaxStaleness, burns),
-    ]))
+pub(crate) fn checked_conditions(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<CheckedConditions> {
+    let record = space::load(ctx.tx, space)?;
+    let (epoch, roster) = space::shown_membership(ctx, space)?;
+    let (labels, _) = space::label_inputs(ctx, space, &record.policy, &roster, epoch)?;
+    observe(ctx, &record, &labels)
 }
 
-pub(crate) fn checked_conditions(ctx: &Ctx<'_>, space: SpaceId) -> Result<CheckedConditions> {
-    use rtk_types::Param;
-    let observations = observed_bounds(ctx, space)?;
-    let mut conditions = std::collections::BTreeMap::new();
-    for (&parameter, &holds) in &observations {
-        let name = match parameter {
-            Param::KtMaxStaleness => "fresh KT head",
-            Param::KtWitnessK => "k independent witnesses",
-            // One device being on time cannot establish timely burns by every peer.
-            Param::BurnSyncMaxStaleness if !holds => {
-                "endpoints sync within the configured freshness bound"
-            }
-            _ => continue,
-        };
-        conditions.insert(name.to_owned(), holds);
+pub(crate) fn observe(
+    ctx: &Ctx<'_>,
+    record: &space::SpaceRecord,
+    labels: &rtk_labels::LabelInputs,
+) -> Result<CheckedConditions> {
+    use rtk_labels::labels::DisclosurePath::*;
+    use rtk_types::{Param, defaults};
+    let marks = crate::facts::marks_in(ctx, record.space)?;
+    let mut facts = CheckedConditions::default();
+    if let Some(holds) = ctx.v_quorum {
+        facts.record_v_quorum(holds);
     }
-    Ok(CheckedConditions {
-        conditions,
-        bounds: observations
-            .into_iter()
-            .filter_map(|(bound, holds)| (!holds).then_some(bound))
-            .collect(),
-    })
+    let parameters = &mut facts.parameters;
+    let conditions = &mut facts.conditions;
+    if labels.kt.head_at.is_some() {
+        parameters.insert(Param::KtMaxStaleness, labels.kt.fresh(ctx.now));
+        parameters.insert(
+            Param::KtWitnessK,
+            labels.kt.independent_witnesses >= labels.kt.required_witnesses,
+        );
+    }
+    let decision = rtk_labels::labels::evaluate(labels, ctx.now);
+    for &parameter in &decision.unavailable_bounds {
+        parameters.insert(parameter, false);
+    }
+    for (parameter, name) in [
+        (Param::KtMaxStaleness, "fresh KT head"),
+        (Param::KtWitnessK, "k independent witnesses"),
+    ] {
+        if let Some(&holds) = parameters.get(&parameter) {
+            conditions.insert(name.into(), holds);
+        }
+    }
+    if let Some((_, at)) = marks.burn {
+        let fresh = at.is_fresh(ctx.now, defaults::BURN_SYNC_MAX_STALENESS);
+        parameters.insert(Param::BurnSyncMaxStaleness, fresh);
+        if !fresh {
+            conditions.insert(
+                "endpoints sync within the configured freshness bound".into(),
+                false,
+            );
+        }
+    }
+    if let Some((_, at)) = marks.revocation {
+        parameters.insert(
+            Param::RevocationFeedFreshness,
+            at.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS),
+        );
+    }
+    conditions.insert(
+        "the space remains a direct space".into(),
+        matches!(record.policy.kind, SpaceKind::Direct { .. }),
+    );
+    let open = |path| decision.open_paths.iter().any(|p| p.path == Some(path));
+    // An incomplete roster or a missing declaration cannot certify a closed path.
+    let admission_known = !labels.roster.is_empty()
+        && labels
+            .roster
+            .iter()
+            .all(|m| m.admission.path != crate::label_state::MISSING_ADMISSION);
+    let sequencer = crate::sequencer::key(ctx, record.space)?;
+    if open(FraudulentDevice)
+        || (admission_known
+            && (open(HostSatisfiableAdmission)
+                || crate::operator_labels::observations(ctx, record.space)?
+                    .iter()
+                    .any(|statement| statement.verify(&sequencer).is_ok())))
+    {
+        conditions.insert(
+            "host-independent admission".into(),
+            !open(HostSatisfiableAdmission) && !open(FraudulentDevice),
+        );
+    }
+    if labels.broker_readable || open(HostOperatedPlaintextService) {
+        conditions.insert("no host-operated plaintext path".into(), false);
+    }
+    if labels.operator.declares_release_signer || labels.release_trust_independent {
+        conditions.insert("independent release trust".into(), !open(HostServedClient));
+    }
+    if let Some(posture) =
+        crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
+    {
+        let member = posture.declaration;
+        conditions.insert(
+            "controller separation exists for loosening".into(),
+            member.controller_separation != rtk_types::ControllerSeparation::Cc3,
+        );
+        if member.enforcement == rtk_types::EnforcementClass::X0 {
+            conditions.insert(
+                "the endpoint enforcement class supports the operation".into(),
+                false,
+            );
+        }
+    }
+    Ok(facts)
 }

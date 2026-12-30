@@ -24,6 +24,7 @@ fn message(seq: u64, wake: bool, body: Body) -> BriefingMessage {
         shared: None,
         host_readable: false,
         wake,
+        context_only: false,
         flags: NotificationFlags::default(),
         origin: None,
         body,
@@ -246,4 +247,20 @@ fn what_does_not_fit_is_counted_and_stays_unread() {
             .text
             .contains("- 2 more whose constraints could not be read; do not act on them")
     );
+}
+
+#[test]
+fn assembly_omissions_include_constraint_warning_and_routes() {
+    let text = briefing("short")
+        .render_with_omissions(RUN_LIMIT, 2, 3, 4, 5, 6)
+        .text;
+    for expected in [
+        "2 more, not shown for length; page rtk inbox for content.request and message.space, then rtk request constraints-get before acting",
+        "6 inherited restrictions on omitted requests",
+        "3 more, not shown for length; rtk notice list",
+        "4 more, not shown for length; page rtk state list for space and register, then rtk state read",
+        "5 more, not shown for length; rtk secret list",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
 }

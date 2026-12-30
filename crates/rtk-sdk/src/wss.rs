@@ -35,16 +35,16 @@ impl FrameTransport for WssTransport {
     /// Sends one binary message. The client never drops a pending send, so a partially
     /// flushed message is not left behind.
     async fn send(&mut self, frame: Frame) -> std::result::Result<(), TransportError> {
-        let socket = match &mut self.binding {
-            Binding::Socket(socket) => socket,
-            Binding::Https(http) => return http.send(frame).await,
-        };
         if let Some(previous) = &self.unclosed
             && !frame.is::<rtk_proto::ClientHello>()
         {
             previous.require_expired()?;
             self.unclosed = None;
         }
+        let socket = match &mut self.binding {
+            Binding::Socket(socket) => socket,
+            Binding::Https(http) => return http.send(frame).await,
+        };
         let bytes = if SessionBatch::is(&frame) {
             frame.body
         } else {
@@ -96,6 +96,12 @@ pub struct WssConnector {
 }
 
 impl WssConnector {
+    /// Refresh routing to the same provisioned destination without losing the
+    /// previous HTTPS session's cleanup obligation or the evidence policy.
+    pub fn replace_network(&mut self, network: Network) {
+        self.network = network;
+    }
+
     /// Require broker build evidence before BrokerClient authenticates, on WSS
     /// and HTTPS fallback alike. Neither transport provides attestation today,
     /// so a nonempty requirement refuses the session (§23.2).
@@ -142,7 +148,7 @@ impl Connector for WssConnector {
     }
 
     async fn connect(&mut self) -> Result<(WssTransport, Option<[u8; 32]>)> {
-        // If the HTTP route disappeared, allow a WSS hello, but gate proof
+        // If cleanup failed, allow either binding to send hello, but gate proof
         // on the previous session's expiry. A failed hello retains cleanup.
         let unclosed = match &self.previous {
             Some(previous) if previous.close(&self.network, self.limits).await.is_err() => {
@@ -168,8 +174,7 @@ impl Connector for WssConnector {
                 Binding::Socket(Box::new(socket))
             }
             Err(error)
-                if unclosed.is_none()
-                    && error.first_byte_written
+                if error.first_byte_written
                     && matches!(
                         error.kind,
                         rtk_net::ErrorKind::Transport | rtk_net::ErrorKind::Deadline
@@ -180,6 +185,7 @@ impl Connector for WssConnector {
                     self.destination.clone(),
                     self.limits,
                     &mut exporter,
+                    unclosed.clone(),
                 )
                 .await?;
                 self.previous = Some(previous);

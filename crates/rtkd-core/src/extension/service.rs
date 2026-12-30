@@ -5,13 +5,13 @@
 //! The endpoint process never loads extension code. It authorizes, declares and records; the
 //! child meters and executes.
 use super::catalog::{Catalog, PinnedPackage, grant_name};
-use super::effect::{Admitted, AdmittedGrant, looked_up, perform};
+use super::effect::{Admitted, AdmittedGrant, Looked, looked_up, perform};
 use crate::{
     Error, Result,
     process::ProcessRole,
     supervisor::{ChildSpec, RestartPolicy, RoleHandle, RoleState, Supervisor, SupervisorPlan},
 };
-use rtk_labels::inventory::{Destination, DestinationKind, EgressDeclaration, Placement};
+use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_policy::Right;
 use rtk_proto::{OutcomeStatus, ResultStatus};
 use rtk_sdk::{BrokerClient, EffectRunner, Endpoint};
@@ -52,6 +52,10 @@ const GRANT_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60)
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct State {
     generation: Generation,
+    // An automatic daemon restart can finish already journaled host work.
+    // Removals and swaps retire that permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuations_from: Option<Generation>,
     module_hash: Option<[u8; 32]>,
     checkpoint: Option<InstanceCheckpoint>,
     declared: Vec<Destination>,
@@ -93,7 +97,7 @@ struct Instance {
     supervisor: tokio::sync::Mutex<Option<Supervisor>>,
     role: RoleHandle,
     /// Serializes install, swap and shutdown; an invocation never takes it.
-    lifecycle: tokio::sync::Mutex<()>,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
     live: Mutex<Option<Live>>,
     running: Mutex<Running>,
 }
@@ -179,7 +183,7 @@ pub struct Extensions {
     executable: PathBuf,
     state_dir: PathBuf,
     clock: Arc<dyn rtk_env::Clock>,
-    network: rtk_net::Network,
+    pub(super) network: rtk_net::Network,
     instances: tokio::sync::Mutex<BTreeMap<(SpaceId, String), Arc<Instance>>>,
     /// Whether stale declarations from a previous process were retired.
     recovered: tokio::sync::Mutex<bool>,
@@ -288,7 +292,7 @@ impl Extensions {
         for (space, id) in instances.into_iter().filter(|(_, id)| !owned.contains(id)) {
             if let Err(error) = self.settle(endpoint, client, space, id, &[]).await {
                 clean = false;
-                tracing::warn!(outcome = %error.outcome(), "extension declaration cleanup deferred");
+                rtk_env::log::failure(rtk_env::log::Step::Extension, &error.outcome());
             }
         }
         *recovered = clean;
@@ -392,7 +396,7 @@ impl Extensions {
             .settle(endpoint, client, instance.space, instance.id, keep)
             .await
         {
-            tracing::warn!(outcome = %error.outcome(), "extension declaration cleanup deferred");
+            rtk_env::log::failure(rtk_env::log::Step::Extension, &error.outcome());
         }
     }
 
@@ -455,9 +459,20 @@ impl Extensions {
                 declaration: live.declaration,
             });
         }
+        self.start_instance(endpoint, client, namespace, &instance)
+            .await
+    }
+
+    async fn start_instance(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        namespace: &str,
+        instance: &Instance,
+    ) -> Result<Installation> {
         instance.role.clone().start().await?;
         let result = self
-            .install_locked(endpoint, client, space, namespace, &instance)
+            .install_locked(endpoint, client, namespace, instance)
             .await;
         if result.is_err() {
             // A child that took part in a failed installation is never reused: the next
@@ -471,15 +486,20 @@ impl Extensions {
         &self,
         endpoint: &Endpoint,
         client: &BrokerClient,
-        space: SpaceId,
         namespace: &str,
         instance: &Instance,
     ) -> Result<Installation> {
+        let space = instance.space;
         // The generation is durable before anything is installed under it, so a grant made
         // for an earlier incarnation can never match this one (PRD §16.4).
         let (generation, module_hash, checkpoint) = self
             .update(endpoint, space, instance.id, |state| {
                 state.generation.next().map(|next| {
+                    if state.module_hash.is_some() {
+                        state.continuations_from.get_or_insert(state.generation);
+                    } else {
+                        state.continuations_from = Some(next);
+                    }
                     state.generation = next;
                     (next, state.module_hash, state.checkpoint.clone())
                 })
@@ -625,9 +645,9 @@ pub struct Swapped {
 }
 
 /// What `ext.invoke` returns: the guest's value and tagged output, and the result message that
-/// closed the request.
+/// closed the request. No guest's result where its call took effect and the answer is not available.
 pub struct Invocation {
-    pub result: InvocationResult,
+    pub result: Option<InvocationResult>,
     pub completion: Option<MessageRef>,
 }
 
@@ -938,6 +958,18 @@ impl Extensions {
         // process does not lose it.
         if performed {
             self.settle_effect(endpoint, &instance, request).await;
+            // The guest had no answer to work with, so what it made of that is not the request's.
+            if let Some(completion) = endpoint
+                .result_without_answer(space, request)
+                .await
+                .map_err(domain)?
+            {
+                self.checkpoint(endpoint, &instance).await?;
+                return Ok(Invocation {
+                    result: None,
+                    completion: Some(completion),
+                });
+            }
         }
         let result = match finished {
             Ok(result) => result?,
@@ -957,7 +989,12 @@ impl Extensions {
         };
         if let Ok(logs) = logs {
             for log in logs {
-                tracing::info!(target: "rtk_extension", extension = %instance.id, message = %log);
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Extension,
+                    "extension emitted a diagnostic",
+                    development_detail = log.to_string()
+                );
             }
         }
         // Like the logs above: what the process hands over counts only under a grant this
@@ -1008,7 +1045,10 @@ impl Extensions {
             ));
         }
         kept?;
-        Ok(Invocation { result, completion })
+        Ok(Invocation {
+            result: Some(result),
+            completion,
+        })
     }
 
     /// Replace the running module of `namespace` with another provisioned one (PRD §16.5):
@@ -1203,6 +1243,7 @@ impl Extensions {
             let checkpoint = Self::settled_checkpoint(endpoint, &instance).await?;
             self.update(endpoint, space, instance.id, |state| {
                 state.module_hash = Some(module_hash_now);
+                state.continuations_from = Some(report.generation);
                 state.checkpoint = Some(checkpoint);
             })
             .await?;
@@ -1277,13 +1318,17 @@ impl Extensions {
     /// Whoever runs this endpoint may stop what runs on it: no right in the space is asked for,
     /// and the process has ended before `client`, the broker session, is waited for. Without a
     /// session what it declared stands until this is asked again.
+    ///
+    /// Returns with the instance the requests whose calls it leaves open. Its removal ends only
+    /// what this endpoint may still send for them: another one with the extension installed learns
+    /// nothing of it, and may go on under its own claim (§10.4).
     pub async fn remove(
         &self,
         endpoint: &Endpoint,
         client: impl Future<Output = Result<Arc<BrokerClient>>>,
         space: SpaceId,
         namespace: &str,
-    ) -> Result<RegistrationId> {
+    ) -> Result<(RegistrationId, Vec<RequestId>)> {
         let id = Self::instance_id(endpoint.device(), space, namespace)?;
         let key = (space, namespace.to_owned());
         let instances = self.instances.lock().await;
@@ -1292,6 +1337,7 @@ impl Extensions {
             if held.module_hash.is_none() && held.declared.is_empty() {
                 return Err(Error::refused(Outcome::NotFound, "extension installation"));
             }
+            let open = Self::left_open(endpoint, space, &held).await?;
             // Nothing of it runs. It is forgotten before the map is free for a first
             // installation, which writes its own record; the broker is waited for after that.
             self.forget(endpoint, space, id).await?;
@@ -1306,13 +1352,18 @@ impl Extensions {
                 self.settle_declared(endpoint, &client, space, id, &[])
                     .await
             };
-            return taken_back.await.map_err(still_declared).map(|()| id);
+            return taken_back
+                .await
+                .map_err(still_declared)
+                .map(|()| (id, open));
         };
         drop(instances);
         let lifecycle = instance.lifecycle.lock().await;
         let resume = self.quiesce(&instance).await;
         instance.role.clone().stop().await?;
         *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let open =
+            Self::left_open(endpoint, space, &Self::state(endpoint, space, id).await?).await?;
         self.forget(endpoint, space, id).await?;
         let taken_back = async { self.settle(endpoint, &*client.await?, space, id, &[]).await };
         taken_back.await.map_err(still_declared)?;
@@ -1322,7 +1373,28 @@ impl Extensions {
             let _ = supervisor.shutdown().await;
         }
         drop((resume, lifecycle));
-        Ok(id)
+        Ok((id, open))
+    }
+
+    /// The requests of `state` whose external effect has no known end.
+    async fn left_open(
+        endpoint: &Endpoint,
+        space: SpaceId,
+        state: &State,
+    ) -> Result<Vec<RequestId>> {
+        let runner = EffectRunner::new(endpoint.clone());
+        let mut open = Vec::new();
+        for entry in &state.outstanding {
+            if runner
+                .unreconciled_attempt(space, entry.request)
+                .await
+                .map_err(domain)?
+                .is_some()
+            {
+                open.push(entry.request);
+            }
+        }
+        Ok(open)
     }
 
     /// Forget an instance that no longer runs, so that no start of the daemon installs it again.
@@ -1494,6 +1566,85 @@ impl Extensions {
         Ok(unfinished)
     }
 
+    /// Serialize the continuation with removal and swap. Only the host
+    /// can finish the exact journaled attempt (§10, §16.4). A restarted
+    /// child gets a fresh generation and none of the old guest's handles.
+    pub(super) async fn continuation(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        permit: &rtk_sdk::EffectPermit,
+        admitted: &Admitted,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let space = permit.space;
+        let namespace = admitted.operation.name.namespace();
+        let fenced = || Error::refused(Outcome::Fenced, "extension installation");
+        if admitted.instance != Self::instance_id(permit.executor, space, namespace)? {
+            return Err(fenced());
+        }
+        let id = Self::instance_id(endpoint.device(), space, namespace)?;
+        let eligible = |state: &State| {
+            state.module_hash.is_some()
+                // Only the grant issuer's installation uses this counter.
+                && (permit.executor != endpoint.device()
+                    || (admitted.generation >= state.continuations_from.unwrap_or(state.generation)
+                        && admitted.generation <= state.generation
+                        && state.outstanding.iter().any(|entry| {
+                            entry.request == permit.request && entry.generation == admitted.generation
+                        })))
+        };
+        if !eligible(&Self::state(endpoint, space, id).await?) {
+            return Err(fenced());
+        }
+        self.recover(endpoint, client).await;
+        let instance = self.instance(endpoint.device(), space, namespace).await?;
+        let guard = instance.lifecycle.clone().lock_owned().await;
+        let state = Self::state(endpoint, space, id).await?;
+        if !eligible(&state)
+            || !self
+                .instances
+                .lock()
+                .await
+                .get(&(space, namespace.to_owned()))
+                .is_some_and(|held| Arc::ptr_eq(held, &instance))
+        {
+            return Err(fenced());
+        }
+        if instance.running().is_none() {
+            if instance
+                .live
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                return Err(fenced());
+            }
+            let principal = endpoint
+                .identity()
+                .await
+                .map_err(domain)?
+                .certificate
+                .statement
+                .principal;
+            require_install_right(endpoint, space, principal).await?;
+            self.start_instance(endpoint, client, namespace, &instance)
+                .await?;
+        }
+        let live = instance.running().ok_or_else(fenced)?;
+        if Some(live.package.pin) != state.module_hash
+            || live
+                .package
+                .package
+                .manifest
+                .operation(&admitted.operation.name)
+                .map_err(domain)?
+                != &admitted.operation
+        {
+            return Err(fenced());
+        }
+        Ok(guard)
+    }
+
     /// The provisioned operation `name`, if its outcomes can be looked up.
     pub(crate) fn e2_operation(&self, name: &str) -> Option<&rtk_wasm::OperationDescriptor> {
         let name: rtk_types::ExtensionKind = name.parse().ok()?;
@@ -1509,9 +1660,10 @@ impl Extensions {
         &self,
         operation: &rtk_wasm::OperationDescriptor,
         permit: &rtk_sdk::EffectPermit,
-        never_started: bool,
-    ) -> Option<rtk_sdk::Shown> {
-        looked_up(&self.network, operation, permit, never_started).await
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+    ) -> Looked {
+        looked_up(self, operation, permit, endpoint, client).await
     }
 
     /// Stop every instance and retire what it declared. A declaration that cannot be retired
@@ -1537,7 +1689,7 @@ impl Extensions {
                     ))
                 });
                 if let Err(error) = retired {
-                    tracing::warn!(outcome = %error.outcome(), "extension declaration retained for cleanup");
+                    rtk_env::log::failure(rtk_env::log::Step::Extension, &error.outcome());
                 }
             }
         }
@@ -1642,49 +1794,13 @@ async fn declare(
     added: &[Destination],
     persists_plaintext_to_disk: bool,
 ) -> Result<()> {
-    let info = endpoint.space_info(space).await.map_err(domain)?;
-    let identity = endpoint.identity().await.map_err(domain)?;
-    let own = endpoint
-        .gateway_inventories(space)
-        .await
-        .map_err(domain)?
-        .into_iter()
-        .find(|inventory| inventory.declaration.statement.device == endpoint.device());
-    let now = endpoint.now();
-    let mut declaration = own.map_or_else(
-        || EgressDeclaration {
-            space,
-            member: identity.certificate.statement.principal,
-            device: endpoint.device(),
-            policy_generation: info.policy_generation,
-            issued_at: now,
-            refresh_interval: rtk_types::DurationMs::from_days(1),
-            destinations: Vec::new(),
-            persists_plaintext_to_disk: false,
-            user_backup: false,
-            backup_includes_custodian_keys: false,
-            unmediated_paths: Vec::new(),
-            unknown_paths: Vec::new(),
-        },
-        |inventory| inventory.declaration.statement,
-    );
-    declaration.policy_generation = info.policy_generation;
-    declaration.issued_at = now;
-    declaration.persists_plaintext_to_disk |= persists_plaintext_to_disk;
-    declaration
-        .destinations
-        .retain(|kept| !removed.iter().any(|old| old.id == kept.id));
-    for item in added {
-        if !declaration
-            .destinations
-            .iter()
-            .any(|kept| kept.id == item.id)
-        {
-            declaration.destinations.push(item.clone());
-        }
-    }
     let outbox = endpoint
-        .publish_egress_declaration(declaration, None)
+        .update_egress_destinations(
+            space,
+            removed.iter().map(|d| d.id).collect(),
+            added.to_vec(),
+            persists_plaintext_to_disk,
+        )
         .await
         .map_err(domain)?;
     client

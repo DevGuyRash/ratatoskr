@@ -116,6 +116,7 @@ async fn sdk_wss_batches_interoperate_with_the_real_broker_and_replays_are_refus
                         space,
                         epoch: 0,
                         policy: SpacePolicy::new_private(alice.principal),
+                        retention: None,
                     },
                 )
                 .unwrap(),
@@ -187,6 +188,7 @@ async fn start_broker(
             link_webhook_log_retention: "test lifetime".into(),
             join_request_retention: "test lifetime".into(),
             call_metadata_retention: "test lifetime".into(),
+            encryption_layer: None,
             at_rest_encryption: "test fixture only".into(),
             backup_retention_days: None,
             legal_demand_policy: "test fixture only".into(),
@@ -247,6 +249,8 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         .unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            enrollment_passkey: None,
+            home_nonce: None,
             principal_id: principal,
             kind: PrincipalKind::Agent,
             org: pki.org,
@@ -315,11 +319,13 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         space: SpaceId::from_bytes([50; 16]),
         epoch: 0,
         policy: SpacePolicy::new_private(principal),
+        retention: None,
     };
     let right = SpaceCreate {
         space: SpaceId::from_bytes([51; 16]),
         epoch: 0,
         policy: SpacePolicy::new_private(principal),
+        retention: None,
     };
     let (a, b) = tokio::join!(
         client.request::<_, SpaceCreated>(&left, WAIT),
@@ -343,6 +349,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         space: SpaceId::from_bytes([52; 16]),
         epoch: 0,
         policy: SpacePolicy::new_private(PrincipalId::from_bytes([53; 16])),
+        retention: None,
     };
     assert_eq!(
         client
@@ -647,6 +654,12 @@ async fn two_devices_take_one_view_through_the_real_broker() {
     assert_eq!(
         loser.body(message).await.unwrap_err().outcome(),
         Outcome::TargetBurned
+    );
+    let proof = loser.view_tombstone(message).await.unwrap().unwrap();
+    assert_eq!(proof.views.len(), 1);
+    assert_ne!(
+        proof.views[0].statement.issuer(),
+        proof.deletion.statement.issuer()
     );
     for client in shared.clients {
         client.close().await;

@@ -9,6 +9,17 @@ use rtk_types::{DurationMs, HasOutcome, Outcome};
 /// bytes, keys or sealed content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BrokerError {
+    /// An older primary cannot be served, even in read-only mode.
+    #[error("{}", rtk_store::StoreError::IncompatiblePrimary)]
+    IncompatiblePrimary,
+    /// An embedded sequencer must not run as another computer's copy (§4.4, §5.1).
+    #[error(
+        "This personal broker belongs to another machine. Running both copies can create conflicting histories. Restore the original machine identity or enroll a separate device in a fresh directory. --restored cannot transfer device keys."
+    )]
+    OtherMachine,
+    /// Another startup changed the partner recovery during inspection.
+    #[error("fenced: another start began or finished this recovery. Start again")]
+    RecoveryFenced,
     /// A typed refusal from a decision (policy, wake, sequencing, journal, storage).
     #[error("{0}")]
     Refused(Outcome),
@@ -21,6 +32,16 @@ pub enum BrokerError {
     /// The broker could not complete the operation and nothing took effect.
     #[error("failed: {0}")]
     Failed(&'static str),
+    /// A returned partner copy stops before a promised journal position.
+    #[error(
+        "journal-unavailable: {kind} {scope:?} missing or invalid at position {position} (expected through {end})"
+    )]
+    MirrorGap {
+        kind: &'static str,
+        scope: rtk_proto::Scope,
+        position: u64,
+        end: u64,
+    },
     /// The configuration is unusable; the broker does not start.
     #[error("configuration: {0}")]
     Config(String),
@@ -52,15 +73,26 @@ impl BrokerError {
 impl HasOutcome for BrokerError {
     fn outcome(&self) -> Outcome {
         match self {
+            BrokerError::MirrorGap { .. } => Outcome::JournalUnavailable,
+            BrokerError::IncompatiblePrimary => Outcome::CapabilityAbsent,
+            BrokerError::OtherMachine => Outcome::PolicyDenied,
+            BrokerError::RecoveryFenced => Outcome::Fenced,
             BrokerError::Refused(outcome) => outcome.clone(),
             BrokerError::Overloaded { .. } => Outcome::Overloaded,
             BrokerError::Failed(_) | BrokerError::Config(_) => Outcome::Failed,
         }
     }
+
+    fn explanation(&self) -> Option<String> {
+        matches!(self, Self::IncompatiblePrimary).then(|| self.to_string())
+    }
 }
 
 impl From<rtk_store::StoreError> for BrokerError {
     fn from(error: rtk_store::StoreError) -> Self {
+        if matches!(error, rtk_store::StoreError::IncompatiblePrimary) {
+            return Self::IncompatiblePrimary;
+        }
         if matches!(error, rtk_store::StoreError::E1Unavailable) {
             tracing::warn!(%error, "refusing operation requiring E1");
         }

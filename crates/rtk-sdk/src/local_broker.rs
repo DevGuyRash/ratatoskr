@@ -36,7 +36,16 @@ pub fn key(directory: &Path) -> Result<VerifyingKey> {
 /// The key transparency this broker hosts, for its own members to pin (§5.1, §7.6). Nobody else
 /// observes the log, so it counts no witness: spaces on it are at most `sealed`.
 pub fn kt_trust(directory: &Path) -> Result<crate::KtTrust> {
-    let keys = keys(directory)?;
+    trust_from_keys(&keys(directory)?)
+}
+
+/// Read the public identity of an existing installation without creating any files.
+pub fn existing_identity(directory: &Path) -> Result<(VerifyingKey, crate::KtTrust)> {
+    let keys = rtk_broker::BrokerKeys::load(directory, rtk_broker::KT_KEY_NAME).map_err(domain)?;
+    Ok((keys.verifying_key(), trust_from_keys(&keys)?))
+}
+
+fn trust_from_keys(keys: &rtk_broker::BrokerKeys) -> Result<crate::KtTrust> {
     Ok(crate::KtTrust {
         origin: rtk_broker::KT_ORIGIN.into(),
         log_key: keys.transparency_key(),
@@ -106,18 +115,26 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     #[derive(Default, serde::Deserialize, serde::Serialize)]
     #[serde(deny_unknown_fields)]
     struct Storage {
+        progress_dir: Option<String>,
+        encryption_layer: Option<rtk_kt::EncryptionLayer>,
         at_rest_encryption: Option<String>,
         backup_retention_days: Option<u64>,
     }
-    let storage: Storage = match std::fs::read_to_string(directory.join("storage.toml")) {
+    let mut storage: Storage = match std::fs::read_to_string(directory.join("storage.toml")) {
         Ok(text) => toml::from_str(&text).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Storage::default(),
         Err(error) => return Err(io(error)),
     };
+    let progress = storage
+        .progress_dir
+        .take()
+        .map_or_else(String::new, |root| {
+            format!("progress_dir = {}\n", toml::Value::String(root))
+        });
     let storage = toml::to_string(&storage).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
-         [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n\
+         [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n{progress}\
          [store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
          {journal}\n\
          [trust]\nanchors = [\"trust.rce\"]\n\
@@ -316,10 +333,37 @@ impl Endpoint {
         .await
     }
 
+    /// A row that a version which does not know the kind of `frame`'s notice kept ahead of the cursor.
+    #[cfg(feature = "test-support")]
+    pub async fn keep_as_unknown_notice(&self, frame: rtk_proto::Frame) -> Result<()> {
+        let annotation = frame.open::<rtk_broker::wire::NoticeDeliver>()?.annotation;
+        self.run_changed(move |ctx| {
+            let item = crate::receive::Sequenced::UnknownNotice {
+                annotation,
+                frame: Box::new(frame),
+            };
+            crate::receive::take(ctx, item).map(drop)
+        })
+        .await
+    }
+
     /// Publish a new space to its authenticated sequencer. The broker's private-space
     /// constructor owns initial header authority (including creation's administrative right);
     /// the endpoint retains its stricter MLS policy and the authenticated membership lock.
+    ///
+    /// Where that fails, the space waits by itself: [`Endpoint::unpublished_spaces`] names it, and
+    /// the broker is asked nothing about it until a later call publishes it.
     pub async fn publish_space(&self, client: &BrokerClient, space: SpaceId) -> Result<()> {
+        let published = self.publish_to_broker(client, space).await;
+        if let Err(error) = &published {
+            let outcome = error.outcome();
+            self.run(move |ctx| crate::native_broker::not_published(ctx, space, &outcome))
+                .await?;
+        }
+        published
+    }
+
+    async fn publish_to_broker(&self, client: &BrokerClient, space: SpaceId) -> Result<()> {
         let elsewhere = self
             .run(move |ctx| Ok(crate::sequencer::partner(ctx.tx, space)?.is_some()))
             .await?;
@@ -337,9 +381,11 @@ impl Endpoint {
                     space,
                     epoch: info.epoch,
                     policy,
+                    retention: Some(record.policy.envelope()?.retention),
                 })
             })
             .await?;
+        rtk_env::failpoint!(&format!("endpoint.publish.{space}"))?;
         let first = request.policy.generation;
         // A broker cluster electing a leader refuses with `fenced` before it writes anything
         // (§18.3). Creating the same space again is idempotent, so wait for the election.
@@ -466,8 +512,10 @@ pub(crate) fn project_rights(
                 )?;
             }
             if may
-                && (matches!(name, rights::BURN | rights::ADMIN | rights::SEND)
-                    || level != rtk_types::WakeLevel::None)
+                && (matches!(
+                    name,
+                    rights::BURN | rights::ADMIN | rights::SEND | rights::ROLE_EDIT
+                ) || level != rtk_types::WakeLevel::None)
                 && let Some(end) = record.policy.runs_out(*principal, names, ctx.now)
             {
                 expires

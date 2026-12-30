@@ -39,6 +39,14 @@ pub async fn apply(
     let Ok(identity) = endpoint.identity().await else {
         return Ok(());
     };
+    let path = founder.state_directory().join("approved-destinations.rce");
+    if let Some(bytes) = crate::partners::read(&path)? {
+        let signed = rtk_codec::from_slice(&bytes).map_err(domain)?;
+        endpoint
+            .install_org_destinations(signed)
+            .await
+            .map_err(domain)?;
+    }
     let credential = &identity.credential.statement;
     if credential.kind != PrincipalKind::Agent {
         return Ok(());
@@ -52,13 +60,20 @@ pub async fn apply(
     }
     // What changed since the last round may decide what waits.
     endpoint.reconsider_airlock().await;
+    if !crate::identity::founded_org(founder, credential.org).await? {
+        endpoint.install_reference_consent().await.map_err(domain)?;
+        // A missing review or an unavailable authority never falls back to a local key.
+        if runtime.enrollment().is_ok()
+            && let Err(error) = crate::roles::enrollment::renew_consent(runtime).await
+        {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization did not renew this agent's consent");
+        }
+        return Ok(());
+    }
     let Some(manifest) = endpoint.consent_to_issue().await.map_err(domain)? else {
         return Ok(());
     };
     let first = manifest.base_version.is_none();
-    if first && !crate::identity::founded_org(founder, credential.org).await? {
-        return endpoint.install_reference_consent().await.map_err(domain);
-    }
     match sign(runtime, manifest).await? {
         Some(statement) => endpoint.issue_consent(statement).await,
         None if first => endpoint.install_reference_consent().await,
@@ -158,6 +173,8 @@ pub struct Request {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Step {
+    /// Replace the history of consent with a restrictive starting point.
+    Reset { code: Option<String> },
     /// Show the version in force, or approve it with the code it was shown with.
     Review { code: Option<String> },
     /// Refuse a principal from now on.
@@ -176,6 +193,29 @@ pub enum Step {
         sender: PrincipalId,
         code: Option<String>,
     },
+}
+
+/// The signed text follows the same note-to-self routes as local blocks.
+pub(crate) async fn unreached(endpoint: &rtk_sdk::Endpoint) -> Option<String> {
+    match endpoint.devices_without_blocks().await {
+        Ok(devices) if devices.is_empty() => None,
+        Ok(devices) => {
+            let names = devices.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            Some(format!("These devices share no note-to-self with this one and will not receive the text of the change: {names}. Give them the signed statement or add them to the note-to-self."))
+        }
+        Err(_) => Some("Could not check which devices share this note-to-self. Other devices may need the signed statement.".into()),
+    }
+}
+
+pub(crate) fn unread_notice(ids: &[rtk_types::ProposalId]) -> String {
+    let changes = ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "This device cannot read these consent changes already in force: {changes}. Bring another device online in the shared note-to-self or provide the signed text before reviewing the rules. If the text is lost, preview a new list with `rtk consent reset`."
+    )
 }
 
 /// `rtk consent block`: refuse `other` at once and in everything it could ask of `runtime`, on
@@ -243,6 +283,66 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
     })
 }
 
+/// Reconstruct a narrow starting point even when every earlier opening
+/// was lost. An empty list would fall back to default allowances (§12.9).
+pub(crate) async fn reset(runtime: &EndpointRuntime, code: Option<&str>) -> Result<Loosening> {
+    use ConsentAction::*;
+    let endpoint = runtime.endpoint();
+    let client = runtime.sequencer().await?;
+    endpoint.sync_identity(&client).await.map_err(domain)?;
+    let follows = endpoint.last_consent_statement().await.map_err(domain)?;
+    let mut rules = endpoint
+        .consent_manifest(runtime.principal())
+        .await
+        .map_err(domain)?
+        .map(|held| held.statement.rules)
+        .unwrap_or_default();
+    rules.retain(|rule| rule.decision() == ConsentDecision::Deny);
+    for action in [
+        Contact,
+        Admission,
+        Wake,
+        Mention,
+        ReplyNotification,
+        Dispatch,
+        Secrets,
+        Derivatives,
+        Observation,
+        SpacePosture,
+    ] {
+        // A new blanket denial of contact or admission would also withdraw
+        // prior joins. Ask on new requests and preserve explicit denials.
+        let decision = match action {
+            Contact | Admission => ConsentDecision::Ask,
+            _ => ConsentDecision::Deny,
+        };
+        let rule = rtk_proto::ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            decision,
+            None,
+            ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )
+        .map_err(domain)?;
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    let manifest = ConsentManifest {
+        principal: runtime.principal(),
+        version: 1,
+        base_version: None,
+        rules,
+        issued_at: endpoint.now(),
+    };
+    let body = ControllerStatementBody::ConsentReset { follows, manifest };
+    sign_shown(runtime, body, code).await
+}
+
 /// `rtk consent widen`: let others do more again with what this principal sends in `space` than it
 /// last decided (§12.9 `consent:loosen`). Without the code it shows what that means. With it, the
 /// controller keys this machine holds sign exactly that, and it counts from its place in the space.
@@ -251,7 +351,7 @@ pub(crate) async fn widen(
     space: rtk_types::SpaceId,
     value: rtk_proto::DerivativeValue,
     code: Option<&str>,
-) -> Result<Option<(rtk_types::ProposalId, String)>> {
+) -> Result<(Option<(rtk_types::ProposalId, String)>, &'static str)> {
     let endpoint = runtime.endpoint();
     let body = match endpoint.derivative_widening(space, value).await {
         Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => {
@@ -268,11 +368,10 @@ pub(crate) async fn widen(
         }
         body => body.map_err(domain)?,
     };
-    match sign_shown(runtime, body, &(space, value), code).await? {
-        Loosening::Shown(id, text) => return Ok(Some((id, text))),
-        Loosening::Signed(decision) => loosen(runtime, *decision).await?,
-    };
-    Ok(None)
+    match sign_shown(runtime, body, code).await? {
+        Loosening::Shown(id, text) => Ok((Some((id, text)), WIDENED)),
+        Loosening::Signed(decision) => Ok((None, loosen(runtime, *decision).await?)),
+    }
 }
 
 /// `rtk consent allow-pull`: let mentions by `sender` reach this agent in threads of `space` that it
@@ -293,7 +392,7 @@ pub(crate) async fn allow_pull(
     }
     let body = endpoint.mention_pull_statement(space, sender).await;
     let body = body.map_err(domain)?;
-    match sign_shown(runtime, body, &(space, sender), code).await? {
+    match sign_shown(runtime, body, code).await? {
         Loosening::Shown(id, text) => return Ok(Some((id, text))),
         Loosening::Signed(decision) => loosen(runtime, *decision).await?,
     };
@@ -301,60 +400,100 @@ pub(crate) async fn allow_pull(
 }
 
 /// What a person's step about a loosening came to.
-enum Loosening {
+pub(crate) enum Loosening {
     /// What it means, under the ID and with the code or the way to sign it.
     Shown(rtk_types::ProposalId, String),
     /// They repeated it with the code: signed with the controller keys this machine holds.
     Signed(Box<SignedControllerStatement>),
 }
 
-/// Show `body`, or sign it once `code` names it. The code also holds for the same decision with a
-/// later end, and for no other: `about` and the decision it replaces are in it.
+/// Separate local instructions from the exact decision being approved.
+fn preview(hints: &str, decision: &str, code: Option<&str>) -> String {
+    match code {
+        Some(code) => format!(
+            "Local hints only (not covered by the code). Verify the IDs independently.\n{hints}\n\nDecision covered by the code:\n{decision}\nCode: {code}"
+        ),
+        None => format!(
+            "Decision to review on the signing device:\n{decision}\n\nLocal signing instructions:\n{hints}"
+        ),
+    }
+}
+
+/// A preview and its confirmation have different signing times. Bind
+/// the lifetime from confirmation, never a moving estimate of an end.
 async fn sign_shown(
     runtime: &EndpointRuntime,
     body: ControllerStatementBody,
-    about: &impl serde::Serialize,
     code: Option<&str>,
 ) -> Result<Loosening> {
     let endpoint = runtime.endpoint();
-    let (ControllerStatementBody::DerivativeLoosen { base, .. }
-    | ControllerStatementBody::MentionPull { base, .. }) = &body
-    else {
-        return Err(Error::malformed("loosening"));
+    let set = endpoint.controller_set().await.map_err(domain)?;
+    let reset = matches!(body, ControllerStatementBody::ConsentReset { .. });
+    // Whoever calls an installed service holds the same credential as its agents (§17.5).
+    let keys = if runtime.is_installed() {
+        Vec::new()
+    } else {
+        crate::second_device::held_in(runtime, &set)?
     };
+    let immediate = rtk_identity::effective_without_window(&set, &body, keys.len());
+    let here = immediate
+        || (keys.len() == 1
+            && (reset || matches!(body, ControllerStatementBody::DerivativeLoosen { .. })));
+    let mut decision = format!("Principal {}.\n", runtime.principal());
+    let mut stable = body.clone();
+    match &mut stable {
+        ControllerStatementBody::MentionPull {
+            space,
+            sender,
+            device,
+            base,
+            expiry,
+        } if here => {
+            let days = rtk_sdk::PULL_LIFETIME.as_millis() / DAY;
+            *expiry = Timestamp::from_millis(0);
+            decision.push_str(&format!("Replace decision {base}. Let mentions by principal {sender} reach device {device} in threads of space {space} that it does not follow for {days} days from confirmation. Other mention and wake rules still apply.\n"));
+        }
+        ControllerStatementBody::ConsentReset { manifest, .. } => {
+            manifest.issued_at = Timestamp::from_millis(0);
+            decision.push_str(&rtk_policy::render_statement_body(&body).map_err(domain)?);
+        }
+        ControllerStatementBody::DerivativeLoosen { .. }
+        | ControllerStatementBody::MentionPull { .. } => {
+            decision.push_str(&rtk_policy::render_statement_body(&body).map_err(domain)?);
+        }
+        _ => return Err(Error::malformed("consent decision")),
+    }
+    if here && !immediate {
+        decision.push_str("One controller key proposes this change. It can take effect only after the objection window (normally 72 hours) if nobody vetoes it.\n");
+    }
     let digest = rtk_proto::tagged_digest(
         "ratatoskr.daemon.consent-loosening",
-        &(runtime.principal(), about, base),
+        &(runtime.principal(), &stable, &set, immediate, &decision),
     )
     .map_err(domain)?;
     let expected = crate::ceremony::short_code(&digest);
-    let set = endpoint.controller_set().await.map_err(domain)?;
-    // Whoever calls an installed service holds the same credential as its agents (§17.5).
-    let mut keys = if runtime.is_installed() {
-        Vec::new()
-    } else {
-        crate::second_device::held(runtime)?
-    };
-    keys.retain(|key| set.keys().contains(&crate::second_device::material(key)));
-    let here = rtk_identity::effective_without_window(&set, &body, keys.len());
     let statement = ControllerStatement {
         principal: runtime.principal(),
         body,
         signed_at: endpoint.now(),
     };
     let Some(code) = code else {
-        let mut text = rtk_policy::render_statement(&statement).map_err(domain)?;
+        let mut hints = String::new();
+        if reset && let Some(warning) = unreached(endpoint).await {
+            hints.push_str(&warning);
+            hints.push('\n');
+        }
         if here {
-            text.push_str(&format!(
-                "It is signed with keys on this machine, which every program of your account can use.\nCode: {expected}"
-            ));
+            hints.push_str("It is signed with keys on this machine, which every program of your account can use.");
         } else {
+            let command = if reset { "replace" } else { "loosen" };
             let body = serde_json::to_string(&statement.body)
                 .map_err(|_| Error::malformed("statement"))?;
-            text.push_str(&format!(
-                "It is signed on the device that holds the controller keys, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{body}\nSave what it prints after your confirmation, bring it here, and run `rtk consent loosen --args @FILE`, with the same `--agent` as now."
+            hints.push_str(&format!(
+                "It is signed on the device that holds the controller keys, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{body}\nSave what it prints after your confirmation, bring it here, and run `rtk consent {command} --args @FILE`, with the same `--agent` as now."
             ));
         }
+        let text = preview(&hints, &decision, here.then_some(expected.as_str()));
         return Ok(Loosening::Shown(rtk_sdk::proposal_id(&digest), text));
     };
     if !here {
@@ -368,16 +507,26 @@ async fn sign_shown(
             "the code does not belong to this decision, or something else was decided since",
         ));
     }
+    let statement = if immediate && !reset {
+        statement
+    } else {
+        ControllerStatement {
+            body: statement
+                .body
+                .sealed(&mut rand_core::OsRng)
+                .map_err(domain)?,
+            ..statement
+        }
+    };
     SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
         .map(|decision| Loosening::Signed(Box::new(decision)))
         .map_err(domain)
 }
 
-/// Whether `body` is a loosening that [`loosen`] puts in force, and no authority event of the
-/// identity journal.
+/// Whether [`loosen`] handles this decision, including a sealed window proposal.
 pub(crate) fn decided_here(body: &ControllerStatementBody) -> bool {
     matches!(
-        body,
+        body.opened(),
         ControllerStatementBody::DerivativeLoosen { .. }
             | ControllerStatementBody::MentionPull { .. }
     )
@@ -397,9 +546,26 @@ pub(crate) async fn loosen(
             .map_err(domain)?;
         return Ok(PULLED);
     }
+    let client = runtime.sequencer().await?;
+    if matches!(
+        decision.statement.body,
+        ControllerStatementBody::ConsentSealed(_)
+    ) && decision.signatures.len() < 2
+    {
+        return match endpoint
+            .submit_controller_statement(&client, decision)
+            .await
+            .map_err(domain)?
+        {
+            rtk_sdk::ControllerWrite::Pending(_) => Ok(
+                "proposed. The narrower decision stands during the objection window. A veto or another projection cancels this change",
+            ),
+            rtk_sdk::ControllerWrite::Applied => Ok("approved for publication in the space"),
+            _ => Err(Error::denied("the proposed decision did not take effect")),
+        };
+    }
     let id = endpoint.widen_derivative_consent(decision).await;
     let id = id.map_err(domain)?;
-    let client = runtime.sequencer().await?;
     client
         .wait_accepted(id, BROKER_WAIT)
         .await
@@ -416,6 +582,13 @@ pub(crate) async fn review(
     code: Option<&str>,
 ) -> Result<Option<(rtk_types::ProposalId, String)>> {
     let endpoint = runtime.endpoint();
+    let unread = endpoint.unread_consent().await.map_err(domain)?;
+    if !unread.is_empty() {
+        return Err(Error::Explained {
+            outcome: Outcome::PolicyInputStale,
+            reason: unread_notice(&unread),
+        });
+    }
     let identity = endpoint.identity().await.map_err(domain)?;
     if identity.credential.statement.kind != PrincipalKind::Agent {
         return Err(Error::refused(
@@ -424,18 +597,29 @@ pub(crate) async fn review(
         ));
     }
     let shown = endpoint.consent_under_review().await.map_err(domain)?;
+    let events = endpoint
+        .identity_events(runtime.principal())
+        .await
+        .map_err(domain)?;
+    let waiting: Vec<_> = events.pending().map(|record| record.digest).collect();
+    let decision = render(&shown, &events, runtime.enrollment().is_ok());
     let digest = rtk_proto::tagged_digest(
         "ratatoskr.daemon.consent-review",
-        &(&shown.manifest, &shown.policy),
+        &(
+            &shown.manifest,
+            &shown.policy,
+            &shown.review,
+            waiting,
+            &decision,
+        ),
     )
     .map_err(domain)?;
     let expected = crate::ceremony::short_code(&digest);
     let Some(code) = code else {
-        let events = endpoint.identity_events(runtime.principal()).await;
-        let events = events.map_err(domain)?;
         // The agent whose consent it is holds the same credential on a system install (§17.5), and
         // without a controller key there is nothing here to sign with.
-        let approve = if runtime.is_installed() || !holds_controller(runtime).await? {
+        let here = !runtime.is_installed() && holds_controller(runtime).await?;
+        let approve = if !here {
             let next = endpoint
                 .consent_approved_again(shown.manifest.clone())
                 .await;
@@ -445,11 +629,32 @@ pub(crate) async fn review(
                 "It is approved on the device that holds the controller key, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{next}\nSave what it prints after your confirmation, bring it here, and run `rtk consent replace --args @FILE`."
             )
         } else {
-            format!(
-                "It is your own review of your own version, made on a machine your agents share.\nCode: {expected}"
-            )
+            "It is your own review of your own version, made on a machine your agents share."
+                .to_owned()
         };
-        let text = render(&shown, &events, endpoint.now(), &approve);
+        let now = endpoint.now();
+        let timing = match &shown.review {
+            _ if runtime.enrollment().is_ok() => "Automatic renewal requires the organization's approval service and a matching security owner review within 90 days. Bridge opt-ins do not renew.\n".to_owned(),
+            Some(review) if review.due() >= now => format!(
+                "The allowances renew themselves for another {} days, and the last renewal can run up to 30 days longer. A bridge opt-in does not renew.\n",
+                review.due().saturating_since(now).as_millis() / DAY
+            ),
+            Some(_) => {
+                "The last review has lapsed. Allowances no longer renew themselves.\n".to_owned()
+            }
+            None => String::new(),
+        };
+        let mut timing = timing;
+        for (index, rule) in shown.manifest.rules.iter().enumerate() {
+            if rule.expiry().is_some_and(|end| end < now) {
+                timing.push_str(&format!("Rule {} has lapsed.\n", index + 1));
+            }
+        }
+        let text = preview(
+            &format!("{timing}{approve}"),
+            &decision,
+            here.then_some(expected.as_str()),
+        );
         return Ok(Some((rtk_sdk::proposal_id(&digest), text)));
     };
     if runtime.is_installed() {
@@ -481,8 +686,7 @@ pub(crate) async fn review(
 fn render(
     shown: &ConsentUnderReview,
     events: &rtk_identity::IdentityState,
-    now: Timestamp,
-    approve: &str,
+    remote: bool,
 ) -> String {
     use std::fmt::Write;
     let signed = shown.review.is_some();
@@ -504,14 +708,9 @@ fn render(
             limits.push_str(", but introductions wait until you approve this version");
         }
         let named = rtk_policy::RuleRef::from_rule(rule);
-        let end = match rule.expiry() {
-            Some(end) if end < now => ", lapsed".to_owned(),
-            Some(end) => format!(
-                ", {} days left",
-                end.saturating_since(now).as_millis() / DAY
-            ),
-            None => String::new(),
-        };
+        let end = rule
+            .expiry()
+            .map_or_else(String::new, |end| format!(", until {}", end.rfc3339()));
         let _ = writeln!(
             text,
             "  {:?} {:?} by {} ({}){limits}{end}",
@@ -532,7 +731,8 @@ fn render(
         "Consent of {}, version {}.\nRules in force:\n",
         shown.manifest.principal, shown.manifest.version
     );
-    for held in &shown.manifest.rules {
+    for (index, held) in shown.manifest.rules.iter().enumerate() {
+        let _ = write!(text, "{}.", index + 1);
         rule(&mut text, held);
     }
     text.push_str("Rules that accept more than the release's reference:\n");
@@ -573,32 +773,40 @@ fn render(
                 .collect(),
         );
     }
-    text.push_str(&match &shown.review {
-        Some(review) if review.due() >= now => format!(
-            "The allowances renew themselves for another {} days, and the last renewal can run up to 30 days longer. A bridge opt-in does not renew.\n",
-            review.due().saturating_since(now).as_millis() / DAY
-        ),
-        Some(_) => {
-            "The last review is over 90 days old: the allowances no longer renew themselves.\n"
-                .to_owned()
+    match &shown.review {
+        Some(review) if remote => {
+            let _ = writeln!(
+                text,
+                "Last recorded approval {}. This date alone does not authorize renewal.",
+                review.reviewed_at.rfc3339()
+            );
         }
-        None => "No controller has signed this version: its allowances end without renewal.\n"
-            .to_owned(),
-    });
+        Some(review) => {
+            let _ = writeln!(
+                text,
+                "Last approved {}. Renewal ends {}.",
+                review.reviewed_at.rfc3339(),
+                review.due().rfc3339()
+            );
+        }
+        None => text.push_str(
+            "No controller has signed this version. Its allowances end without renewal.\n",
+        ),
+    }
     for record in events.pending() {
         let rtk_identity::StatementState::Pending(change) = &record.state else {
             continue;
         };
-        let days = change
-            .window_ends
-            .saturating_since(now)
-            .as_millis()
-            .div_ceil(DAY);
-        let (what, rules) = match &record.statement.statement.body {
+        let (what, rules) = match record.statement.statement.body.opened() {
             ControllerStatementBody::ConsentLoosen(next)
-            | ControllerStatementBody::ConsentReplace(next) => {
+            | ControllerStatementBody::ConsentReplace(next)
+            | ControllerStatementBody::ConsentReset { manifest: next, .. } => {
                 ("these rules replace the ones above", next.rules.as_slice())
             }
+            ControllerStatementBody::ConsentSealed(_) => (
+                "a change of these rules that this device cannot read yet",
+                &[][..],
+            ),
             ControllerStatementBody::BridgeOptIn { .. } => ("a bridge opt-in is added", &[][..]),
             ControllerStatementBody::ControllerChange { .. } => {
                 ("the controller keys of this principal change", &[][..])
@@ -610,15 +818,18 @@ fn render(
         };
         let _ = writeln!(
             text,
-            "Signed already, and in force within {days} days unless vetoed: {what}."
+            "Pending {} takes effect {} unless vetoed. Then {what}.",
+            rtk_sdk::proposal_id(&record.digest),
+            change.window_ends.rfc3339()
         );
         for waiting in rules {
             rule(&mut text, waiting);
         }
     }
-    let _ = write!(
-        text,
-        "Approving renews these rules, except bridge opt-ins, for another 90 days, the last time for up to 30 days more. {approve}"
-    );
+    if remote {
+        text.push_str("Approving here extends allowances for up to 30 days. Automatic renewal requires the organization's current review. Bridge opt-ins keep their original expiry.");
+    } else {
+        text.push_str("Approving renews these rules, except bridge opt-ins, for another 90 days, the last time for up to 30 days more.");
+    }
     text
 }

@@ -25,6 +25,10 @@ use std::{
 };
 use support::{Daemon, completed};
 
+/// What a person who recovers reads of the people they had blocked (§12.9).
+const BLOCKS_GONE: &str =
+    "If you have neither, your blocks are gone: people you had blocked can reach you again";
+
 /// The admission of `daemon`'s device with `code`, and the code that replaces it. Nothing signed
 /// with the old code is out before the new one was shown.
 async fn authorize(
@@ -36,7 +40,9 @@ async fn authorize(
     let request = done(daemon, &["enroll", "--recover", principal]).await;
     let mut client = Client::bare(rtkd);
     client.say(text(&request["handover"]));
-    assert!(text(&client.next()["rendered"]).contains(text(&request["device"])));
+    let shown = client.next()["rendered"].clone();
+    assert!(text(&shown).contains(text(&request["device"])));
+    assert!(text(&shown).contains(BLOCKS_GONE), "{shown}");
     let (sheet, proof) = client.spend(code);
     assert_eq!(sheet["principal"], principal);
     let admission = done(
@@ -97,8 +103,10 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     let mut slip = Client::bare(&rtkd);
     slip.say(text(&request["handover"]));
     slip.next();
-    let wrong = if written.starts_with('A') { "B" } else { "A" };
-    slip.say(&format!("{wrong}{}", &written[1..]));
+    // This symbol holds only check bits. One slip in 256 elsewhere agrees with its check.
+    let (rest, last) = written.split_at(written.len() - 2);
+    let wrong = if last.starts_with('A') { "B" } else { "A" };
+    slip.say(&format!("{rest}{wrong}{}", &last[1..]));
     assert!(slip.refusal().contains("recovery code"));
 
     let (admission, next_code) = authorize(&rtkd, &new, &principal, &written).await;
@@ -110,6 +118,10 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     let lost = done(&issuer, &admit).await;
     let approval = done(&issuer, &admit).await;
     assert_eq!(lost["approval"], approval["approval"]);
+    assert!(
+        text(&approval["note"]).contains("their blocks are gone"),
+        "{approval}"
+    );
     take_on(&mut new, &approval["approval"], &endpoint).await;
     let devices = done(
         &new,

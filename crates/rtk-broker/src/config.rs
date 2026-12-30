@@ -68,7 +68,29 @@ impl BrokerConfig {
     pub fn load(path: &Path) -> BrokerResult<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))?;
-        Self::parse(&text)
+        let config = Self::parse(&text)?;
+        // A personal broker.toml travels with the installation. A separate
+        // authority/enrollment-broker.toml intentionally lives elsewhere.
+        if config.state.embedded && path.ends_with("broker.toml") {
+            let directory = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let named = &config.state.dir;
+            let reason = match crate::place::same_directory(directory, named) {
+                Ok(true) => return Ok(config),
+                Ok(false) => "different folder".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            return Err(BrokerError::Config(format!(
+                "{} names {} in [state] dir ({reason}). Set dir to the absolute path of {} before starting this installation. {}",
+                path.display(),
+                named.display(),
+                directory.display(),
+                crate::place::advice(directory)
+            )));
+        }
+        Ok(config)
     }
 
     fn validate(&self) -> BrokerResult<()> {
@@ -76,10 +98,10 @@ impl BrokerConfig {
         if self
             .operator
             .backup_retention_days
-            .is_some_and(|days| days.checked_mul(86_400_000).is_none())
+            .is_some_and(|days| days > rtk_kt::StorageDeclaration::MAX_DAYS)
         {
             return Err(BrokerError::Config(
-                "operator.backup_retention_days does not fit in milliseconds".into(),
+                "operator.backup_retention_days must be between 0 and 36525".into(),
             ));
         }
         rtk_kt::validate_gateway_configs(&self.operator.gateway_configs)
@@ -172,6 +194,9 @@ fn refuse_password(conninfo: &str) -> BrokerResult<()> {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObliviousGatewayConfig {
+    /// KT requests per declared relay egress address, including misses (§13.3).
+    #[serde(default)]
+    pub relay_lookups: std::collections::BTreeMap<std::net::IpAddr, Rate>,
     pub broker_origin: String,
     pub seeds: Vec<DailyGatewaySeed>,
 }
@@ -226,6 +251,8 @@ pub struct StateConfig {
     /// it still lets messages flow; a server for others leaves this out and does not.
     #[serde(default)]
     pub embedded: bool,
+    /// Optional root outside personal server backups (§19).
+    pub progress_dir: Option<PathBuf>,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
@@ -687,6 +714,8 @@ pub struct OperatorConfig {
     pub join_request_retention: String,
     /// Retention of call metadata.
     pub call_metadata_retention: String,
+    /// Explicit operator declaration, independent of the method text.
+    pub encryption_layer: Option<rtk_kt::EncryptionLayer>,
     /// Storage encryption at rest, as the operator declares it (§19).
     #[serde(default)]
     pub at_rest_encryption: String,
@@ -704,7 +733,8 @@ pub struct OperatorConfig {
     #[serde(default)]
     pub moderators: Vec<rtk_types::PrincipalId>,
     /// The statement's inclusion in the release transparency log (an RCE-encoded
-    /// [`crate::OperatorInclusion`]), once the log's operator logged it.
+    /// [`crate::OperatorRelease`] or [`crate::OperatorInclusion`]). Without an external
+    /// release line the broker runs its own durable log.
     #[serde(default)]
     pub inclusion: Option<PathBuf>,
 }
@@ -792,6 +822,23 @@ backup_retention_days = 30
 legal_demand_policy = "published"
 transparency_report_cadence = "yearly"
 "#;
+
+    #[test]
+    fn storage_settings_have_fixed_layers_and_bounded_days() {
+        assert!(BrokerConfig::parse(&BASE.replace("days = 30", "days = 36526")).is_err());
+        let with_layer =
+            |layer: &str| BrokerConfig::parse(&format!("{BASE}\nencryption_layer = \"{layer}\""));
+        assert!(with_layer("disk").is_err());
+        for layer in ["volume", "storage-layer", "none"] {
+            let config = with_layer(layer).unwrap();
+            assert_eq!(
+                crate::operator_statement(&config.operator)
+                    .storage()
+                    .qualified(),
+                layer != "none"
+            );
+        }
+    }
 
     #[test]
     fn parses_a_minimal_configuration_with_bounded_defaults() {

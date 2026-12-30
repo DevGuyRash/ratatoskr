@@ -38,8 +38,16 @@ pub struct DeliveryAnnotation {
     pub wake_window: Option<(Timestamp, DurationMs)>,
     /// The header this annotation belongs to, so it cannot be moved to another message.
     pub header_digest: HeaderDigest,
+    /// This signed decline exhausted the coordinator's eligible pool (§6.6).
+    /// Readers need not have learned the same revocations as the sequencer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claim_exhausted: bool,
     /// The MLS epoch of the message, part of the franking context (§9.4).
     pub epoch: u64,
+    /// The device whose leaf this commit replaced on its request (§4.6 step 4).
+    /// A member comparing checkpoints can verify the return independently of the signer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readmitted: Option<rtk_types::DeviceId>,
     /// The broker's franking tag `t` over the content commitment (§9.4).
     pub franking_tag: FrankingTag,
 }
@@ -63,6 +71,8 @@ impl DeliveryAnnotation {
         self.message_ref() == other.message_ref()
             && self.delivered_at == other.delivered_at
             && self.epoch == other.epoch
+            && self.readmitted == other.readmitted
+            && self.claim_exhausted == other.claim_exhausted
     }
 }
 

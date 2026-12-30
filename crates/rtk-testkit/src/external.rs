@@ -141,6 +141,15 @@ impl ExternalFake {
         lock(&self.state).queued.push_back(disposition);
     }
 
+    /// Make GET return 503 during an outage, independently of the POST
+    /// service and of any key retained there (§10.2).
+    /// Return the history offset of the first request under the new setting.
+    pub fn set_lookup_outage(&self, unavailable: bool) -> usize {
+        let mut ledger = lock(&self.state);
+        ledger.lookup_outage = unavailable;
+        ledger.requests.len()
+    }
+
     /// Fence a missing key, including any delayed POST, and attest final absence
     /// on subsequent lookups. A normal 404 makes no such promise.
     pub fn confirm_absence(&self, key: &str) {
@@ -189,6 +198,7 @@ struct Shared {
 #[derive(Default)]
 struct Ledger {
     counts: ExternalCounts,
+    lookup_outage: bool,
     requests: Vec<ExternalRequest>,
     performed_by_key: HashMap<String, u64>,
     /// Conforming mode only: key → (outcome, when it was recorded).
@@ -284,6 +294,9 @@ async fn lookup(State(shared): State<Shared>, Path(key): Path<String>) -> Respon
     let mut ledger = lock(&shared.ledger);
     ledger.requests.push(ExternalRequest::Lookup(key.clone()));
     ledger.counts.lookups += 1;
+    if ledger.lookup_outage {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let found = match shared.mode {
         ExternalMode::Conforming { retention } => ledger.retained(&key, retention),
         ExternalMode::NonConforming => None,

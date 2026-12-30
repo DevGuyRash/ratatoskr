@@ -32,6 +32,8 @@ pub struct Probe<T> {
     watch: Watch,
     observed: Arc<Observed>,
     pending: Option<u64>,
+    /// Leave this ordered notice behind while allowing the authenticated feed through.
+    pub hold_burn: Option<MessageRef>,
 }
 
 impl Probe<WssConnector> {
@@ -43,6 +45,7 @@ impl Probe<WssConnector> {
                 watch,
                 observed: observed.clone(),
                 pending: None,
+                hold_burn: None,
             },
             observed,
         )
@@ -62,6 +65,7 @@ impl Connector for Probe<WssConnector> {
                 watch: self.watch.clone(),
                 observed: self.observed.clone(),
                 pending: None,
+                hold_burn: self.hold_burn,
             },
             exporter,
         ))
@@ -112,11 +116,23 @@ impl FrameTransport for Probe<WssTransport> {
         if matches!(self.watch, Watch::Write { cut: true, .. }) && self.pending.is_some() {
             return Err(TransportError::Closed);
         }
-        let frame = self.inner.recv().await?;
+        let frame = loop {
+            let frame = self.inner.recv().await?;
+            if let Some(target) = self.hold_burn
+                && let Ok(delivery) = frame.open::<rtk_broker::wire::NoticeDeliver>()
+                && let rtk_broker::wire::Notice::Burn(notice) = delivery.notice
+                && (notice.space, notice.seq) == (target.space, target.seq)
+            {
+                self.observed.seen.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
+            break frame;
+        };
         if self.pending == Some(frame.corr) && frame.open::<rtk_broker::wire::Accepted>().is_ok() {
             self.observed.accepted.store(true, Ordering::SeqCst);
         }
-        if let Watch::Read { space, blocked } = &self.watch
+        if self.hold_burn.is_none()
+            && let Watch::Read { space, blocked } = &self.watch
             && frame
                 .open::<rtk_broker::wire::KeptReports>()
                 .is_ok_and(|p| p.space == *space)

@@ -1,6 +1,7 @@
 //! The shared mirror-bridge world: a real in-process broker, three humans, one bridge member and
 //! an HTTPS platform fake. Alice owns the space and attaches the bridge; Bob has opted in to it.
 #![allow(dead_code)]
+pub use super::deployment::OffsetClock;
 use super::{deployment, enrollment, platform, sdk};
 use platform::{FakeTransport, HttpsFake};
 use rtk_bridges::{
@@ -191,6 +192,53 @@ pub async fn acknowledge_pending(member: &sdk::Member, space: SpaceId) {
         .unwrap();
 }
 
+/// Let the reader see the sequenced declaration before reviewing it (§4.3).
+pub async fn catch_up(member: &sdk::Member, space: SpaceId, publisher: &sdk::Member) {
+    let through = publisher
+        .endpoint
+        .space_position(space)
+        .await
+        .unwrap()
+        .cursor;
+    sdk::eventually(&member.endpoint, || async {
+        member.endpoint.space_position(space).await.unwrap().cursor >= through
+    })
+    .await;
+}
+
+/// Review exactly the destinations this member was shown, separately from any
+/// opt-in. Return the wording so the caller can check the offer.
+pub async fn review_destinations(member: &sdk::Member, space: SpaceId) -> String {
+    let proposal = member
+        .endpoint
+        .propose_egress_acknowledgment(space)
+        .await
+        .unwrap();
+    let shown = member.endpoint.proposal(proposal).await.unwrap();
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let decision = Signed::sign(
+        CeremonyConfirmation {
+            proposal,
+            class: shown.proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: shown.digest,
+            channel: CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    member
+        .endpoint
+        .approve_with_ceremony(proposal, decision)
+        .await
+        .unwrap();
+    shown.text
+}
+
 /// The world before anything is attached: the broker, four members, the space Alice owns and
 /// grants `bridge:attach` in, and the bridge as a member endpoint with its platform fake.
 pub struct Base {
@@ -208,6 +256,7 @@ pub struct Base {
     pub carrier: SpaceId,
     pub platform: Platform,
     pub fake: HttpsFake,
+    transport_ca: TestCa,
     /// The org's log, as a broker serves it, and who certified that server.
     #[allow(dead_code)]
     pub log: HttpsFake,
@@ -245,6 +294,67 @@ impl Drop for Fresh {
     }
 }
 impl Base {
+    fn open_bridge(
+        platform: Platform,
+        member: &sdk::Member,
+        m: &Arc<BrokerClient>,
+        carrier: SpaceId,
+        store: &BridgeStore,
+        transport: FakeTransport,
+        clock: Arc<dyn rtk_env::Clock>,
+    ) -> Arc<Bridge<FakeTransport>> {
+        // The workspace or mailbox the credential serves, and the conversation it mirrors.
+        let (namespace, target) = match platform {
+            Platform::Email => ("bridge@example.test", "human@example.test"),
+            _ => ("team", "channel"),
+        };
+        Arc::new(Bridge::new(
+            member.endpoint.clone(),
+            m.clone(),
+            store.clone(),
+            carrier,
+            Provision {
+                platform,
+                local: Local {
+                    credential: SecretHandleId::from_bytes([8; 16]),
+                    namespace: namespace.into(),
+                    target: target.into(),
+                },
+                private_repository: false,
+            },
+            transport,
+            workers(),
+            clock,
+            Arc::new(rtk_crypto::SigningKey::generate(
+                &mut rtk_crypto::SeededRng::from_u64(77),
+                rtk_crypto::KeyClass::Device,
+            )),
+            milestones(),
+        ))
+    }
+
+    pub fn restart_bridge(&mut self) {
+        let pki = &self.world.pki;
+        self.store = BridgeStore::new(
+            rtk_store::EndpointStore::open(self._dir.path().join("bridge-role/bridge.db")).unwrap(),
+            pki.pool.clone(),
+        );
+        self.bridge = Self::open_bridge(
+            self.platform,
+            &self.member,
+            &self.m,
+            self.carrier,
+            &self.store,
+            FakeTransport::new(
+                &self.transport_ca,
+                &self.fake,
+                pki,
+                self.member.endpoint.clone(),
+            ),
+            pki.clock.clone(),
+        );
+    }
+
     /// Where the bridge reads the log.
     #[allow(dead_code)]
     pub fn log(&self) -> rtk_sdk::KtSource {
@@ -259,9 +369,16 @@ impl Base {
     pub async fn bridge_reads_the_log(&self) {
         let bridge = &self.member.endpoint;
         bridge
-            .keep_member_lookups(&self.log(), self.space)
+            .keep_member_lookups(&self.log(), &[self.space])
             .await
             .unwrap();
+    }
+    /// The bridge learns how far the log has grown, as its daemon does every minute when it reads the
+    /// bridge's own entry.
+    #[allow(dead_code)]
+    pub async fn bridge_watches_the_log(&self) {
+        let (bridge, own) = (&self.member.endpoint, self.member.principal);
+        bridge.refresh_principal_kt(&self.log(), own).await.unwrap();
     }
     /// A human who joins `space` only now and can read nothing said there before. Alice confirms
     /// that the audience grew.
@@ -292,6 +409,13 @@ impl Base {
         seed: u64,
         others: &[&sdk::Member],
     ) -> (sdk::Member, Arc<BrokerClient>) {
+        let late = self.enrolls_late(seed).await;
+        let client = self.admits(host, space, &late, others).await;
+        (late, client)
+    }
+    /// A human of the org whom nobody here has met yet.
+    #[allow(dead_code)]
+    pub async fn enrolls_late(&self, seed: u64) -> sdk::Member {
         let late = enrollment::enroll_with(
             &self.world.pki,
             seed,
@@ -301,8 +425,7 @@ impl Base {
         )
         .await;
         self.world.register(&late).await;
-        let client = self.admits(host, space, &late, others).await;
-        (late, client)
+        late
     }
     /// An agent whom Alice admits. It may approve, as every member of this space may.
     #[allow(dead_code)]
@@ -797,7 +920,12 @@ impl Base {
                 9201,
                 kind,
                 KeyCustody::PrincipalHeld,
-                vec![opt_in_for(platform)],
+                // Agent enrollment cannot stand in for a controller-signed bridge opt-in.
+                if kind == PrincipalKind::Agent {
+                    Vec::new()
+                } else {
+                    vec![opt_in_for(platform)]
+                },
             )
             .await;
             world.register(&member).await;
@@ -857,6 +985,7 @@ impl Base {
                     policy: None,
                     confidentiality: rtk_types::Confidentiality::Sealed,
                     discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
                     retention: None,
                     group: rtk_mls::GroupPolicy {
                         required: required.into_iter().collect(),
@@ -894,11 +1023,6 @@ impl Base {
             Arc::new(move |seen, _| answers(&seen.path, &seen.body)),
         )
         .await;
-        // The workspace or mailbox the credential serves, and the conversation it mirrors.
-        let (namespace, target) = match platform {
-            Platform::Email => ("bridge@example.test", "human@example.test"),
-            _ => ("team", "channel"),
-        };
         let bridge_dir = tempfile::tempdir().unwrap();
         let role = bridge_dir.path().join("bridge-role");
         std::fs::create_dir(&role).unwrap();
@@ -911,29 +1035,15 @@ impl Base {
             rtk_store::EndpointStore::open(role.join("bridge.db")).unwrap(),
             pki.pool.clone(),
         );
-        let bridge = Arc::new(Bridge::new(
-            member.endpoint.clone(),
-            m.clone(),
-            store.clone(),
+        let bridge = Self::open_bridge(
+            platform,
+            &member,
+            &m,
             carrier,
-            Provision {
-                platform,
-                local: Local {
-                    credential: SecretHandleId::from_bytes([8; 16]),
-                    namespace: namespace.into(),
-                    target: target.into(),
-                },
-                private_repository: false,
-            },
+            &store,
             FakeTransport::new(&transport_ca, &fake, pki, member.endpoint.clone()),
-            workers(),
             clock,
-            Arc::new(rtk_crypto::SigningKey::generate(
-                &mut rtk_crypto::SeededRng::from_u64(77),
-                rtk_crypto::KeyClass::Device,
-            )),
-            milestones(),
-        ));
+        );
         // Attaching is a floor right the template does not hand out; the policy issuer grants it.
         let mut rights = alice
             .endpoint
@@ -989,6 +1099,7 @@ impl Base {
             carrier,
             platform,
             fake,
+            transport_ca,
             log,
             log_ca,
             bridge,
@@ -1171,6 +1282,11 @@ impl Scenario {
         .await;
         let verdicts = verdicts.into_inner().unwrap();
         assert_eq!(verdicts, [Adoption::Adopted(self.id)]);
+        for human in [&self.alice, &self.bob, &self.carol] {
+            catch_up(human, self.space, &self.member).await;
+            let shown = review_destinations(human, self.space).await;
+            assert!(shown.contains("bridge-opt-in"), "{shown}");
+        }
         self.bridge.registration(self.id).await.unwrap()
     }
     pub fn candidate(&self) -> BridgeCandidate {
@@ -1368,10 +1484,21 @@ impl Base {
         ts: &str,
         text: &str,
     ) -> rtk_bridges::ingest::VerifiedEvent {
+        self.slack_delivery(
+            event_id,
+            serde_json::json!({"user": user, "channel": channel, "ts": ts, "text": text}),
+        )
+        .await
+    }
+    pub async fn slack_delivery(
+        &self,
+        event_id: &str,
+        event: serde_json::Value,
+    ) -> rtk_bridges::ingest::VerifiedEvent {
         let body = serde_json::to_vec(&serde_json::json!({
             "event_id": event_id,
             "team_id": "team",
-            "event": {"user": user, "channel": channel, "ts": ts, "text": text},
+            "event": event,
         }))
         .unwrap();
         let now = self.world.pki.now();
@@ -1436,26 +1563,6 @@ where
     })
     .await;
     slot.into_inner().unwrap().unwrap()
-}
-
-/// The system clock plus an offset the test can move forward: time passes as it does for the
-/// other endpoints, and a test can add more.
-#[derive(Clone, Default)]
-pub struct OffsetClock(Arc<std::sync::atomic::AtomicU64>);
-impl OffsetClock {
-    pub fn advance(&self, by: DurationMs) {
-        self.0
-            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
-    }
-}
-impl rtk_env::Clock for OffsetClock {
-    fn now(&self) -> Timestamp {
-        rtk_env::SystemClock
-            .now()
-            .saturating_add(DurationMs::from_millis(
-                self.0.load(std::sync::atomic::Ordering::SeqCst),
-            ))
-    }
 }
 
 impl Base {
@@ -1656,4 +1763,24 @@ pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// Count replies only after the reader has caught up through the retry.
+pub async fn bridge_replies(
+    s: &Scenario,
+    reader: &rtk_sdk::Endpoint,
+    after: MessageRef,
+) -> Vec<rtk_bridges::dialogue::Dialogue> {
+    let sent = s.member.endpoint.space_info(s.space).await.unwrap().cursor;
+    sdk::eventually(reader, || async {
+        reader.space_info(s.space).await.unwrap().cursor >= sent
+    })
+    .await;
+    rtk_bridges::dialogue::read_all(reader, s.space, after.seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(record, _)| record.sender == s.member.principal)
+        .filter_map(|(_, dialogue)| dialogue)
+        .collect()
 }

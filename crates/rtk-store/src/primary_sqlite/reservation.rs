@@ -18,13 +18,24 @@ pub(super) enum Reservations {
 
 pub(super) enum Reservation {
     File {
-        _scope: File,
-        _restore: File,
+        _scope: Lock,
+        _restore: Lock,
     },
     Memory {
         set: Arc<Mutex<BTreeSet<Scope>>>,
         scope: Scope,
     },
+}
+
+/// Unlocks before it closes. A process that another thread is starting holds a copy of the open
+/// file until it runs its own program, and the lock lasts as long as any copy.
+pub(super) struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing the last copy still releases it.
+        let _ = self.0.unlock();
+    }
 }
 
 impl Drop for Reservation {
@@ -60,14 +71,14 @@ fn open(path: &Path, suffix: &str, create: bool) -> std::io::Result<File> {
         .open(name)
 }
 
-fn lock(file: File, shared: bool) -> StoreResult<File> {
+fn lock(file: File, shared: bool) -> StoreResult<Lock> {
     let result = if shared {
         file.try_lock_shared()
     } else {
         file.try_lock()
     };
     match result {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(Lock(file)),
         Err(TryLockError::WouldBlock) => Err(busy()),
         Err(TryLockError::Error(e)) => Err(StoreError::Backend(e.to_string())),
     }

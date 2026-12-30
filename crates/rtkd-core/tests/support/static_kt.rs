@@ -48,10 +48,12 @@ pub async fn open(dir: &Path) -> EndpointRuntime {
     }
 }
 
-/// The key transparency of a deployment with two independent witnesses.
+/// The key transparency of a deployment whose broker keeps the log itself, as a founder's does,
+/// with two independent witnesses.
 pub fn trust() -> KtTrust {
-    let log = TransparencySigningKey::from_seed("daemon-kt-log", NoteRole::Log, &[0x31; 32])
-        .expect("static KT key name");
+    let log =
+        TransparencySigningKey::from_seed(rtk_broker::KT_KEY_NAME, NoteRole::Log, &[0x31; 32])
+            .expect("static KT key name");
     let vrf = VrfKey::from_secret(&[0x32; 32]);
     let witnesses = (1..=2)
         .map(|seed| {

@@ -77,6 +77,10 @@ pub struct SecretMetadataInput {
     pub policy: SecretPolicyInput,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub recipients: Vec<PrincipalId>,
+    /// Optional device ID per recipient. A named device has no fallback.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(with = "BTreeMap<String, Via<DeviceId>>")]
+    pub recipient_devices: BTreeMap<PrincipalId, DeviceId>,
     pub value_len: u64,
 }
 

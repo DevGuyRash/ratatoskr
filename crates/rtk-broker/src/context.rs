@@ -43,6 +43,12 @@ pub struct Caller {
     pub credential: rtk_proto::Signed<rtk_proto::PrincipalCredential>,
 }
 
+impl Caller {
+    pub(crate) fn address(&self) -> crate::DeviceAddress {
+        (self.principal, self.device)
+    }
+}
+
 /// For each member, the journaled broker consent bytes and the filter parsed from them.
 pub(crate) type Consents = HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilter>)>;
 
@@ -81,6 +87,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) retention_changed: tokio::sync::Notify,
     pub(crate) kt: Arc<crate::kt::KtLog>,
     pub(crate) publisher: Option<Arc<crate::witnessing::Publisher>>,
+    pub(crate) operator: crate::operator::Publication,
     pub(crate) state_directory: std::path::PathBuf,
     pub(crate) mirror_directory: std::path::PathBuf,
     pub(crate) audit: crate::audit::AuditStore,
@@ -94,6 +101,14 @@ pub(crate) struct Shared<P, J> {
     pub(crate) metadata: Option<crate::metadata::Policies>,
     /// Who moderates transparent spaces for the operator (§13.1).
     pub(crate) moderators: std::collections::BTreeSet<PrincipalId>,
+}
+
+/// What enrollment establishes about an existing roster entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Eligible,
+    Inactive,
+    Unknown,
 }
 
 impl<P, J> Shared<P, J>
@@ -156,25 +171,67 @@ where
         principal: PrincipalId,
         device: DeviceId,
     ) -> BrokerResult<bool> {
-        if self.inactive(principal, device).await? {
+        self.revoked_in(principal, device, None).await
+    }
+
+    pub(crate) async fn caller_revoked(&self, caller: &Caller) -> BrokerResult<bool> {
+        self.revoked_in(caller.principal, caller.device, Some(caller.org))
+            .await
+    }
+
+    pub(crate) async fn revoked_in(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        org: Option<OrgId>,
+    ) -> BrokerResult<bool> {
+        if self.inactive(principal, device, org).await? {
             return Ok(true);
         }
         self.journal_revoked(None, principal, device).await
     }
 
-    /// Check the external enrollment service only outside a store transaction.
+    /// Only a verified home outside this directory's remit explains a missing record.
+    /// Check enrollment outside the store transaction, including for roster devices.
     pub(crate) async fn inactive(
         &self,
         principal: PrincipalId,
         device: DeviceId,
+        org: Option<OrgId>,
     ) -> BrokerResult<bool> {
+        Ok(self.standing(principal, device, org).await? != Standing::Eligible)
+    }
+
+    /// A missing directory record and an admission without a verified home prove
+    /// neither eligibility for a new admission nor removal from an existing pool.
+    pub(crate) async fn standing(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        org: Option<OrgId>,
+    ) -> BrokerResult<Standing> {
         if self.cached_revocation(principal, device) {
-            return Ok(true);
+            return Ok(Standing::Inactive);
         }
-        match &self.enrollment {
-            Some(service) => Ok(!service.active(principal, device).await?),
-            None => Ok(false),
-        }
+        let Some(service) = &self.enrollment else {
+            return Ok(Standing::Eligible);
+        };
+        Ok(match service.active(principal, device).await? {
+            Some(false) => Standing::Inactive,
+            Some(true) => Standing::Eligible,
+            None => match org {
+                None => Standing::Unknown,
+                Some(org)
+                    if self
+                        .federation
+                        .as_ref()
+                        .is_some_and(|f| f.home_of(org).is_some()) =>
+                {
+                    Standing::Eligible
+                }
+                Some(_) => Standing::Inactive,
+            },
+        })
     }
 
     fn cached_revocation(&self, principal: PrincipalId, device: DeviceId) -> bool {
@@ -319,6 +376,9 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(presented.key.to_bytes(), presented);
+            if let Some(federation) = &self.federation {
+                federation.judge_unproven();
+            }
         }
         Ok(())
     }
@@ -420,9 +480,9 @@ where
                     {
                         crate::router::AuthorityChange::PrincipalStatus(record.status)
                     } else {
-                        crate::router::AuthorityChange::Core(
+                        crate::router::AuthorityChange::Core(Box::new(
                             crate::journal::authority_record(entry.body())?.0,
-                        )
+                        ))
                     };
                     Ok(crate::router::CommittedAuthority {
                         head: entry.head(),

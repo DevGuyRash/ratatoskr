@@ -41,6 +41,7 @@ impl Endpoint {
         mut input: rtk_policy::LinkRequest,
     ) -> Result<rtk_policy::LinkRequest> {
         self.inspect(move |ctx| {
+            crate::links::require_level(ctx.tx, input.level)?;
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
@@ -197,13 +198,13 @@ impl Endpoint {
         intent: [u8; 32],
     ) -> Result<Option<(SendPreview, EndpointPreview)>> {
         self.inspect(move |ctx| {
+            if crate::outbox::replay_idempotent(ctx, compose.space, key, intent)?.is_some() {
+                return Ok(None);
+            }
             for (source, index) in copies {
                 crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
                     .map_err(SdkError::Outcome)?;
                 compose.derived_from.insert(source);
-            }
-            if crate::outbox::replay_idempotent(ctx, compose.space, key, intent)?.is_some() {
-                return Ok(None);
             }
             preview_in(ctx, compose, deadlines).map(Some)
         })
@@ -283,15 +284,27 @@ fn send_in(
         return Err(Outcome::PolicyDenied.into());
     }
     let info = crate::space::info(ctx, space)?;
-    let roster = crate::space::roster(ctx, space)?;
-    let open_paths = crate::space::earned_label(ctx, space, &record.policy, &roster, info.epoch)?
-        .open_paths
-        .into_iter()
-        .map(|path| path.description)
-        .collect();
+    // Only the public roster is needed to display the cached label. This
+    // preview neither signs nor dispatches while startup comparison is pending.
+    let roster = crate::space::shown_roster(ctx, space)?;
+    let open_paths = crate::space::earned_label(
+        ctx,
+        space,
+        &record.policy,
+        &record.group.history,
+        &roster,
+        info.epoch,
+    )?
+    .open_paths
+    .into_iter()
+    .map(|path| path.description)
+    .collect();
     let membership_grew = record.membership_generation > record.acknowledged_generation;
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-    if membership_grew && !human && !crate::space::agent_policy_validates(ctx, &record)? {
+    if !human
+        && (!crate::egress::agent_allows(ctx, &record)?
+            || membership_grew && !crate::space::agent_policy_validates(ctx, &record)?)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     let ceremony_required = (membership_grew && human && record.policy.policy.expansion_hold)
@@ -305,7 +318,7 @@ fn send_in(
     crate::ops::prepare_reply(ctx, &compose)?;
     crate::mention::prepare(ctx, &mut compose)?;
     let (class, _) = crate::outbox::inherited_burn(ctx, &record, &compose)?;
-    let envelope = crate::outbox::send_envelope(ctx, &record, to, compose.retention)?;
+    let envelope = crate::outbox::send_envelope(ctx.tx, &record, to, compose.retention)?;
     let delivery = Delivery {
         mentions: compose.mentions,
         reply_to: compose.reply_to,
@@ -586,6 +599,7 @@ fn evaluate_in(
         ctx,
         &declarations,
         &record.policy,
+        &record.group.history,
         &labels,
         &actual_inventory.plaintext,
     )?;
@@ -598,6 +612,7 @@ fn evaluate_in(
         }
         _ => (SnapshotSource::CacheOnly, None),
     };
+    let observations = crate::security_answers::observe(ctx, &record, &labels)?;
     let mut snapshot = PolicySnapshot {
         id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
             space,
@@ -672,10 +687,8 @@ fn evaluate_in(
             exported_objects: ledger.exported_objects(ctx.now),
         },
         combinations,
-        bounds: rtk_labels::Bounds::violated(
-            crate::security_answers::checked_conditions(ctx, space)?.bounds,
-        ),
-        unmet_conditions: Default::default(),
+        bounds: observations.bounds(),
+        observations,
         approvals: rtk_delivery::ApprovalBook::default(),
         projections: Default::default(),
         claims: Default::default(),
@@ -700,7 +713,7 @@ fn evaluate_in(
         recipients,
         kind,
         burn: Some(BurnInput {
-            envelope: crate::outbox::send_envelope(ctx, &record, thread, delivery.retention)?,
+            envelope: crate::outbox::send_envelope(ctx.tx, &record, thread, delivery.retention)?,
             class: delivery
                 .burn
                 .unwrap_or(crate::space_management::default_burn(
@@ -772,7 +785,13 @@ fn evaluate_in(
             &snapshot.authority.member,
             &snapshot.authority.approval_profile,
         ),
-        (published, worlds, &snapshot.bounds.violated, &andons),
+        (
+            published,
+            worlds,
+            &snapshot.observations.conditions,
+            &snapshot.observations.parameters,
+            &andons,
+        ),
     ))?));
     Ok(EndpointPreview {
         report: evaluate_operation(&snapshot, &action, &descriptor, threshold, e1_available),

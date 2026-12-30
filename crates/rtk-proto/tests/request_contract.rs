@@ -95,6 +95,30 @@ fn result_retry_counts_are_canonical_and_preserve_existing_outputs() {
     assert!(serde_json::from_value::<ResultPayload>(ambiguous).is_err());
 }
 
+#[test]
+fn a_result_without_its_answer_is_completed_and_empty() {
+    use rtk_proto::{ResultPayload, ResultStatus};
+    let mut result = ResultPayload {
+        request: rtk_types::RequestId::from_bytes([1; 16]),
+        status: ResultStatus::Completed,
+        possible_duplicates: 0,
+        output_unavailable: true,
+        output: Vec::new(),
+    };
+    let reads = |result: &ResultPayload| {
+        rtk_codec::from_slice::<ResultPayload>(&rtk_codec::to_vec(result).unwrap()).ok()
+    };
+    assert_eq!(reads(&result).as_ref(), Some(&result));
+    let mut ambiguous = serde_json::to_value(&result).unwrap();
+    ambiguous["output_unavailable"] = serde_json::json!(false);
+    assert!(serde_json::from_value::<ResultPayload>(ambiguous).is_err());
+    result.output = vec![1];
+    assert_eq!(reads(&result), None, "an answer that is there");
+    result.output.clear();
+    result.status = ResultStatus::Failed(rtk_types::Outcome::Failed);
+    assert_eq!(reads(&result), None, "a failure has no answer to miss");
+}
+
 proptest! {
     #[test]
     fn result_payloads_reject_noncanonical_encodings(bytes in prop::collection::vec(any::<u8>(), 0..1024)) {

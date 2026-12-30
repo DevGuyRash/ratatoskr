@@ -1245,7 +1245,32 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
         env.now(),
     );
     granting.facts.grant = Some(facts.clone());
-    let granted = custodian.record_controller_grant(granting).await.unwrap();
+    let mut again = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    again.facts.grant = Some(facts.clone());
+    let (first, second) = tokio::join!(
+        custodian.record_controller_grant(granting),
+        custodian.record_controller_grant(again)
+    );
+    let granted = first.unwrap();
+    assert_eq!(granted, second.unwrap());
+    assert_eq!(
+        custodian
+            .ledger(p.handle, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.statement.event == rtk_custodian::LedgerEvent::Grant)
+            .count(),
+        1
+    );
     assert!(granted.statement.reveal_equivalent);
     let explanation = custodian.explain(p.handle).await.unwrap();
     assert!(
@@ -1813,6 +1838,216 @@ async fn a_confined_cell_serves_no_use_while_the_construction_is_in_doubt() {
     session.tasks.shutdown().await;
 }
 
+/// §3.9, §7.11, §10.2. While the revocation feed is stale the session checks nothing the tool
+/// sends or prints. The gate, which never sees such a request, learns with the output that the
+/// tool's latest one was refused. After a use, a refused output alone does not say so.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gate_learns_which_end_of_a_tool_follows_a_request_refused_unchecked() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let broker =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    custodian.pin_feed(broker.verifying_key()).unwrap();
+    fixture_feed(&custodian, p.handle, &broker, env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let none = params(&[]);
+    let mut session = LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), none).await;
+    let stale = p
+        .revocation_freshness
+        .saturating_add(rtk_types::DurationMs::from_secs(1));
+
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    let collected = session.collector.collect(&b"done"[..]).await.unwrap();
+    assert_eq!(
+        (collected.output, collected.refused),
+        (b"done".to_vec(), None)
+    );
+
+    env.clock.advance(stale);
+    assert_ne!(session.request(&fake.origin, "/resource").await, 200);
+    for printed in [&b""[..], b"done"] {
+        let collected = session.collector.collect(printed).await.unwrap();
+        assert_eq!(collected.output, b"");
+        assert_eq!(collected.refused, Some(Outcome::PolicyInputStale));
+    }
+
+    // The feed is read again and the tool's next request is a use. Then only the output is refused.
+    fixture_feed(&custodian, p.handle, &broker, env.now()).await;
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    env.clock.advance(stale);
+    let withheld = session.collector.collect(&b"done"[..]).await.err().unwrap();
+    assert_eq!(withheld.outcome, Outcome::PolicyInputStale);
+
+    let handed = session.emitted.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((handed, fake.seen().len()), (2, 2));
+    session.tasks.shutdown().await;
+}
+
+/// A pass-through session at `fake` that may also reach `other`, without the credential.
+struct TwoOrigins {
+    env: Env,
+    custodian: Custodian,
+    policy: UsePolicy,
+    fake: Fake,
+    other: Fake,
+    session: LiveSession,
+}
+impl TwoOrigins {
+    async fn start() -> Self {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+        let other = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"public".to_vec())).await;
+        let mut config = env.config();
+        let origins = [&*fake.origin, &*other.origin];
+        config.network = Some(network(&ca, &origins, env.clock.clone()));
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let (policy, clause) =
+            pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
+        let value = data_encoding::HEXLOWER.encode(&random32());
+        import(&custodian, &creator, &policy, value.as_bytes(), env.now()).await;
+        let facts = Some(grant(&creator, &policy, &clause, env.now()));
+        let none = params(&[]);
+        let session = LiveSession::start(&env, &custodian, 1, &policy, &clause, facts, none).await;
+        Self {
+            env,
+            custodian,
+            policy,
+            fake,
+            other,
+            session,
+        }
+    }
+
+    /// Pin a revocation feed and read it once. The broker's key reads it again.
+    #[cfg(feature = "remote-custodian")]
+    async fn feed(&self) -> rtk_crypto::SigningKey {
+        let broker =
+            rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+        self.custodian.pin_feed(broker.verifying_key()).unwrap();
+        self.read_feed(&broker).await;
+        broker
+    }
+
+    #[cfg(feature = "remote-custodian")]
+    async fn read_feed(&self, broker: &rtk_crypto::SigningKey) {
+        fixture_feed(&self.custodian, self.policy.handle, broker, self.env.now()).await;
+    }
+
+    #[cfg(feature = "remote-custodian")]
+    fn outlive_the_feed(&self) {
+        let second = rtk_types::DurationMs::from_secs(1);
+        let freshness = self.policy.revocation_freshness;
+        self.env.clock.advance(freshness.saturating_add(second));
+    }
+
+    /// What the gate learns from a silent tool that ends now.
+    async fn refused(&self) -> Option<Outcome> {
+        let collected = self.session.collector.collect(&b""[..]).await.unwrap();
+        collected.refused
+    }
+}
+
+/// §7.11, §10.2. What the gate learns of a refused request is said of requests for the
+/// credential: one for another allowed origin neither adds nor removes it.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_requests_for_the_credential_say_how_a_tool_ended() {
+    use std::sync::atomic::Ordering;
+    let mut two = TwoOrigins::start().await;
+    let broker = two.feed().await;
+    // After a use, a public request that could not be checked is no refused use.
+    assert_eq!(two.session.request(&two.fake.origin, "/use").await, 200);
+    two.outlive_the_feed();
+    assert_ne!(two.session.request(&two.other.origin, "/public").await, 200);
+    assert_eq!(two.refused().await, None);
+
+    // A refused use stays refused when a public request reaches the gate after it.
+    assert_ne!(two.session.request(&two.fake.origin, "/use").await, 200);
+    two.read_feed(&broker).await;
+    two.session.refusing.store(true, Ordering::SeqCst);
+    assert_ne!(two.session.request(&two.other.origin, "/public").await, 200);
+    let handed = two.session.emitted.load(Ordering::SeqCst);
+    assert_eq!(handed, 2, "the public request reached the gate");
+    assert_eq!(two.refused().await, Some(Outcome::PolicyInputStale));
+    assert_eq!((two.fake.seen().len(), two.other.seen().len()), (1, 0));
+    two.session.tasks.shutdown().await;
+}
+
+/// §7.11, §10.2. Of two requests that overlap, the one that reaches the gate last counts,
+/// whichever check ended first. The pause belongs to the process, so this runs in one of its own.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_use_that_reaches_the_gate_after_a_refused_one_takes_its_place() {
+    const ALONE: &str = "RTK_CUSTODIAN_OVERLAP_CHILD";
+    if std::env::var_os(ALONE).is_none() {
+        let name = "a_use_that_reaches_the_gate_after_a_refused_one_takes_its_place";
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    }
+    let mut two = TwoOrigins::start().await;
+    let broker = two.feed().await;
+    let (entered, checked) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    rtk_env::failpoints::pause_once("custodian.session.before_gate", async move {
+        let _ = entered.send(());
+        let _ = held.await;
+    });
+    let origin = two.fake.origin.clone();
+    let placeholder = two.session.info.placeholder.clone();
+    let mut client = proxy_client(&two.session.info, &origin, &mut two.session.tasks).await;
+    let first = tokio::spawn(async move {
+        proxy_get(&mut client, &origin, "/use", &placeholder)
+            .await
+            .0
+    });
+    checked.await.unwrap();
+    // The first passed its check and is held before the gate. The second is refused meanwhile.
+    two.outlive_the_feed();
+    assert_ne!(two.session.request(&two.fake.origin, "/use").await, 200);
+    assert_eq!(two.refused().await, Some(Outcome::PolicyInputStale));
+    two.read_feed(&broker).await;
+    release.send(()).unwrap();
+    assert_eq!(first.await.unwrap(), 200);
+    let collected = two.session.collector.collect(&b"done"[..]).await.unwrap();
+    let ended = (collected.output, collected.refused);
+    assert_eq!(ended, (b"done".to_vec(), None));
+    two.session.tasks.shutdown().await;
+}
+
+/// §7.11. The wall clock passes the session's end while its timer still runs. The gate learns that
+/// a silent tool's request for the credential was refused, and nothing of one for another origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gate_learns_of_a_use_refused_after_the_session_ran_out() {
+    let mut two = TwoOrigins::start().await;
+    assert_eq!(two.session.request(&two.fake.origin, "/use").await, 200);
+    let left = two.policy.expires.saturating_since(two.env.now());
+    two.env.clock.advance(left);
+    assert_ne!(two.session.request(&two.other.origin, "/public").await, 200);
+    assert_eq!(two.refused().await, None);
+    assert_ne!(two.session.request(&two.fake.origin, "/use").await, 200);
+    assert_eq!(two.refused().await, Some(Outcome::PolicyInputStale));
+    assert_eq!((two.fake.seen().len(), two.other.seen().len()), (1, 0));
+    two.session.tasks.shutdown().await;
+}
+
 /// §7.11 steps 5–7 and scrubbing, §17.5 (the endpoint never receives a value): a confined
 /// tool's stdout and stderr leave custody only through its live session, scrubbed with an echo
 /// recorded, and only as part of a credential use the custodian admitted there. Its rate is
@@ -2061,6 +2296,13 @@ async fn a_typed_session_performs_typed_uses_and_keeps_the_value_in_custody() {
     let collected = session.collector.collect(token.as_bytes()).await.unwrap();
     assert_eq!(collected.output, token.as_bytes());
     assert!(!collected.echoes.is_empty());
+    // Once the wall clock passed the session's end, the gate learns of the refused use even from
+    // a silent tool.
+    env.clock.advance(p.expires.saturating_since(env.now()));
+    let (status, _) = session.typed(&typed("agent-2", json!(null))).await;
+    assert_ne!(status, 200);
+    let collected = session.collector.collect(&b""[..]).await.unwrap();
+    assert_eq!(collected.refused, Some(Outcome::PolicyInputStale));
 }
 
 /// A4 (§7.11 bound uses): a typed session reaches every operation of its adapter the policy
@@ -3500,6 +3742,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
     let env = Env::new();
     let mut config = env.config();
+    config.conformance.constructions = vec!["remote-use-api".into()];
     config
         .reviewed_adapters
         .extend([reviewed("jwt"), reviewed("webhook-verify")]);
@@ -3539,6 +3782,40 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         .accept(payload, creator.facts(rtk_proto::IngestOrigin::Generate))
         .await
         .unwrap();
+    // Both credentials are provisioned locally. Once serving remotely,
+    // this installation requires independent evidence for another principal.
+    let mac = random32();
+    let mut verify = bound(
+        "webhook-verify",
+        "verify",
+        "standard-webhooks-hmac",
+        executable(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    verify.charged = true;
+    verify.response_alphabet = rtk_secrets::ledger::Charge::bits(2).unwrap();
+    verify.parameters = BTreeMap::from([
+        ("msg_id".into(), fixed("event1")),
+        (
+            "timestamp".into(),
+            ParameterRule::Integer {
+                min: 0,
+                max: 17179869184,
+            },
+        ),
+        ("signature".into(), ParameterRule::Text { max_bytes: 2048 }),
+    ]);
+    content_rule(&mut verify);
+    let p2 = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::MacKey,
+        vec![verify.clone()],
+        Some(1),
+        env.now(),
+    );
+    import(&custodian, &creator, &p2, &mac, env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
     let ca = rtk_testkit::TestCa::new();
     let server_cert = ca.issue_localhost();
@@ -3582,9 +3859,20 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         )
         .unwrap()
     };
-    let client = from(b"the agent's");
+    let broker =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    custodian.pin_feed(broker.verifying_key()).unwrap();
+    fixture_feed(&custodian, p.handle, &broker, env.now()).await;
+    let mut client = from(b"the agent's");
+    let (_, unsigned) = client.call(GateCall::Conformance, None).await.unwrap();
+    assert!(unsigned.accepted_digest().is_err());
+    pin_fixture(&mut client, &client_cert, &custodian, b"the custodian's");
     let (_, seen) = client.call(GateCall::Conformance, None).await.unwrap();
     assert!(seen.separate);
+    assert_eq!(
+        seen.accepted_digest(),
+        Ok(seen.statement.statement.digest().unwrap())
+    );
     let statement = &seen.statement.statement;
     assert_eq!(
         statement.earned_once_published,
@@ -3616,6 +3904,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     let same = from(b"the custodian's");
     let (_, seen) = same.call(GateCall::Conformance, published).await.unwrap();
     assert!(!seen.separate);
+    assert!(seen.accepted_digest().is_err());
     for (caller, published) in [
         (&same, published),
         (&client, None),
@@ -3673,38 +3962,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     );
     // A charged operation deliberately takes a 20-second slot; the remote transport must
     // allow the full slot instead of inheriting a short ordinary HTTP request deadline.
-    let mac = random32();
-    let mut verify = bound(
-        "webhook-verify",
-        "verify",
-        "standard-webhooks-hmac",
-        executable(),
-        MraClass::Mra3,
-        EffectClass::E1,
-    );
-    verify.charged = true;
-    verify.response_alphabet = rtk_secrets::ledger::Charge::bits(2).unwrap();
-    verify.parameters = BTreeMap::from([
-        ("msg_id".into(), fixed("event1")),
-        (
-            "timestamp".into(),
-            ParameterRule::Integer {
-                min: 0,
-                max: 17179869184,
-            },
-        ),
-        ("signature".into(), ParameterRule::Text { max_bytes: 2048 }),
-    ]);
-    content_rule(&mut verify);
-    let p2 = policy(
-        &creator,
-        custodian.identity().custodian_key,
-        SecretKind::MacKey,
-        vec![verify.clone()],
-        Some(1),
-        env.now(),
-    );
-    import(&custodian, &creator, &p2, &mac, env.now()).await;
+    fixture_feed(&custodian, p2.handle, &broker, env.now()).await;
     let signature = format!(
         "v1,{}",
         data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(&mac, b"event1.1791000000.{}"))
@@ -3771,7 +4029,20 @@ async fn a_custodian_served_to_another_machine_lets_no_value_out() {
         let origin = rtk_proto::IngestOrigin::Generate;
         let request = creator.request(&policy, origin, named, 0, env.now());
         let spec = rtk_custodian::protocol::GenerateSpec::Ed25519SigningKey;
-        custodian.generate(&creator.context(), request, spec).await
+        let phone = device_key();
+        let mut confirmed = creator
+            .confirm_with_grants(&phone, &policy, &[], env.now())
+            .statement;
+        confirmed.class = rtk_proto::CeremonyClass::SecretActivation;
+        let approval = rtk_custodian::ingest::CreationApproval {
+            confirmation: rtk_proto::Signed::sign(confirmed, &phone).unwrap(),
+            device_key: phone.verifying_key(),
+            grants: vec![],
+            delivery: Default::default(),
+        };
+        custodian
+            .generate_confirmed(&creator.context(), request, spec, Some(&approval))
+            .await
     };
     let before = generated().await;
     assert!(matches!(before, IngestAnswer::Sealed { .. }), "{before:?}");
@@ -3849,6 +4120,7 @@ async fn verifier_client_checks_signed_votes_and_refuses_replayed_authorizations
         command: random32(),
         release: None,
         anchor: None,
+        advance_to: None,
     };
     let signed = Signed::sign(request.clone(), &device).unwrap();
     let (authorization, proof) = client.authorize(signed.clone(), &mut state).await.unwrap();
@@ -5248,6 +5520,15 @@ mod scram_parser {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_use() {
+    verifier_outage(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_verifier_recovers_the_exact_internal_call_once() {
+    verifier_outage(true).await;
+}
+
+async fn verifier_outage(installed: bool) {
     use rtk_custodian::verifier::{
         AuthorizeRequest, AuthorizeVote, VerifierConfig, VerifierEndpoint,
     };
@@ -5269,14 +5550,24 @@ async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_us
             if offline.load(Ordering::SeqCst) {
                 return Reply::Json(503, json!({}));
             }
-            let request: Signed<AuthorizeRequest> = rtk_codec::from_slice(&seen.body).unwrap();
+            let request: Signed<AuthorizeRequest> = if installed {
+                rtk_codec::from_slice::<rtk_custodian::verifier::OnlineRequest>(&seen.body)
+                    .unwrap()
+                    .request
+            } else {
+                rtk_codec::from_slice(&seen.body).unwrap()
+            };
             let request = request
                 .verify(&device.lock().unwrap().unwrap())
                 .unwrap()
                 .clone();
             let vote = Signed::sign(
                 AuthorizeVote {
-                    verifier: principal(7),
+                    verifier: if installed {
+                        rtk_custodian::verifier::principal(&verifier_public)
+                    } else {
+                        principal(7)
+                    },
                     request,
                 },
                 &verifier,
@@ -5297,7 +5588,21 @@ async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_us
         let mut config = env.config();
         let net = network(&ca, &[&fake.origin], env.clock.clone());
         let tls = rtk_net::tls::ClientTls::new(net.roots, None, None, net.clock).unwrap();
-        config.verifier = Some(
+        config.verifier = Some(if installed {
+            let origin = fake.origin.replace("localhost", "127.0.0.1");
+            rtk_custodian::verifier::Installation {
+                generation: 0,
+                configuration: [0; 32],
+                threshold: 1,
+                keys: vec![verifier_public],
+                urls: vec![format!("{origin}/authorize")],
+                ca: vec![ca.cert_der().as_ref().to_vec()],
+                internal: vec![(origin, vec![std::net::Ipv4Addr::LOCALHOST.into()])],
+                manifest: vec![],
+            }
+            .client(env.compute.clone(), env.clock.clone())
+            .unwrap()
+        } else {
             VerifierConfig::new(
                 set.clone(),
                 vec![VerifierEndpoint {
@@ -5309,8 +5614,8 @@ async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_us
                 }],
                 env.compute.clone(),
             )
-            .unwrap(),
-        );
+            .unwrap()
+        });
         config.reviewed_adapters.insert(reviewed("jwt"));
         config
     };
@@ -5352,24 +5657,58 @@ async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_us
     );
     let before = c.explain(p.handle).await.unwrap().handle.budget_remaining();
     offline.store(true, Ordering::SeqCst);
-    let answer = c
-        .use_secret(cell.call(
-            &creator,
-            &p,
-            &clause.name,
-            &params(&[
-                ("iss", text("issuer")),
-                ("aud", text("service")),
-                ("kid", text("key1")),
-                ("sub", text("worker")),
-                ("scope", text("read")),
-                ("lifetime_s", Parameter::Integer(60)),
-            ]),
-            UseEffect::Internal,
-            None,
-            env.now(),
-        ))
-        .await;
+    let call = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[
+            ("iss", text("issuer")),
+            ("aud", text("service")),
+            ("kid", text("key1")),
+            ("sub", text("worker")),
+            ("scope", text("read")),
+            ("lifetime_s", Parameter::Integer(60)),
+        ]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    let answer = c.use_secret(call.clone()).await;
+    if installed {
+        assert!(matches!(refusal(&answer), Outcome::OutcomeUnknown { .. }));
+        assert!(matches!(
+            refusal(&c.use_secret(call.clone()).await),
+            Outcome::OutcomeUnknown { .. }
+        ));
+        drop(c);
+        offline.store(false, Ordering::SeqCst);
+        let reopened = Custodian::open(make_config()).await.unwrap();
+        assert_eq!(
+            reopened
+                .explain(p.handle)
+                .await
+                .unwrap()
+                .handle
+                .budget_remaining(),
+            Some(0)
+        );
+        let retry = reopened.use_secret(call.clone()).await;
+        assert!(!done(&retry).is_empty());
+        assert!(matches!(
+            reopened.use_secret(call).await.result,
+            rtk_proto::UseResult::Refused(_)
+        ));
+        assert_eq!(
+            reopened
+                .explain(p.handle)
+                .await
+                .unwrap()
+                .handle
+                .budget_remaining(),
+            Some(0)
+        );
+        return;
+    }
     assert_eq!(refusal(&answer), Outcome::SecretBudgetUnreachable);
     assert_eq!(
         c.explain(p.handle).await.unwrap().handle.budget_remaining(),
@@ -5995,6 +6334,18 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 "a restored pending child must not regain its original count slice"
             );
             assert_eq!(resource.seen().len(), 1);
+            // The restored pending artifact is quarantined while its issuer-side
+            // authority can still be live, even though it cannot be accepted.
+            assert!(possibly_live(restored.clone()).await);
+            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 0);
+            env.clock.advance(rtk_types::DurationMs::from_secs(3601));
+            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 1);
+            assert!(!possibly_live(restored.clone()).await);
+            drop(restored);
+            let reopened = Custodian::open(env.config()).await.unwrap();
+            assert_eq!(reopened.discard_closed_issuance().await.unwrap(), 0);
+            assert!(reopened.explain(child.handle).await.is_err());
+            assert_eq!(issuer.seen().len(), 1);
         }
     }
 }
@@ -6468,6 +6819,7 @@ async fn a_bad_verifier_is_a_non_vote_and_cannot_veto_an_honest_quorum() {
             command: random32(),
             release: None,
             anchor: None,
+            advance_to: None,
         };
         let (authorization, proof) = client
             .authorize(Signed::sign(request.clone(), &device).unwrap(), &mut state)
@@ -6499,4 +6851,100 @@ async fn transient_accept_pressure_does_not_end_the_proxy() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// A quorum can finish despite a silent member. Even a total outage must leave
+/// the supervisor able to distinguish the vote from a stuck database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_silent_verifier_and_the_heartbeat() {
+    use rtk_custodian::verifier::{AuthorizeVote, Installation, OnlineRequest, principal as named};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::time::{Duration, timeout};
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let outage = Arc::new(AtomicBool::new(false));
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let mut origins = Vec::new();
+    let mut keys = Vec::new();
+    let mut fakes = Vec::new();
+    for index in 0..3 {
+        let (outage, waiting) = (outage.clone(), waiting.clone());
+        let key = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::OsRng,
+            rtk_crypto::KeyClass::Verifier,
+        );
+        let public = key.verifying_key();
+        let fake = Fake::start(&ca, move |seen| {
+            if outage.load(Ordering::SeqCst) {
+                waiting.notify_one();
+            } else if index != 0 {
+                let request = rtk_codec::from_slice::<OnlineRequest>(&seen.body)
+                    .unwrap()
+                    .request
+                    .statement;
+                let vote = AuthorizeVote {
+                    verifier: named(&public),
+                    request,
+                };
+                let vote = Signed::sign(vote, &key).unwrap();
+                return Reply::Raw(200, vec![], rtk_codec::to_vec(&vote).unwrap());
+            }
+            Reply::Wait(Arc::default(), Box::new(Reply::Hangup))
+        })
+        .await;
+        origins.push(fake.origin.replace("localhost", "127.0.0.1"));
+        keys.push(public);
+        fakes.push(fake);
+    }
+    let mut config = env.config();
+    config.verifier = Some(
+        Installation {
+            generation: 0,
+            configuration: [0; 32],
+            threshold: 2,
+            keys,
+            urls: origins.iter().map(|o| format!("{o}/authorize")).collect(),
+            ca: vec![ca.cert_der().as_ref().to_vec()],
+            internal: origins
+                .iter()
+                .map(|o| (o.clone(), vec![std::net::Ipv4Addr::LOCALHOST.into()]))
+                .collect(),
+            manifest: vec![],
+        }
+        .client(env.compute.clone(), env.clock.clone())
+        .unwrap(),
+    );
+    let c = Custodian::open(config).await.unwrap();
+    let callers = futures::future::join_all((0..6).map(|_| Cell::register(&c, env.now())));
+    let heartbeat = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        timeout(Duration::from_secs(30), c.wait_responsive())
+            .await
+            .expect("supervisor would kill the custodian behind six callers");
+    };
+    tokio::join!(callers, heartbeat);
+    timeout(Duration::from_secs(8), Cell::register(&c, env.now()))
+        .await
+        .expect("two votes must finish before the silent member times out");
+    assert!(!fakes[1].seen().is_empty());
+
+    // A store that hangs under the commit lock is still noticed.
+    let writer = rusqlite::Connection::open(env.db()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    tokio::join!(Cell::register(&c, env.now()), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        timeout(Duration::from_secs(2), c.wait_responsive())
+            .await
+            .expect_err("a hung store passed for a working custodian");
+        writer.execute_batch("ROLLBACK").unwrap();
+    });
+
+    outage.store(true, Ordering::SeqCst);
+    tokio::select! {
+        _ = Cell::register(&c, env.now()) => panic!("commit without votes"),
+        () = async {
+            waiting.notified().await;
+            timeout(Duration::from_secs(4), c.wait_responsive()).await.expect("heartbeat blocked by a vote in progress");
+        } => {}
+    }
 }

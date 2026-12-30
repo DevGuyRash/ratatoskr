@@ -143,6 +143,7 @@ impl Fixture {
         .await
         .unwrap()
         .with_verifier_store(Some(self.verifier_keys.clone()))
+        .with_separate_approval_service()
     }
     pub fn feed_request(&self, from: u64, max: usize) -> Signed<AuthorityFeedRequest> {
         Signed::sign(
@@ -209,6 +210,7 @@ impl Fixture {
             })
             .collect();
         EnrollmentPlan {
+            home_nonce: None,
             principal: PrincipalId::from_bytes([n; 16]),
             kind,
             controllers: (kind != PrincipalKind::Human)

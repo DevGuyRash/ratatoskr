@@ -36,10 +36,20 @@ impl User {
             std::fs::Permissions::from_mode(0o700),
         )
         .unwrap();
+        // A release carries no debug information. With it or the symbols this build is over a package's limit.
+        let rtkd = home.path().join("rtkd");
+        let stripped = Command::new("strip")
+            .arg("--strip-all")
+            .arg("-o")
+            .arg(&rtkd)
+            .arg(rtk_testkit::bin_path("rtkd", "rtkd"))
+            .status()
+            .unwrap();
+        assert!(stripped.success(), "strip: {stripped}");
         let mut user = Self {
             home,
             rtk: rtk_testkit::bin_path("rtk-cli", "rtk"),
-            rtkd: rtk_testkit::bin_path("rtkd", "rtkd"),
+            rtkd,
             session: None,
         };
         user.log_in();
@@ -122,8 +132,13 @@ impl User {
     }
     /// `rtk` with this user's state directory and no credential.
     fn rtk(&self, arguments: &[&str]) -> Value {
-        let output = self
-            .command(&self.rtk)
+        let mut command = self.command(&self.rtk);
+        if let ["--agent", name, ..] = arguments {
+            let workspace = self.home.path().join("work").join(name);
+            std::fs::create_dir_all(&workspace).unwrap();
+            command.current_dir(workspace);
+        }
+        let output = command
             .args(["--json", "--timeout-seconds", "60", "--state-dir"])
             .arg(self.state())
             .args(arguments)
@@ -366,7 +381,8 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
                 .as_array()
                 .unwrap()
                 .contains(&"broker".into()),
-            "{status}"
+            "{status}\n{}",
+            user.log()
         );
         let again = user.completed(&["up"]);
         assert_eq!(again["principal"], identity["principal"]);

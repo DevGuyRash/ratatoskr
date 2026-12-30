@@ -308,13 +308,18 @@ impl<T: PlatformTransport> Bridge<T> {
                             .map(str::to_owned)
                     }),
             },
-            EffectOutcome::Recovered { .. } => Done::Taken { leg: None },
+            EffectOutcome::DoneWithoutAnswer { .. } | EffectOutcome::Recovered { .. } => {
+                Done::Taken { leg: None }
+            }
             EffectOutcome::FailedDefinite { response, .. }
                 if !rings && crate::outbound::call_over(&response) =>
             {
                 Done::Over
             }
-            EffectOutcome::FailedDefinite { .. } => Done::Refused,
+            EffectOutcome::FailedDefinite {
+                earlier_open: false,
+                ..
+            } => Done::Refused,
             _ => Done::Unknown,
         })
     }

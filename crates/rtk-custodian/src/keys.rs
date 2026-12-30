@@ -229,10 +229,7 @@ impl CustodianKeys {
             )
             .map_err(|_| Error::new(Outcome::DecryptFailed, "custodian seeds do not open"))?;
         let seeds: Seeds = rtk_codec::from_slice(&plain).map_err(Error::unreadable)?;
-        let keys = Self::from_seeds(seeds, wrapped.wrap)?;
-        // A rotation that stopped before or after its commit left one wrapping key too many.
-        keys.destroy_replaced(store)?;
-        Ok(keys)
+        Self::from_seeds(seeds, wrapped.wrap)
     }
 
     fn wrap(
@@ -275,8 +272,7 @@ impl CustodianKeys {
         seeds.earlier.insert(0, current.public);
         seeds.first.get_or_insert(current.public);
         seeds.earlier.truncate(MAX_EARLIER);
-        // Left by a rotation that never committed: nothing was ever sealed under it.
-        store.remove(&wrap_name(index))?;
+        // A prepared rotation may still need this wrapping key after a restart.
         let wrapped = Self::wrap(&seeds, index, store, rng)?;
         Ok((Recipient::new(&seeds, index)?, wrapped))
     }
@@ -297,15 +293,19 @@ impl CustodianKeys {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
     }
 
-    /// Destroy the wrapping keys beside the one in force: with the last of them goes every way
-    /// to a replaced recipient key.
+    /// Adopt a verified rotation that finished during recovery.
+    pub(crate) fn recover_recipient(&self, recovered: &Self) {
+        *self
+            .recipient
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = recovered.recipient();
+    }
+
+    /// A prepared rotation still needs its next key. Only retire the previous one.
     pub(crate) fn destroy_replaced(&self, store: &dyn KeyStore) -> Result<()> {
         let index = self.recipient().wrap;
         if let Some(replaced) = index.checked_sub(1) {
             store.remove(&wrap_name(replaced))?;
-        }
-        if let Some(unused) = index.checked_add(1) {
-            store.remove(&wrap_name(unused))?;
         }
         Ok(())
     }
@@ -409,6 +409,28 @@ impl CustodianKeys {
         CustodianId::from(self.custodian_key())
     }
 
+    /// The single principal whose envelope belongs here (§7.11). A rotated key
+    /// still names this custodian and cannot give it a second recipient.
+    pub(crate) fn local_recipient<'a>(
+        &self,
+        policy: &'a rtk_secrets::policy::UsePolicy,
+    ) -> Result<&'a rtk_secrets::policy::Recipient> {
+        let keys = self.recipient();
+        let mut rows = policy.recipients.iter().filter(|row| {
+            let key = X25519Public::from_bytes(row.custodian.0);
+            key == keys.public || keys.earlier.contains(&key)
+        });
+        let local = rows
+            .next()
+            .ok_or_else(|| Error::denied("this custodian is not a recipient of the policy"))?;
+        if rows.next().is_some() {
+            return Err(Error::policy(
+                "one secret per principal on a shared custodian",
+            ));
+        }
+        Ok(local)
+    }
+
     /// The name `policy` has for this custodian: its recipient key, or the one it had when the
     /// policy was signed (§4.5). A custodian the policy does not name is its present key.
     pub(crate) fn named_in(&self, policy: &rtk_secrets::policy::UsePolicy) -> CustodianId {
@@ -452,10 +474,7 @@ impl CustodianKeys {
 
     /// The bootstrap V's principal identity, derived from its key.
     pub fn verifier_principal(&self) -> PrincipalId {
-        let digest = rtk_crypto::sha256(&self.verifier.verifying_key().to_bytes());
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&digest[..16]);
-        PrincipalId::from_bytes(id)
+        crate::verifier::principal(&self.verifier.verifying_key())
     }
 
     pub(crate) fn device(&self) -> &SigningKey {

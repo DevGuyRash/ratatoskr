@@ -232,14 +232,16 @@ fn concerned(ctx: &mut Ctx<'_>, space: rtk_types::SpaceId) -> Result<Vec<OrgId>>
     Ok(own.chain(partners).collect())
 }
 
-/// The rotations of every org that concerns `space`, for a newcomer that may not have heard of
+/// The rotations of every org in the post-Add roster, for a newcomer that may not have heard of
 /// them.
 pub(crate) fn rotations(
-    ctx: &mut Ctx<'_>,
-    space: rtk_types::SpaceId,
+    ctx: &Ctx<'_>,
+    roster: &[rtk_proto::DeviceCertificate],
 ) -> Result<Vec<OrgRootStatement>> {
     let mut statements = Vec::new();
-    for org in concerned(ctx, space)? {
+    let partners = crate::partner::orgs_of(ctx.tx, roster, crate::partner::orgs(ctx.tx)?)?;
+    let own = ctx.inner.trust.org_roots.iter().map(OrgRoot::org);
+    for org in own.chain(partners) {
         statements.extend(live(ctx.tx, &ctx.inner.trust, org)?.rotations);
     }
     Ok(statements)
@@ -310,6 +312,24 @@ pub(crate) fn root_behind(
     Ok(behind.unwrap_or_else(|| live.root.for_history()))
 }
 
+/// A signed document can predate a later certificate for the same authority key.
+/// Prefer the root which signed the certificate carried with the document.
+pub(crate) fn issuing_root(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    org: OrgId,
+    authority: &IdentityAuthorityKeyCertificate,
+) -> Result<OrgRoot> {
+    let live = live(tx, trust, org)?;
+    if live.root.is_compromised() {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let made = live
+        .succession()
+        .find(|root| authority.verify(root, authority.issued_at).is_ok());
+    Ok(made.unwrap_or(live.root))
+}
+
 /// Verify the credential of somebody who left, for reading what they signed: at the last moment it
 /// and the certificate of its authority were both valid, under whichever root of the org's
 /// succession made that certificate. It admits nobody.
@@ -323,21 +343,13 @@ pub(crate) fn verify_departed(
     authority: &IdentityAuthorityKeyCertificate,
     now: Timestamp,
 ) -> Result<rtk_proto::PrincipalCredential> {
-    let live = live(tx, trust, credential.statement.org)?;
-    if live.root.is_compromised() {
-        return Err(Outcome::PolicyInputStale.into());
-    }
-    // The certificate as it came, before one the key was given again later: that may begin only
-    // after the credential ran out.
-    let made = live
-        .succession()
-        .find(|root| authority.verify(root, authority.issued_at).is_ok());
-    let root = made.unwrap_or_else(|| live.root.clone());
+    let root = issuing_root(tx, trust, credential.statement.org, authority)?;
     let authority = root.certified(authority);
     let ends = credential.statement.expiry.as_millis().saturating_sub(1);
     let at = now
         .min(last_valid(authority))
         .min(Timestamp::from_millis(ends));
+    crate::partner::check_home(trust, &credential.statement)?;
     Ok(rtk_identity::verify_principal_credential(
         credential, authority, &root, at,
     )?)
@@ -354,6 +366,7 @@ pub(crate) fn verify_credential(
     now: Timestamp,
 ) -> Result<rtk_proto::PrincipalCredential> {
     let root = root_in(tx, trust, credential.statement.org)?;
+    crate::partner::check_home(trust, &credential.statement)?;
     Ok(rtk_identity::verify_principal_credential(
         credential,
         root.certified(authority),
@@ -475,10 +488,47 @@ impl Endpoint {
         Ok(changed)
     }
 
+    /// Restore the founder's offline succession at its installed anchor (§18.6).
+    /// Keep any further steps already verified by the running endpoint.
+    pub async fn remember_installed_rotations(
+        &self,
+        org: OrgId,
+        mut path: Vec<OrgRootStatement>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let mut cursor=installed(ctx.tx,&ctx.inner.trust,org)?;
+            for step in path.iter().rev(){
+                let OrgRootStatement::Rotation{rotation}=step else { return Err(Outcome::PolicyDenied.into()) };
+                if !cursor.ends_here(step){return Err(Outcome::PolicyDenied.into());}
+                cursor=cursor.before(rotation);
+            }
+            let mut held=live(ctx.tx,&ctx.inner.trust,org)?;
+            if !held.rotations.starts_with(&path) {
+                let generation=installed(ctx.tx,&ctx.inner.trust,org)?.generation();
+                path.extend(held.rotations.into_iter().filter(|s|matches!(s,OrgRootStatement::Rotation{rotation} if rotation.rotation.generation>generation)));
+                held.rotations=path;
+                ctx.tx.put(kind::ORG_ROOT,org.as_bytes(),&held)?;
+            }
+            Ok(())
+        }).await
+    }
+
     /// Follow what the broker holds about the roots pinned here. Each statement proves itself;
     /// one that does not apply to a root as it is pinned here is passed over. Returns the orgs the
     /// broker says it does not serve: nothing was learned about their roots.
     pub async fn sync_org_roots(&self, client: &BrokerClient) -> Result<Vec<OrgId>> {
+        self.sync_org_roots_with(client, &[]).await
+    }
+
+    /// A founder also supplies the approved rotations it installed offline.
+    /// A running broker needs successors in order. One already pinned ahead
+    /// needs its predecessors in reverse order, each ending at a known root.
+    /// The broker's claimed generation only chooses the delivery order.
+    pub async fn sync_org_roots_with(
+        &self,
+        client: &BrokerClient,
+        installed: &[OrgRootStatement],
+    ) -> Result<Vec<OrgId>> {
         let mut unserved = Vec::new();
         let orgs: Vec<OrgId> = self
             .inner
@@ -488,15 +538,46 @@ impl Endpoint {
             .map(OrgRoot::org)
             .collect();
         for org in orgs {
-            let held: OrgRoots = match client.request(&OrgRootRead { org }, REQUEST_TIMEOUT).await {
-                Ok(held) => held,
-                // Another broker's org.
-                Err(SdkError::Outcome(Outcome::NotAdmitted)) => {
-                    unserved.push(org);
-                    continue;
+            let mut held: OrgRoots =
+                match client.request(&OrgRootRead { org }, REQUEST_TIMEOUT).await {
+                    Ok(held) => held,
+                    // Another broker's org.
+                    Err(SdkError::Outcome(Outcome::NotAdmitted)) => {
+                        unserved.push(org);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+            if !installed.is_empty() {
+                let mut earlier = Vec::new();
+                let mut later = Vec::new();
+                for statement in installed {
+                    let OrgRootStatement::Rotation { rotation } = statement else {
+                        continue;
+                    };
+                    if rotation.rotation.org != org || held.statements.contains(statement) {
+                        continue;
+                    }
+                    if rotation.rotation.generation <= held.generation {
+                        earlier.push(statement);
+                    } else {
+                        later.push(statement);
+                    }
                 }
-                Err(error) => return Err(error),
-            };
+                if !earlier.is_empty() || !later.is_empty() {
+                    for step in earlier.into_iter().rev() {
+                        if let Err(error) = self.publish_org_root(client, step.clone()).await {
+                            tracing::warn!(target:"rtk_sdk",%org,outcome=%error.outcome(),"the broker did not keep an earlier root rotation. Members still on that root may need to repin");
+                        }
+                    }
+                    for step in later {
+                        self.publish_org_root(client, step.clone()).await?;
+                    }
+                    held = client
+                        .request(&OrgRootRead { org }, REQUEST_TIMEOUT)
+                        .await?;
+                }
+            }
             for statement in held.statements {
                 if statement.org() != org {
                     continue;

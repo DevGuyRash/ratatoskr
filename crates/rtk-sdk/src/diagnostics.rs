@@ -10,6 +10,8 @@ pub struct RoleObservation {
 }
 
 pub struct MessageTrace {
+    /// This sender's space-wide report history has a gap through this position.
+    pub reports_missing_through: Option<u64>,
     pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
     pub generation: Generation,
@@ -105,7 +107,25 @@ impl Endpoint {
                         .iter()
                         .find(|removal| removal.removal.statement.device == device)
                         .map(|removal| removal.removal.statement.removed_at);
+                    let declared = match crate::receive::verdict(crate::facts::device_key(
+                        ctx.tx,
+                        ctx.now,
+                        &ctx.inner.trust,
+                        principal,
+                        device,
+                    ))? {
+                        Ok(key) if revoked_at.is_none() => {
+                            crate::space::declared_classes(ctx, principal, device, &key)?
+                        }
+                        _ => None,
+                    };
+                    let enforcement_scope = declared
+                        .as_ref()
+                        .filter(|d| d.enforcement == rtk_types::EnforcementClass::X1)
+                        .map(|_| rtk_labels::platform::X1_SCOPE);
                     Item::Device(DeviceReport {
+                        declared,
+                        enforcement_scope,
                         id: device,
                         principal,
                         revoked_at,
@@ -291,27 +311,40 @@ impl Endpoint {
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }
                 Target::Bound(parameter) => {
-                    let mut observations = std::collections::BTreeMap::new();
-                    let mut failed = std::collections::BTreeSet::new();
+                    let mut report = BoundReport::evaluate(
+                        parameter,
+                        &rtk_labels::Bounds::ok(),
+                        &Default::default(),
+                    );
                     for record in crate::space::all(ctx.tx)? {
                         if !record.policy.holds_at(me, "read", ctx.now) {
                             continue;
                         }
-                        let local = crate::security_answers::observed_bounds(ctx, record.space)?;
-                        observations
-                            .insert(record.space, parameter.and_then(|p| local.get(&p).copied()));
-                        for (bound, holds) in local {
-                            if !holds && parameter.is_none_or(|wanted| wanted == bound) {
-                                failed.insert(bound);
+                        let local = crate::security_answers::checked_conditions(ctx, record.space)?;
+                        report.observations.insert(
+                            record.space,
+                            parameter.and_then(|p| local.parameters.get(&p).copied()),
+                        );
+                        let states = report.by_space.entry(record.space).or_default();
+                        for entry in rtk_labels::guarantees::catalog()
+                            .filter(|e| parameter.is_none_or(|p| e.bounds.contains(&p)))
+                        {
+                            let mut view = local
+                                .view_for_bound(entry.id, None, parameter)
+                                .map_err(|e| {
+                                    SdkError::Outcome(rtk_types::HasOutcome::outcome(&e))
+                                })?;
+                            states.insert(entry.id.into(), view.states());
+                            if view.failed_bound().is_some_and(|failed| {
+                                parameter.is_none_or(|requested| failed == requested)
+                            }) {
+                                if let Some(reason) = &mut view.unavailable {
+                                    reason.reason = format!("{}: {}", record.space, reason.reason);
+                                }
+                                report.guarantees.push(Ok(view));
                             }
                         }
                     }
-                    let mut report = BoundReport::evaluate(
-                        parameter,
-                        &rtk_labels::Bounds::violated(failed),
-                        &Default::default(),
-                    );
-                    report.observations = observations;
                     Item::Bound(report)
                 }
                 _ => return Err(Outcome::Malformed.into()),
@@ -439,6 +472,12 @@ impl Endpoint {
                 })
                 .transpose()?;
             let trace = MessageTrace {
+                reports_missing_through: if own {
+                    ctx.tx
+                        .get(crate::client::REPORT_GAP, reference.space.as_bytes())?
+                } else {
+                    None
+                },
                 roles,
                 broker_wake_outcome: if own {
                     ctx.tx.get(
@@ -525,7 +564,8 @@ impl Endpoint {
                     rtk_proto::ReceiptKind::InjectedIntoContext => {
                         rtk_explain::explain::Stage::Injected
                     }
-                    rtk_proto::ReceiptKind::AcknowledgedByAgent => {
+                    rtk_proto::ReceiptKind::AcknowledgedByAgent
+                    | rtk_proto::ReceiptKind::AcknowledgedByEndpoint => {
                         rtk_explain::explain::Stage::Acknowledged
                     }
                     _ => continue,
@@ -545,32 +585,16 @@ impl Endpoint {
                 .push(rtk_explain::explain::Denial::Outcome(Outcome::TargetBurned));
         }
         let item = if let Some(request) = request {
-            let (held, possible_duplicates, pending) = self
+            let report = self
                 .run(move |ctx| {
                     let held = crate::request::require(ctx.tx, reference.space, request)?;
                     if held.message() != reference {
                         return Err(Outcome::TargetMismatch.into());
                     }
-                    let (duplicates, pending) = crate::effect::execution_summary(ctx, &held)?;
-                    Ok((held, duplicates, pending))
+                    crate::effect::execution_summary(ctx, &held)
                 })
                 .await?;
-            rtk_explain::explain::Item::Request(rtk_explain::explain::RequestReport {
-                id: request,
-                possible_duplicates,
-                state: if held.result.is_some() {
-                    rtk_delivery::RequestState::OperationallyClosed
-                } else {
-                    rtk_delivery::RequestState::Submitted
-                },
-                final_outcome: held
-                    .result
-                    .and_then(|(status, _)| match status {
-                        rtk_proto::ResultStatus::Failed(outcome) => Some(outcome),
-                        rtk_proto::ResultStatus::Completed => None,
-                    })
-                    .or(pending),
-            })
+            rtk_explain::explain::Item::Request(report)
         } else if wake {
             rtk_explain::explain::Item::Wake(rtk_explain::explain::WakeReport {
                 message: reference,
@@ -832,7 +856,8 @@ impl Endpoint {
             let Some(proof)=facts.kt.iter().filter(|p|p.lookup.entry.devices.contains(&certificate)).max_by_key(|p|p.lookup.head.size)else{return Ok(false);};
             Ok(proof.lookup.entry.attributes.iter().any(|attribute|matches!(attribute,
                 rtk_kt::KtAttribute::ExternalKeyRole(binding)
-                    if binding.key_fingerprint.as_slice()==key.as_bytes()
+                    if binding.role != rtk_proto::BindingRole::IdentityAttestation.kt_name()
+                        && binding.key_fingerprint.as_slice()==key.as_bytes()
                         && rtk_kt::verify_role_binding(binding,proof.lookup.head.size,ctx.now).is_ok())))
         }).await
     }

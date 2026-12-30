@@ -29,9 +29,27 @@ fn confirm(
     )
     .unwrap()
 }
+struct Token(SigningKey);
+
+impl ApprovalSigner for Token {
+    fn public_key(&self, _: PrincipalId) -> rtk_authority::Result<rtk_crypto::VerifyingKey> {
+        Ok(self.0.verifying_key())
+    }
+    fn sign(
+        &self,
+        statement: &ControllerStatement,
+    ) -> rtk_authority::Result<rtk_crypto::Signature> {
+        assert_eq!(statement.principal, PrincipalId::from_bytes([4; 16]));
+        assert_eq!(statement, &*statement.closed());
+        Ok(self.0.sign(statement.statement_class(), statement)?)
+    }
+}
+
 async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let mut f = Fixture::new();
-    let a: Authority<_, _, MemoryKeyStore> = f.open(p, j).await;
+    let token = Token(SigningKey::generate(&mut f.rng, KeyClass::Controller));
+    let public = token.0.verifying_key();
+    let a: Authority<_, _, MemoryKeyStore> = f.open(p, j).await.with_approval_signer(token);
     let (human, human_key) = f.enroll(&a, 2, PrincipalKind::Human).await;
     let (reviewer, reviewer_key) = f.enroll(&a, 3, PrincipalKind::Human).await;
     let operator = human.credential.statement.principal_id;
@@ -49,6 +67,25 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         )
         .await
         .unwrap();
+    assert_eq!(service, public);
+    assert!(
+        rtk_crypto::KeyStore::signing_key(f.keys.as_ref(), &approval_key_name(subject))
+            .unwrap()
+            .is_none()
+    );
+    let reused = f.command(ProvisionApprovalKey {
+        principal: PrincipalId::from_bytes([5; 16]),
+        accountable_operator: operator,
+        operator_separation: ControllerSeparation::Cc1,
+        keys_on_agent_host: false,
+    });
+    assert_eq!(
+        a.provision_approval_key(reused, &mut f.rng)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     let operator_key = f.controllers[&operator][0].clone();
     let mut plan = f.plan(4, PrincipalKind::Agent);
     plan.credential_expiry = f.config.statement.authority.expiry;
@@ -254,9 +291,35 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         )
         .unwrap(),
     ];
+    let renewal = || {
+        Signed::sign(
+            ConsentRenewal {
+                principal: subject,
+                device: DeviceId::from_bytes([4; 16]),
+                base_version: 1,
+                at: f.clock.now(),
+            },
+            &dk,
+        )
+        .unwrap()
+    };
+    let receipt = a.renew_consent(renewal()).await.unwrap();
+    let response = receipt.verify(&f.config.statement.authority.key).unwrap();
+    assert_eq!(response.reviewed_at, manifest.issued_at);
+    let automatic = SignedControllerStatement {
+        statement: ControllerStatement {
+            principal: subject,
+            body: ControllerStatementBody::ConsentReplace(renewed.clone()),
+            signed_at: f.clock.now(),
+        },
+        signatures: response.signatures.clone(),
+    };
+    assert!(automatic.verify_ed25519(&service).unwrap());
     let routine = ControllerStatement {
         principal: subject,
-        body: ControllerStatementBody::ConsentReplace(renewed),
+        body: ControllerStatementBody::ConsentReplace(renewed)
+            .sealed(&mut rtk_crypto::OsRng)
+            .unwrap(),
         signed_at: f.clock.now(),
     };
     assert!(
@@ -273,6 +336,10 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     );
     // Review currency also limits unchanged automatic renewal.
     f.clock.advance(DurationMs::from_days(31));
+    assert_eq!(
+        a.renew_consent(renewal()).await.unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
     let routine = ControllerStatement {
         principal: subject,
         body: ControllerStatementBody::ConsentReplace(manifest),

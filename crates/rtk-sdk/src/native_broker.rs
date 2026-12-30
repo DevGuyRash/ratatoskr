@@ -5,9 +5,82 @@ use crate::receive::BurnedItem;
 use crate::{Endpoint, OutboxId, Result};
 use rtk_broker::wire::MembershipCommit;
 use rtk_proto::{Frame, SendMessage};
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{HasOutcome, Outcome, SpaceId};
 
 pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
+/// A space made here that its broker does not know, because publishing it failed, and why the last
+/// try did. Nothing about it is asked of the broker until a later try succeeds.
+const UNPUBLISHED_SPACE: &str = "native-space-unpublished";
+
+/// The broker knows `space`.
+pub(crate) fn published(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.put(PUBLISHED_SPACE, space.as_bytes(), &())?;
+    tx.delete(UNPUBLISHED_SPACE, space.as_bytes())
+}
+
+/// Whether publishing `space` failed and it was never published before.
+pub(crate) fn is_unpublished(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.exists(UNPUBLISHED_SPACE, space.as_bytes())
+}
+
+/// Whether this principal made the space and nothing shows that its broker ever took it.
+fn never_published(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+) -> Result<bool> {
+    use crate::SpaceState::{Active, PendingPublication, Rejoining};
+    Ok(
+        matches!(record.state, Active | PendingPublication | Rejoining)
+            && record.cursor.0 == 0
+            && record.policy.creator == ctx.principal()?
+            && !ctx.tx.exists(PUBLISHED_SPACE, record.space.as_bytes())?
+            && crate::sequencer::partner(ctx.tx, record.space)?.is_none(),
+    )
+}
+
+/// Keep why publishing `space` failed. One that was published before stays so.
+pub(crate) fn not_published(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    outcome: &Outcome,
+) -> Result<()> {
+    if let Some(record) = crate::space::find(ctx.tx, space)?
+        && never_published(ctx, &record)?
+    {
+        ctx.tx.put(UNPUBLISHED_SPACE, space.as_bytes(), outcome)?;
+    }
+    Ok(())
+}
+
+/// A space made here that its broker does not know yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnpublishedSpace {
+    pub space: SpaceId,
+    pub name: String,
+    /// Why the last try to publish it failed. `None` before the first one ended.
+    pub failed: Option<Outcome>,
+}
+
+impl Endpoint {
+    /// The spaces made here that their broker does not know yet, whose publication
+    /// ([`Endpoint::publish_space`]) is still to be done.
+    pub async fn unpublished_spaces(&self) -> Result<Vec<UnpublishedSpace>> {
+        self.run(|ctx| {
+            let mut unpublished = Vec::new();
+            for record in crate::space::all(ctx.tx)? {
+                if never_published(ctx, &record)? {
+                    unpublished.push(UnpublishedSpace {
+                        space: record.space,
+                        name: record.shown_name(),
+                        failed: ctx.tx.get(UNPUBLISHED_SPACE, record.space.as_bytes())?,
+                    });
+                }
+            }
+            Ok(unpublished)
+        })
+        .await
+    }
+}
 // Keep the persisted retry key used by earlier admission-only builds.
 const NOTICE_RETRY: &str = "native-broker-join-retry";
 const MAX_NOTICE_RETRIES: u8 = 3;
@@ -28,6 +101,7 @@ pub(crate) async fn outbox_frame(
     id: OutboxId,
     message: SendMessage,
     corr: u64,
+    native: bool,
 ) -> Result<Frame> {
     endpoint
         .run(move |ctx| {
@@ -36,6 +110,19 @@ pub(crate) async fn outbox_frame(
             let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                 return Ok(Frame::wrap(corr, &message)?);
             };
+            // Even the basic session must tell the sequencer which device is
+            // returning, so its Welcome can prove the replacement (§4.6).
+            if !native
+                && !matches!(
+                    &*purpose,
+                    crate::space::CommitPurpose::Add {
+                        replaces: Some(_),
+                        ..
+                    }
+                )
+            {
+                return Ok(Frame::wrap(corr, &message)?);
+            }
             rtk_env::failpoint!("outbox.before_commit")?;
             let mut commit = MembershipCommit {
                 device_generation: message.device_generation,
@@ -277,8 +364,18 @@ fn apply_notice_payload(
     }
     let annotation = &notice.annotation.statement;
     match &notice.notice {
+        // Applied on receipt even before this position drains (§18.6).
+        rtk_broker::wire::Notice::SecretRevoked(_) => {}
         rtk_broker::wire::Notice::RequestForceClosed { report, .. } => {
             crate::safety::apply_force_close(ctx, annotation.space, report)?;
+            crate::request_close::forced(
+                ctx.tx,
+                (annotation.space, annotation.seq),
+                report.request,
+                annotation.header_digest,
+                report.at,
+            )?;
+            crate::request_close::settle(ctx, annotation.space)?;
         }
         rtk_broker::wire::Notice::Policy(policy)
         | rtk_broker::wire::Notice::Floor { policy, .. } => {
@@ -356,11 +453,6 @@ fn apply_notice_payload(
                 tombstone,
             )?;
             crate::receive::apply_burn_notice(ctx, burn)?;
-            ctx.tx.put(
-                crate::store::kind::BURN,
-                &crate::store::seq_key(burn.space, burn.seq),
-                burn,
-            )?;
             // A notice does not attest a complete, fresh feed for gateway disclosures.
             ctx.tx.put(
                 "native-burn-pending",

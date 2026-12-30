@@ -104,6 +104,7 @@ async fn pending_join_reacquires_a_replaced_broker_without_another_requester_api
             .call::<ops::Join>(&JoinRequest {
                 space: Some(space),
                 note: "restart while awaiting admission".into(),
+                accept_disclosure: false,
                 introduction: None,
                 link: None,
             })

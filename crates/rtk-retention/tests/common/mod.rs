@@ -176,6 +176,8 @@ pub fn annotation(
     Signed::sign(
         DeliveryAnnotation {
             wake_window: None,
+            readmitted: None,
+            claim_exhausted: false,
             space: h.statement.space,
             seq,
             generation: Generation(1),
@@ -290,6 +292,7 @@ pub fn event_facts(trigger: BurnTrigger) -> rtk_retention::policy::TriggerFacts 
             let accept_a = annotation(&accept, Seq(3), time(2), &f.broker);
             let dispute = trigger == BurnTrigger::OnDisputeClose;
             let state = RequestClosure {
+                authenticated: Default::default(),
                 request: f.header.statement.request_id,
                 transitions: vec![close.digest().unwrap()],
                 acceptance_or_lapse: dispute.then(|| accept.digest().unwrap()),

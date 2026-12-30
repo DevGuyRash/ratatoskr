@@ -25,6 +25,7 @@ async fn stale_authority_admits_a_protective_hold_but_not_a_retention_relaxation
         policy: None,
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Private,
+        default_burn: None,
         retention: RetentionClass::new(DurationMs::from_hours(1), None),
         group: Default::default(),
         witness_k: None,
@@ -172,6 +173,120 @@ async fn native_policy_publishes_the_floor_and_the_end_of_a_burn_role() {
     assert_eq!(policy.expires[&bob.principal][&burn], until);
     assert!(policy.rights_at(bob.principal, alice.now()).contains(&burn));
     assert!(!policy.rights_at(bob.principal, until).contains(&burn));
+    client.close().await;
+    world::shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_administrator_finishes_an_abandoned_raise() {
+    use common::WAIT;
+    use rtk_broker::retention_policy::{Current, Read};
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let (bob, client) = world::second_member(&world, space, 318).await;
+    let alice = &world.alice.endpoint;
+    world::give_role(&world, space, &bob, &["space:admin"]).await;
+    common::eventually(alice, || async {
+        alice.role_record(space, "helpers".into()).await.is_ok()
+    })
+    .await;
+    alice
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
+    let base = alice.space_info(space).await.unwrap().policy_generation;
+    let retention = RetentionClass::new(DurationMs::from_hours(1), Some(DurationMs::from_days(30)));
+    let (id, _) = alice
+        .change_space_policy(
+            space,
+            base,
+            PolicyChange {
+                retention,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(id, WAIT).await.unwrap();
+    world.client.stop().await.unwrap();
+
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let pending: Current = client.request(&Read { space }, WAIT).await.unwrap();
+    assert_eq!(pending.retention, None);
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .publish_finished_changes(&client)
+            .await
+            .unwrap()
+            == 0
+    })
+    .await;
+    let published: Current = client.request(&Read { space }, WAIT).await.unwrap();
+    assert_eq!(published.retention, retention);
+    assert!(published.policy.generation > pending.policy.generation);
+    client.close().await;
+    world::shutdown(world).await;
+}
+
+/// PRD §8.2–§8.4: read the broker's policy before any message can supply a header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creation_publishes_the_ceiling_and_excludes_the_first_message_from_backup() {
+    use common::WAIT;
+    use rtk_broker::retention_policy::{Current, Read};
+    use rtk_types::BurnTrigger;
+    let world = world::world().await;
+    let endpoint = &world.alice.endpoint;
+    let retention = RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(60)));
+    let space = endpoint
+        .create_named_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+            CreationOptions {
+                name: "brief".into(),
+                policy: None,
+                confidentiality: Confidentiality::Sealed,
+                discoverability: Discoverability::Private,
+                retention,
+                default_burn: Some(rtk_proto::HeaderBurnClass {
+                    triggers: rtk_types::BurnClass::new([BurnTrigger::AfterAck]),
+                    hide_until_floor: false,
+                }),
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap();
+    endpoint.publish_space(&world.client, space).await.unwrap();
+    let current: Current = world.client.request(&Read { space }, WAIT).await.unwrap();
+    assert_eq!(current.policy.generation, Generation(1));
+    assert_eq!(current.retention, retention);
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    let (_reader, client) = world::second_member(&world, space, 319).await;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let send = endpoint
+        .send_text(space, thread, "brief note".into())
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(send, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(
+        !endpoint
+            .backup_history(Some(space))
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.seq == seq)
+    );
     client.close().await;
     world::shutdown(world).await;
 }

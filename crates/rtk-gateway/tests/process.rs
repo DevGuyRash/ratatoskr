@@ -4,8 +4,14 @@ mod common;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 use common::*;
+#[path = "support/gateway_use.rs"]
+mod gateway_use;
+#[path = "support/group.rs"]
+mod group;
 #[path = "support/link_fixture.rs"]
 mod link_fixture;
+#[path = "support/remote.rs"]
+mod remote;
 #[cfg(feature = "acme")]
 #[path = "support/tls_renewal.rs"]
 mod tls_renewal;
@@ -14,14 +20,30 @@ use rtk_gateway::{
     DelegateRegistration,
     launch::{DelegateFile, GatewayConfig},
 };
-use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
-use rtk_sdk::provision::{Connection, RemoteBrokerProvision};
+use rtk_proto::{DerivativeValue, Payload, TextPayload};
 use rtk_sdk::services::http_signatures;
-use rtk_sdk::{BrokerClient, Compose, SpaceKind};
-use rtk_types::{DurationMs, KeyCustody};
+use rtk_sdk::{BrokerClient, Compose};
+use rtk_types::DurationMs;
+use rtk_types::KeyCustody;
 use std::{path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
+
+#[test]
+fn an_unknown_use_keeps_its_reason_without_claiming_a_refusal() {
+    use rtk_sdk::{EffectOutcome, SdkError, secret_driver::bound};
+    use rtk_types::{Outcome, UnknownReason};
+
+    for reason in [None, Some(UnknownReason::EvidenceGap)] {
+        let ended = EffectOutcome::OutcomeUnknown { reason };
+        let outcome = bound::projection(ended).unwrap_err();
+        let sdk = rtk_gateway::Error::from(SdkError::Outcome(outcome.clone()));
+        for error in [sdk, rtk_gateway::Error::from(outcome)] {
+            assert_eq!(error.outcome, Outcome::OutcomeUnknown { reason });
+            assert_eq!(error.reason, "whether the operation took effect is unknown");
+        }
+    }
+}
 
 fn json(path: &Path, value: &impl serde::Serialize) {
     std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
@@ -49,6 +71,15 @@ async fn declare(config: &Path, infrastructure: &str) -> serde_json::Value {
     );
     serde_json::from_slice(&output.stdout).unwrap()
 }
+fn gateway_log(config: &Path) -> std::fs::File {
+    // Keep evidence across every restart, including the pre-custody session.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(config.with_extension("stderr"))
+        .unwrap()
+}
+
 async fn start_managed(path: &Path) -> tokio::process::Child {
     let device = declare(path, "gateway account").await["device"].clone();
     let config = rtk_gateway::launch::load(path).unwrap();
@@ -57,7 +88,7 @@ async fn start_managed(path: &Path) -> tokio::process::Child {
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
+        .stderr(gateway_log(path))
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -86,11 +117,31 @@ async fn start(config: &Path) -> tokio::process::Child {
 #[cfg(not(windows))]
 use start_standalone as start;
 async fn start_standalone(config: &Path) -> tokio::process::Child {
+    start_with_class(config, rtk_types::CustodianClass::Sc3).await
+}
+fn startup_refusal(log: &[u8], start: usize) -> Option<(serde_json::Value, serde_json::Value)> {
+    log.get(start..)?
+        .rsplit(|byte| *byte == b'\n')
+        .find_map(|line| {
+            let event = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+            if event.get("warning").is_some() {
+                return None;
+            }
+            Some((event.get("outcome")?.clone(), event.get("reason")?.clone()))
+        })
+}
+
+async fn start_with_class(
+    config: &Path,
+    expected: rtk_types::CustodianClass,
+) -> tokio::process::Child {
+    let stderr = gateway_log(config);
+    let start = usize::try_from(stderr.metadata().unwrap().len()).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
         .arg(config)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
+        .stderr(stderr)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -102,10 +153,32 @@ async fn start_standalone(config: &Path) -> tokio::process::Child {
     .await
     .unwrap()
     .unwrap();
-    assert!(n > 0, "gateway failed to start: {:?}", child.try_wait());
+    if n == 0 {
+        let status = child.wait().await.unwrap();
+        let log = std::fs::read(config.with_extension("stderr")).unwrap();
+        let diagnostic = startup_refusal(&log, start);
+        panic!("gateway failed to start: {status}, {diagnostic:?}");
+    }
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(ready["listening"].is_string());
+    assert_eq!(ready["enforcement"], "X0");
+    assert_eq!(ready["operator_holds_secret_values"], true);
+    assert_eq!(ready["custodian"], serde_json::json!(expected));
     child
+}
+async fn stop_standalone(state: &Path, mut child: tokio::process::Child) {
+    use rtk_sdk::services::api::{Request, dto};
+    let answer = rtk_gateway::control::call(state, &Request::GatewayStop(dto::Empty {}))
+        .await
+        .unwrap();
+    assert_eq!(answer["reply"]["status"], "completed");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 async fn stop(mut child: tokio::process::Child) {
     #[cfg(windows)]
@@ -283,132 +356,34 @@ async fn http(
     response
 }
 async fn scenario(mut env: Env) {
-    env.seed = [19; 32];
-    let mut pki = sdk::system_pki();
-    let mut seed = [0; 32];
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.broker.keys/1",
-        &env.seed,
-        b"ratatoskr.broker.signing",
-        &mut seed,
-    )
-    .unwrap();
-    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
-    let broker = env
-        .start(Start {
-            trust: Some(vec![rtk_broker::TrustAnchor {
-                org: pki.org,
-                root: pki.root.verifying_key(),
-                authorities: vec![pki.authority_cert.clone()],
-                namespace: None,
-                probationary: false,
-                generation: 0,
-                signers: Some(pki.signers()),
-            }]),
-            ..Default::default()
-        })
-        .await;
+    let group::Group {
+        broker,
+        pki,
+        member,
+        client,
+        space,
+    } = group::start(&mut env).await;
     let operator: rtk_types::OperatingParty = "gateway test operator".parse().unwrap();
-    let member = sdk::Member::enroll_with_custody(
-        &pki,
-        815,
-        PrincipalKind::Human,
-        pki.feeds(1),
-        KeyCustody::OperatedBy(operator.clone()),
-    )
-    .await;
-    let identity = member.endpoint.identity().await.unwrap();
-    broker
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(member.principal),
-            rtk_kt::KtEntry {
-                principal: member.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-        )
-        .await;
-    let mut template = pki.template(rtk_policy::SpaceTemplate::Team);
-    // Delegate-owned fetch services below have unknown placement. This ordinary private
-    // sealed group explicitly permits host exports; it does not claim host confidentiality.
-    template.policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
-    let template = template.sign(&pki.release).unwrap();
-    let space = member
-        .endpoint
-        .create_space(template, SpaceKind::Group)
-        .await
-        .unwrap();
-    let connector = || {
-        rtk_sdk::WssConnector::new(
-            sdk::loopback_network(&env.ca, pki.clock.clone(), &[broker.addr.port()]),
-            rtk_net::Destination::parse(&format!("wss://{}/v1/ws", broker.addr)).unwrap(),
-            // The frames of a session, as the shipped programs take them.
-            rtk_net::Limits {
-                request_bytes: rtk_proto::MAX_FRAME_LEN,
-                response_bytes: rtk_proto::MAX_FRAME_LEN,
-                ..Default::default()
-            },
-        )
-    };
-    let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector());
-    assert_eq!(pki.broker.verifying_key(), broker.key);
-    client
-        .connected(WAIT)
-        .await
-        .unwrap_or_else(|e| panic!("broker session {e}; {:?}", *client.status().borrow()));
-    member.endpoint.publish_space(&client, space).await.unwrap();
-    client.flush();
-    let export = member
-        .endpoint
-        .publish_authority(
-            space,
-            member.principal,
-            rtk_sdk::AuthorityRules {
-                host_exports: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    client.wait_accepted(export, WAIT).await.unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
-    let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
-    let second = sdk::Member::enroll(&pki, 817, PrincipalKind::Human).await;
-    let third = sdk::Member::enroll(&pki, 818, PrincipalKind::Human).await;
+    let connection = group::broker_enrollment::connection(&env, &broker, &pki);
+    let enroll = async |seed| {
+        group::broker_enrollment::enroll(
+            &broker,
+            &pki,
+            &connection,
+            seed,
+            KeyCustody::PrincipalHeld,
+        )
+        .await
+    };
+    let sender = enroll(816).await;
+    let second = enroll(817).await;
+    let third = enroll(818).await;
     sdk::introduce(&sender, &third).await;
     sdk::introduce(&second, &third).await;
     sdk::introduce(&sender, &second).await;
     let enroll_author = async |author: &sdk::Member| {
-        let identity = author.endpoint.identity().await.unwrap();
-        broker
-            .running
-            .kt_append(
-                rtk_kt::LookupIdentifier::Principal(author.principal),
-                rtk_kt::KtEntry {
-                    principal: author.principal,
-                    devices: vec![identity.certificate.statement.clone()],
-                    custodian_keys: Vec::new(),
-                    credentials: vec![identity.credential.statement.clone()],
-                    controller_set: identity.credential.statement.controller_set.clone(),
-                    attributes: Vec::new(),
-                },
-            )
-            .await;
-        sdk::introduce(&member, author).await;
-        let connection = BrokerClient::start_gateway(author.endpoint.clone(), connector());
-        connection.connected(WAIT).await.unwrap();
-        sdk::join(&pki, &member, &client, author, space).await;
-        let consent = author
-            .endpoint
-            .publish_derivative_consent(space, DerivativeValue::Allow)
-            .await
-            .unwrap();
-        connection.wait_accepted(consent, WAIT).await.unwrap();
-        connection
+        group::enroll(&env, &broker, &pki, &member, &client, space, author).await
     };
     let third_client = enroll_author(&third).await;
     let second_client = enroll_author(&second).await;
@@ -513,6 +488,12 @@ async fn scenario(mut env: Env) {
         second.endpoint.inbox_entry(source).await.unwrap().is_some()
     })
     .await;
+    sdk::confirm_growth(&second, space).await;
+    sdk::eventually(&third.endpoint, || async {
+        third.endpoint.inbox_entry(source).await.unwrap().is_some()
+    })
+    .await;
+    sdk::confirm_growth(&third, space).await;
     let mut update = Compose::new(
         space,
         thread,
@@ -725,7 +706,17 @@ async fn scenario(mut env: Env) {
             Some(&1)
         );
     }
+    group::allow_gifts(&member, &client, space, &sender).await;
+    let elsewhere = group::space(&pki, &member, &client).await;
+    let made_in = gateway_use::source(&pki, (&sender, &sender_client)).await;
     client.close().await;
+    let (destination, network_config) = gateway_use::Destination::start(&pki).await;
+    let remote = Box::pin(remote::Remote::start(
+        &pki,
+        &member.endpoint,
+        network_config,
+    ))
+    .await;
     let state = sdk::process::snapshot(&member, pki.now());
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -746,31 +737,13 @@ async fn scenario(mut env: Env) {
     )
     .unwrap();
     let path = |name: &str| state.path().join(name);
-    let connection = Connection {
-        broker: RemoteBrokerProvision {
-            endpoint: format!("wss://{}/v1/ws", broker.addr),
-            ca: env.ca.cert_der().to_vec(),
-            broker: pki.broker.verifying_key(),
-            anchor: rtk_broker::TrustAnchor {
-                org: pki.org,
-                root: pki.root.verifying_key(),
-                authorities: vec![pki.authority_cert.clone()],
-                namespace: None,
-                probationary: false,
-                generation: 0,
-                signers: Some(pki.signers()),
-            },
-            addresses: vec![broker.addr.ip()],
-        },
-        kt: pki.trust().kt,
-        witness_routes: Default::default(),
-    };
     std::fs::write(path("connection.toml"), connection.to_toml().unwrap()).unwrap();
     let cert = env.ca.issue_localhost();
     std::fs::write(path("server.crt"), cert.cert_pem()).unwrap();
     private(&path("server.key"), cert.key_pem().as_bytes());
     private(&path("delegate.token"), &token.0);
     let mut config = GatewayConfig {
+        custodian: None,
         acme: None,
         state: state.path().to_owned(),
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
@@ -781,6 +754,7 @@ async fn scenario(mut env: Env) {
         links: Vec::new(),
         delegates: vec![DelegateFile {
             registration: DelegateRegistration {
+                gifts: Vec::new(),
                 principal: delegate,
                 holder,
                 signature_key: Some(holder.to_bytes()),
@@ -819,6 +793,7 @@ async fn scenario(mut env: Env) {
     let expires = pki.now().saturating_add(DurationMs::from_mins(15));
     config.delegates.push(DelegateFile {
         registration: DelegateRegistration {
+            gifts: Vec::new(),
             expires: Some(expires),
             ..config.delegates[0].registration.clone()
         },
@@ -827,6 +802,7 @@ async fn scenario(mut env: Env) {
     let bearer_principal = rtk_types::PrincipalId::from_bytes([84; 16]);
     config.delegates.push(DelegateFile {
         registration: DelegateRegistration {
+            gifts: Vec::new(),
             principal: bearer_principal,
             holder: member.endpoint.device_key(),
             signature_key: None,
@@ -891,6 +867,8 @@ async fn scenario(mut env: Env) {
     );
     declare(&path("config.json"), "gateway account").await;
     let child = start(&path("config.json")).await;
+    std::fs::write(path("curl-ca.pem"), env.ca.cert_pem()).unwrap();
+    gateway_use::floor(&config, &bearer_header, space).await;
     tokio::time::timeout(Duration::from_secs(20), async {
         while handoffs.join("expired").exists() || handoffs.join("retrieved.expires").exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -953,7 +931,14 @@ async fn scenario(mut env: Env) {
         .verify(&member.endpoint.device_key())
         .unwrap();
     let destinations = &inventory.declaration.statement.destinations;
-    assert_eq!(destinations.len(), 7);
+    assert_eq!(destinations.len(), 8);
+    assert_eq!(
+        destinations
+            .iter()
+            .filter(|d| d.kind == rtk_labels::inventory::DestinationKind::Telemetry)
+            .count(),
+        1
+    );
     assert!(destinations.iter().any(|destination| {
         matches!(
             destination.kind,
@@ -983,7 +968,7 @@ async fn scenario(mut env: Env) {
             rtk_labels::inventory::DestinationKind::Delegate {
                 class: rtk_types::DelegateClass::Gd
             }
-        )
+        ) && destination.display_name().contains("(GD)")
     }));
     assert!(destinations.iter().any(|destination| {
         matches!(
@@ -1754,17 +1739,28 @@ async fn scenario(mut env: Env) {
     let classification: serde_json::Value = serde_json::from_slice(&classification.body).unwrap();
     assert_eq!(classification["display"]["reach"], "not yet examined");
     assert_eq!(classification["construction_floor"]["reach"], "R0");
+    let read_tool = serde_json::json!({
+        "jsonrpc":"2.0", "id":3, "method":"tools/call",
+        "params":{"name":"message_read","arguments":read_args}
+    });
     let mcp_read = http(
         &network,
         format!("{origin}/mcp"),
-        Some(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_read","arguments":read_args}})),
+        Some(read_tool),
         Some(&bearer_header),
         None,
-    ).await;
+    )
+    .await;
+    assert_eq!(mcp_read.status, 200);
+    let mcp: serde_json::Value = serde_json::from_slice(&mcp_read.body).unwrap();
+    let structured = &mcp["result"]["structuredContent"]["reply"];
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&mcp_read.body).unwrap()["result"]["structuredContent"]
-            ["reply"]["result"]["text"],
-        "R1 source content"
+        structured["result"]["text"],
+        "R1 source content",
+        "MCP outcome {}, RPC error {}, log warnings {:?}",
+        structured["outcome"],
+        mcp["error"]["code"],
+        transparency_warnings(&path("config.stderr"))
     );
     let inbox_args = serde_json::json!({"page":{"space":space,"cursor":null,"limit":8},"wait":0,"mentioned":false,"replied_to":false});
     let started = tokio::time::Instant::now();
@@ -1965,6 +1961,24 @@ async fn scenario(mut env: Env) {
     let mut input = managed.stdin.take().unwrap();
     let mut output = managed.stdout.take().unwrap();
     let created_principal = rtk_types::PrincipalId::from_bytes([128; 16]);
+    let refused = managed_call(
+        &mut input,
+        &mut output,
+        ManagementRequest::DelegateCreate(dto::DelegateCreateRequest {
+            principal: Some(created_principal),
+            class: Some(rtk_types::DelegateClass::Gd),
+            space,
+            threads: Vec::new(),
+            secrets: vec![rtk_types::SecretHandleId::from_bytes([87; 16])],
+            program: None,
+            services: Vec::new(),
+            assistant: None,
+            rights: vec![rtk_policy::Right::new("read").unwrap()],
+            expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
+        }),
+    )
+    .await;
+    assert_eq!(refused["reply"]["outcome"], "unsupported-for-reach-class");
     let created = managed_call(
         &mut input,
         &mut output,
@@ -1983,6 +1997,9 @@ async fn scenario(mut env: Env) {
     )
     .await;
     assert_eq!(created["reply"]["status"], "completed", "{created}");
+    let warning = created["reply"]["result"]["isolation"].as_str().unwrap();
+    assert!(warning.contains("every secret its custodian held"));
+    assert!(warning.contains("every delegate"));
     let proposal = created["reply"]["result"]["credential_proposal"]
         .as_str()
         .unwrap();
@@ -2009,15 +2026,19 @@ async fn scenario(mut env: Env) {
     let accepted = http(
         &network,
         format!("{origin}/v1/operations/message.read"),
-        Some(serde_json::json!({"message":source})),
+        Some(read_args.clone()),
         Some(&created_header),
         None,
     )
     .await;
+    assert_eq!(accepted.status, 200);
+    let read: serde_json::Value = serde_json::from_slice(&accepted.body).unwrap();
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&accepted.body).unwrap()["reply"]["status"],
-        "completed"
+        read["reply"]["status"], "completed",
+        "bearer read outcome {}",
+        read["reply"]["outcome"]
     );
+    assert_eq!(read["reply"]["result"]["text"], "R1 source content");
     let revoked = managed_call(
         &mut input,
         &mut output,
@@ -2142,10 +2163,112 @@ async fn scenario(mut env: Env) {
         let mut host = host;
         host.kill().await.unwrap();
     }
+    // Switching the connection to a real pinned peer cannot earn SC-1 until
+    // the authority has published that device's certificate and statement digest.
+    config.custodian = Some(remote.config.clone());
+    config.delegates.clear();
+    json(&path("config.json"), &config);
+    if env.backend == Backend::Sqlite {
+        // Hold the journal round in this process. A later feed turn must
+        // still sweep an expired handoff, and operator stop must join it.
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, hold) = tokio::sync::oneshot::channel::<()>();
+        rtk_env::failpoints::pause_once("gateway.member_journals", async move {
+            let _ = entered.send(());
+            let _ = hold.await;
+        });
+        let exercise = async {
+            tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+            let marker = handoffs.join("journal-test.expires");
+            private(
+                &marker,
+                &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap(),
+            );
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("journal read held up upkeep");
+            assert!(!release.is_closed());
+            let stop =
+                rtk_sdk::services::api::Request::GatewayStop(rtk_sdk::services::api::dto::Empty {});
+            let answer = rtk_gateway::control::call(state.path(), &stop)
+                .await
+                .unwrap();
+            assert_eq!(answer["reply"]["status"], "completed");
+            let mut release = release;
+            tokio::time::timeout(Duration::from_secs(5), release.closed())
+                .await
+                .expect("stop waited for the journal");
+        };
+        let (served, ()) =
+            tokio::join!(Box::pin(rtk_gateway::launch::run(config.clone())), exercise);
+        served.unwrap();
+    }
+    let pending = start_standalone(&path("config.json")).await;
+    stop_standalone(state.path(), pending).await;
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(member.principal),
+            remote.entry.clone(),
+        )
+        .await;
+    let mut qualified =
+        start_with_class(&path("config.json"), rtk_types::CustodianClass::Sc1).await;
+    let page = http(&network, format!("{origin}/"), None, None, None).await;
+    let text = String::from_utf8(page.body.to_vec()).unwrap();
+    assert!(
+        text.contains("operator holds the secret values")
+            && text.contains("External tools remain X0")
+            && text.contains("secret_use")
+            && text.contains("outcome-unknown")
+    );
+    let carried = Box::pin(gateway_use::carried(
+        &config,
+        (&remote, &destination),
+        &member,
+        (&sender, &sender_client),
+        (made_in, space, elsewhere),
+        &mut qualified,
+    ))
+    .await;
+    let scan = Box::pin(gateway_use::journey(
+        &config,
+        (&remote, &destination),
+        &member,
+        (&sender, &sender_client),
+        space,
+        &mut qualified,
+        carried,
+    ))
+    .await;
+    stop_standalone(state.path(), qualified).await;
+    destination.close().await;
+    gateway_use::check_files(&scan, state.path());
+    let warnings = transparency_warnings(&path("config.stderr"));
+    assert!(
+        warnings.is_empty(),
+        "gateway key log warnings: {warnings:?}"
+    );
+    remote.close().await;
     third_client.close().await;
     second_client.close().await;
     sender_client.close().await;
     broker.stop().await;
+}
+
+// Only report typed outcomes. Neither gateway output nor credentials belong in the test log.
+fn transparency_warnings(log: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["warning"] == "key transparency was not refreshed")
+        .map(|event| event["outcome"].clone())
+        .collect()
 }
 
 /// The statement by which the organization of `pki` gives itself another root.
@@ -2179,24 +2302,76 @@ fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
     rtk_sdk::OrgRootStatement::Rotation { rotation }
 }
 
-async fn run_process_scenario(env: Env) {
-    // The complete process scenario overflows libtest's default stack on debug MSVC.
-    let runtime = tokio::runtime::Handle::current();
+// The remote custodian runs on a worker, while the scenario runs on the
+// caller. Give both the stack used by the shipped programs, including in debug.
+fn run_process_scenario(backend: Backend, test: impl AsyncFnOnce(Env) + Send + 'static) {
     std::thread::Builder::new()
         .name(
             std::thread::current()
                 .name()
-                .unwrap_or("standalone_gateway")
+                .unwrap_or("gateway")
                 .to_owned(),
         )
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || runtime.block_on(scenario(env)))
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    if let Some(env) = Env::new(backend).await {
+                        Box::pin(test(env)).await;
+                    }
+                });
+        })
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-on_both! { standalone_gateway => run_process_scenario; }
+mod standalone_gateway_with_handle {
+    use super::*;
+
+    #[test]
+    fn sqlite() {
+        run_process_scenario(Backend::Sqlite, scenario);
+    }
+
+    #[test]
+    fn postgres() {
+        run_process_scenario(Backend::Postgres, scenario);
+    }
+}
+
+mod the_class_holds_while_it_is_checked_again {
+    use super::*;
+
+    #[test]
+    fn sqlite() {
+        run_process_scenario(Backend::Sqlite, gateway_use::refresh);
+    }
+
+    #[test]
+    fn postgres() {
+        run_process_scenario(Backend::Postgres, gateway_use::refresh);
+    }
+}
+
+mod refused_retirement_does_not_block_reception {
+    use super::*;
+
+    #[test]
+    fn sqlite() {
+        run_process_scenario(Backend::Sqlite, gateway_use::retirement);
+    }
+
+    #[test]
+    fn postgres() {
+        run_process_scenario(Backend::Postgres, gateway_use::retirement);
+    }
+}
 
 #[test]
 fn undeclared_binary_refuses_before_listening() {
@@ -2210,4 +2385,66 @@ fn undeclared_binary_refuses_before_listening() {
         error["reason"],
         "operator-and-infrastructure declaration required"
     );
+
+    // A previous refusal or a nonfatal link warning must never become
+    // this child's diagnosis when the child dies without a typed refusal.
+    let mut log = out.stderr.clone();
+    let offset = log.len();
+    log.extend_from_slice(b"{\"warning\":\"link\",\"outcome\":\"not-found\",\"reason\":\"link missing\"}\nuntyped failure\n");
+    assert_eq!(startup_refusal(&log, offset), None);
+    log.extend_from_slice(&out.stderr);
+    assert_eq!(
+        startup_refusal(&log, offset),
+        Some((error["outcome"].clone(), error["reason"].clone()))
+    );
+}
+
+#[tokio::test]
+async fn gateway_declaration_reopens_the_same_passphrase_protected_device() {
+    let place = rtk_testkit::private_tempdir().unwrap();
+    let dir = place.path();
+    let connection = sdk::system_pki().connection(
+        "127.0.0.1:9443".parse().unwrap(),
+        rtk_testkit::TestCa::new().cert_der().to_vec(),
+    );
+    std::fs::write(dir.join("connection.toml"), connection.to_toml().unwrap()).unwrap();
+    let config = dir.join("config.json");
+    let state = dir.join("state");
+    json(
+        &config,
+        &serde_json::json!({
+            "state":state, "listen":"127.0.0.1:8443","origin":"https://localhost:8443",
+            "tls_certificate":dir.join("server.crt"), "tls_key":dir.join("server.key"),
+            "connection":dir.join("connection.toml")
+        }),
+    );
+    let path = dir.join("passphrase");
+    let phrase = rtk_crypto::Passphrase::generate(&mut rtk_crypto::OsRng, 96).unwrap();
+    private(&path, phrase.expose_secret().as_bytes());
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"));
+    command
+        .arg("declare")
+        .arg(config)
+        .args(["gateway test operator", "gateway account"])
+        .env("RTK_DEVICE_PASSPHRASE_FILE", &path);
+    let first = command.output().await.unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(!state.join("endpoint-keys/machine.key").exists());
+    command.env_remove("RTK_DEVICE_PASSPHRASE_FILE");
+    assert!(!command.output().await.unwrap().status.success());
+    let again = command
+        .env("RTK_DEVICE_PASSPHRASE_FILE", &path)
+        .output()
+        .await
+        .unwrap();
+    assert!(again.status.success());
+    let device = |bytes: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["device"].clone()
+    };
+    assert!(device(&first.stdout).is_string());
+    assert_eq!(device(&first.stdout), device(&again.stdout));
 }

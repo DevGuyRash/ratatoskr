@@ -661,6 +661,15 @@ fn unrelated_security_bound_does_not_hide_space_label() {
 }
 
 #[test]
+fn v_quorum_does_not_decide_authority_journal_durability() {
+    let mut observations = guarantees::Observations::default();
+    let journal = |facts: &guarantees::Observations| facts.view("authority-journal", None).unwrap();
+    let before = journal(&observations);
+    observations.parameters.insert(Param::VQuorum, false);
+    assert_eq!(journal(&observations), before);
+}
+
+#[test]
 fn v_quorum_bootstrap_default_keeps_host_confidential_label() {
     let mut input = base_input();
     input.violated_bounds.insert(Param::VQuorum);
@@ -1412,19 +1421,19 @@ fn guarantee_evidence_uses_registered_capabilities() {
         conditions
             .iter()
             .find(|condition| condition.name == "fresh KT head")
-            .is_some_and(|condition| condition.holds)
+            .is_some_and(|condition| condition.holds == Some(true))
     );
     assert!(
         conditions
             .iter()
             .find(|condition| condition.name == "k independent witnesses")
-            .is_some_and(|condition| !condition.holds)
+            .is_some_and(|condition| condition.holds == Some(false))
     );
     assert!(
         conditions
             .iter()
             .find(|condition| condition.name == "independent release trust")
-            .is_some_and(|condition| condition.holds)
+            .is_some_and(|condition| condition.holds == Some(true))
     );
 
     for definition in guarantees::catalog() {
@@ -2011,7 +2020,11 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
 
 #[test]
 fn normative_catalogs_and_status_registries_are_complete() {
-    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 26);
+    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 27);
+    let carry = rtk_labels::catalog::path_for(&rtk_proto::DisclosurePath::SecretCarry).unwrap();
+    for field in ["space ID", "log position", "deletion", "deadline"] {
+        assert!(carry.exposed.contains(field));
+    }
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
@@ -2245,6 +2258,131 @@ fn rejected_disclosures_never_claim_delivery() {
                 .host_readable_disclosures,
             0
         );
+    }
+}
+
+#[test]
+fn replay_accepts_only_a_later_holders_e2_lookup_for_another_devices_attempt() {
+    use rtk_proto::EvidenceEvent;
+    let mut rng = SeededRng::from_u64(204);
+    let first = SigningKey::generate(&mut rng, KeyClass::Device);
+    let second = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([204; 16]);
+    let event = disclosure_event(&first, 204, space, DisclosurePath::Projection, true);
+    let id = event.disclosure().unwrap().statement.ledger_id;
+    for class in [EffectClass::E2, EffectClass::E3] {
+        let attempt = AttemptRecord {
+            effect_class: class,
+            ..event.record().statement.clone()
+        };
+        let start = AttemptEvent::new(
+            Signed::sign(attempt.clone(), &first).unwrap(),
+            event.disclosure().cloned(),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let mut history = LabelHistory::new();
+        let mut ledger = DisclosureLedger::new(space);
+        ledger
+            .replay(
+                EvidenceEvent::Attempt(Box::new(start)),
+                Seq(1),
+                &mut history,
+            )
+            .unwrap();
+        for generation in [Generation(1), Generation(2), Generation(3)] {
+            let prior = history.clone();
+            let outcome = Signed::sign(
+                OutcomeRecord {
+                    attempt_id: attempt.attempt_id,
+                    effect_id: attempt.effect_id,
+                    request_id: attempt.request_id,
+                    claim_generation: generation,
+                    executor: DeviceId::from_bytes([205; 16]),
+                    time: Timestamp::from_millis(generation.0 * 1000),
+                    status: OutcomeStatus::Done,
+                    details_seq: Some(Seq(3)),
+                    disclosure_state: Some(DisclosureState::Acknowledged),
+                },
+                &second,
+            )
+            .unwrap();
+            let allowed = class == EffectClass::E2 && generation > Generation(1);
+            if allowed && generation == Generation(2) {
+                for resolution in [
+                    Resolution::ConfirmedDone,
+                    Resolution::ConfirmedNotDone,
+                    Resolution::Abandoned,
+                ] {
+                    let mut prior_ledger = ledger.clone();
+                    let mut prior_history = history.clone();
+                    let time = Timestamp::from_millis(1500);
+                    let decision = Signed::sign(
+                        ReconciliationRecord {
+                            attempt_id: attempt.attempt_id,
+                            effect_id: attempt.effect_id,
+                            request_id: attempt.request_id,
+                            resolution,
+                            reconciler: attempt.executor,
+                            time,
+                            ceremony: None,
+                            next_attempt_epoch: (resolution == Resolution::ConfirmedNotDone)
+                                .then_some(1),
+                        },
+                        &first,
+                    )
+                    .unwrap();
+                    prior_ledger
+                        .replay(
+                            EvidenceEvent::Reconciliation(decision),
+                            Seq(2),
+                            &mut prior_history,
+                        )
+                        .unwrap();
+                    let before = prior_history.clone();
+                    let applied = prior_ledger.replay(
+                        EvidenceEvent::Outcome(outcome.clone()),
+                        Seq(3),
+                        &mut prior_history,
+                    );
+                    assert_eq!(applied.is_ok(), resolution == Resolution::ConfirmedDone);
+                    assert_eq!(prior_history, before);
+                    assert_eq!(prior_ledger.entry(id).unwrap().final_at(), Some(time));
+                }
+            }
+            assert_eq!(
+                ledger
+                    .check_outcome(&outcome, &second.verifying_key())
+                    .is_ok(),
+                allowed
+            );
+            assert_eq!(
+                ledger
+                    .replay(
+                        EvidenceEvent::Outcome(outcome),
+                        Seq(generation.0.max(2)),
+                        &mut history
+                    )
+                    .is_ok(),
+                allowed
+            );
+            if allowed && generation == Generation(3) {
+                // Confirmation after restore changes neither exposure nor its retention origin.
+                assert_eq!(history, prior);
+                assert_eq!(
+                    ledger.entry(id).unwrap().final_at(),
+                    Some(Timestamp::from_millis(2000))
+                );
+            }
+            assert_eq!(
+                ledger.entry(id).unwrap().state(),
+                if allowed {
+                    DisclosureState::Acknowledged
+                } else {
+                    DisclosureState::Possible
+                }
+            );
+        }
     }
 }
 

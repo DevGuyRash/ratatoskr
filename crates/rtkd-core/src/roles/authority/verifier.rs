@@ -67,7 +67,11 @@ pub async fn verifier_declaration(
                 VerifierDeclaration {
                     key: signer.verifying_key(),
                     independence: input.independence,
-                    availability_commitment: input.availability_commitment,
+                    availability_commitment: format!(
+                        "{}{}",
+                        crate::roles::verifiers::VIEW,
+                        input.availability_commitment
+                    ),
                 },
                 &signer,
             )

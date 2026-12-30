@@ -1,11 +1,13 @@
-//! PRD §17.5. Each part starts in its own guest from the installed base.
-const PARTS: [&str; 7] = [
+//! PRD §17.5. Each part starts in its own guest. Personal, journey and partner-bridge start from scratch.
+const PARTS: [&str; 9] = [
+    "personal",
     "custody",
     "veiled",
     "upgrades",
     "organization",
     "removal",
     "journey",
+    "partner-bridge",
     "waking",
 ];
 
@@ -19,6 +21,6 @@ pub fn select(named: &[&str]) -> Result<Vec<&'static str>, String> {
     }
     Ok(PARTS
         .into_iter()
-        .filter(|part| named.is_empty() || named.contains(part))
+        .filter(|part| (named.is_empty() && *part != "partner-bridge") || named.contains(part))
         .collect())
 }

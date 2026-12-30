@@ -14,6 +14,62 @@ use rtk_types::{Confidentiality, Discoverability};
 use serde_json::json;
 use support::Daemon;
 
+/// §12.9, §13.9. The local authority was already serving handle requests when the
+/// controllers moved. Adding the former public key cannot give it a private key again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_daemon_cannot_sign_with_a_controller_it_handed_over() {
+    use rtk_api::{dto::ControllerView, ops};
+    use rtk_proto::{ControllerSetChange, ControllerStatementBody};
+    use support::completed;
+
+    let daemon = Daemon::start().await;
+    done(&daemon, &["up"]).await;
+    let credential = daemon.public_bootstrap().identity.credential.statement;
+    let principal = credential.principal_id;
+    let working = credential.controller_set.unwrap().keys()[0].clone();
+    let original = "original@local.invalid";
+    let issue = json!({"principal": principal, "handle": original}).to_string();
+    let issued = done(&daemon, &["handle", "issue", "--args", &issue]).await;
+    assert_eq!(issued["canonical_handle"], original);
+
+    let place = tempfile::tempdir().unwrap();
+    let phone = phone_of(&daemon, &place.path().join("phone")).await;
+    let current = async || {
+        let view: ControllerView = completed(
+            daemon
+                .call::<ops::ControllerGet>(&rtk_api::dto::PrincipalRequest { principal })
+                .await,
+        );
+        view.controller_set.decode().unwrap()
+    };
+    let moved = current().await;
+    assert!(!moved.keys().contains(&working));
+    let again = reply(&daemon, &["handle", "issue", "--args", &issue]).await;
+    let change = ControllerStatementBody::ControllerChange {
+        base_version: moved.version(),
+        change: ControllerSetChange::AddKey(working.clone()),
+        proposed_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+    };
+    let (_, signed) = phone.confirm(
+        daemon.executable(),
+        "sign",
+        &serde_json::to_string(&change).unwrap(),
+    );
+    let changed = reply(&daemon, &["controller", "change", "--args", &signed]).await;
+    assert_eq!(changed["outcome"], "durably-queued");
+    assert!(current().await.keys().contains(&working));
+
+    let rename = json!({"principal": principal, "from": original,
+        "to": "renamed@local.invalid", "forward_until": null})
+    .to_string();
+    let refused = reply(&daemon, &["handle", "rename", "--args", &rename]).await;
+    assert_eq!(refused["outcome"], "separation-required");
+    assert_eq!(again["outcome"], "separation-required");
+    let lookup = json!({"handle": original}).to_string();
+    let resolved = done(&daemon, &["handle", "resolve", "--args", &lookup]).await;
+    assert_eq!(resolved["principal"], json!(principal));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     let alice = Daemon::start().await;
@@ -55,6 +111,8 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec![],
         required_proven: Vec::new(),
+        keep_little: false,
+        default_burn: None,
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,
@@ -126,4 +184,77 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     .await;
     let seen = done(&bob, &["space", "get", "--args", &ask]).await;
     assert_ne!(seen["removed"], true, "{seen}");
+}
+
+/// §4.3, §6.11. An existing direct space reaches a linked daemon by the ordinary
+/// admission path, without either participant manually inviting the new device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_linking_a_daemon_brings_the_existing_pair() {
+    let founder = Daemon::start().await;
+    let peer = done(&founder, &["up"]).await["principal"].take();
+    let peer = org_daemons::text(&peer);
+    let (first, endpoint, _) = enrolled(&founder).await;
+    let direct = eventually("the founder accepts the conversation", async || {
+        let result = reply(&first, &["dm", peer]).await;
+        result["result"]["space"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(result)
+    })
+    .await;
+    let place = tempfile::tempdir().unwrap();
+    let phone = phone_of(&first, &place.path().join("controller")).await;
+    done(&founder, &["up"]).await;
+    let second = another_daemon(&founder, &first, &phone, &endpoint).await;
+
+    let ask = json!({"space": direct}).to_string();
+    let get = ["space", "get", "--args", &ask];
+    let proposal = eventually("a join or a question on the new machine", async || {
+        if reply(&second, &get).await["status"] == "completed" {
+            return Ok(None);
+        }
+        let list = done(&second, &["airlock", "list"]).await;
+        let item = list["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["space"] == direct);
+        item.map(|item| Some(item["proposal"].clone())).ok_or(list)
+    })
+    .await;
+    if let Some(proposal) = proposal {
+        let request = json!({"proposal": proposal}).to_string();
+        let shown = done(&second, &["proposal", "get", "--args", &request]).await;
+        let (_, answer) = phone.confirm(second.executable(), "confirm", &shown.to_string());
+        let accepted = reply(&second, &["confirm", "--args", &answer]).await;
+        assert_eq!(accepted["outcome"], "durably-queued", "{accepted}");
+    }
+    eventually(
+        "the original space is live on the linked machine",
+        async || {
+            let result = reply(&second, &get).await;
+            (result["result"]["space"] == direct)
+                .then_some(())
+                .ok_or(result)
+        },
+    )
+    .await;
+    assert_eq!(done(&second, &["dm", peer]).await["space"], direct);
+    let words = "from the linked machine";
+    let sent = reply(&second, &["send", "--space", &direct, "--text", words]).await;
+    assert!(
+        sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+        "{sent}"
+    );
+    eventually("the peer reads what the second daemon sent", async || {
+        let inbox = done(&founder, &["inbox"]).await;
+        inbox["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == words)
+            .then_some(())
+            .ok_or(inbox)
+    })
+    .await;
 }

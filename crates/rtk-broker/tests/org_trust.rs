@@ -19,7 +19,7 @@ use rtk_proto::{Admitter, AuthorityEvent, DeviceCertificate, PrincipalKind, Sign
 use rtk_types::{
     ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, SpaceId, Timestamp,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +33,8 @@ on_both! {
     an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
     a_device_heard_of_through_somebody_else_is_listed => relayed_first;
     a_busy_authority_ends_no_session => busy_authority;
+    the_feeds_state_the_head_of_the_log_people_pinned => log_of_the_authority;
+    a_partners_member_needs_no_word_of_the_authority => partners_member;
     who_lost_their_standing_goes_though_a_journal_is_away => standing_apart;
     the_authority_is_handed_every_change_of_a_journal => handed_over;
     a_failed_expulsion_does_not_block_later_pages_after_restart => later_pages;
@@ -396,7 +398,7 @@ async fn broken_succession(mut env: Env) {
 /// A device a code of `principal` admits, and its announcement.
 fn recovered(env: &Env, principal: PrincipalId) -> (Identity, IdentityRecord) {
     let [code, next] = [(); 2].map(|()| RecoveryCode::generate(&mut OsRng));
-    recovered_with(env, principal, &code, &next)
+    recovered_with(env, principal, &code, &next, now())
 }
 
 /// The device that `code` admits to `principal`, and its announcement, which brings `next`.
@@ -405,6 +407,7 @@ fn recovered_with(
     principal: PrincipalId,
     code: &RecoveryCode,
     next: &RecoveryCode,
+    issued_at: Timestamp,
 ) -> (Identity, IdentityRecord) {
     let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
     let certificate = DeviceCertificate {
@@ -414,7 +417,7 @@ fn recovered_with(
         client_class: ClientClass::Native,
         key_custody: KeyCustody::PrincipalHeld,
         admitted_by: Admitter::RecoverySigner(principal),
-        issued_at: now(),
+        issued_at,
     };
     let certificate = Signed {
         signature: code.sign(&certificate).unwrap(),
@@ -441,6 +444,7 @@ fn announcement(
         principal: certificate.statement.principal,
         new_key: next.verifying_key(),
         rotated_at: certificate.statement.issued_at,
+        old_key: None,
     };
     IdentityRecord::Recovery {
         announcement: Signed::sign(RecoveryAnnouncement::recovered(&certificate.statement), key)
@@ -475,20 +479,25 @@ struct Beside {
     journals: Mutex<BTreeMap<PrincipalId, (u64, Vec<AuthorityEvent>)>>,
     /// Whom it revoked, with what it says of them.
     revoked: Mutex<Option<(rtk_kt::KtEntry, rtk_broker::Expelled)>>,
+    /// The checkpoint of its log, while it states one.
+    checkpoint: Mutex<Option<rtk_kt::CheckpointNote>>,
+    /// Whom it did not enroll.
+    strangers: Mutex<BTreeSet<PrincipalId>>,
 }
 impl rtk_broker::DeviceCodeService for Beside {
     fn active(
         &self,
-        _: PrincipalId,
+        principal: PrincipalId,
         _: DeviceId,
-    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<bool>> {
-        Box::pin(async {
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<Option<bool>>> {
+        let stranger = self.strangers.lock().unwrap().contains(&principal);
+        Box::pin(async move {
             if self.busy.load(Ordering::SeqCst) {
                 Err(rtk_broker::BrokerError::Overloaded {
                     retry_after: DurationMs::from_secs(1),
                 })
             } else {
-                Ok(!self.gone.load(Ordering::SeqCst))
+                Ok((!stranger).then(|| !self.gone.load(Ordering::SeqCst)))
             }
         })
     }
@@ -541,7 +550,7 @@ impl rtk_broker::DeviceCodeService for Beside {
                     entry,
                     recoveries: vec![],
                     declarations: vec![],
-                    expelled: Some(expelled),
+                    expelled: vec![expelled],
                 }),
             });
         let followed = news.or_else(|| {
@@ -557,6 +566,20 @@ impl rtk_broker::DeviceCodeService for Beside {
             })
         });
         Box::pin(async move { Ok(followed) })
+    }
+    fn transparency(
+        &self,
+        query: rtk_broker::TransparencyQuery,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<Option<Vec<u8>>>> {
+        let note = self.checkpoint.lock().unwrap().clone();
+        Box::pin(async move {
+            match (query, note) {
+                (rtk_broker::TransparencyQuery::Checkpoint, Some(note)) => {
+                    Ok(Some(note.as_bytes().to_vec()))
+                }
+                _ => Err(rtk_broker::BrokerError::refused(Outcome::TargetUnavailable)),
+            }
+        })
     }
     fn revoked(
         &self,
@@ -613,6 +636,33 @@ async fn started_beside(
     (address, Box::pin(async { broker.shutdown().await }))
 }
 
+/// §5.1: people beside an authority pinned its log. The broker has another one of its own, whose head
+/// would look to them like a step back, so their feeds name that of the authority or none.
+async fn log_of_the_authority(env: Env) {
+    let state = env.path("beside");
+    broker_directory(&state);
+    private_file(&state.join("broker.seed"), &env.seed);
+    let key = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
+    let (address, stop, beside) = with_authority(&env).await;
+    let mut client = Client::connect(address, &env.ca, &env.org.identity()).await;
+    let leaves = [b"one".to_vec(), b"two".to_vec()];
+    let note = cosigned_log("rtk.authority.test/kt/1", &leaves, &log_key(3)).note;
+    for stated in [Some(note), None] {
+        *beside.checkpoint.lock().unwrap() = stated.clone();
+        let read = feeds(&mut client, &key.verifying_key(), &[], &[])
+            .await
+            .unwrap();
+        let feeds = read.feeds.expect("everything was read").statement;
+        assert!(feeds.revocation_head.is_some() && feeds.burn_head.is_some());
+        let head = feeds.kt_head.map(|head| (head.tree_size, head.root_hash));
+        let pinned = stated.map(|note| (note.head().size, note.head().root));
+        assert_eq!(head, pinned);
+        assert_eq!(feeds.kt_at.is_some(), pinned.is_some());
+    }
+    drop(client);
+    stop.await;
+}
+
 /// The announcements in the journal of `client`'s principal, by device.
 async fn announced(client: &mut Client) -> Vec<DeviceId> {
     let read = IdentityLogRead {
@@ -647,8 +697,12 @@ async fn announced_first(env: Env) {
     let two = || {
         let principal = principal();
         let codes = [(); 3].map(|()| RecoveryCode::generate(&mut OsRng));
-        let (silent, first) = recovered_with(&env, principal, &codes[0], &codes[1]);
-        let (open, second) = recovered_with(&env, principal, &codes[1], &codes[2]);
+        // Successive spends must advance the code's own clock, even when
+        // generating both certificates takes less than one millisecond.
+        let second_at = now();
+        let first_at = second_at.checked_sub(DurationMs::from_millis(1)).unwrap();
+        let (silent, first) = recovered_with(&env, principal, &codes[0], &codes[1], first_at);
+        let (open, second) = recovered_with(&env, principal, &codes[1], &codes[2], second_at);
         let entry = kt_entry_of(
             principal,
             &open.credential,
@@ -776,6 +830,63 @@ async fn busy_authority(env: Env) {
     stop.await;
 }
 
+/// §18.1: the authority of the org beside the broker enrolled nobody of a partner's, and that says
+/// nothing against them. Of its own org it has to know whoever connects.
+async fn partners_member(env: Env) {
+    let ca = peers::PeerCa::new();
+    let partner = Org::new(false);
+    let site = peers::Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let there = peers::Site::other(&env, &ca, "b.peers.test", partner.id, "b.example").await;
+    let anchors = [&env.org.anchor, &partner.anchor];
+    let path = site.config(&env, &ca, &[there.as_peer(&ca)], &anchors, "");
+    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let beside = Arc::new(Beside::default());
+    *beside.authority.lock().unwrap() = Some(env.org.anchor.authorities[0].clone());
+    let (alice, bob, unknown) = (env.org.identity(), partner.identity(), env.org.identity());
+    *beside.strangers.lock().unwrap() = [bob.principal, unknown.principal].into();
+    let here = rtk_broker::launch_with_enrollment(&config, false, Some(beside.clone()))
+        .await
+        .unwrap();
+    let options = Start {
+        trust: Some(anchors.map(Clone::clone).into()),
+        ..Start::default()
+    };
+    let away = there.start(&env, vec![site.as_peer(&ca)], options).await;
+    peers::wait_peered(&away, site.id()).await;
+
+    let mut alice = Client::connect(here.local_addr, &env.ca, &alice).await;
+    let mut bob = Client::connect(away.addr, &env.ca, &bob).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    send_text(&mut bob, space, 1, b"at once").await;
+    // The broker looks at everybody who is connected each second.
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    send_text(&mut bob, space, 1, b"later").await;
+
+    // space_with adds the device without a journal permission. The admission
+    // has no home to consult. A directory miss must not let us take its claim.
+    let request = request_and_claim(&mut bob, space, rtk_types::EffectClass::E3).await;
+    let takeover = Spec::claim(
+        request,
+        rtk_proto::StateChange::Claim,
+        rtk_types::Generation(2),
+    );
+    let reply = alice
+        .call(&message(&alice.id, space, 1, &takeover, b"take over"))
+        .await;
+    assert_eq!(refused(&reply), Outcome::Fenced);
+
+    let refused = Client::establish(here.local_addr, &env.ca, &unknown, Binding::Exporter).await;
+    assert_eq!(refused.err(), Some(Outcome::PolicyDenied));
+    // Alice was accepted here as a local agent. Her directory now reports no record.
+    beside.strangers.lock().unwrap().insert(alice.id.principal);
+    let ended = alice.ended(std::time::Duration::from_secs(7)).await;
+    assert_eq!(ended, Some(Some(Outcome::PolicyDenied)));
+    drop(alice);
+    bob.close().await;
+    away.stop().await;
+    here.shutdown().await;
+}
+
 /// Putting out whom the authority revoked takes the journals, which may be somebody else's and away.
 /// Whose standing ended meanwhile is disconnected all the same.
 async fn standing_apart(env: Env) {
@@ -856,6 +967,7 @@ async fn put_out(env: Env) {
     let mut revoked = Client::connect(address, &env.ca, &alice).await;
     let mut other = Client::connect(address, &env.ca, &bob).await;
     let expulsion = env.org.sign_as_authority(rtk_identity::Expulsion {
+        device: None,
         principal: alice.principal,
         org: env.org.id,
         at: now(),
@@ -927,6 +1039,7 @@ async fn later_pages(env: Env) {
         let principal = member.principal;
         let record = IdentityRecord::Expulsion {
             expulsion: env.org.sign_as_authority(rtk_identity::Expulsion {
+                device: None,
                 principal,
                 org: env.org.id,
                 at: now(),

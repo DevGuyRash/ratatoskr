@@ -14,7 +14,7 @@ use super::{AdapterManifest, BoundAdapter, Finish, Plan, PlanInput, Projection, 
 use crate::value::SecretValue;
 use crate::{Custodian, Error, Result};
 use rtk_secrets::policy::Destination;
-use rtk_types::{Outcome, SecretHandleId, Timestamp};
+use rtk_types::{Generation, Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -515,6 +515,7 @@ enum Session {
 type SharedSession = Arc<tokio::sync::Mutex<Option<Session>>>;
 struct Slot {
     handle: SecretHandleId,
+    generation: Generation,
     stop: tokio::sync::watch::Sender<bool>,
     touched: Timestamp,
     session: SharedSession,
@@ -524,20 +525,25 @@ pub(crate) struct Sessions(Mutex<SessionRegistry>, tokio::sync::Mutex<transfer::
 #[derive(Default)]
 struct SessionRegistry {
     slots: BTreeMap<[u8; 32], Slot>,
-    retired: std::collections::BTreeSet<SecretHandleId>,
+    retired: BTreeMap<SecretHandleId, Generation>,
 }
 impl Sessions {
     fn slot(
         &self,
         key: [u8; 32],
         handle: SecretHandleId,
+        generation: Generation,
         now: Timestamp,
     ) -> Result<(SharedSession, tokio::sync::watch::Receiver<bool>)> {
         let mut registry = self
             .0
             .lock()
             .map_err(|_| Error::failed("session registry"))?;
-        if registry.retired.contains(&handle) {
+        if registry
+            .retired
+            .get(&handle)
+            .is_some_and(|last| *last >= generation)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         let slots = &mut registry.slots;
@@ -558,6 +564,7 @@ impl Sessions {
             key,
             Slot {
                 handle,
+                generation,
                 stop,
                 touched: now,
                 session: session.clone(),
@@ -565,17 +572,21 @@ impl Sessions {
         );
         Ok((session, stopped))
     }
-    pub(crate) async fn retire(&self, handle: SecretHandleId) -> Result<()> {
+    pub(crate) async fn retire(&self, handle: SecretHandleId, through: Generation) -> Result<()> {
         let sessions = {
             let mut registry = self
                 .0
                 .lock()
                 .map_err(|_| Error::failed("session registry"))?;
-            registry.retired.insert(handle);
+            registry
+                .retired
+                .entry(handle)
+                .and_modify(|last| *last = (*last).max(through))
+                .or_insert(through);
             let keys: Vec<_> = registry
                 .slots
                 .iter()
-                .filter(|(_, s)| s.handle == handle)
+                .filter(|(_, s)| s.handle == handle && s.generation <= through)
                 .map(|(key, _)| *key)
                 .collect();
             keys.into_iter()
@@ -606,6 +617,7 @@ impl Custodian {
         destination: &Destination,
         value: &SecretValue,
         handle: SecretHandleId,
+        generation: Generation,
         received: &crate::usepath::Received,
     ) -> Result<Projection> {
         #[cfg(feature = "adapter-platform-github")]
@@ -655,6 +667,7 @@ impl Custodian {
             Request::Mailbox { .. } | Request::Socket { .. } => {
                 let key = rtk_crypto::sha256(&rtk_codec::to_vec(&(
                     handle,
+                    generation,
                     destination,
                     &plan.platform,
                     &plan.account,
@@ -662,7 +675,9 @@ impl Custodian {
                     plan.gateway_pin,
                 ))?);
                 let (slot, mut stopped) =
-                    self.inner.platform_sessions.slot(key, handle, self.now())?;
+                    self.inner
+                        .platform_sessions
+                        .slot(key, handle, generation, self.now())?;
                 let mut held = slot
                     .try_lock()
                     .map_err(|_| Error::from(Outcome::Overloaded))?;

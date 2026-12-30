@@ -282,6 +282,45 @@ async fn a_members_own_delegates_keep_to_their_threads_and_their_claims() {
                 .unwrap(),
         );
     }
+    let visible = async |both: bool| {
+        common::eventually(&alice.endpoint, || async {
+            let seen = alice
+                .endpoint
+                .space_inventories(space)
+                .await
+                .unwrap()
+                .plaintext
+                .render();
+            seen.contains(&format!("{} (D2)", delegates[0].principal))
+                && seen.contains(&delegates[1].principal.to_string()) == both
+        })
+        .await;
+    };
+    visible(true).await;
+    // Replacing unrelated destinations must not hide either live delegate.
+    let mut replacement = alice
+        .endpoint
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .declarations
+        .into_iter()
+        .find(|(_, d)| d.statement.device == bob.device)
+        .unwrap()
+        .1
+        .statement;
+    replacement.destinations.clear();
+    let published = bob
+        .endpoint
+        .publish_egress_declaration(replacement, None)
+        .await
+        .unwrap();
+    let seq = b.wait_accepted(published, WAIT).await.unwrap();
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    visible(true).await;
     let request = |byte| RequestId::from_bytes([byte; 16]);
     // It was handed no secret, and its other rights say so too.
     let secret = rtk_types::SecretHandleId::from_bytes([5; 16]);
@@ -434,6 +473,7 @@ async fn a_members_own_delegates_keep_to_their_threads_and_their_claims() {
             .outcome(),
         Outcome::PolicyDenied
     );
+    visible(false).await;
     // What it holds from before is no better.
     assert_eq!(
         second

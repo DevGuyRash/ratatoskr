@@ -395,7 +395,8 @@ async fn nothing_leaves_before_the_last_page_was_read() {
 
 /// Bob's machine slept for a while. What Alice asked for meanwhile counts when it wakes: his device
 /// reads the authority feeds again before it reads the request (§5.1). Carol's device never reads
-/// them. It takes the request as it did before, and reads on in the space.
+/// them. It holds the request, which feeds may still come for, and reads on in the space once the
+/// request's deadline has passed (§3.9: never judged by old facts, §6.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
     let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
@@ -442,15 +443,22 @@ async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
 
     let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
     let c = BrokerClient::start(carol.endpoint.clone(), world.connector());
-    for member in [&bob, &carol] {
-        eventually(&member.endpoint, || async {
-            member.endpoint.body(after).await.is_ok()
-        })
-        .await;
-    }
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(after).await.is_ok()
+    })
+    .await;
     let history = bob.endpoint.history(space).await.unwrap();
     let row = history.iter().find(|row| row.message == asked).unwrap();
     assert_eq!(row.status, rtk_sdk::HistoryStatus::Validated);
+
+    let slow = &carol.endpoint;
+    c.connected(WAIT).await.unwrap();
+    assert!(slow.space_info(space).await.unwrap().cursor < asked.seq);
+    assert!(slow.refusal(asked).await.unwrap().is_none());
+    clock.advance(hour);
+    eventually(slow, || async { slow.body(after).await.is_ok() }).await;
+    let refused = slow.refusal(asked).await.unwrap().unwrap();
+    assert_eq!(refused.outcome, Outcome::TimedOut);
     close_broker_client(a).await;
     b.close().await;
     c.close().await;
@@ -970,6 +978,26 @@ async fn sender_can_export_both_signed_deletion_claims_after_a_live_burn() {
         bob.endpoint.body(target).await.is_ok()
     })
     .await;
+    bob.endpoint.burn_own_copy(target).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        let claims = alice.endpoint.signed_receipts(target).await.unwrap();
+        claims.iter().any(|signed| {
+            signed.statement.kind() == rtk_proto::ReceiptKind::Burned
+                && signed.statement.queue_device() == Some(bob.device)
+                && matches!(signed.statement.issuer(), rtk_proto::Issuer::Broker(_))
+                && signed.verify(&world.pki.broker.verifying_key()).is_ok()
+        })
+    })
+    .await;
+    assert!(alice.endpoint.body(target).await.is_ok());
+    assert!(
+        alice
+            .endpoint
+            .message_tombstones(target)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     burn(&alice, &a, target).await;
     eventually(&alice.endpoint, || async {
         let claims = alice.endpoint.signed_receipts(target).await.unwrap();
@@ -982,7 +1010,8 @@ async fn sender_can_export_both_signed_deletion_claims_after_a_live_burn() {
             assert!(claim.statement.expiry().is_empty());
             match claim.statement.issuer() {
                 rtk_proto::Issuer::Broker(_) => {
-                    broker = claim.verify(&world.pki.broker.verifying_key()).is_ok()
+                    broker |= claim.statement.queue_device().is_none()
+                        && claim.verify(&world.pki.broker.verifying_key()).is_ok()
                 }
                 rtk_proto::Issuer::Device(id) if id == bob.device => {
                     recipient = claim.verify(&bob.endpoint.device_key()).is_ok()
@@ -995,4 +1024,275 @@ async fn sender_can_export_both_signed_deletion_claims_after_a_live_burn() {
     .await;
     close_broker_client(a).await;
     close_broker_client(b).await;
+}
+
+/// A bundle that left before the source of its summary burned can still reach the broker through
+/// another member (§5.1, §8.8). Whether or not it does, and whether or not this device has signed
+/// its later messages again meanwhile, its chain follows what the broker took and they all leave
+/// (§8.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burned_summary_that_left_in_a_bundle_does_not_stop_its_sender() {
+    for (carried, signed_again) in [(false, false), (true, false), (true, true)] {
+        let world = Deployment::start().await;
+        let alice = member(&world, 7391).await;
+        let bob = member(&world, 7392).await;
+        introduce(&alice, &bob).await;
+        let a = world.client(&alice).await;
+        let b = world.client(&bob).await;
+        let space = world.team((&alice, &a), &[(&bob, &b)]).await;
+        a.refresh_authority().await.unwrap();
+        b.refresh_authority().await.unwrap();
+        let source = sent(&alice, &a, space).await;
+        let within = rtk_proto::DerivativeValue::WithinSpace;
+        let consent = alice.endpoint.publish_derivative_consent(space, within);
+        let consent = consent.await.unwrap();
+        a.wait_accepted(consent, WAIT).await.unwrap();
+        close_broker_client(a).await;
+
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let say = |text: &str| alice.endpoint.send_text(space, thread, text.into());
+        let export = || async {
+            let all = Seq(u64::MAX);
+            let files = alice
+                .endpoint
+                .export_bundle(space, all, rtk_proto::MAX_BUNDLE_LEN, 128);
+            files.await.unwrap().remove(0)
+        };
+        let summary = alice
+            .endpoint
+            .summarize(space, thread, vec![source], "carried summary".into())
+            .await
+            .unwrap();
+        let beside = say("beside").await.unwrap();
+        let file = export().await;
+        alice.endpoint.burn_local(source).await.unwrap();
+        let later = say("later").await.unwrap();
+        if signed_again {
+            // The first pass takes the summary out, the second signs what follows it.
+            export().await;
+            export().await;
+        }
+        if carried {
+            let taken = b.import_bundle(file).await.unwrap();
+            assert_eq!(taken.items.len(), 2);
+            assert!(taken.items.iter().all(|item| item.outcome.is_none()));
+        }
+
+        let a = BrokerClient::start(alice.endpoint.clone(), world.connector());
+        let mut place = Seq(0);
+        for id in [beside, later, say("last").await.unwrap()] {
+            let next = a.wait_accepted(id, WAIT).await.unwrap();
+            assert!(next > place, "in the order they were written");
+            place = next;
+            let message = alice.endpoint.sent_ref(id).await.unwrap();
+            eventually(&bob.endpoint, || async {
+                bob.endpoint.body(message).await.is_ok()
+            })
+            .await;
+        }
+        let status = alice.endpoint.outbox_status(summary).await.unwrap();
+        if carried {
+            assert!(matches!(status, OutboxStatus::Accepted { .. }));
+            let kept = alice.endpoint.sent_ref(summary).await.unwrap();
+            assert!(alice.endpoint.body(kept).await.is_err(), "burned here");
+        } else {
+            assert_eq!(status, OutboxStatus::Failed(Outcome::TargetBurned));
+        }
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+        a.close().await;
+        close_broker_client(b).await;
+    }
+}
+
+/// Bob copies a message of Alice's to Carol, and before he hears that the copy arrived Alice deletes
+/// the message for everybody. His device has dropped the words by the time it learns where the copy
+/// went. Carol was never in Alice's space, so only he can ask for the copy to be deleted (PRD §8.5,
+/// §8.8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cross_post_accepted_unheard_is_deleted_with_its_source() {
+    const WORDS: &str = "for the other team as well";
+    let world = Deployment::start().await;
+    let human = async |seed| {
+        let custody = rtk_types::KeyCustody::PrincipalHeld;
+        world.member(seed, PrincipalKind::Human, custody).await
+    };
+    let (alice, bob, carol) = (human(7401).await, human(7402).await, human(7403).await);
+    introduce(&alice, &bob).await;
+    introduce(&bob, &carol).await;
+    let (a, b) = (world.client(&alice).await, world.client(&bob).await);
+    // What Bob does not hear for now, Carol does.
+    let c = BrokerClient::start_bootstrap(carol.endpoint.clone(), world.connector());
+    c.connected(WAIT).await.unwrap();
+    let from = world.team((&bob, &b), &[(&alice, &a)]).await;
+    let to = world.team((&bob, &b), &[(&carol, &c)]).await;
+    for client in [&*a, &*b, &c] {
+        client.refresh_authority().await.unwrap();
+    }
+
+    let allow = rtk_proto::DerivativeValue::Allow;
+    let consent = alice.endpoint.publish_derivative_consent(from, allow);
+    a.wait_accepted(consent.await.unwrap(), WAIT).await.unwrap();
+    let thread = alice.endpoint.space_info(from).await.unwrap().main_thread;
+    let (text, supersedes) = (WORDS.to_owned(), None);
+    let words = rtk_proto::Payload::Text(rtk_proto::TextPayload { text, supersedes });
+    let mut words = rtk_sdk::Compose::new(from, thread, words);
+    words.derivative_policy.cross_post = allow;
+    let words = alice.endpoint.send(words).await.unwrap();
+    a.wait_accepted(words, WAIT).await.unwrap();
+    let source = alice.endpoint.sent_ref(words).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(source).await.is_ok()
+    })
+    .await;
+
+    let there = bob.endpoint.space_info(to).await.unwrap();
+    let declassify = rtk_policy::Right::new("declassify").unwrap();
+    let grant = rtk_sdk::ExportGrant {
+        right: declassify.clone(),
+        source_thread: Some(thread),
+        destination: to,
+        audience: there.members.clone(),
+        issued_at: world.pki.now(),
+        expiry: world.pki.now().saturating_add(DurationMs::from_mins(30)),
+    };
+    let rules = rtk_sdk::AuthorityRules {
+        export_grants: vec![grant],
+        ..Default::default()
+    };
+    let granted = bob.endpoint.publish_authority(from, bob.principal, rules);
+    b.wait_accepted(granted.await.unwrap(), WAIT).await.unwrap();
+    let plan = rtk_sdk::ExportSelection {
+        sources: vec![source],
+        destination: to,
+        thread: there.main_thread,
+        selection_rule: "explicit message selection".into(),
+        audience: there.members,
+        projection: false,
+    };
+    let system = bob.endpoint.export_system(plan.clone()).await.unwrap();
+    let (key, rights) = (bob.endpoint.device_key(), [declassify].into());
+    let lifetime = DurationMs::from_mins(10);
+    let capability = bob.endpoint.grant_capability(from, key, rights, lifetime);
+    let asked = bob.endpoint.request(rtk_sdk::RequestSpec {
+        space: from,
+        thread,
+        op: "cross-post".into(),
+        args: rtk_codec::to_vec(&plan).unwrap(),
+        capability: capability.await.unwrap(),
+        deadline: world.pki.now().saturating_add(lifetime),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    });
+    let (id, request) = asked.await.unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    let runner = rtk_sdk::EffectRunner::new(bob.endpoint.clone());
+    let first = rtk_types::Generation(1);
+    runner.claim(&b, from, request, first).await.unwrap();
+    // It shows the message to somebody new, so another member has to agree.
+    runner.run(&b, from, request, &system).await.unwrap_err();
+    let agreed = agree(&world, &alice, &a, from, request).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(from).await.unwrap().cursor >= agreed
+    })
+    .await;
+
+    world.held.send_replace(deployment::Held {
+        spaces: vec![to],
+        ..Default::default()
+    });
+    let done = runner.run(&b, from, request, &system).await.unwrap();
+    let rtk_sdk::EffectOutcome::Done { response, .. } = done else {
+        panic!("the copy is made")
+    };
+    let copy: rtk_sdk::OutboxId = rtk_codec::from_slice(&response.body).unwrap();
+    let arrived = async || {
+        let history = carol.endpoint.history(to).await.unwrap();
+        let mut copies = history
+            .iter()
+            .filter(|entry| entry.kind == rtk_types::Kind::External);
+        copies.next().map(|entry| entry.message)
+    };
+    eventually(&carol.endpoint, || async { arrived().await.is_some() }).await;
+    let there = arrived().await.unwrap();
+    let shown = carol.endpoint.derived_content(there).await.unwrap();
+    assert_eq!(shown.text().unwrap().as_deref(), Some(WORDS));
+
+    burn(&alice, &a, source).await;
+    eventually(&bob.endpoint, || async {
+        let gone = bob.endpoint.body(source).await;
+        gone.is_err_and(|error| error.outcome() == Outcome::TargetBurned)
+    })
+    .await;
+    let unknown = OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None });
+    let status = bob.endpoint.outbox_status(copy).await.unwrap();
+    assert_eq!(status, unknown, "he has not heard of the copy");
+    let kept = || {
+        let snapshot = bob.snapshot();
+        let mut places = snapshot.windows(WORDS.len());
+        places.any(|bytes| bytes == WORDS.as_bytes())
+    };
+    assert!(!kept());
+
+    world.held.send_replace(Default::default());
+    b.wait_accepted(copy, WAIT).await.unwrap();
+    assert_eq!(bob.endpoint.sent_ref(copy).await.unwrap(), there);
+    let own = bob.endpoint.body(there).await.unwrap_err();
+    assert_eq!(own.outcome(), Outcome::TargetBurned);
+    // The driver of a client asks like this for as long as it runs.
+    eventually(&bob.endpoint, || async {
+        b.burn_copies().await.unwrap() == 1
+    })
+    .await;
+    eventually(&carol.endpoint, || async {
+        let gone = carol.endpoint.body(there).await;
+        gone.is_err_and(|error| error.outcome() == Outcome::TargetBurned)
+    })
+    .await;
+    assert_eq!(b.burn_copies().await.unwrap(), 0);
+    assert!(!kept());
+    let copies = carol.endpoint.history(to).await.unwrap();
+    let copies = copies
+        .iter()
+        .filter(|e| e.kind == rtk_types::Kind::External);
+    assert_eq!(copies.count(), 1, "it was not sent again");
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+    c.close().await;
+}
+
+/// `member`'s human agrees to `request`, confirmed on a separate device.
+async fn agree(
+    world: &Deployment,
+    member: &Member,
+    client: &BrokerClient,
+    space: SpaceId,
+    request: rtk_types::RequestId,
+) -> Seq {
+    let (endpoint, now) = (&member.endpoint, world.pki.now());
+    let update = sdk::release::update(3, now, &[1, 2]);
+    let release = endpoint.verify_client_release(sdk::release::trust(), update, 0);
+    release.await.unwrap();
+    eventually(endpoint, || async {
+        endpoint.approval_request(space, request).await.is_ok()
+    })
+    .await;
+    let ask = endpoint.approval_request(space, request).await.unwrap();
+    let until = now.saturating_add(DurationMs::from_mins(10));
+    let yes = rtk_proto::ApprovalDecision::Approve;
+    let ceremony = endpoint.approve(ask, yes, until).await.unwrap_err();
+    let rtk_sdk::SdkError::CeremonyRequired(proposal) = ceremony else {
+        panic!("a ceremony: {ceremony:?}")
+    };
+    let rendered = endpoint.proposal(proposal).await.unwrap();
+    let confirmed = endpoint.confirm_proposal(
+        rendered.proposal,
+        rtk_proto::CeremonyDecision::Confirm,
+        rtk_proto::CeremonyChannel::SeparateDevice,
+    );
+    let confirmed = confirmed.await.unwrap();
+    let id = endpoint.approve_with_ceremony(proposal, confirmed).await;
+    client.wait_accepted(id.unwrap(), WAIT).await.unwrap()
 }

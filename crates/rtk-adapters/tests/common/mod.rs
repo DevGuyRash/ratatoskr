@@ -91,6 +91,8 @@ pub fn dispatch_trusted(
     let annotation = Signed::sign(
         DeliveryAnnotation {
             wake_window: None,
+            readmitted: None,
+            claim_exhausted: false,
             space,
             seq: Seq(seq),
             generation: Generation(0),

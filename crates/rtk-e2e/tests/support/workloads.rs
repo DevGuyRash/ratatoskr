@@ -3,6 +3,7 @@
 use super::{common::*, support};
 use rtk_proto::{Cursor, Frame, SendAccepted, SessionResume};
 use rtk_types::{Generation, Outcome, Seq, WakeLevel};
+use std::time::Duration;
 
 async fn fleet(backend: Backend) {
     let env = Env::new(backend).await.expect("PostgreSQL is required");
@@ -357,12 +358,32 @@ cases!(
 /// §15.3 W5. Measure the two journal acknowledgments independently of setup,
 /// claim issuance, the external service, and TLS session establishment.
 async fn journal_latency(backend: Backend) {
+    latency(backend, false).await;
+}
+
+#[allow(dead_code)]
+#[path = "object_journals.rs"]
+mod objects;
+
+async fn latency(backend: Backend, independent: bool) {
     use rtk_broker::wire::{AuthorityAck, RevokeSubmit};
     use rtk_proto::{AttemptAck, RevocationId, RevocationTarget};
     use rtk_types::EffectClass;
 
     let env = journal_environment(backend).await;
-    let config = write_config(&env, &env.path("broker"), "");
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    let server = if independent {
+        let (endpoint, _, server) = rtk_testkit::s3::serve_s3(
+            &env.ca,
+            rtk_testkit::s3::Authentication::SigV4(objects::credentials(&state)),
+        )
+        .await;
+        objects::configure(&config, &objects::object_store(&endpoint));
+        Some(tokio_util::task::AbortOnDropHandle::new(server))
+    } else {
+        None
+    };
     let (process, address, mode) =
         support::Process::broker(&config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
@@ -371,9 +392,15 @@ async fn journal_latency(backend: Backend) {
     let mut peer = Client::connect(address, &env.ca, &env.org.identity()).await;
     let (space, _) = space_with(&mut client, &mut [&mut peer]).await;
     peer.close().await;
+    let mut messages = Vec::new();
     let mut attempts = Vec::new();
     let mut authority = Vec::new();
-    for i in 1..=100 {
+    for i in 1_u64..=100 {
+        let ordinary = message(&owner, space, 1, &Spec::text(), &i.to_be_bytes());
+        let started = std::time::Instant::now();
+        let accepted: SendAccepted = open_or_refusal(&client.call(&ordinary).await).unwrap();
+        messages.push(started.elapsed());
+        assert!(!accepted.deduplicated);
         let class = if i % 2 == 0 {
             EffectClass::E2
         } else {
@@ -410,11 +437,29 @@ async fn journal_latency(backend: Backend) {
     // xtask inherits stderr, while libtest captures eprintln! on passing runs.
     // Write only the timing summaries into the CI log.
     use std::io::Write;
-    for (name, mut samples) in [("attempt", attempts), ("authority", authority)] {
+    let journal = if independent {
+        "loopback-object-fixture"
+    } else {
+        "local"
+    };
+    for (name, mut samples) in [
+        ("ordinary", messages),
+        ("attempt", attempts),
+        ("authority", authority),
+    ] {
+        assert_eq!(samples.len(), 100);
+        if let Some(results) = std::env::var_os("RTK_RESULTS_DIR") {
+            let path = std::path::PathBuf::from(results)
+                .join(format!("w5-{backend:?}-{journal}-{name}.json"));
+            let ns: Vec<_> = samples.iter().map(Duration::as_nanos).collect();
+            let record = serde_json::json!({"backend":format!("{backend:?}"),"journal":journal,"operation":name,"samples_ns":ns,
+                "scope":"loopback fixture, no release credit"});
+            std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
         samples.sort_unstable();
         writeln!(
             std::io::stderr().lock(),
-            "W5 {backend:?} {name} n=100 p50={:?} p99={:?} max={:?}",
+            "W5 {backend:?} {journal} {name} n=100 p50={:?} p99={:?} max={:?}",
             samples[49],
             samples[98],
             samples[99]
@@ -423,6 +468,26 @@ async fn journal_latency(backend: Backend) {
     }
     client.close().await;
     drop(process);
+    drop(server);
 }
 
 cases!(w5_latency_sqlite, w5_latency_postgres, journal_latency);
+
+/// §15.3, W5. Repeat the same sample schedule through the independent-store protocol.
+/// The fake is memory-backed and cannot qualify a deployment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "W5 object-store sampling is opt-in"]
+async fn w5_object_sqlite() {
+    object_latency(Backend::Sqlite).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "W5 object-store sampling is opt-in"]
+async fn w5_object_postgres() {
+    object_latency(Backend::Postgres).await;
+}
+async fn object_latency(backend: Backend) {
+    support::binary("rtk-broker", "rtk-broker").await;
+    tokio::time::timeout(Duration::from_secs(90), latency(backend, true))
+        .await
+        .expect("W5 independent journal acknowledgment series exceeded 90 seconds");
+}

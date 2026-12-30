@@ -14,25 +14,17 @@ const DEADLINE: Duration = Duration::from_secs(20);
 /// Hook input carries the user's prompt, which can be long.
 const MAX_INPUT: u64 = 16 * 1024 * 1024;
 
-/// Answer one lifecycle hook. The exit status is 0 or 1 and never 2: a harness takes 2 as an
-/// order to block the user's prompt.
-pub(crate) async fn hook(client: Result<SurfaceClient, (Outcome, String)>) -> i32 {
-    let answered = match client {
-        Ok(client) => answer(&client)
-            .await
-            .map_err(|(outcome, reason)| (outcome, reason.to_owned())),
-        Err(refused) => Err(refused),
-    };
-    match answered {
-        Ok(()) => 0,
-        Err((outcome, reason)) => {
-            eprintln!("rtk inbox hook: {outcome}: {reason}");
-            1
+/// Check the actual client before taking wakes. A token can name any agent at this socket.
+pub(crate) async fn hook(
+    client: &SurfaceClient,
+    device: Option<rtk_types::DeviceId>,
+) -> Result<(), (Outcome, &'static str)> {
+    if let Some(device) = device {
+        let view = call::<ops::DeviceGet>(client, &dto::DeviceRequest { device }).await?;
+        if !view.this_device {
+            return Err((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT));
         }
     }
-}
-
-async fn answer(client: &SurfaceClient) -> Result<(), (Outcome, &'static str)> {
     let mut input = Vec::new();
     std::io::stdin()
         .lock()
@@ -141,16 +133,16 @@ fn apply(request: &dto::AdapterHooksRequest) -> Result<dto::AdapterHooksResult, 
             })
             .collect()
     };
-    let next_step = (!report.installed.is_empty()).then_some(match harness {
-        Harness::ClaudeCode => {
-            "Start Claude Code with RTK_AGENT set to the agent's name, or RTK_API_TOKEN to its \
-             credential. In any other session the hooks do nothing."
-        }
-        Harness::Codex => {
-            "Codex runs new and changed hooks only after you review them with /hooks. Start it \
-             with RTK_AGENT set to the agent's name, or RTK_API_TOKEN to its credential. In any \
-             other session the hooks do nothing."
-        }
+    let next_step = (!report.installed.is_empty()).then(|| {
+        let start = match harness {
+            Harness::ClaudeCode => "Start Claude Code",
+            Harness::Codex => "Review new or changed hooks with /hooks, then start Codex",
+        };
+        format!(
+            "{start} with RTK_AGENT set to the agent's name or RTK_API_TOKEN set to its credential. \
+             Even without either variable, the hooks brief the agent bound to the current workspace. \
+             With no name, token or workspace binding, the hooks do nothing."
+        )
     });
     Ok(dto::AdapterHooksResult {
         path: report.path.display().to_string(),
@@ -158,6 +150,6 @@ fn apply(request: &dto::AdapterHooksRequest) -> Result<dto::AdapterHooksResult, 
         installed: events(report.installed),
         conflicting: events(report.conflicting),
         disabled_by: report.disabled_by.map(str::to_owned),
-        next_step: next_step.map(str::to_owned),
+        next_step,
     })
 }

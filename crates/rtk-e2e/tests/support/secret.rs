@@ -57,7 +57,8 @@ impl Fixture {
     #[allow(dead_code)] // Only the programs about a second computer need it.
     pub async fn of_person(backend: Backend, canary: &Canary) -> Self {
         let canaries = [std::slice::from_ref(canary)];
-        let mut fleet = Self::fleet_of(&EnrollAs::Person, backend, &canaries, None, &[]).await;
+        let mut fleet =
+            Self::fleet_of(&EnrollAs::Person, backend, &canaries, None, &[], None).await;
         fleet.pop().unwrap()
     }
     /// A fixture whose daemon runs with failpoints until its first restart.
@@ -101,7 +102,29 @@ impl Fixture {
         failpoints: Option<&str>,
         features: &[&'static str],
     ) -> Vec<Self> {
-        Self::fleet_of(&EnrollAs::Agent, backend, canaries, failpoints, features).await
+        Self::fleet_of(
+            &EnrollAs::Agent,
+            backend,
+            canaries,
+            failpoints,
+            features,
+            None,
+        )
+        .await
+    }
+    #[allow(dead_code)] // Only the V deployment journey provisions custody before enrollment.
+    pub async fn with_verifiers(state: tempfile::TempDir, canary: &Canary) -> Self {
+        Self::fleet_of(
+            &EnrollAs::Agent,
+            Backend::Sqlite,
+            &[std::slice::from_ref(canary)],
+            None,
+            &[],
+            Some(state),
+        )
+        .await
+        .pop()
+        .unwrap()
     }
     async fn fleet_of(
         who: &EnrollAs,
@@ -109,6 +132,7 @@ impl Fixture {
         canaries: &[&[Canary]],
         failpoints: Option<&str>,
         features: &[&'static str],
+        mut first: Option<tempfile::TempDir>,
     ) -> Vec<Self> {
         let env = Env::new(backend).await.expect("PostgreSQL is required");
         let broker_state = env.path("secret-broker");
@@ -121,8 +145,8 @@ impl Fixture {
         let mut enrollments = futures::stream::iter(0..canaries.len())
             .map(|index| {
                 let who = who.clone();
+                let state = first.take().unwrap_or_else(|| tempfile::tempdir().unwrap());
                 tokio::spawn(async move {
-                    let state = tempfile::tempdir().unwrap();
                     let bootstrap = enrolled(state.path(), &who).await;
                     let key = second_device::device_key(state.path());
                     (index, state, bootstrap, key)
@@ -924,6 +948,29 @@ impl Fixture {
                 .await,
         );
         assert!(burned.seq.0 > 0, "the burn is sequenced");
+    }
+    /// The signed records that actually reached the space, in sequenced order.
+    pub async fn ledger(&mut self, handle: SecretHandleId) -> Vec<rtk_custodian::UseLedgerEntry> {
+        let (runtime, client) = self.offline().await;
+        let endpoint = runtime.endpoint();
+        let mut entries = Vec::new();
+        for message in endpoint.history(self.up.solo.space).await.unwrap() {
+            if message.kind == rtk_types::Kind::Control
+                && let Ok(body) = endpoint.body(message.message).await
+                && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                    body.payload
+                && name == "rtk.secret.use-ledger/1"
+            {
+                let entry: rtk_proto::Signed<rtk_custodian::UseLedgerEntry> =
+                    rtk_codec::from_slice(&body).unwrap();
+                if entry.statement.handle == handle {
+                    entries.push(entry.statement);
+                }
+            }
+        }
+        client.register_endpoint_state().await.unwrap();
+        client.stop().await.unwrap();
+        entries
     }
     pub async fn stop(&mut self) {
         drop(self.daemon.process.take());

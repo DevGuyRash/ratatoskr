@@ -37,7 +37,7 @@ fn every_receipt_kind_is_built_only_by_its_issuer_role() {
     }
     let claims: Vec<_> = ReceiptKind::ALL.iter().filter(|k| k.is_claim()).collect();
     assert_eq!(claims.len(), 4);
-    assert_eq!(ReceiptKind::ALL.len(), 15);
+    assert_eq!(ReceiptKind::ALL.len(), 16);
 }
 
 #[test]
@@ -133,6 +133,8 @@ fn a_secret_carries_its_creators_statement_and_one_without_it_keeps_its_encoding
     payload.authority = Some(
         Signed::sign(
             SecretAuthority {
+                forward_signature: None,
+                onward: None,
                 creator: principal(),
                 device: device(),
                 nonce: [31; 32],
@@ -356,6 +358,7 @@ fn the_authority_journal_covers_section_19_and_operator_force_close() {
     for (name, event) in authority_events(&keys) {
         let expected = match name {
             "controller-set-change"
+            | "consent-change"
             | "controller-veto"
             | "device-removal"
             | "custodian-key-revocation"
@@ -507,7 +510,7 @@ fn only_controller_keys_sign_controller_statements() {
             signed.signed_bytes().unwrap(),
             signed_bytes(
                 rtk_proto::Statement::statement_class(&statement),
-                &statement
+                &*statement.closed()
             )
             .unwrap()
         );
@@ -529,6 +532,80 @@ fn only_controller_keys_sign_controller_statements() {
     let narrowing = Signed::sign(consent_manifest(), &keys.device).unwrap();
     assert!(narrowing.verify(&keys.device.verifying_key()).is_ok());
     assert!(Signed::sign(consent_manifest(), &keys.controller).is_err());
+}
+
+/// §12.9, §3.3: what is signed and journaled of a consent statement says nothing of what it is about,
+/// not by its length either, and nobody finds out by trying: the same rules sealed twice look
+/// different.
+#[test]
+fn a_sealed_consent_says_only_that_there_is_one() {
+    let keys = keys();
+    let signed = |body| {
+        let statement = controller_statement(body);
+        SignedControllerStatement::sign_ed25519(statement, &[&keys.controller]).unwrap()
+    };
+    let private: Vec<_> = controller_bodies()
+        .into_iter()
+        .map(|(_, body)| body)
+        .filter(|body| body.is_readable_consent())
+        .collect();
+    assert_eq!(private.len(), 6);
+    let mut lengths = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (seed, body) in (0..).zip(private.iter().chain(&private)) {
+        let statement = signed(sealed(body.clone(), seed));
+        let journaled = statement.closed();
+        let bytes = rtk_codec::to_vec(&journaled).unwrap();
+        lengths.insert(bytes.len());
+        assert!(seen.insert(bytes), "one content, one commitment");
+        assert_eq!(statement.statement.body.opened(), body);
+        assert_eq!(journaled.statement.body.next_manifest(), None);
+        // Whoever verifies the statement, or names it in a veto, needs no more.
+        let key = keys.controller.verifying_key();
+        assert!(journaled.verify_ed25519(&key).unwrap());
+        assert_eq!(journaled.digest().unwrap(), statement.digest().unwrap());
+        // What says it travels beside it, for whoever is given both, and no log shows it.
+        let carried = rtk_codec::to_vec(&statement).unwrap();
+        let read: SignedControllerStatement = rtk_codec::from_slice(&carried).unwrap();
+        assert_eq!(read, statement);
+        assert!(!format!("{statement:?}").contains("rules"));
+    }
+    assert_eq!(lengths.len(), 1);
+}
+
+/// An opening counts for the one statement that was signed over it.
+#[test]
+fn an_opening_that_does_not_fit_is_refused() {
+    let opening = |body: &ControllerStatementBody| match body {
+        ControllerStatementBody::ConsentSealed(sealed) => sealed.opening().unwrap().clone(),
+        _ => unreachable!(),
+    };
+    let [one, other] = [1, 2].map(|seed| sealed(consent_reset(), seed));
+    let closed = controller_statement(one.clone()).closed().into_owned();
+    let ControllerStatementBody::ConsentSealed(mut held) = closed.body else {
+        unreachable!()
+    };
+    assert!(!held.open(opening(&other)));
+    assert!(held.opening().is_none(), "the wrong one does not stick");
+    assert!(
+        held.open(opening(&one)),
+        "nor does it keep out the right one"
+    );
+
+    // Nor is a text read that puts the wrong one beside a commitment.
+    let json = serde_json::to_value(&one).unwrap();
+    let mut mixed = json.clone();
+    mixed["consent-sealed"]["opening"] =
+        serde_json::to_value(&other).unwrap()["consent-sealed"]["opening"].clone();
+    assert!(serde_json::from_value::<ControllerStatementBody>(json.clone()).is_ok());
+    assert!(serde_json::from_value::<ControllerStatementBody>(mixed).is_err());
+    // What everybody has to read cannot be sealed, and neither can a sealed one again.
+    for (name, body) in controller_bodies() {
+        let mut inner = json["consent-sealed"]["opening"].clone();
+        inner["body"] = serde_json::to_value(&body).unwrap();
+        let read = serde_json::from_value::<rtk_proto::ConsentOpening>(inner);
+        assert_eq!(read.is_ok(), body.is_readable_consent(), "{name}");
+    }
 }
 
 #[test]

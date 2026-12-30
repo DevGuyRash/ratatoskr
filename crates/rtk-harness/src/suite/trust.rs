@@ -142,6 +142,7 @@ pub(super) fn run(
             join_request_retention: "1d".into(),
             call_metadata_retention: "none".into(),
             roles: BTreeSet::from([OperatorRole::Gateway]),
+            encryption_layer: None,
             at_rest_encryption: "volume encryption".into(),
             backup_retention_ms: Some(DurationMs::from_days(7).as_millis()),
             legal_demand_policy: "publish permitted requests".into(),
@@ -652,14 +653,12 @@ fn recovered_pair_quorums(
     ) {
         return Ok(false);
     }
-    devices.admit_certificate(
-        Signed {
-            signature: code.sign(&recovered)?,
-            statement: recovered,
-        },
-        &code.verifying_key(),
-        end,
-    )?;
+    let issued = Signed {
+        signature: code.sign(&recovered)?,
+        statement: recovered,
+    };
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &replacement)?;
+    devices.admit_certificate(issued, &code.verifying_key(), &evidence, end)?;
     let reissued = recovery_event(
         p(4),
         RecoveryEventKind::IdentityReissued,

@@ -14,18 +14,22 @@ use std::collections::BTreeSet;
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_policy::{CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken, Right};
 use rtk_proto::{ControlPayload, Payload, Signed};
-use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
 use crate::keys::{SealedLocal, open_local, seal_local};
 use crate::space::{ISSUER_INFO, SpaceRecord};
+use crate::store::Tx;
 use crate::{Compose, Result, SdkError};
 
 /// The sealed control in which a device certifies the key it issues capabilities under.
 pub(crate) const CONTROL: &str = "rtk-sdk.capability-issuer/1";
 /// This device's own issuer key for a space, and its certificate, by space.
 const OWN: &str = "capability-issuer";
+/// Where this device accepted the certificate that counts for a device, by space and device. One that it
+/// was handed with the state stands before the commit that let this device in, and has that position.
+const CERTIFIED: &str = "capability-certified-at";
 
 /// A device's statement of the key it issues a space's capabilities under.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +99,15 @@ pub(crate) fn issuer(
             .ok_or(SdkError::Outcome(Outcome::PolicyDenied)),
         known => known,
     }
+}
+
+/// Whether the capability of `grant` stands under the key of the space itself, which no device takes along.
+pub(crate) fn under_space(policy: &crate::SpacePolicy, grant: &crate::GrantIssuance) -> bool {
+    let space = Issuer {
+        root: policy.capability_root,
+        member: None,
+    };
+    CapabilityToken::from_bytes(grant.capability.0.clone()).is_ok_and(|token| issued(&token, space))
 }
 
 fn issued(token: &CapabilityToken, issuer: Issuer) -> bool {
@@ -313,12 +326,29 @@ fn certify(ctx: &mut Ctx<'_>, record: &SpaceRecord, certificate: &Signed<IssuerK
     ctx.tx.put(CERTIFYING, record.space.as_bytes(), &id)
 }
 
-/// Apply a sequenced certificate from `author`. A device certifies one key for its stay in the
+fn certified_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), device.as_bytes()].concat()
+}
+/// Where this device accepted the certificate of the key `device` issues under in `space`.
+pub(crate) fn certified_at(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<Seq>> {
+    tx.get(CERTIFIED, &certified_key(space, device))
+}
+/// This device was handed the certificates in `record` with the state at `commit`.
+pub(crate) fn handed(tx: &Tx<'_>, record: &SpaceRecord, commit: Seq) -> Result<()> {
+    tx.delete_prefix(CERTIFIED, record.space.as_bytes())?;
+    for device in record.policy.issuers.keys() {
+        tx.put(CERTIFIED, &certified_key(record.space, *device), &commit)?;
+    }
+    Ok(())
+}
+
+/// Apply a certificate from `author`, sequenced at `seq`. A device certifies one key for its stay in the
 /// space.
 pub(crate) fn receive(
     ctx: &Ctx<'_>,
     space: SpaceId,
     author: &crate::state_control::Author,
+    seq: Seq,
     bytes: &[u8],
 ) -> Result<()> {
     let signed: Signed<IssuerKey> = rtk_codec::from_slice(bytes)?;
@@ -345,5 +375,6 @@ pub(crate) fn receive(
         return Err(Outcome::PolicyDenied.into());
     }
     record.policy.issuers.insert(device, signed);
+    ctx.tx.put(CERTIFIED, &certified_key(space, device), &seq)?;
     crate::space::store(ctx.tx, &record)
 }

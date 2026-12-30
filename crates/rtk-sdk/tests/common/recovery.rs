@@ -78,12 +78,23 @@ impl Device {
         certificate: &Signed<DeviceCertificate>,
         code: &RecoveryCode,
     ) -> IdentityRecord {
-        let recovered = &certificate.statement;
         let next = RecoveryCode::generate(&mut SeededRng::from_u64(7));
+        self.announcement_with(certificate, code, &next)
+    }
+
+    /// The same where the recovery puts `next` in force.
+    pub fn announcement_with(
+        &self,
+        certificate: &Signed<DeviceCertificate>,
+        code: &RecoveryCode,
+        next: &RecoveryCode,
+    ) -> IdentityRecord {
+        let recovered = &certificate.statement;
         let rotation = RecoveryKeyRotation {
             principal: recovered.principal,
             new_key: next.verifying_key(),
             rotated_at: recovered.issued_at,
+            old_key: None,
         };
         let device_signature = self
             .key

@@ -58,6 +58,11 @@ pub(crate) struct KtRecord {
 }
 
 impl KtRecord {
+    /// Only the authenticated log update may supply publication metadata (§9.3).
+    pub(crate) fn published(keys: &BrokerKeys, entry: &JournalEntry) -> BrokerResult<LogUpdate> {
+        Ok(Self::open(keys, entry)?.update)
+    }
+
     fn covered(
         scope: Scope,
         kt_position: u64,
@@ -129,6 +134,8 @@ pub struct KtLog {
     standing: RwLock<Standing>,
     /// Set from before a journal append until the log holds it.
     behind: AtomicBool,
+    /// Told of every entry the log takes on: no witness has signed the head it has then.
+    grown: tokio::sync::Notify,
     /// Whether this start loaded a backup.
     restored: bool,
 }
@@ -155,6 +162,7 @@ impl KtLog {
             cosigned: Mutex::new(None),
             standing: RwLock::new(Standing::Incomplete),
             behind: AtomicBool::new(true),
+            grown: tokio::sync::Notify::new(),
             restored,
         })
     }
@@ -225,6 +233,16 @@ impl KtLog {
         }
     }
 
+    pub(crate) fn device_history(
+        &self,
+        principal: PrincipalId,
+    ) -> BrokerResult<Vec<rtk_proto::DeviceCertificate>> {
+        if self.incomplete() {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        self.with(|log| Ok(log.device_history(principal).to_vec()))
+    }
+
     /// The current head.
     pub fn head(&self) -> LogHead {
         self.with(|log| Ok(log.head())).unwrap_or_else(|_| LogHead {
@@ -248,6 +266,10 @@ impl KtLog {
         }
         Ok(CheckpointNote::sign(head, signer)?)
     }
+    /// Waits until the log took on an entry since this was last asked.
+    pub(crate) async fn grown(&self) {
+        self.grown.notified().await;
+    }
     pub(crate) fn set_cosigned(&self, note: CheckpointNote) {
         *self.cosigned.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
     }
@@ -261,29 +283,25 @@ impl KtLog {
     }
 }
 
-/// The principals that the log of the stopped broker of `config` lists with a device: an ended
-/// identity has none left. A restored log is worth asking only once a start found it complete.
+/// Every principal ever listed by the stopped broker and whether it still has a device.
+/// An ended identity is still taken. Only consult a restored log once a start found it complete.
 pub fn logged_principals(
     config: &crate::BrokerConfig,
-) -> BrokerResult<std::collections::BTreeSet<PrincipalId>> {
+) -> BrokerResult<std::collections::BTreeMap<PrincipalId, bool>> {
     let directory = &config.state.dir;
-    let keys = BrokerKeys::load_or_create(directory, crate::KT_KEY_NAME)?;
+    let keys = BrokerKeys::load(directory, crate::KT_KEY_NAME)?;
     let log = KtLog::open(
         &directory.join(DATABASE),
         crate::KT_ORIGIN,
         keys.kt_vrf(),
         false,
     )?;
-    let mut listed = std::collections::BTreeSet::new();
+    let mut listed = std::collections::BTreeMap::new();
     for (_, update) in log.with(|log| Ok(log.updates(1)?))? {
         let LookupIdentifier::Principal(principal) = update.identifier else {
             continue;
         };
-        if update.entry.devices.is_empty() {
-            listed.remove(&principal);
-        } else {
-            listed.insert(principal);
-        }
+        listed.insert(principal, !update.entry.devices.is_empty());
     }
     Ok(listed)
 }
@@ -474,6 +492,7 @@ where
             }
             Ok(log.append(update.identifier, update.entry, update.recorded_at)?)
         })
+        .inspect(|_| kt.grown.notify_one())
     })
     .await
 }

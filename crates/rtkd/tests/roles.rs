@@ -368,6 +368,7 @@ fn imported(
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: rtk_secrets::CustodianId::from(key),
@@ -413,6 +414,7 @@ fn imported(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(
@@ -425,6 +427,7 @@ fn imported(
     )
     .unwrap();
     let policy = rtk_custodian::PolicyBundle {
+        pair: None,
         policy,
         root: None,
         relays: Vec::new(),

@@ -50,6 +50,7 @@ pub struct Launched {
     stop: Stop,
     /// Released once everything stopped.
     held: Option<place::Held>,
+    personal: Option<place::Personal>,
 }
 
 impl Launched {
@@ -74,13 +75,18 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
         jurisdiction: config.jurisdiction.clone(),
         independence: config.independence.clone(),
         client_ip_retention: config.client_ip_retention.clone(),
-        session_log_retention: config.session_log_retention.clone(),
+        session_log_retention: format!(
+            "{}. {} (up to seven days)",
+            config.session_log_retention,
+            rtk_env::log::NOTICE
+        ),
         audit_log_retention: config.audit_log_retention.clone(),
         delivery_record_retention: config.delivery_record_retention.clone(),
         link_webhook_log_retention: config.link_webhook_log_retention.clone(),
         join_request_retention: config.join_request_retention.clone(),
         call_metadata_retention: config.call_metadata_retention.clone(),
         roles: config.roles.iter().copied().collect(),
+        encryption_layer: config.encryption_layer,
         at_rest_encryption: config.at_rest_encryption.clone(),
         backup_retention_ms: config
             .backup_retention_days
@@ -137,8 +143,17 @@ pub(crate) fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<Certifica
     Ok(certificates)
 }
 
+pub(crate) fn peer_key(text: &str) -> BrokerResult<rtk_crypto::VerifyingKey> {
+    data_encoding::HEXLOWER_PERMISSIVE
+        .decode(text.as_bytes())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
+        .ok_or_else(|| BrokerError::Config("a peer key must be 64 hex digits".into()))
+}
+
 /// The federation settings from the configuration's `[federation]` section.
-fn federation(
+pub(crate) fn federation(
     config: &BrokerConfig,
 ) -> BrokerResult<Option<crate::federation::FederationSettings>> {
     let Some(federation) = &config.federation else {
@@ -151,12 +166,7 @@ fn federation(
     .map_err(|e| BrokerError::Config(format!("unusable federation certificate or key: {e}")))?;
     let mut peers = Vec::new();
     for peer in &federation.peers {
-        let key = data_encoding::HEXLOWER_PERMISSIVE
-            .decode(peer.key.as_bytes())
-            .ok()
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
-            .ok_or_else(|| BrokerError::Config("a peer key must be 64 hex digits".into()))?;
+        let key = peer_key(&peer.key)?;
         let orgs = peer
             .orgs
             .iter()
@@ -188,7 +198,9 @@ fn federation(
 }
 
 /// The witnessing configuration, as the JSON an operator writes or as RCE.
-fn witnessing(path: &std::path::Path) -> BrokerResult<crate::witnessing::JournalWitnessing> {
+pub(crate) fn witnessing(
+    path: &std::path::Path,
+) -> BrokerResult<crate::witnessing::JournalWitnessing> {
     let bytes = read(path)?;
     if path
         .extension()
@@ -247,10 +259,52 @@ async fn launch_with(
     let created = rtk_crypto::private_fs::directory(directory);
     #[cfg(not(windows))]
     let created = std::fs::create_dir_all(directory);
-    created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
+    created.map_err(|e| {
+        BrokerError::Config(format!(
+            "cannot create state directory {}: {e}",
+            directory.display()
+        ))
+    })?;
     let held = hold(directory).await?;
-    let copied = standing(config, restored)?;
-    let mut launched = launch_stores(config, copied.is_some(), enrollment, metadata).await?;
+    config.check_primary_layout().await?;
+    let personal = if config.state.embedded {
+        place::embedded_machine(directory, true)?;
+        if !crate::keys::has_seed(directory)
+            && (restored
+                || matches!(
+                    place::standing(directory).map_err(unusable)?,
+                    place::Standing::Copy(_)
+                ))
+        {
+            return Err(BrokerError::Config(format!(
+                "restore the original broker.seed in {}",
+                directory.display()
+            )));
+        }
+        Some(place::personal(
+            directory,
+            restored,
+            config.state.progress_dir.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let mut copied = standing(config, restored)?;
+    if let Some(personal) = &personal {
+        personal.remember(directory)?;
+    }
+    let statement = operator_statement(&config.operator);
+    if !config.state.embedded && !statement.storage().qualified() {
+        tracing::warn!(target: "rtk_service", "§19 storage: unqualified. Declare volume or storage-layer encryption and a backup retention bound.");
+    }
+    let mut launched = launch_stores(
+        config,
+        &mut copied,
+        enrollment,
+        metadata,
+        personal.as_ref().map(|p| p.records.as_path()),
+    )
+    .await?;
     if copied.is_some() && launched.mode() == ServingMode::Serving {
         // Nothing is missing from it, so it is the server.
         if config.state.embedded {
@@ -258,9 +312,11 @@ async fn launch_with(
         } else {
             claim(directory)?;
         }
+        crate::mirror::boundary("claimed")?;
     }
     launched.copied = copied;
     launched.held = Some(held);
+    launched.personal = personal;
     Ok(launched)
 }
 
@@ -269,15 +325,17 @@ fn unusable(error: std::io::Error) -> BrokerError {
 }
 
 /// Run alone on a state directory. A broker that was just told to stop gets the time for it.
-async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
+pub(crate) async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        if let Some(held) = place::hold(directory).map_err(unusable)? {
+        if let Some(held) = place::hold(directory)
+            .map_err(|e| BrokerError::Config(format!("cannot lock {}: {e}", directory.display())))?
+        {
             return Ok(held);
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(BrokerError::Config(format!(
-                "a broker already runs on {}",
+                "a broker already runs on {}. Stop it before trying to start another.",
                 directory.display()
             )));
         }
@@ -292,24 +350,63 @@ fn claim(directory: &std::path::Path) -> BrokerResult<()> {
         .map_err(unusable)
 }
 
+impl BrokerConfig {
+    /// Check every configured primary before claiming a directory, declaring
+    /// a restore, starting the operator or initializing any of the shards.
+    pub async fn check_primary_layout(&self) -> BrokerResult<()> {
+        match &self.store {
+            StoreConfig::Sqlite { path, spaces } => {
+                for file in
+                    std::iter::once(path).chain(spaces.iter().filter_map(|s| s.database.as_ref()))
+                {
+                    SqlitePrimaryStore::check_layout(&self.state_path(file))?;
+                }
+            }
+            #[cfg(feature = "postgres")]
+            StoreConfig::Postgres { conninfo, ca } => {
+                let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
+                rtk_store_pg::PostgresPrimaryStore::check_layout(&pool).await?;
+            }
+            #[cfg(not(feature = "postgres"))]
+            StoreConfig::Postgres { .. } => {
+                return Err(BrokerError::Config(
+                    "PostgreSQL needs the `postgres` feature".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What shows that the state of this broker is a copy, if anything does. A directory that never
 /// held a broker is claimed for the one that starts.
 fn standing(config: &BrokerConfig, restored: bool) -> BrokerResult<Option<place::Copied>> {
     use place::{Copied, Standing};
     let directory = config.state.dir.as_path();
-    match place::standing(directory).map_err(unusable)? {
+    let claim_error = |error: std::io::Error| {
+        if config.state.embedded {
+            BrokerError::Config(format!(
+                "cannot access the restore marker in {}: {error}. Check permissions and free space before retrying. {}",
+                directory.display(),
+                place::advice(directory)
+            ))
+        } else {
+            unusable(error)
+        }
+    };
+    match place::standing(directory).map_err(claim_error)? {
         Standing::Moved(moved) => Err(BrokerError::Config(format!(
             "this server was moved into {} by a final backup; run it where that was restored",
             moved.to.display()
         ))),
         _ if restored => {
-            place::declare_copy(directory).map_err(unusable)?;
+            place::declare_copy(directory).map_err(claim_error)?;
             Ok(Some(Copied::Declared))
         }
         Standing::Here => Ok(None),
         Standing::Copy(why) => Ok(Some(why)),
-        // A person's own installation has no final backup to move it with, so it makes no claim,
-        // and only what somebody said of it counts (§5.1).
+        // A personal installation can move. Compare its durable counters when opening
+        // the SQLite stores below, before startup repair can make the databases newer.
         Standing::Unclaimed if config.state.embedded => Ok(None),
         Standing::Unclaimed if holds_database(directory)? => Ok(Some(Copied::Unknown)),
         Standing::Unclaimed => {
@@ -337,9 +434,10 @@ fn holds_database(directory: &std::path::Path) -> BrokerResult<bool> {
 
 async fn launch_stores(
     config: &BrokerConfig,
-    restored: bool,
+    copied: &mut Option<place::Copied>,
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    records: Option<&std::path::Path>,
 ) -> BrokerResult<Launched> {
     if enrollment.is_some() && config.server.proxy_ca.is_some() {
         return Err(BrokerError::Config(
@@ -357,12 +455,14 @@ async fn launch_stores(
 
     match (&config.store, config.journal.targets()?) {
         (StoreConfig::Sqlite { path, spaces }, targets) => {
-            let primary = sqlite_primary(config, path, spaces).await?;
+            let primary = sqlite_primary(config, path, spaces, records, copied).await?;
+            let restored = copied.is_some();
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] = crate::object_store::journals(
+                    let [authority, evidence] = crate::object_store::serving_journals(
                         config,
                         store,
+                        primary.object_journal_index(),
                         restored,
                         Arc::new(SystemClock),
                     )
@@ -376,7 +476,9 @@ async fn launch_stores(
                     authority: JournalTarget::Sqlite { path: a },
                     evidence: JournalTarget::Sqlite { path: e },
                 } => {
-                    let [authority, evidence] = sqlite_journals(config, a, e).await?;
+                    let [authority, evidence] =
+                        sqlite_journals(config, a, e, records, copied).await?;
+                    let restored = copied.is_some();
                     start(
                         config, primary, authority, evidence, false, restored, enrollment, metadata,
                     )
@@ -392,13 +494,19 @@ async fn launch_stores(
         }
         #[cfg(feature = "postgres")]
         (StoreConfig::Postgres { conninfo, ca }, targets) => {
+            let restored = copied.is_some();
             let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] = crate::object_store::journals(
+                    let [authority, evidence] = crate::object_store::serving_journals(
                         config,
                         store,
+                        Arc::new(rtk_store_pg::PostgresObjectIndex(crate::pg::pool(
+                            conninfo,
+                            &config.state_path(ca),
+                            4,
+                        )?)),
                         restored,
                         Arc::new(SystemClock),
                     )
@@ -422,7 +530,9 @@ async fn launch_stores(
                     authority: JournalTarget::Sqlite { path: a },
                     evidence: JournalTarget::Sqlite { path: e },
                 } => {
-                    let [authority, evidence] = sqlite_journals(config, a, e).await?;
+                    let [authority, evidence] =
+                        sqlite_journals(config, a, e, records, copied).await?;
+                    let restored = copied.is_some();
                     start(
                         config, primary, authority, evidence, true, restored, enrollment, metadata,
                     )
@@ -440,22 +550,45 @@ async fn launch_stores(
     }
 }
 
+/// Persist the same declaration as `--restored` before the first broker write. A second
+/// restart must not clear it just because the counters have since caught up.
+fn notice_rollback(
+    config: &BrokerConfig,
+    copied: &mut Option<place::Copied>,
+    older: bool,
+) -> BrokerResult<()> {
+    if older && copied.is_none() {
+        tracing::warn!(target: "rtk_service", "embedded broker files have gone backwards, starting as restored");
+        *copied = standing(config, true)?;
+    }
+    Ok(())
+}
+
 /// The shared database, and the databases of the spaces the operator set apart (§15.2).
 async fn sqlite_primary(
     config: &BrokerConfig,
     path: &std::path::Path,
     spaces: &[crate::config::SpaceStore],
+    records: Option<&std::path::Path>,
+    copied: &mut Option<place::Copied>,
 ) -> BrokerResult<SqliteShardRouter> {
-    let open = |path: &std::path::Path| {
-        open_sqlite(config.state_path(path), |path| {
-            SqlitePrimaryStore::open(path)
+    let open = |path: &std::path::Path, name: String| {
+        open_sqlite(config, config.state_path(path), move |path| match records {
+            Some(dir) => SqlitePrimaryStore::open_observed(path, &dir.join(name)),
+            None => SqlitePrimaryStore::open(path).map(|db| (db, false)),
         })
     };
-    let shared = open(path).await?;
+    let (shared, older) = open(path, "primary".into()).await?;
+    notice_rollback(config, copied, older)?;
     let mut placements = std::collections::BTreeMap::new();
     for entry in spaces {
         let database = match &entry.database {
-            Some(path) => Some(open(path).await?),
+            Some(path) => {
+                let (db, older) =
+                    open(path, data_encoding::HEXLOWER.encode(entry.space.as_bytes())).await?;
+                notice_rollback(config, copied, older)?;
+                Some(db)
+            }
             None => None,
         };
         placements.insert(
@@ -469,23 +602,31 @@ async fn sqlite_primary(
     Ok(SqliteShardRouter::new(vec![shared])?.with_placements(placements)?)
 }
 
-async fn sqlite_journals(
+pub(crate) async fn sqlite_journals(
     config: &BrokerConfig,
     authority: &std::path::Path,
     evidence: &std::path::Path,
+    records: Option<&std::path::Path>,
+    copied: &mut Option<place::Copied>,
 ) -> BrokerResult<[SqliteJournalStore; 2]> {
-    let open = |path: &std::path::Path| {
-        open_sqlite(config.state_path(path), |path| {
-            SqliteJournalStore::open(path)
+    let open = |path: &std::path::Path, name: &'static str| {
+        open_sqlite(config, config.state_path(path), move |path| match records {
+            Some(dir) => SqliteJournalStore::open_observed(path, &dir.join(name)),
+            None => SqliteJournalStore::open(path).map(|db| (db, false)),
         })
     };
-    Ok([open(authority).await?, open(evidence).await?])
+    let (authority, older) = open(authority, "authority").await?;
+    notice_rollback(config, copied, older)?;
+    let (evidence, older) = open(evidence, "evidence").await?;
+    notice_rollback(config, copied, older)?;
+    Ok([authority, evidence])
 }
 
 /// Serialize first-open WAL setup across broker processes sharing SQLite. SQLite's WAL-mode
 /// transition happens before the backend installs busy_timeout, so simultaneous first starts
 /// otherwise fail with SQLITE_BUSY before the sequencer's transaction fencing can run.
 async fn open_sqlite<T>(
+    config: &BrokerConfig,
     path: std::path::PathBuf,
     open: impl FnOnce(&std::path::Path) -> rtk_store::StoreResult<T>,
 ) -> BrokerResult<T> {
@@ -506,9 +647,12 @@ async fn open_sqlite<T>(
     };
     #[cfg(target_os = "linux")]
     let lock_path = &path;
-    let lock = options
-        .open(lock_path)
-        .map_err(|_| BrokerError::Failed("open SQLite database"))?;
+    let lock = options.open(lock_path).map_err(|e| {
+        BrokerError::Config(format!(
+            "cannot open SQLite database {}: {e}",
+            path.display()
+        ))
+    })?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match lock.try_lock() {
@@ -519,13 +663,24 @@ async fn open_sqlite<T>(
             Err(_) => return Err(BrokerError::Failed("SQLite initialization lock")),
         }
     }
-    let store = open(&path)?;
+    let store = open(&path).map_err(|error| {
+        match error {
+            rtk_store::StoreError::Progress { path, reason } => {
+                place::progress_error(&config.state.dir, &path, reason)
+            }
+            rtk_store::StoreError::Backend(_) if config.state.embedded => BrokerError::Config(format!(
+                "cannot open SQLite database {}: {error}. Check free space, quota, permissions and database integrity before retrying.",
+                path.display()
+            )),
+            other => BrokerError::from(other),
+        }
+    })?;
     drop(lock);
     Ok(store)
 }
 
 #[cfg(feature = "postgres")]
-async fn pg_journals(
+pub(crate) async fn pg_journals(
     config: &BrokerConfig,
     targets: [&JournalTarget; 2],
     primary: &rtk_store_pg::PostgresPrimaryStore,
@@ -781,12 +936,23 @@ where
                 }
                 gateways.push(gateway);
             }
-            broker.oblivious_gateways(gateways)
+            if gateway.relay_lookups.values().any(|rate| rate.per_ms == 0) {
+                return Err(BrokerError::Config(
+                    "relay lookup windows must be positive".into(),
+                ));
+            }
+            broker.oblivious_gateways(gateways).relay_lookups(gateway)?
         }
         None => broker,
     };
     let broker = match &config.operator.inclusion {
-        Some(path) => broker.operator_inclusion(decode(&read(&config.state_path(path))?)?),
+        Some(path) => {
+            let bytes = read(&config.state_path(path))?;
+            match decode(&bytes) {
+                Ok(release) => broker.operator_release(release),
+                Err(_) => broker.operator_inclusion(decode(&bytes)?),
+            }
+        }
         None => broker,
     };
     let broker = match &config.journal.witnessed_heads {
@@ -870,6 +1036,7 @@ where
         report,
         copied: None,
         held: None,
+        personal: None,
         stop: Box::new(move || Box::pin(async move { broker.shutdown().await })),
     })
 }

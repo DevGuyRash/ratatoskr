@@ -211,6 +211,41 @@ fn messages(wakes: &[rtk_sdk::WokenMessage]) -> Vec<MessageRef> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_omitted_request_accounts_for_its_constraints() {
+    let t = Pair::new(9961).await;
+    let (request, message) = t.asks().await;
+    t.held(message).await;
+    let id = t
+        .alice
+        .endpoint
+        .add_request_constraints(
+            t.space,
+            request,
+            [rtk_policy::Constraint::NoExternalEffects].into(),
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob
+            .endpoint
+            .inherited_constraints(t.space, request)
+            .await
+            .unwrap()
+            .as_set()
+            .contains(&rtk_policy::Constraint::NoExternalEffects)
+    })
+    .await;
+    let page = t.bob.endpoint.open_request_page(0).await.unwrap();
+    assert!(page.items.is_empty());
+    assert_eq!(
+        (page.omitted, page.omitted_constraints, page.unreadable),
+        (1, 1, 0)
+    );
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slot_pressure_leaves_a_request_pending_and_never_reports_quiet_mail() {
     let t = Pair::new(9500).await;
     let quiet = t.sends(t.text("quiet", WakeLevel::None)).await;
@@ -224,15 +259,14 @@ async fn slot_pressure_leaves_a_request_pending_and_never_reports_quiet_mail() {
     })
     .await;
     assert_eq!(alice.activation_overload(quiet).await.unwrap(), None);
-    assert_eq!(
-        alice
-            .request_snapshot(t.space, request)
-            .await
-            .unwrap()
-            .unwrap()
-            .outcome,
-        None
-    );
+    let pending = alice
+        .request_snapshot(t.space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.outcome, Some(Outcome::DurablyQueued));
+    assert!(!pending.accepted);
+    assert_eq!(pending.result, None);
     assert_eq!(t.state(message).await, InboxState::Pending);
     let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
     assert_eq!(messages(&wakes), vec![message]);
@@ -422,6 +456,10 @@ async fn a_request_handled_by_a_run_is_settled_by_that_run_alone_after_a_restart
     let (request, message) = t.asks().await;
     t.held(message).await;
     let open = t.bob.endpoint.open_requests(16).await.unwrap();
+    assert_eq!(
+        t.bob.endpoint.open_request_page(0).await.unwrap().omitted,
+        1
+    );
     assert_eq!(open.len(), 1);
     assert_eq!((open[0].request, open[0].op.as_str()), (request, "send"));
 
@@ -517,6 +555,10 @@ async fn a_view_once_wake_leaves_the_view_to_the_agent() {
     // It took the view and failed: nobody is shown the message again, and its sender is told.
     bob.finish_activation(run, failed).await.unwrap();
     assert_eq!(t.state(message).await, InboxState::ViewConsumedUnconfirmed);
+    assert_eq!(
+        bob.history_entry(message).await.unwrap().unwrap().status,
+        rtk_sdk::HistoryStatus::Burned
+    );
     t.clock.advance(DurationMs::from_mins(30));
     assert!(bob.prepare_activation(16).await.unwrap().is_none());
     assert!(bob.unread(16).await.unwrap().messages.is_empty());
@@ -537,6 +579,84 @@ async fn a_view_once_wake_leaves_the_view_to_the_agent() {
     assert!(t.told(named).await.is_empty(), "nothing was read yet");
     let view = bob.take_view(named).await.unwrap();
     assert_eq!(view.text.as_deref(), Some("again"));
+    t.close().await;
+}
+
+/// PRD §8.4–5: a lost attempt spends exactly one view. On the last one the
+/// sender still learns of the loss, but no opening remains for a new report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_erases_only_the_last_view_and_its_report_opening() {
+    let t = Pair::new(9144).await;
+    let alice = &t.alice.endpoint;
+    let recipient = alice
+        .accept_reports(
+            false,
+            DurationMs::from_mins(30),
+            t.pki.now().saturating_add(DurationMs::from_hours(1)),
+        )
+        .await
+        .unwrap();
+    let declaration = alice
+        .declare_reporting(rtk_sdk::ReportingPolicy {
+            space: t.space,
+            recipient: Some(recipient),
+        })
+        .await
+        .unwrap();
+    t.a.wait_accepted(declaration, WAIT).await.unwrap();
+    let mut compose = t.text("two attempts", WakeLevel::None);
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::AfterNReads { n: 2 }]),
+        hide_until_floor: false,
+    });
+    let message = t.sends(compose).await;
+    let has_opening = |member: &Member| -> bool {
+        let key = [
+            message.space.as_bytes().as_slice(),
+            &message.seq.0.to_be_bytes(),
+        ]
+        .concat();
+        rusqlite::Connection::open(&member.db)
+            .unwrap()
+            .query_row(
+                "SELECT secret IS NOT NULL FROM sdk_records WHERE kind='message' AND key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    t.bob.endpoint.take_view(message).await.unwrap();
+    let t = t.restart().await;
+    assert!(has_opening(&t.bob));
+    assert_eq!(
+        t.bob.endpoint.preservable(message).await.unwrap(),
+        Some(t.alice.principal)
+    );
+    t.b.flush();
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.denial(message).await.unwrap() == Some(Outcome::ViewConsumedUnconfirmed)
+    })
+    .await;
+    // A second attempt must sign a distinct receipt, even on the manual clock.
+    t.clock.advance(DurationMs::from_secs(1));
+    let last = t.bob.endpoint.take_view(message).await.unwrap();
+    assert_eq!(last.text.as_deref(), Some("two attempts"));
+    let t = t.restart().await;
+    let bob = &t.bob.endpoint;
+    assert_eq!(t.state(message).await, InboxState::ViewConsumedUnconfirmed);
+    assert_eq!(
+        bob.dispatch(message).await.unwrap_err().outcome(),
+        Outcome::ViewConsumedUnconfirmed
+    );
+    assert_eq!(
+        (bob.preservable(message).await.unwrap(), has_opening(&t.bob)),
+        (None, false)
+    );
+    assert_eq!(
+        bob.history_entry(message).await.unwrap().unwrap().status,
+        rtk_sdk::HistoryStatus::Burned
+    );
+    assert!(has_opening(&t.alice));
     t.close().await;
 }
 
@@ -760,6 +880,32 @@ async fn a_wake_that_joined_a_refused_message_is_due() {
     t.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_join_cannot_start_a_wake_after_withdrawal() {
+    let t = Pair::new(9194).await;
+    let bob = &t.bob.endpoint;
+    let first = t.wakes("first").await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+    t.broker.join_wakes(1);
+    let along = t.wakes("joined").await;
+    bob.withdraw_capability(
+        Signed::sign(
+            rtk_policy::CapabilityWithdrawal {
+                capability: "wake.join".parse().unwrap(),
+                withdrawn_at: t.pki.now(),
+                reason: "stop joining".into(),
+            },
+            &t.pki.release,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    assert!(bob.inbox_entry(along).await.unwrap().is_some());
+    t.close().await;
+}
+
 /// Even at the same instant a refusal is not a join (§11.2, §11.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_wake_joins_none() {
@@ -812,6 +958,7 @@ async fn followed_registers_follow_the_threads_the_agent_follows() {
         ("side-plan".to_owned(), b"elsewhere".to_vec()),
     ];
     eventually(bob, || async { values().await == both }).await;
+    assert_eq!(bob.followed_register_page(1).await.unwrap().1, 1);
     bob.set_subscription(t.space, other, false).await.unwrap();
     assert_eq!(values().await, both[..1]);
     t.close().await;
@@ -858,7 +1005,7 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     let key = key.unwrap().unwrap();
     let signed = |message| {
         let receipt = Receipt::new(
-            ReceiptKind::ActedUpon,
+            ReceiptKind::AcknowledgedByEndpoint,
             ReceiptSubject::Message(message),
             Issuer::Device(t.bob.device),
             t.clock.now(),
@@ -868,16 +1015,16 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     // Send the valid one last so its arrival proves that both refusals were processed.
     let receipts = vec![signed(early), signed(after), signed(again), signed(before)];
     t.broker.hand_receipts(t.alice.device, receipts).await;
-    let acted = async |message| {
+    let acknowledged = async |message| {
         let receipts = alice.receipts(message).await.unwrap();
         receipts
             .iter()
-            .any(|receipt| receipt.kind() == ReceiptKind::ActedUpon)
+            .any(|receipt| receipt.kind() == ReceiptKind::AcknowledgedByEndpoint)
     };
-    eventually(alice, || async { acted(before).await }).await;
-    assert!(!acted(after).await);
-    assert!(!acted(early).await);
-    assert!(acted(again).await);
+    eventually(alice, || async { acknowledged(before).await }).await;
+    assert!(!acknowledged(after).await);
+    assert!(!acknowledged(early).await);
+    assert!(acknowledged(again).await);
     t.close().await;
 }
 
@@ -1060,12 +1207,17 @@ async fn a_late_receipt_does_not_replace_a_newer_attempt() {
     let dispatch = ReceiptKind::DispatchAttempted;
     let earlier = signed(dispatch, first, Some(WakeTier::B));
     let receipts = vec![
+        signed(ReceiptKind::BridgePosted, last, None),
+        signed(ReceiptKind::WrittenToPty, last, Some(WakeTier::C)),
+        signed(ReceiptKind::SecretUsed, last, None),
+        signed(ReceiptKind::AcknowledgedByAgent, last, None),
+        signed(ReceiptKind::ActedUpon, last, None),
         earlier.clone(),
         signed(dispatch, last, Some(WakeTier::D)),
         signed(dispatch, last, Some(WakeTier::B)),
         earlier,
         // A different kind at the end confirms the entire batch has been processed.
-        signed(ReceiptKind::ActedUpon, last, None),
+        signed(ReceiptKind::InjectedIntoContext, last, Some(WakeTier::A)),
     ];
     t.broker.hand_receipts(t.alice.device, receipts).await;
     eventually(alice, || async {
@@ -1074,9 +1226,19 @@ async fn a_late_receipt_does_not_replace_a_newer_attempt() {
             .await
             .unwrap()
             .iter()
-            .any(|r| r.kind() == ReceiptKind::ActedUpon)
+            .any(|r| r.kind() == ReceiptKind::InjectedIntoContext)
     })
     .await;
+    for receipt in alice.receipts(message).await.unwrap() {
+        assert!(!matches!(
+            receipt.kind(),
+            ReceiptKind::BridgePosted
+                | ReceiptKind::WrittenToPty
+                | ReceiptKind::SecretUsed
+                | ReceiptKind::AcknowledgedByAgent
+                | ReceiptKind::ActedUpon
+        ));
+    }
     let attempts: Vec<_> = alice
         .receipts(message)
         .await
@@ -1164,5 +1326,44 @@ async fn current_bundle_request_is_readable_without_waking_even_after_restart_an
         t.bob.endpoint.dispatch(message).await.unwrap().level,
         WakeLevel::None
     );
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_request_watch_counts_a_sequenced_claim() {
+    let t = Pair::new(9960).await;
+    let (request, message) = t.asks().await;
+    t.held(message).await;
+    let watch = rtk_sdk::QuorumWakeSpec {
+        space: t.space,
+        id: RequestId::from_bytes([8; 16]),
+        target: rtk_sdk::QuorumTarget::Request(request),
+        required: 1,
+        participants: [t.bob.principal].into(),
+        deadline: t.pki.now().saturating_add(DurationMs::from_hours(1)),
+        wake_targets: [t.bob.principal].into(),
+        wake: WakeLevel::Normal,
+        text: "claimed".into(),
+    };
+    let pending = t
+        .alice
+        .endpoint
+        .arrange_private_quorum(watch)
+        .await
+        .unwrap();
+    assert_eq!(pending.progress, rtk_sdk::QuorumProgress::Pending);
+    let id = t
+        .bob
+        .endpoint
+        .claim(t.space, t.thread, request, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    t.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        let records = t.alice.endpoint.quorums(Some(t.space)).await.unwrap();
+        records[0].arrived == [t.bob.principal].into()
+            && matches!(records[0].progress, rtk_sdk::QuorumProgress::Fired(_))
+    })
+    .await;
     t.close().await;
 }

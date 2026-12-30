@@ -443,6 +443,69 @@ async fn stop_can_cancel_an_unfinished_dial() {
     }
 }
 
+#[tokio::test]
+async fn a_second_stop_waits_for_the_driver_to_finish_closing() {
+    use rtk_proto::{Frame, FrameTransport, SessionClose, TransportError};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Closing {
+        entered: Notify,
+        release: Notify,
+    }
+    struct Gated<T>(T, Arc<Closing>);
+    impl<C: Connector> Connector for Gated<C> {
+        type Transport = Gated<C::Transport>;
+        async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+            let (transport, exporter) = self.0.connect().await?;
+            Ok((Gated(transport, self.1.clone()), exporter))
+        }
+    }
+    impl<T: FrameTransport> FrameTransport for Gated<T> {
+        fn max_frame_len(&self) -> usize {
+            self.0.max_frame_len()
+        }
+        async fn recv(&mut self) -> Result<Frame, TransportError> {
+            self.0.recv().await
+        }
+        async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+            if rtk_sdk::SessionBatch::open(&frame)
+                .is_ok_and(|batch| batch.statement.frames.iter().any(Frame::is::<SessionClose>))
+            {
+                self.1.entered.notify_one();
+                self.1.release.notified().await;
+            }
+            self.0.send(frame).await
+        }
+    }
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9186, PrincipalKind::Human).await;
+    let gate = Arc::new(Closing::default());
+    let client = BrokerClient::start(
+        member.endpoint.clone(),
+        Gated(broker.connector(), gate.clone()),
+    );
+    client.connected(WAIT).await.unwrap();
+    // Cancel the first waiter after the driver has closed command admission.
+    tokio::select! {
+        _ = gate.entered.notified() => {}
+        _ = client.stop() => panic!("close is still on hold"),
+        _ = tokio::time::sleep(WAIT) => panic!("no session close"),
+    }
+    let second = client.stop();
+    tokio::pin!(second);
+    assert!(
+        futures::poll!(&mut second).is_pending(),
+        "stop left the driver running"
+    );
+    gate.release.notify_one();
+    let result = tokio::time::timeout(WAIT, second).await.unwrap();
+    assert_eq!(result.unwrap_err().outcome(), Outcome::TargetUnavailable);
+    assert!(client.status().has_changed().is_err());
+}
+
 /// A reconnect queued before the first dial completes must survive that dial.
 /// Hold the second dial to prove shutdown observes it, too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -545,6 +608,42 @@ async fn clients_that_lose_their_broker_together_do_not_reconnect_in_step() {
     for client in clients {
         client.close().await;
     }
+}
+
+/// A subscription retry queues another read. It must honor the outstanding
+/// cursor delay even when the subscription's own pause is shorter (§15.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_faster_resume_does_not_shorten_an_overloaded_cursor_read() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 7611, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let mut resumes = broker.overload_resume(DurationMs::from_millis(100));
+    let mut reads = broker.overload_read(space, DurationMs::from_millis(3_123));
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        let (first, read) = reads.recv().await.unwrap();
+        let (_, group) = resumes.recv().await.unwrap();
+        assert!(group.cursors.iter().any(|cursor| cursor.space == space));
+        let (resumed, retry) = resumes.recv().await.unwrap();
+        assert_eq!(retry.cursors[0].space, space);
+        let (at, again) = reads.recv().await.unwrap();
+        assert_eq!(again, read);
+        assert!(resumed < at);
+        let elapsed = at.duration_since(first);
+        assert!(
+            elapsed >= Duration::from_millis(3_123),
+            "read again after {elapsed:?}"
+        );
+    })
+    .await
+    .expect("both requests are retried");
+    client.close().await;
 }
 
 /// A refused read can be retried independently, but it cannot carry an
@@ -655,19 +754,35 @@ async fn a_space_that_refused_to_be_streamed_is_heard_live_later() {
 async fn a_receipt_that_is_refused_for_now_is_sent_again() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 7613, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 7614, PrincipalKind::Human).await;
+    receipt_retries(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receipt_retries_on_postgres() {
+    let pki = common::system_pki();
+    if let Some((broker, _cluster)) = common::pg::broker(&pki).await {
+        receipt_retries(&pki, &broker).await;
+    }
+}
+
+async fn receipt_retries<P, J>(pki: &common::Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 7613, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 7614, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
     let mut spaces = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let template = pki.template(SpaceTemplate::Team);
         let created = alice.endpoint.create_space(template, SpaceKind::Group);
         let space = created.await.unwrap();
-        common::join(&pki, &alice, &a, &bob, space).await;
+        common::join(pki, &alice, &a, &bob, space).await;
         spaces.push(space);
     }
     b.close().await;
@@ -679,14 +794,55 @@ async fn a_receipt_that_is_refused_for_now_is_sent_again() {
         a.wait_accepted(id, WAIT).await.unwrap();
         said.push(alice.endpoint.sent_ref(id).await.unwrap());
     }
+    a.close().await;
     let taken = |at: usize| broker.reported(said[at].space, said[at].seq);
 
+    let mut attempts = broker.overload_report(
+        bob.endpoint.device(),
+        said[4],
+        DurationMs::from_millis(3_123),
+    );
+    let mut kept = broker.overload_kept(spaces[3], DurationMs::from_millis(6_123));
     broker.refuse_reports(spaces[0], 2, Outcome::Overloaded);
     broker.refuse_reports(spaces[1], u64::MAX, Outcome::TargetUnavailable);
     broker.refuse_reports(spaces[2], 1, Outcome::NotFound);
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     b.connected(WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async { taken(0) && taken(3) }).await;
+    tokio::time::timeout(WAIT, async {
+        let (first, ()) = attempts.recv().await.unwrap();
+        let (read, taken) = kept.recv().await.unwrap();
+        // A subsequent answer on this ordered transport proves the client
+        // processed both overloads before we end this session.
+        let _: rtk_broker::wire::KeptReports = b
+            .request(
+                &rtk_broker::wire::ReportsRead {
+                    space: spaces[0],
+                    taken: 0,
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        let mut status = b.status();
+        let previous = status.borrow().clone();
+        b.reconnect();
+        status
+            .wait_for(|current| current.in_session() && *current != previous)
+            .await
+            .unwrap();
+        assert!(
+            first.elapsed() < Duration::from_millis(3_123),
+            "reconnect inside the receipt pause"
+        );
+        let (retry, ()) = attempts.recv().await.unwrap();
+        assert!(retry.duration_since(first) >= Duration::from_millis(3_123));
+        let (reread, again) = kept.recv().await.unwrap();
+        assert_eq!(again, taken);
+        assert!(reread.duration_since(read) >= Duration::from_millis(6_123));
+    })
+    .await
+    .expect("the overloaded report is retried");
+    eventually(&bob.endpoint, || async { taken(0) && taken(3) && taken(4) }).await;
     assert!(!taken(1), "it could not be reached");
     // The next session has what the last one could not report.
     b.close().await;
@@ -696,7 +852,6 @@ async fn a_receipt_that_is_refused_for_now_is_sent_again() {
     eventually(&bob.endpoint, || async { taken(1) }).await;
     assert_eq!(broker.reports_to_refuse(spaces[2]), 0);
     assert!(!taken(2), "a final refusal ends it");
-    a.close().await;
     b.close().await;
 }
 
@@ -948,6 +1103,7 @@ async fn copy_waits(
                 policy: None,
                 confidentiality,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: None,
                 group: rtk_mls::GroupPolicy::default(),
                 witness_k: None,
@@ -1320,4 +1476,115 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
         }
         w.stop().await;
     }
+}
+
+/// Thirty-two unanswered lookups must not keep the next space from
+/// receiving a stored denial. Only acknowledge the page after applying it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_report_reads_release_the_window_for_another_space() {
+    let clock = rtk_env::ManualClock::new(rtk_types::Timestamp::from_millis(1_800_000_000_000));
+    let pki = common::Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9761, PrincipalKind::Human).await;
+    let ep = &alice.endpoint;
+    let mut silent = Vec::new();
+    for _ in 0..32 {
+        let space = ep
+            .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+            .await
+            .unwrap();
+        broker.silence_kept(space);
+        silent.push(space);
+    }
+    let a = BrokerClient::start(ep.clone(), broker.connector());
+    eventually(ep, || async {
+        silent.iter().all(|space| broker.kept_reads(*space) == [0])
+    })
+    .await;
+    let space = ep
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = ep.space_position(space).await.unwrap().main_thread;
+    let id = ep
+        .send_text(space, thread, "reported".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = ep.sent_ref(id).await.unwrap();
+    assert!(broker.kept_reads(space).is_empty());
+    broker.lose_reports(space, 7);
+    broker.keep_denial(rtk_proto::Denial {
+        message,
+        outcome: Outcome::PolicyDenied,
+    });
+    clock.advance(DurationMs::from_secs(31));
+    eventually(ep, || async {
+        ep.denial(message).await.unwrap() == Some(Outcome::PolicyDenied)
+    })
+    .await;
+    eventually(ep, || async { broker.kept_reads(space) == [0, 8] }).await;
+    assert_eq!(broker.readers(space), 1);
+    assert_eq!(
+        ep.message_trace(message)
+            .await
+            .unwrap()
+            .reports_missing_through,
+        Some(7)
+    );
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_subscription_and_receipt_recover_on_the_same_session() {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let clock = rtk_env::ManualClock::new(now.checked_sub(DurationMs::from_secs(90)).unwrap());
+    let pki = common::Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9762, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9763, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    // Admission needs a live reader for the locator key. Only the next
+    // connection should encounter the unanswered subscription.
+    let joining = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    joining.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    joining.close().await;
+    let thread = alice
+        .endpoint
+        .space_position(space)
+        .await
+        .unwrap()
+        .main_thread;
+    a.read_through(space, WAIT).await.unwrap();
+    let resumes = broker.resumes(space);
+    broker.omit_resume(space);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async { broker.resumes(space) > resumes }).await;
+    let session = b.status().borrow().clone();
+    clock.advance(DurationMs::from_secs(31));
+    eventually(&bob.endpoint, || async {
+        broker.resumes(space) >= resumes + 2
+    })
+    .await;
+    b.read_through(space, WAIT).await.unwrap();
+    let expected = Seq(alice.endpoint.space_position(space).await.unwrap().cursor.0 + 1);
+    broker.omit_report(space, expected);
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "acknowledge".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(seq, expected);
+    eventually(&bob.endpoint, || async { broker.report_omitted(space) }).await;
+    assert!(!broker.reported(space, seq));
+    clock.advance(DurationMs::from_secs(31));
+    eventually(&bob.endpoint, || async { broker.reported(space, seq) }).await;
+    assert_eq!(*b.status().borrow(), session);
+    a.close().await;
+    b.close().await;
 }

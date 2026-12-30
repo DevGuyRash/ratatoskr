@@ -159,6 +159,8 @@
     },
     "recovery_key": null,
     "passphrase": null,
+    "prf": null,
+    "at_authority": false,
     "expires": 5000
   },
   "backup.read": {
@@ -839,6 +841,7 @@
   },
   "quorum.arrange": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "private": true,
     "quorum": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "target": {
       "kind": "message",
@@ -1284,6 +1287,11 @@
     "register": "",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "state.list": {
+    "space": null,
+    "cursor": null,
+    "limit": 1
+  },
   "state.read": {
     "after": null,
     "limit": 1,
@@ -1365,6 +1373,10 @@
     "display_name": null
   },
   "wake.quiet-hours": {},
+  "wake.respond-only-when-addressed": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "enabled": true
+  },
   "wake.set-quiet-hours": {
     "hours": {
       "from": "22:00",

@@ -63,6 +63,14 @@ pub(crate) fn external(key: &ExtKey) -> String {
     data_encoding::HEXLOWER.encode(&key.0)
 }
 
+/// A pair has one journal permit but two independently closable issuer requests.
+pub(crate) fn companion_key(key: ExtKey) -> Result<ExtKey> {
+    Ok(ExtKey(rtk_proto::tagged_digest(
+        "ratatoskr.secret.twin-redemption/1",
+        &key,
+    )?))
+}
+
 /// Whether `url` is an HTTPS endpoint of the issuer at `token_url`: the key goes to nobody else.
 pub fn closes_at_issuer(url: &str, token_url: &str) -> bool {
     let (Ok(close), Ok(token)) = (
@@ -88,12 +96,18 @@ enum Credential {
     NeverIssued,
 }
 
+/// Exact public projection of webhook-v1. Policy validation ties the use name to the adapter.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SinkAnswer {
+    status: u16,
+}
+
 impl Custodian {
     /// How the call `principal` made under `ext_key` ended, by this custodian's own record. It
-    /// calls nobody, spends nothing and returns nothing of what a use released.
+    /// calls nobody and spends nothing. Only a webhook's status is evidence of delivery.
     ///
-    /// A refusal of a use is reported as unknown: its record does not tell an answer that shows
-    /// that nothing happened from one, such as a 500, that does not.
+    /// A use needs explicit proof of non-delivery. Older failures lack it.
     pub async fn attempt_report(
         &self,
         principal: PrincipalId,
@@ -109,11 +123,29 @@ impl Custodian {
             };
             let exchange = binding.use_name == EXCHANGE;
             Ok(match &binding.stage {
+                AttemptStage::Done {
+                    output,
+                    echo_detected,
+                } if binding.use_name == "bound:webhook-v1:deliver_event" => {
+                    match serde_json::from_slice::<SinkAnswer>(output) {
+                        Ok(answer) if !echo_detected && binding.release.is_none() => {
+                            AttemptReport::Webhook {
+                                status: answer.status,
+                            }
+                        }
+                        _ => AttemptReport::Unknown,
+                    }
+                }
                 AttemptStage::Done { output, .. } => AttemptReport::Done {
                     created: exchange
                         .then(|| rtk_codec::from_slice(output).ok().map(Box::new))
                         .flatten(),
                 },
+                AttemptStage::ExchangeRetired if exchange => AttemptReport::Done { created: None },
+                AttemptStage::ExchangeRevoked if exchange => AttemptReport::ExchangeRevoked,
+                AttemptStage::UseRefused { outcome } if !exchange => {
+                    AttemptReport::Refused(outcome.clone())
+                }
                 AttemptStage::FailedDefinite { outcome } if exchange => {
                     AttemptReport::Refused(outcome.clone())
                 }
@@ -123,10 +155,37 @@ impl Custodian {
         .await
     }
 
+    /// Once the endpoint owns the answer, or has ended its handle, keep only a
+    /// receipt. A lost acknowledgement can be repeated but never redeems the code.
+    pub(crate) async fn retire_exchange(
+        &self,
+        principal: PrincipalId,
+        handle: rtk_types::SecretHandleId,
+        ext_key: ExtKey,
+    ) -> Result<()> {
+        self.transact(|txn, _| {
+            let binding = txn
+                .attempt(&ext_key.0)
+                .filter(|b| b.caller == principal && b.handle == handle && b.use_name == EXCHANGE)
+                .ok_or_else(|| Error::denied("unknown exchange"))?;
+            match binding.stage {
+                AttemptStage::Done { .. } => {
+                    if let Some(binding) = txn.attempt_mut(&ext_key.0) {
+                        binding.stage = AttemptStage::ExchangeRetired;
+                    }
+                }
+                AttemptStage::ExchangeRetired | AttemptStage::ExchangeRevoked => {}
+                _ => return Err(Error::denied("exchange has no sealed result")),
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Have the issuer close `ext_key` at `settlement_url` (docs/operations.md, "When an exchange
     /// ends without an answer"). Only an exchange of `principal` that is not running here and
-    /// whose end this custodian does not know is closed, and only the issuer's own word about this
-    /// very key settles it. Asking again is safe.
+    /// that either has no known outcome or belongs to a terminated handle can be closed.
+    /// Only the issuer's own word about this very key settles it. Asking again is safe.
     pub async fn close_exchange(
         &self,
         principal: PrincipalId,
@@ -137,22 +196,117 @@ impl Custodian {
         let Ok(_in_flight) = InFlight::hold(&self.inner, ext_key.0) else {
             return Ok(ExchangeEnd::Unknown);
         };
-        let open = self
+        enum Closure {
+            Unknown,
+            Issued,
+            Revoked,
+        }
+        let stage = self
             .read(|state, _| {
-                Ok(state.attempts.get(&ext_key.0).is_some_and(|binding| {
+                let Some(binding) = state.attempts.get(&ext_key.0).filter(|binding| {
                     binding.caller == principal
                         && binding.use_name == EXCHANGE
                         && binding.settlement_url.as_deref() == Some(settlement_url)
-                        && matches!(
-                            binding.stage,
-                            AttemptStage::Calling | AttemptStage::OutcomeUnknown
-                        )
-                }))
+                        && binding
+                            .settlement_client
+                            .is_none_or(|hash| hash == rtk_crypto::sha256(client_id.as_bytes()))
+                }) else {
+                    return Ok(None);
+                };
+                // Never close a known success while it can still be installed or used.
+                Ok(match binding.stage {
+                    AttemptStage::Calling | AttemptStage::OutcomeUnknown => Some(Closure::Unknown),
+                    AttemptStage::ExchangeRevoked => Some(Closure::Revoked),
+                    AttemptStage::Done { .. } | AttemptStage::ExchangeRetired
+                        if state.registry.slot_terminated(binding.handle)
+                            || state
+                                .handles
+                                .get(&binding.handle)
+                                .is_some_and(|h| h.revoked || h.envelope.is_none()) =>
+                    {
+                        Some(Closure::Issued)
+                    }
+                    _ => None,
+                })
             })
             .await?;
-        if !open {
-            return Ok(ExchangeEnd::Unknown);
+        let issued = match stage {
+            None => return Ok(ExchangeEnd::Unknown),
+            Some(Closure::Revoked) => return Ok(ExchangeEnd::Revoked),
+            Some(Closure::Unknown) => false,
+            Some(Closure::Issued) => true,
+        };
+        let pair = self
+            .read(|state, _| Ok(state.attempts.get(&ext_key.0).and_then(|b| b.pair.clone())))
+            .await?;
+        let end = if let Some(pair) = &pair {
+            let mut results = [pair.first_closed, pair.second_closed];
+            for (index, key) in [ext_key, companion_key(ext_key)?].into_iter().enumerate() {
+                if results[index].is_some() {
+                    continue;
+                }
+                let end = self
+                    .close_one(
+                        key,
+                        settlement_url,
+                        client_id,
+                        issued
+                            || if index == 0 {
+                                pair.first_issued
+                            } else {
+                                pair.second_issued
+                            },
+                    )
+                    .await?;
+                if end == ExchangeEnd::Unknown {
+                    continue;
+                }
+                self.transact(|txn, _| {
+                    let pair = txn
+                        .attempt_mut(&ext_key.0)
+                        .and_then(|b| b.pair.as_mut())
+                        .ok_or_else(|| Error::policy("missing pair attempt"))?;
+                    if index == 0 {
+                        pair.first_closed = Some(end)
+                    } else {
+                        pair.second_closed = Some(end)
+                    }
+                    Ok(())
+                })
+                .await?;
+                results[index] = Some(end);
+            }
+            if results.contains(&None) {
+                return Ok(ExchangeEnd::Unknown);
+            }
+            if results.contains(&Some(ExchangeEnd::Revoked)) {
+                ExchangeEnd::Revoked
+            } else {
+                ExchangeEnd::NeverIssued
+            }
+        } else {
+            self.close_one(ext_key, settlement_url, client_id, issued)
+                .await?
+        };
+        if (issued || pair.is_some()) && end == ExchangeEnd::Revoked {
+            self.transact(|txn, _| {
+                if let Some(binding) = txn.attempt_mut(&ext_key.0) {
+                    binding.stage = AttemptStage::ExchangeRevoked;
+                }
+                Ok(())
+            })
+            .await?;
         }
+        Ok(end)
+    }
+
+    async fn close_one(
+        &self,
+        ext_key: ExtKey,
+        settlement_url: &str,
+        client_id: &str,
+        issued: bool,
+    ) -> Result<ExchangeEnd> {
         let network = self
             .network(None)
             .ok_or_else(|| Error::new(Outcome::CapabilityAbsent, "no network configured"))?;
@@ -187,12 +341,14 @@ impl Custodian {
         if response.status != http::StatusCode::OK {
             return Ok(ExchangeEnd::Unknown);
         }
-        Ok(match serde_json::from_slice::<Closed>(&response.body) {
+        let end = match serde_json::from_slice::<Closed>(&response.body) {
             Ok(closed) if closed.idempotency_key == key => match closed.credential {
                 Credential::Revoked => ExchangeEnd::Revoked,
-                Credential::NeverIssued => ExchangeEnd::NeverIssued,
+                Credential::NeverIssued if !issued => ExchangeEnd::NeverIssued,
+                Credential::NeverIssued => ExchangeEnd::Unknown,
             },
             _ => ExchangeEnd::Unknown,
-        })
+        };
+        Ok(end)
     }
 }

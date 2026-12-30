@@ -261,12 +261,11 @@ impl Endpoint {
         lost: Vec<DeviceId>,
         proposed_at: Timestamp,
     ) -> Result<IdentityOutcome> {
-        let principal = self.run(|ctx| ctx.principal()).await?;
         // Every lost device is revoked and the replacement announced before any is taken out of a
         // space, so that no space holds that up: `remove_departed` takes out who is left.
         let (mut leaving, mut refused) = (Vec::new(), None);
         for device in &lost {
-            match self.revoke_lost_device(client, principal, *device).await {
+            match self.revoke_lost_device(client, *device).await {
                 Ok(spaces) => leaving.extend(spaces.into_iter().map(|space| (space, *device))),
                 // It keeps none of the others in.
                 Err(error) => {
@@ -293,6 +292,7 @@ impl Endpoint {
                         device: Some(replacement),
                         approving_device: Some(ctx.inner.device),
                         removed_device: lost.first().copied(),
+                        replacement: None,
                         org: Some(identity.credential.statement.org),
                         controller_set: None,
                         // The confirmation's time, so a retried announcement is the same event.
@@ -332,17 +332,30 @@ impl Endpoint {
     async fn revoke_lost_device(
         &self,
         client: &BrokerClient,
-        principal: PrincipalId,
         device: DeviceId,
     ) -> Result<Vec<rtk_types::SpaceId>> {
         let removal = match self.sign_device_removal(device).await {
             Err(SdkError::Outcome(Outcome::NotFound)) => return Ok(Vec::new()),
             signed => signed?,
         };
-        let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)?;
+        let mut record = self.device_revocation_request(&removal)?;
+        let ack = self.publish_device_revocation(client, &record).await?;
+        record.journal_position = Some(Seq(ack.position));
+        self.apply_device_removal(removal, record).await
+    }
+
+    /// The broker request for [`Self::sign_device_removal`]. The same signature identifies
+    /// a retry, even after a lost acknowledgment.
+    pub fn device_revocation_request(
+        &self,
+        removal: &Signed<rtk_identity::DeviceSetRemoval>,
+    ) -> Result<rtk_identity::RevocationRecord> {
+        let principal = removal.statement.principal;
+        let device = removal.statement.device;
+        let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", removal)?;
         let mut id = [0; 16];
         id.copy_from_slice(&digest[..16]);
-        let mut record = rtk_identity::RevocationRecord {
+        Ok(rtk_identity::RevocationRecord {
             id: rtk_proto::RevocationId::from_bytes(id),
             target: RevocationTarget::Device { principal, device },
             // Not the removal's own time: an attempt after an outage would be refused as a replay, and
@@ -350,10 +363,7 @@ impl Endpoint {
             sequenced_at: self.now(),
             compromised_since: None,
             journal_position: None,
-        };
-        let ack = self.publish_device_revocation(client, &record).await?;
-        record.journal_position = Some(Seq(ack.position));
-        self.apply_device_removal(removal, record).await
+        })
     }
 }
 

@@ -2,9 +2,13 @@ use super::*;
 use rtk_proto::{Payload, TextPayload};
 use rtk_sdk::{Compose, HistoryEntry};
 
+pub(super) enum Submission {
+    Replay(rtk_sdk::OutboxId),
+    New(Box<Draft>),
+}
+
 pub(super) struct Draft {
     pub compose: Compose,
-    pub idempotency_key: rtk_types::RequestId,
     pub intent: [u8; 32],
     pub deadlines: Vec<rtk_types::Timestamp>,
     pub copies: Vec<(rtk_types::MessageRef, usize)>,
@@ -17,13 +21,21 @@ pub(super) async fn draft(
     runtime: &EndpointRuntime,
     input: rtk_api::dto::MessageSendRequest,
     preview: bool,
-) -> Result<Draft> {
+) -> Result<Submission> {
     let intent = intent_digest(OperationId::MessageSend, &input)?;
+    let endpoint = runtime.endpoint();
+    if let Some(id) = endpoint
+        .message_submission(input.space, input.idempotency_key, intent)
+        .await
+        .map_err(domain)?
+    {
+        return Ok(Submission::Replay(id));
+    }
     let rtk_api::dto::MessageSendRequest {
         space,
         thread,
         text,
-        idempotency_key,
+        idempotency_key: _,
         reply_to,
         automatic,
         quote: excerpt,
@@ -37,7 +49,6 @@ pub(super) async fn draft(
         burn,
         derivative_policy,
     } = input;
-    let endpoint = runtime.endpoint();
     let info = endpoint.space_position(space).await.map_err(domain)?;
     let mut compose = Compose::new(
         space,
@@ -68,19 +79,29 @@ pub(super) async fn draft(
             .await
             .map_err(domain)?,
     };
-    if burn.as_ref().is_some_and(|burn| {
+    let needs_request = burn.as_ref().is_some_and(|burn| {
         burn.triggers.iter().any(|trigger| {
             matches!(
                 trigger,
                 rtk_types::BurnTrigger::OnOperationalClose | rtk_types::BurnTrigger::OnDisputeClose
             )
         })
-    }) {
+    });
+    let request = burn.as_ref().and_then(|burn| burn.request);
+    if needs_request != request.is_some() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "this message belongs to no request whose close could burn it",
+            "name a request exactly when choosing a request closure trigger",
         ));
     }
+    compose.request = request.map(|request_id| rtk_sdk::RequestHeader {
+        request_id,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
     compose.burn = burn.map(|burn| rtk_proto::HeaderBurnClass {
         triggers: rtk_types::BurnClass::new(burn.triggers),
         hide_until_floor: burn.hide_until_floor,
@@ -142,14 +163,58 @@ pub(super) async fn draft(
                 _ => prepared,
             });
     }
-    Ok(Draft {
+    Ok(Submission::New(Box::new(Draft {
         compose,
         intent,
-        idempotency_key,
         deadlines,
         copies,
         has_attachments,
-    })
+    })))
+}
+
+// Two concurrent calls must not both pass the early lookup and consume a view.
+// Hold only this device/space/key through enqueue, never through broker acknowledgement.
+async fn submission_guard(
+    device: rtk_types::DeviceId,
+    space: rtk_types::SpaceId,
+    key: rtk_types::RequestId,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::BTreeMap;
+    use std::sync::Weak;
+    use tokio::sync::Mutex;
+    type Scope = (
+        rtk_types::DeviceId,
+        rtk_types::SpaceId,
+        rtk_types::RequestId,
+    );
+    static PENDING: Mutex<BTreeMap<Scope, Weak<Mutex<()>>>> = Mutex::const_new(BTreeMap::new());
+    let lock = {
+        let mut pending = PENDING.lock().await;
+        pending.retain(|_, lock| lock.strong_count() != 0);
+        let entry = pending.entry((device, space, key)).or_default();
+        let lock = entry.upgrade().unwrap_or_default();
+        *entry = Arc::downgrade(&lock);
+        lock
+    };
+    lock.lock_owned().await
+}
+
+async fn accepted_send(
+    sent: &rtk_sdk::Endpoint,
+    id: rtk_sdk::OutboxId,
+    idempotency_key: rtk_types::RequestId,
+    requested: rtk_types::WakeLevel,
+) -> Result<Value> {
+    crate::api::completed(
+        OperationId::MessageSend,
+        rtk_api::dto::SendResult {
+            idempotency_key: Some(idempotency_key),
+            message: sent.sent_ref(id).await.map_err(domain)?,
+            requested,
+            granted: sent.wake_granted(id).await.map_err(domain)?,
+            wake_outcome: sent.wake_outcome(id).await.map_err(domain)?,
+        },
+    )
 }
 
 pub(super) async fn dispatch(
@@ -160,18 +225,30 @@ pub(super) async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::MessageSend, Request::MessageSend(input)) => {
-            let Draft {
-                compose,
-                idempotency_key,
-                intent,
-                ..
-            } = draft(&context, &endpoint, input, false).await?;
-            let space = compose.space;
-            let wake = compose.wake;
-            let queued_send = endpoint
-                .endpoint()
-                .send_idempotent(compose, idempotency_key, intent)
-                .await;
+            let space = input.space;
+            let wake = input.wake;
+            let idempotency_key = input.idempotency_key;
+            let sent = endpoint.endpoint();
+            let guard = submission_guard(endpoint.device(), space, idempotency_key).await;
+            let queued_send = match draft(&context, &endpoint, input, false).await? {
+                Submission::Replay(id) => {
+                    drop(guard);
+                    if matches!(
+                        sent.outbox_status(id).await.map_err(domain)?,
+                        rtk_sdk::OutboxStatus::Accepted { .. }
+                    ) {
+                        return accepted_send(sent, id, idempotency_key, wake).await;
+                    }
+                    Ok(id)
+                }
+                Submission::New(draft) => {
+                    let result = sent
+                        .send_idempotent(draft.compose, idempotency_key, draft.intent)
+                        .await;
+                    drop(guard);
+                    result
+                }
+            };
             if let Err(error) = &queued_send
                 && error.outcome() == Outcome::PolicyDenied
                 && let Some(reason) = stopped(&endpoint, space).await
@@ -197,23 +274,10 @@ pub(super) async fn dispatch(
             {
                 match client.wait_accepted(*id, patience).await {
                     Ok(_) => {
-                        let sent = endpoint.endpoint();
-                        let message = sent.sent_ref(*id).await.map_err(domain)?;
-                        let granted = sent.wake_granted(*id).await.map_err(domain)?;
-                        let wake_outcome = sent.wake_outcome(*id).await.map_err(domain)?;
                         context
                             .changes
                             .send_modify(|value| *value = value.wrapping_add(1));
-                        return crate::api::completed(
-                            operation,
-                            rtk_api::dto::SendResult {
-                                idempotency_key: Some(idempotency_key),
-                                message,
-                                requested: wake,
-                                granted,
-                                wake_outcome,
-                            },
-                        );
+                        return accepted_send(sent, *id, idempotency_key, wake).await;
                     }
                     Err(error) if error.outcome() != Outcome::DurablyQueued => {
                         let status = endpoint.endpoint().outbox_status(*id).await;
@@ -225,10 +289,23 @@ pub(super) async fn dispatch(
                     _ => {}
                 }
             }
-            queued(operation, queued_send, &context).await
+            let saved = queued_send.is_ok();
+            let mut reply = queued(operation, queued_send, &context).await?;
+            if saved {
+                reply["reply"]["result"] =
+                    serde_json::json!(rtk_api::dto::MessageSendResult::Queued { idempotency_key });
+            }
+            Ok(reply)
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
-            let mut view = read(&endpoint, input.message).await?;
+            let mut view = read_for_view(&endpoint, input.message).await?;
+            if view.kind == rtk_types::Kind::External
+                && let Ok(client) = endpoint.sequencer().await
+            {
+                // An offline or incomplete read leaves the conservative member attribution.
+                let _ = client.confirm_bridge_messages(input.message.space).await;
+                view = read_for_view(&endpoint, input.message).await?;
+            }
             // Only this operation takes a view. A listing, a search or a locator never does.
             match view.state {
                 rtk_api::dto::MessageStateView::AwaitingView => {
@@ -255,10 +332,7 @@ pub(super) async fn dispatch(
                         .send_modify(|value| *value = value.wrapping_add(1));
                 }
                 rtk_api::dto::MessageStateView::ViewConsumedUnconfirmed => {
-                    return Err(Error::refused(
-                        Outcome::ViewConsumedUnconfirmed,
-                        "a view was taken and not acknowledged",
-                    ));
+                    return Err(unconfirmed_view());
                 }
                 _ => {}
             }
@@ -296,7 +370,7 @@ pub(super) async fn dispatch(
             if let Some(answer) = super::reports::before_burn(
                 operation,
                 &endpoint,
-                input.message,
+                &[input.message],
                 input.preserve_for_report,
             )
             .await?
@@ -356,22 +430,16 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::Ack, Request::Ack(input)) => {
-            let trace = endpoint
+            let burns = endpoint
                 .endpoint()
-                .message_trace(input.message)
+                .acknowledgment_burns(input.message)
                 .await
                 .map_err(domain)?;
             if !input.acted_upon
-                && (trace.burn.is_per_principal()
-                    || trace
-                        .burn
-                        .triggers
-                        .triggers()
-                        .contains(&rtk_types::BurnTrigger::AfterAck))
                 && let Some(answer) = super::reports::before_burn(
                     operation,
                     &endpoint,
-                    input.message,
+                    &burns,
                     input.preserve_for_report,
                 )
                 .await?
@@ -420,20 +488,52 @@ pub(super) async fn dispatch(
         }
         (OperationId::ApprovalList, Request::ApprovalList(page)) => {
             super::thread::offset(&page)?;
-            let endpoint = endpoint.endpoint();
+            let mut items = Vec::new();
+            let local = endpoint.endpoint();
             let spaces = match page.space {
                 Some(space) => vec![space],
-                None => endpoint.spaces().await.map_err(domain)?,
+                None => local.spaces().await.map_err(domain)?,
             };
-            let mut items = Vec::new();
             for space in spaces {
-                let asks = endpoint.approval_asks(space).await.map_err(domain)?;
+                let asks = local.approval_asks(space).await.map_err(domain)?;
                 items.extend(asks.into_iter().map(|ask| rtk_api::dto::ApprovalAskView {
+                    reply_review: false,
                     message: ask.message,
                     requester: ask.requester,
                     operation: ask.request.op,
                     rendered: ask.rendered,
                 }));
+            }
+            let controller = match context.caller {
+                Some(caller) if context.agents.is_managed().await => {
+                    context.agents.is_owner(caller.token).await
+                }
+                _ => true,
+            };
+            if controller {
+                let mut seen = std::collections::BTreeSet::new();
+                // A frontend's label checks covered only its own endpoint.
+                let mut agents = vec![endpoint.clone()];
+                if let Some(caller) = context.caller
+                    && caller.frontend.is_none()
+                    && context.agents.is_owner(caller.token).await
+                {
+                    agents.extend(context.agents.endpoints().await);
+                }
+                for agent in agents {
+                    if !seen.insert(agent.principal()) {
+                        continue;
+                    }
+                    for message in agent.endpoint().reply_reviews().await.map_err(domain)? {
+                        if page.space.is_none_or(|space| space == message.space) {
+                            items.push(rtk_api::dto::ApprovalAskView {
+                                reply_review: true, message, requester: agent.principal(),
+                                operation: "reply-review".into(),
+                                rendered: "Automatic replies stopped. Inspect the message and send a directed reply as this principal to continue. To dismiss by deleting your local copy, use rtk burn-own-copy.".into(),
+                            });
+                        }
+                    }
+                }
             }
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }
@@ -541,10 +641,20 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::Burn, Request::Burn(input)) => {
+            if let Err(denied) = context.require_secret_owner().await
+                && endpoint
+                    .endpoint()
+                    .secret_ended_by_burning(input.message)
+                    .await
+                    .map_err(domain)?
+                    .is_some()
+            {
+                return Err(denied);
+            }
             if let Some(answer) = super::reports::before_burn(
                 operation,
                 &endpoint,
-                input.message,
+                &[input.message],
                 input.preserve_for_report,
             )
             .await?
@@ -557,10 +667,25 @@ pub(super) async fn dispatch(
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
-            let unconfirmed =
-                crate::secret_ends::burning(&context, &endpoint, input.message).await?;
             let client = endpoint.sequencer().await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
+            // Only a verified burn ends a gift. If the answer is lost, the same
+            // journal notice drives secret_ends::settle_created on replay.
+            let unconfirmed = match crate::secret_ends::burning(&context, &endpoint, input.message)
+                .await
+            {
+                Ok(gift) => gift,
+                Err(_) => {
+                    return crate::api::reported(
+                        operation,
+                        Outcome::DurablyQueued,
+                        None,
+                        Some(
+                            "The message is burned. The daemon is still confirming the end of its secret.",
+                        ),
+                    );
+                }
+            };
             // The burn has committed. A failed read cannot turn it into a refusal or grant
             // access to ledger entries the caller could not read before the burn.
             let missing = super::security::synchronize(&endpoint, &[input.message.space]).await;
@@ -892,14 +1017,22 @@ async fn cross_post_endpoint(
             None,
             Some("abandoned by reconciler"),
         ),
-        Ok(rtk_sdk::EffectOutcome::FailedDefinite { .. }) => {
-            crate::api::reported(operation, Outcome::Failed, None, None)
+        Ok(rtk_sdk::EffectOutcome::FailedDefinite { earlier_open, .. }) => {
+            let outcome = if earlier_open {
+                Outcome::OutcomeUnknown { reason: None }
+            } else {
+                Outcome::Failed
+            };
+            crate::api::reported(operation, outcome, None, None)
         }
-        Ok(rtk_sdk::EffectOutcome::Recovered { .. }) => crate::api::reported(
+        Ok(
+            rtk_sdk::EffectOutcome::DoneWithoutAnswer { .. }
+            | rtk_sdk::EffectOutcome::Recovered { .. },
+        ) => crate::api::reported(
             operation,
             Outcome::OutcomeUnknown { reason: None },
             None,
-            Some("effect recovered; response details unavailable"),
+            Some("it was sent; the message it became is not known here, so do not send it again"),
         ),
         Err(error) => Err(domain(error)),
     }
@@ -990,9 +1123,12 @@ pub(super) async fn queued_changes(
             };
             crate::api::reported(operation, Outcome::DurablyQueued, None, Some(reason))
         }
-        Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
-            crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
-        }
+        Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => crate::api::reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(proposal),
+            Some(super::plainly(&Outcome::CeremonyRequired)),
+        ),
         Err(rtk_sdk::SdkError::SpaceIsPublic) => crate::api::reported(
             operation,
             Outcome::PolicyDenied,
@@ -1011,7 +1147,7 @@ const SPACE_IS_PUBLIC: &str = "PRD §6.2: this space is public now. Anyone can s
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
-    their limit, and so have edits of answered messages. Ask your controller to inspect reply_review in `rtk daemon status`. For a result, omit reply_to. Otherwise send what a person \
+    their limit, and so have edits of answered messages. Ask your controller to inspect `rtk approval list`. For a result, omit reply_to. Otherwise send what a person \
     asked for with `rtk send --directed`, or edit with `\"automatic\": false` in the `--args` of \
     `rtk message edit`";
 
@@ -1029,6 +1165,38 @@ pub(super) async fn entry(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))
+}
+
+fn unconfirmed_view() -> Error {
+    Error::refused(
+        Outcome::ViewConsumedUnconfirmed,
+        "a view was taken and not acknowledged",
+    )
+}
+
+/// Listings omit burned content. An explicit read still tells the reader why
+/// the last attempt cannot be repeated after an interruption (§8.4).
+async fn read_for_view(
+    endpoint: &EndpointRuntime,
+    message: rtk_types::MessageRef,
+) -> Result<rtk_api::dto::MessageView> {
+    match read(endpoint, message).await {
+        Err(error) if error.outcome() == Outcome::TargetBurned => {
+            let entry = endpoint
+                .endpoint()
+                .inbox_entry(message)
+                .await
+                .map_err(domain)?;
+            if entry.is_some_and(|entry| {
+                entry.message == message
+                    && entry.state == rtk_sdk::InboxState::ViewConsumedUnconfirmed
+            }) {
+                return Err(unconfirmed_view());
+            }
+            Err(error)
+        }
+        result => result,
+    }
 }
 
 pub(super) async fn read(
@@ -1049,6 +1217,12 @@ async fn inbox_page(
     endpoint: &EndpointRuntime,
     input: &rtk_api::dto::InboxRequest,
 ) -> Result<rtk_api::dto::InboxPage> {
+    // Recheck on each long-poll pass and watch page.
+    endpoint
+        .endpoint()
+        .require_mechanism("cli.json.inbox")
+        .await
+        .map_err(domain)?;
     let offset = super::thread::offset(&input.page)?;
     let entries = endpoint.endpoint().inbox().await.map_err(domain)?;
     let mut messages = Vec::new();

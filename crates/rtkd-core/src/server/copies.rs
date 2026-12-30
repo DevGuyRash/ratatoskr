@@ -551,7 +551,14 @@ fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
         let text = name.to_string_lossy();
         let kind = entry.file_type()?;
         let (source, target) = (entry.path(), to.join(&name));
-        if without(&text) {
+        // These describe a particular restore, never a later copy of the server.
+        if without(&text)
+            || (from.ends_with("broker")
+                && matches!(
+                    &*text,
+                    rtk_broker::mirror::RETURN_REPORT | rtk_broker::mirror::GAP_REPORT
+                ))
+        {
             continue;
         }
         // The new directory already says what it is.
@@ -622,6 +629,19 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
     source.require()?;
     layout.require_short()?;
     require_finished(&source.root)?;
+    // Before taking a final backup or writing a destination. The configuration
+    // still names the original server. Only inspect the files in this backup.
+    crate::endpoint::EndpointRuntime::check_layout(&source.operator())?;
+    let config = rtk_broker::BrokerConfig::load(&source.broker_configuration()).map_err(domain)?;
+    if let rtk_broker::config::StoreConfig::Sqlite { path, spaces } = &config.store {
+        for file in std::iter::once(path).chain(spaces.iter().filter_map(|s| s.database.as_ref())) {
+            let name = file
+                .file_name()
+                .ok_or_else(|| Error::malformed("primary filename"))?;
+            rtk_store::SqlitePrimaryStore::check_layout(&source.broker().join(name))
+                .map_err(domain)?;
+        }
+    }
     let id = final_id(&source.root)?;
     let mut staging = Staging::new(&source.root, &layout.root, id)?;
     let taken = |by: &Unfinished| source.root.join(format!("{USED}{}", by.id));
@@ -739,11 +759,22 @@ pub(super) fn take_along(directory: &Path, becomes: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Bind every key file below `directory` to `machine`. The backup holds what unlocks each of them, so
-/// this gives nobody a key they did not have; the binding tells a move from a stray copy.
+/// Bind every key file below `directory` to `machine`. Passphrases travel separately.
 pub(super) fn bind_keys(directory: &Path, machine: &rtk_crypto::MachineId) -> Result<()> {
     let unlock = directory.join("machine.key");
-    if unlock.try_exists()? {
+    if directory.file_name().is_some_and(|name| name == "endpoint")
+        && directory.join("keys.rce").try_exists()?
+    {
+        rtk_crypto::FileKeyStore::rebind_device(&directory.join("keys.rce"), machine)
+            .map_err(domain)?;
+    } else if directory
+        .file_name()
+        .is_some_and(|name| name == "endpoint-keys")
+        && directory.join("keys").try_exists()?
+    {
+        rtk_crypto::FileKeyStore::rebind_device(&directory.join("keys"), machine)
+            .map_err(domain)?;
+    } else if unlock.try_exists()? {
         let unlock = rtk_crypto::MachineKey::load_or_create(&unlock).map_err(domain)?;
         // A daemon and its custodian name theirs `keys.rce`, a gateway's custodian `keys`.
         for name in ["keys.rce", "keys"] {

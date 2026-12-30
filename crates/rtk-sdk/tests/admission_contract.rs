@@ -821,7 +821,7 @@ async fn incompatible_controls_stop_before_consent_and_before_add() {
         .await
         .unwrap();
     let controls: rtk_types::CapabilityId = "space.controls/2".parse().unwrap();
-    let future: rtk_types::CapabilityId = "space.controls/future".parse().unwrap();
+    let future: rtk_types::CapabilityId = "space.controls/3".parse().unwrap();
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     assert!(invitation.statement.group.required.contains(&controls));
     let key = alice

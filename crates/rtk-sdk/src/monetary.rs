@@ -12,6 +12,8 @@ const PRICES: &str = "monetary-prices";
 const BINDING: &str = "monetary-binding";
 const RESERVATION: &str = "monetary-reservation";
 const RETIRED: &str = "monetary-reservation-retired";
+const BY_REQUEST: &str = "monetary-by-request";
+const CANCELLED: &str = "monetary-provider-cancelled";
 const STARTED: &str = "monetary-provider-started";
 const ENDED: &str = "monetary-generation-ended";
 const IN_FLIGHT: &str = "monetary-subtree-in-flight";
@@ -132,6 +134,52 @@ fn mark_started(ctx: &Ctx<'_>, ledger: BudgetId, request: RequestId) -> Result<(
     }
     Ok(())
 }
+fn uncertain_history(ctx: &Ctx<'_>) -> Result<bool> {
+    Ok(*ctx
+        .inner
+        .startup
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        != crate::StartupState::Normal
+        || ctx
+            .inner
+            .regressed
+            .load(std::sync::atomic::Ordering::Acquire)
+        || crate::rejoin::rejoin_state(ctx.tx)?.detected_at.is_some())
+}
+
+/// The cancellation gate and begin_provider_usage are serialized in this endpoint store.
+/// No execution on a different device can be inferred from the local index.
+pub(crate) fn generation_stop(
+    ctx: &Ctx<'_>,
+    space: rtk_types::SpaceId,
+    request: RequestId,
+) -> Result<Option<rtk_delivery::GenerationStop>> {
+    use rtk_delivery::GenerationStop;
+    let bindings = ctx
+        .tx
+        .scan::<BudgetId>(BY_REQUEST, &crate::request::key(space, request))?;
+    if bindings.is_empty() {
+        return Ok(None);
+    }
+    if uncertain_history(ctx)? {
+        return Ok(Some(GenerationStop::Unknown));
+    }
+    for (_, ledger) in bindings {
+        let key = binding_key(ledger, request);
+        // Reconciliation can supply accepted usage independently of the local start marker.
+        if ctx.tx.exists(STARTED, &key)?
+            || ctx
+                .tx
+                .get::<rtk_delivery::Reservation>(RETIRED, &key)?
+                .is_some_and(|row| row.settled > 0)
+        {
+            return Ok(Some(GenerationStop::Unknown));
+        }
+    }
+    Ok(Some(GenerationStop::Stopped))
+}
+
 fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
     let (reserved, settled, disputed) = ledger.totals();
     let amount = |n: u128| u64::try_from(n).map_err(|_| SdkError::Outcome(Outcome::BudgetDenied));
@@ -245,15 +293,21 @@ impl Endpoint {
                         }
                         return view(&ledger);
                     }
-                    let maximum = rtk_delivery::defensible_maximum(
-                        input,
-                        prices,
-                        if ledger.advisory() {
-                            rtk_delivery::BudgetMode::Advisory
-                        } else {
-                            rtk_delivery::BudgetMode::Strict
-                        },
-                    )?;
+                    let mode = if ledger.advisory() {
+                        rtk_delivery::BudgetMode::Advisory
+                    } else {
+                        rtk_delivery::BudgetMode::Strict
+                    };
+                    let maximum = rtk_delivery::defensible_maximum(input, prices, mode);
+                    if let Some(sink) = ctx.inner.trace.get() {
+                        sink.record(rtk_env::TraceRecord::new(
+                            "runtime.maximum",
+                            rtk_codec::to_vec(&(input, prices, mode)).unwrap_or_default(),
+                            rtk_delivery::trace::encode(&maximum).unwrap_or_default(),
+                            ctx.now,
+                        ));
+                    }
+                    let maximum = maximum?;
                     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
                     let reservation = maximum
                         .map(|maximum| {
@@ -293,6 +347,11 @@ impl Endpoint {
                             Ok::<_, SdkError>(row)
                         })
                         .transpose()?;
+                    if reservation.is_some() {
+                        let mut index = crate::request::key(space, request);
+                        index.extend_from_slice(&id.0);
+                        ctx.tx.put(BY_REQUEST, &index, &id)?;
+                    }
                     ctx.tx.put(
                         BINDING,
                         &key,
@@ -338,20 +397,11 @@ impl Endpoint {
                     let mut ledger = load(ctx, id)?;
                     let attempt = AttemptId::from_bytes(*request.as_bytes());
                     let started = ctx.tx.exists(STARTED, &binding_key(id, request))?;
-                    if !started
-                        && (*ctx
-                            .inner
-                            .startup
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            != crate::StartupState::Normal
-                            || ctx
-                                .inner
-                                .regressed
-                                .load(std::sync::atomic::Ordering::Acquire)
-                            || crate::rejoin::rejoin_state(ctx.tx)?.detected_at.is_some())
-                    {
+                    if !started && uncertain_history(ctx)? {
                         return Err(Outcome::OutcomeUnknown { reason: None }.into());
+                    }
+                    if started && ledger.reservation(attempt).is_some() {
+                        ctx.tx.put(CANCELLED, &binding_key(id, request), &())?;
                     }
                     if let Some(row) = ledger.reservation(attempt) {
                         match row.state {
@@ -542,6 +592,33 @@ impl Endpoint {
         })
         .await
     }
+    /// Wait for a sequenced request cancellation (including an ancestor's) or the
+    /// operator cancelling this particular reservation. Subscribe before the first
+    /// read so a cancellation racing the start marker cannot be missed.
+    pub async fn wait_provider_cancel(
+        &self,
+        ledger: BudgetId,
+        space: rtk_types::SpaceId,
+        request: RequestId,
+    ) -> Result<()> {
+        let mut changes = self.changes();
+        loop {
+            if self
+                .run(move |ctx| {
+                    Ok(ctx.tx.exists(CANCELLED, &binding_key(ledger, request))?
+                        || crate::safety::cancelled(ctx.tx, space, request)?)
+                })
+                .await?
+            {
+                return Ok(());
+            }
+            changes
+                .changed()
+                .await
+                .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+        }
+    }
+
     /// Persist immediately before the existing effect runner may call the provider (§14.3).
     /// Recovery charges at the maximum; verified unstarted work can be cancelled explicitly.
     pub async fn begin_provider_usage(&self, ledger: BudgetId, request: RequestId) -> Result<()> {

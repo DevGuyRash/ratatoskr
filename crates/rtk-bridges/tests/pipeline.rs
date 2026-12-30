@@ -745,7 +745,7 @@ struct FakeTransport {
     network: rtk_net::Network,
     origin: String,
     endpoint: rtk_sdk::Endpoint,
-    seen: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
+    seen: Arc<tokio::sync::Mutex<Vec<rtk_types::AttemptId>>>,
 }
 impl PlatformTransport for FakeTransport {
     fn origin(&self) -> &str {
@@ -776,7 +776,7 @@ impl PlatformTransport for FakeTransport {
         } else {
             assert_eq!(request.path, "/api/chat.delete");
         }
-        self.seen.lock().await.push(request.body.clone());
+        self.seen.lock().await.push(permit.attempt);
         let request = rtk_net::HttpRequest::new(
             request.method.parse().unwrap(),
             rtk_net::Destination::parse(&format!("{}{}", self.origin, request.path)).unwrap(),
@@ -1015,17 +1015,27 @@ where
         .await
         .unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }));
-    let claims = bob
-        .endpoint
-        .effect_receipts(space, intent.attempt_id)
-        .await
-        .unwrap();
+    // PB2 stopped before the provider saw the first attempt. Only the retry was sent.
+    let calls = seen.lock().await;
+    let [sent] = calls.as_slice() else {
+        panic!("expected one provider call");
+    };
+    let sent = *sent;
+    drop(calls);
+    assert_ne!(sent, intent.attempt_id);
+    assert!(
+        bob.endpoint
+            .effect_receipts(space, intent.attempt_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let claims = bob.endpoint.effect_receipts(space, sent).await.unwrap();
     assert_eq!(claims.len(), 1);
     assert_eq!(
         claims[0].statement.kind(),
         rtk_proto::ReceiptKind::NoticeSent
     );
-    assert_eq!(seen.lock().await.len(), 1);
     let traffic = received.await.unwrap();
     server.await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&traffic).unwrap();
@@ -1138,7 +1148,9 @@ where
         .unwrap();
     assert!(matches!(
         replay,
-        EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }
+        EffectOutcome::Done { .. }
+            | EffectOutcome::DoneWithoutAnswer { .. }
+            | EffectOutcome::Recovered { .. }
     ));
     assert_eq!(seen.lock().await.len(), 1);
     let group = alice
@@ -1945,6 +1957,8 @@ async fn slow_ingest_removal(
         .space;
     let dir = tempfile::tempdir().unwrap();
     let journal = Journal::new(dir.path(), space).await;
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    assert!(member.endpoint.trace_decisions(trace.clone()));
     for removed in [false, true] {
         let registration = Registration::create(
             config(
@@ -2052,7 +2066,15 @@ async fn slow_ingest_removal(
             control
         );
         assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        let decisions: Vec<bool> = trace
+            .take()
+            .into_iter()
+            .filter(|row| row.machine == "runtime.bridge.live")
+            .map(|row| rtk_codec::from_slice(&row.decision).unwrap())
+            .collect();
         if removed {
+            // The fetch started live. Both the handoff and the serialized retry saw removal.
+            assert_eq!(decisions, [true, false, false]);
             assert_eq!(first.unwrap_err().outcome(), Outcome::PolicyDenied);
             assert_eq!(retry.unwrap_err().outcome(), Outcome::PolicyDenied);
             assert!(
@@ -2130,9 +2152,9 @@ async fn teams_files(
         registration: registration.config().id,
         signer: parent.signer.clone(),
     };
-    let key = rsa::RsaPrivateKey::new(&mut rtk_crypto::SeededRng::from_u64(52), 2048).unwrap();
+    let key = rsa::PrivateKey::new(&mut rtk_crypto::SeededRng::from_u64(52), 2048).unwrap();
     let b64 = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
-    let keys = serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"provider","endorsements":["msteams","skype"],"n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())}]})).unwrap();
+    let keys = serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"provider","endorsements":["msteams","skype"],"n":b64(&key.n_bytes()),"e":b64(&key.e_bytes())}]})).unwrap();
     let verifier = rtk_bridges::ingest::Verifier::Teams(
         rtk_bridges::ingest::TeamsKeys::from_published_keys(
             "https://api.botframework.com".into(),
@@ -2678,6 +2700,14 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
         assert!(text.contains(WITHHELD_PLACEHOLDER));
         assert!(files.is_empty());
         if platform == Platform::Sms {
+            let files_only = delivery("x".repeat(1531), vec![3], false);
+            assert!(files_only.carries_content());
+            assert!(
+                !files_only
+                    .with_mms_media(&registration, vec![None])
+                    .unwrap()
+                    .carries_content()
+            );
             let base = delivery("MMS text".into(), vec![3], false);
             let mms = base
                 .clone()
@@ -2726,9 +2756,11 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
             } else {
                 4096
             };
-            let long = delivery("x".repeat(limit + 1), vec![], false)
-                .bound_request(&registration, "sender")
-                .unwrap();
+            assert!(delivery("x".repeat(limit), vec![], false).carries_content());
+            assert!(delivery("x".repeat(limit + 1), vec![3], false).carries_content());
+            let long = delivery("x".repeat(limit + 1), vec![], false);
+            assert!(!long.carries_content());
+            let long = long.bound_request(&registration, "sender").unwrap();
             let rtk_custodian::adapter::platform::Request::Post { text, .. } =
                 rtk_custodian::adapter::platform::Request::decode(&long.body).unwrap()
             else {

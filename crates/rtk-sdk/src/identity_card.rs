@@ -29,7 +29,7 @@ pub struct IdentityCard {
 }
 
 /// What is not carried at all, because of its size.
-const TOO_LARGE: Outcome = Outcome::CapabilityAbsent;
+pub(crate) const TOO_LARGE: Outcome = Outcome::CapabilityAbsent;
 /// The most the newcomer's card takes of its admission data.
 const MAX_CANDIDATE: usize = 64 * 1024;
 /// The most the members' cards take of a Welcome.
@@ -144,6 +144,10 @@ impl IdentityCard {
         self.facts.principal()
     }
 
+    pub(crate) fn org(&self) -> rtk_types::OrgId {
+        self.facts.credential.statement.org
+    }
+
     /// Add what the log shows of the principal now. It is verified with the rest of the card.
     pub(crate) fn shown_by(&mut self, proof: facts::KtProof) {
         self.facts.kt.push(proof);
@@ -156,6 +160,7 @@ impl IdentityCard {
 
     /// Check the card and keep what it proves.
     pub(crate) fn learn(self, ctx: &Ctx<'_>) -> Result<()> {
+        crate::partner::check_home(&ctx.inner.trust, &self.facts.credential.statement)?;
         self.learn_at(ctx, ctx.now)
     }
 
@@ -187,6 +192,7 @@ impl IdentityCard {
     /// the group are, and a credential that has run out still says that. Whoever asks for more than
     /// that checks the credential itself (§4.3).
     pub(crate) fn take_member(self, ctx: &Ctx<'_>) -> Result<()> {
+        crate::partner::check_home(&ctx.inner.trust, &self.facts.credential.statement)?;
         let principal = self.principal();
         let learned = self.learn_with(ctx, |facts| {
             facts::record_signer(ctx.tx, &ctx.inner.trust, ctx.now, facts)
@@ -202,7 +208,7 @@ impl IdentityCard {
         let principal = self.principal();
         // What another org claimed of this person is no part of their history, and its log says
         // nothing about this one. Which of the two stands is for the record to decide.
-        let org = self.facts.credential.statement.org;
+        let org = self.org();
         let held =
             facts::load(ctx.tx, principal)?.filter(|held| held.credential.statement.org == org);
         if !self
@@ -212,11 +218,11 @@ impl IdentityCard {
             return Err(Outcome::NotAdmitted.into());
         }
         let facts = match &held {
-            Some(held) => self.facts.joined(held, ctx.now),
+            Some(held) => self.facts.with_last_issued(held, ctx.now),
             None => self.facts,
         };
-        match record(facts) {
-            // A history that parts from the one held proves nothing against it.
+        match crate::device_history::take_card(ctx, facts, record) {
+            // One that says less than what is held, or another first code, proves nothing against it.
             Err(error) if held.is_some() && error.outcome() == Outcome::PolicyInputStale => {}
             result => result?,
         }
@@ -239,6 +245,7 @@ impl IdentityCard {
 
     /// [`take`](Self::take) a card presented in an item sequenced at `at`.
     pub(crate) fn take_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
+        crate::partner::check_home(&ctx.inner.trust, &self.facts.credential.statement)?;
         Self::taken(self.principal(), self.learn_at(ctx, at))
     }
 
@@ -437,33 +444,20 @@ pub(crate) fn require_carried(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     offer: &crate::JoinOffer,
+    admission: &crate::space::AdmissionData,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
-    // The checkpoint names the head of each device's chain.
-    const HEAD: usize = 128;
-    let roster = crate::space::roster(ctx, space)?;
-    // Labels travel in the sealed handoff. The Add's carrier has yet to sequence
-    // the candidate's declaration, so include it in the estimate here.
-    let mut labels = crate::label_state::snapshot(ctx, space, &roster)?;
-    if let Some(d) = &offer.egress {
-        labels
-            .declarations
-            .retain(|(_, old)| old.statement.device != d.statement.device);
-        labels
-            .declarations
-            .push((rtk_types::Seq(u64::MAX), d.clone()));
-    }
-    let size = [
-        mls,
-        rtk_codec::to_vec(&labels)?.len(),
-        crate::newcomer::state_size(ctx, space)?,
-        rtk_codec::to_vec(&offer.invitation)?.len(),
-        roster.len() * HEAD,
-        rtk_codec::to_vec(introductions)?.len(),
-    ]
-    .into_iter()
-    .sum::<usize>();
+    // The checkpoint can also name former senders. Count the actual heads
+    // and reserve space for the committer's next head, the signed control
+    // header, annotation, checkpoint envelope and Welcome field framing.
+    const ENVELOPE: usize = 4096;
+    let size = mls
+        + crate::newcomer::projected_size(ctx, space, admission)?
+        + rtk_codec::to_vec(&offer.invitation)?.len()
+        + rtk_codec::to_vec(&crate::chain::heads(ctx.tx, space)?)?.len()
+        + rtk_codec::to_vec(introductions)?.len()
+        + ENVELOPE;
     if size > MAX_WELCOME {
         return Err(TOO_LARGE.into());
     }
@@ -476,10 +470,11 @@ pub(crate) fn hold(
     space: SpaceId,
     commit: crate::OutboxId,
     offer: &crate::JoinOffer,
+    admission: &crate::space::AdmissionData,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
-    require_carried(ctx, space, offer, mls, introductions)?;
+    require_carried(ctx, space, offer, admission, mls, introductions)?;
     ctx.tx.put(FOR_WELCOME, &commit.0, introductions)
 }
 
@@ -539,18 +534,32 @@ impl Endpoint {
         if cards.len() > MAX_INVITATION {
             return Err(Outcome::Malformed.into());
         }
-        self.run_changed(move |ctx| {
-            for card in cards {
-                card.begun(ctx.now)?;
-                card.take(ctx)?;
-            }
-            Ok(())
-        })
-        .await?;
+        let (inviter, device) = (invitation.inviter, invitation.inviter_device);
+        let missing = self
+            .run_changed(move |ctx| {
+                let mut sender = None;
+                for card in cards {
+                    card.begun(ctx.now)?;
+                    if card.principal() == inviter {
+                        sender = Some(card.clone());
+                    }
+                    card.take(ctx)?;
+                }
+                Ok(if facts::load(ctx.tx, inviter)?.is_none() {
+                    sender
+                } else {
+                    None
+                })
+            })
+            .await?;
         let Some(kt) = kt else {
             return Ok(());
         };
-        let (inviter, device) = (invitation.inviter, invitation.inviter_device);
+        // A named handoff has no enclosing introduction to refresh. If the card
+        // predates a witnessed lookup, there is no stored principal to refresh yet.
+        if let Some(card) = missing {
+            self.learn_with_lookup(kt, card).await?;
+        }
         let answered = match self.refresh_aged_lookup(kt, inviter).await {
             // Whoever answers for the log is not trusted. What the log did not sign is no word of it,
             // so it ends nothing either.
@@ -604,6 +613,31 @@ impl Endpoint {
         if card.principal() != invitee {
             return Err(Outcome::NotAdmitted.into());
         }
+        self.run_changed(move |ctx| card.learn(ctx)).await
+    }
+
+    /// Meet the named invitee even when the reply was sealed before the partner
+    /// had a witnessed lookup. A retry reads the log, not another copy of that reply.
+    pub async fn meet_invitee_with_log(
+        &self,
+        kt: Option<&KtSource>,
+        invitee: PrincipalId,
+        card: IdentityCard,
+    ) -> Result<()> {
+        let Some(kt) = kt else {
+            return self.meet_invitee(invitee, card).await;
+        };
+        match self.meet_invitee(invitee, card.clone()).await {
+            Err(error) if error.outcome() == Outcome::PolicyInputStale => {
+                self.learn_with_lookup(kt, card).await
+            }
+            result => result,
+        }
+    }
+
+    async fn learn_with_lookup(&self, kt: &KtSource, mut card: IdentityCard) -> Result<()> {
+        let (_, proof) = self.proof_of_stranger(kt, card.principal()).await?;
+        card.shown_by(proof);
         self.run_changed(move |ctx| card.learn(ctx)).await
     }
 

@@ -140,6 +140,23 @@ impl WitnessPool {
             })
             .collect()
     }
+    /// Each required record must match a reviewed member in full, including its
+    /// signed declaration. Evaluate each review once even for a multi-member list.
+    pub(crate) fn require_eligible<'a>(
+        &self,
+        records: impl IntoIterator<Item = &'a WitnessRecord>,
+        at: Timestamp,
+    ) -> Result<(), KtError> {
+        let eligible = self.eligible(at);
+        if records
+            .into_iter()
+            .all(|record| eligible.iter().any(|m| &m.witness == record))
+        {
+            Ok(())
+        } else {
+            Err(KtError::WitnessListInvalid)
+        }
+    }
     pub fn policy(
         &self,
         k: u8,

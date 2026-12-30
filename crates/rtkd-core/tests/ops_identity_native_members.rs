@@ -22,6 +22,7 @@ fn main() {
             if child {
                 runtime.block_on(broker(&args));
             } else {
+                runtime.block_on(embedded_shutdown());
                 runtime.block_on(members());
                 runtime.block_on(sibling_revocation());
             }
@@ -29,6 +30,22 @@ fn main() {
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn embedded_shutdown() {
+    use rtkd_core::endpoint::EndpointRuntime;
+
+    let state = tempfile::tempdir().unwrap();
+    let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+    let key = runtime.endpoint().device_key();
+    runtime.start_embedded_broker().await.unwrap();
+    let status = runtime.sequencer().await.unwrap().status();
+    runtime.shutdown().await;
+    // Observe the driver's end before dropping the runtime could abort it.
+    assert!(status.has_changed().is_err(), "embedded driver still alive");
+    drop(runtime);
+    let reopened = EndpointRuntime::open(state.path()).await.unwrap();
+    assert_eq!(reopened.endpoint().device_key(), key);
 }
 
 async fn sibling_revocation() {
@@ -49,6 +66,13 @@ async fn sibling_revocation() {
     a.submit_identity_record(
         &client,
         rtk_identity::IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::Admitted {
+            proof: a
+                .identity_facts(alice.runtime.principal())
+                .await
+                .unwrap()
+                .chain[1]
+                .proof
+                .clone(),
             certificate: b.identity().await.unwrap().certificate,
             signer: a.device_key(),
         }),
@@ -65,8 +89,8 @@ async fn sibling_revocation() {
     };
     let pending = a.admit(*offer).await.unwrap();
     a.bind_native_admission(pending).await.unwrap();
-    // A requested remote attachment preserves a running embedded session. Only changing
-    // an already remote session's provisioned URL replaces its client.
+    // A requested remote attachment is refused while the embedded broker runs, and preserves its
+    // session. Only changing an already remote session's provisioned URL replaces its client.
     let directory = alice.directory.path().join("broker");
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
         endpoint: "wss://127.0.0.1:1/v1/ws".into(),
@@ -77,11 +101,12 @@ async fn sibling_revocation() {
     };
     let path = alice.directory.path().join("remote-broker.rce");
     std::fs::write(&path, rtk_codec::to_vec(&provision).unwrap()).unwrap();
-    alice
+    let refused = alice
         .runtime
         .start_remote_broker(&provision.endpoint)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(refused.outcome(), rtk_types::Outcome::PolicyDenied);
     assert!(Arc::ptr_eq(
         &client,
         &alice.runtime.sequencer().await.unwrap()
@@ -95,12 +120,27 @@ async fn sibling_revocation() {
         .unwrap();
     let epoch = a.space_info(space).await.unwrap().epoch;
     a.acknowledge_membership(space, None).await.unwrap();
+    // Observe an actual session, independently of what the removing endpoint lists.
+    let port = std::fs::read_to_string(directory.join("port")).unwrap();
+    let connector =
+        rtk_sdk::local_broker::connector(&directory, port.trim().parse().unwrap(), b.clock())
+            .unwrap();
+    let other = rtk_sdk::BrokerClient::start(b.clone(), connector);
+    let wait = std::time::Duration::from_secs(20);
+    other.connected(wait).await.unwrap();
+    let mut status = other.status();
     let revoked = completed(
         alice
             .call::<ops::DeviceRevoke>(&DeviceRequest { device: b.device() })
             .await,
     );
     assert!(revoked.seq.0 > 0);
+    tokio::time::timeout(wait, status.wait_for(|state| !state.in_session()))
+        .await
+        .expect("the broker ends the revoked session")
+        .unwrap();
+    assert!(client.status().borrow().in_session());
+    other.close().await;
     assert_eq!(a.space_info(space).await.unwrap().epoch, epoch + 1);
     assert_eq!(
         a.remove_device(space, b.device())
@@ -138,17 +178,9 @@ async fn broker(args: &[String]) {
     )
     .await
     .unwrap();
-    // BrokerSession normally kills and reaps this child. EOF covers an abrupt parent exit.
-    #[cfg(not(target_os = "linux"))]
-    {
-        assert!(args.iter().any(|arg| arg == "--parent-stdin"));
-        rtk_broker::parent_closed().await.unwrap();
-    }
-    #[cfg(target_os = "linux")]
-    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .unwrap()
-        .recv()
-        .await;
+    // The real daemon closes the lifetime pipe after retiring the session.
+    assert!(args.iter().any(|arg| arg == "--parent-stdin"));
+    rtk_broker::parent_closed().await.unwrap();
     broker.shutdown().await;
 }
 fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
@@ -318,12 +350,12 @@ async fn members() {
         .outcome(),
         rtk_types::Outcome::PolicyDenied
     );
-    // A surviving device revokes a certified sibling through both authority journals.
+    // A surviving device revokes a certified sibling through the broker.
     let identity = a.identity().await.unwrap();
     let sibling = rtk_types::DeviceId::from_bytes([123; 16]);
     let key = rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::Device);
-    let certificate = a
-        .certify_device(rtk_proto::DeviceCertificate {
+    let certificate = rtk_proto::Signed::sign(
+        rtk_proto::DeviceCertificate {
             device: sibling,
             principal: alice.runtime.principal(),
             device_key: key.verifying_key(),
@@ -331,11 +363,13 @@ async fn members() {
             key_custody: identity.certificate.statement.key_custody.clone(),
             issued_at: a.now(),
             admitted_by: rtk_proto::Admitter::Device(a.device()),
-        })
-        .await
-        .unwrap();
+        },
+        &receipts.first,
+    )
+    .unwrap();
     let mut facts = a.identity_facts(alice.runtime.principal()).await.unwrap();
     facts.chain.push(rtk_sdk::ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&certificate, &key).unwrap(),
         certificate,
         signer: a.device_key(),
     });

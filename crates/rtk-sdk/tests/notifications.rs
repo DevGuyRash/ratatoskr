@@ -398,7 +398,8 @@ async fn a_mention_into_an_unfollowed_thread_is_valid_but_not_delivered_until_su
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_author_holds_the_replied_to_flag_until_its_message_burns() {
-    let t = Team::new(Arc::new(SystemClock), 441).await;
+    let clock = ManualClock::new(SystemClock.now());
+    let t = Team::new(Arc::new(clock.clone()), 441).await;
     let original = t.alice_sends(text(t.space, t.thread, "ship it?")).await;
     let id = t
         .bob
@@ -408,11 +409,37 @@ async fn the_author_holds_the_replied_to_flag_until_its_message_burns() {
         .unwrap();
     let reply = t.delivered(&t.bob, &t.b, id, &t.alice).await;
     assert!(t.alice.endpoint.replied_to(original).await.unwrap());
-    let entry = t.alice.endpoint.inbox_entry(reply).await.unwrap().unwrap();
-    assert!(entry.replied_to);
-    // The flag goes with the message it marks.
+    clock.advance(DurationMs::from_secs(61));
+    let id = t
+        .bob
+        .endpoint
+        .reply(original, t.thread, "delivered".into(), None)
+        .await
+        .unwrap();
+    let later = t.delivered(&t.bob, &t.b, id, &t.alice).await;
+    for item in [reply, later] {
+        assert!(
+            t.alice
+                .endpoint
+                .inbox_entry(item)
+                .await
+                .unwrap()
+                .unwrap()
+                .replied_to
+        );
+    }
     t.alice.endpoint.burn_local(original).await.unwrap();
     assert!(!t.alice.endpoint.replied_to(original).await.unwrap());
+    for (item, expected) in [(reply, "shipped"), (later, "delivered")] {
+        let after = t.alice.endpoint.inbox_entry(item).await.unwrap().unwrap();
+        assert!(
+            !after.replied_to,
+            "the inbox must not advertise a deleted target"
+        );
+        assert!(
+            matches!(t.alice.endpoint.body(item).await.unwrap().payload,Payload::Text(text) if text.text == expected)
+        );
+    }
 
     // Under consent that refuses Bob's reply notifications, a reply sets nothing.
     t.alice
@@ -433,6 +460,34 @@ async fn the_author_holds_the_replied_to_flag_until_its_message_burns() {
     assert!(!t.alice.endpoint.replied_to(second).await.unwrap());
     let entry = t.alice.endpoint.inbox_entry(reply).await.unwrap().unwrap();
     assert!(!entry.replied_to);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_reply_announces_itself_without_marking_a_burned_original() {
+    let t = Team::new(Arc::new(SystemClock), 445).await;
+    let original = t.alice_sends(text(t.space, t.thread, "ship it?")).await;
+    let alice = &t.alice.endpoint;
+    alice.burn_local(original).await.unwrap();
+
+    let id = t
+        .bob
+        .endpoint
+        .reply(original, t.thread, "shipped".into(), None)
+        .await
+        .unwrap();
+    let reply = t.delivered(&t.bob, &t.b, id, &t.alice).await;
+    assert!(alice.inbox_entry(reply).await.unwrap().unwrap().replied_to);
+    assert_eq!(
+        alice.dispatch(reply).await.unwrap().reply,
+        Some(rtk_sdk::ReplyState::TargetBurned)
+    );
+    assert!(!alice.replied_to(original).await.unwrap());
+    // Erasure also accounts for the separate answered marker.
+    eventually(alice, || async {
+        alice.erasure(original).await.unwrap() == rtk_sdk::Erasure::Erased
+    })
+    .await;
     t.close().await;
 }
 
@@ -497,6 +552,35 @@ async fn a_view_once_message_held_by_two_devices_of_a_principal_fails_closed() {
     a.close().await;
     b.close().await;
     p.close().await;
+}
+
+#[tokio::test]
+async fn humans_can_choose_their_own_notice_destination_without_an_operator_list() {
+    let pki = common::system_pki();
+    let member = Member::enroll_undecided(
+        &pki,
+        8752,
+        PrincipalKind::Human,
+        pki.feeds(1),
+        rtk_types::KeyCustody::PrincipalHeld,
+        false,
+    )
+    .await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    for platform in ["email", "slack"] {
+        if platform == "slack" {
+            member.withdraw_manifest(&pki).await;
+        }
+        member
+            .endpoint
+            .check_notify_registration(space, platform.into())
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -630,5 +714,313 @@ async fn repeated_and_over_budget_replies_stay_visible_without_another_badge() {
     answer.reply_to = Some(original);
     t.bob_sends(answer).await;
     assert!(t.alice.endpoint.replied_to(original).await.unwrap());
+    t.close().await;
+}
+
+/// PRD §23.4: withdrawing the consent mechanism takes away what consent permits. It must not
+/// refuse the message itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_still_arrives_after_consent_manifests_are_withdrawn() {
+    let t = Team::new(Arc::new(SystemClock), 491).await;
+    let original = t.bob_sends(text(t.space, t.thread, "question")).await;
+    let id = t
+        .bob
+        .endpoint
+        .publish_contact_consent(t.space)
+        .await
+        .unwrap();
+    t.delivered(&t.bob, &t.b, id, &t.alice).await;
+    let prediction = async || {
+        let (_, preview) = t
+            .alice
+            .endpoint
+            .preview_message(
+                rtk_sdk::SendPreviewInput {
+                    attachment_deadlines: Vec::new(),
+                    space: t.space,
+                    thread: Some(t.thread),
+                    wake: WakeLevel::None,
+                    wake_targets: Default::default(),
+                    burn: None,
+                    reply_to: Some(original),
+                    quote: None,
+                },
+                "answer".into(),
+                Vec::new(),
+                Some(false),
+                None,
+            )
+            .await
+            .unwrap();
+        preview
+            .report
+            .recipients
+            .into_iter()
+            .find(|row| row.principal == t.bob.principal)
+            .unwrap()
+            .notification
+    };
+    assert_eq!(prediction().await, Some(rtk_wake::NotificationLevel::Flag));
+    t.bob.withdraw_manifest(&t.pki).await;
+    t.alice.withdraw_manifest(&t.pki).await;
+    assert_eq!(prediction().await, None);
+    let id = t
+        .alice
+        .endpoint
+        .reply(original, t.thread, "answer".into(), None)
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let reply = t.alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.inbox_entry(reply).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !t.bob
+            .endpoint
+            .inbox_entry(reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .replied_to
+    );
+    assert!(!t.bob.endpoint.replied_to(original).await.unwrap());
+    let (id, _) = t
+        .alice
+        .endpoint
+        .send_mentions(
+            t.space,
+            t.thread,
+            "hey bob".into(),
+            vec![(t.bob.principal, 4, 7)],
+        )
+        .await
+        .unwrap();
+    let mention = t.delivered(&t.alice, &t.a, id, &t.bob).await;
+    assert!(
+        !t.bob
+            .endpoint
+            .inbox_entry(mention)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_quorum_keeps_verified_arrivals_and_expires_across_restart() {
+    let clock = ManualClock::new(SystemClock.now());
+    let mut t = Team::new(Arc::new(clock.clone()), 487).await;
+    t._broker.forward_receipts();
+    let message = t.alice_sends(text(t.space, t.thread, "confirm")).await;
+    t._broker
+        .answer_quorums([Ok(rtk_wake::QuorumDecision::Fired)]);
+    let spec = rtk_sdk::QuorumWakeSpec {
+        space: t.space,
+        id: rtk_types::RequestId::from_bytes([3; 16]),
+        target: rtk_sdk::QuorumTarget::Message(message),
+        required: 2,
+        participants: [t.alice.principal, t.bob.principal].into(),
+        deadline: clock.now().saturating_add(DurationMs::from_hours(1)),
+        wake_targets: [t.bob.principal].into(),
+        wake: WakeLevel::Normal,
+        text: "both read".into(),
+    };
+    t.alice
+        .endpoint
+        .arrange_private_quorum(spec.clone())
+        .await
+        .unwrap();
+    t.bob.endpoint.acknowledge(message).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.quorums(None).await.unwrap()[0].arrived == [t.bob.principal].into()
+    })
+    .await;
+    t.a.close().await;
+    assert_eq!(t._broker.remaining_quorum_answers(), 1);
+    t.alice.reopen(&t.pki).await;
+    let mut one = spec.clone();
+    one.id = rtk_types::RequestId::from_bytes([4; 16]);
+    one.required = 1;
+    let fired = t
+        .alice
+        .endpoint
+        .arrange_private_quorum(one.clone())
+        .await
+        .unwrap();
+    assert!(matches!(fired.progress, rtk_sdk::QuorumProgress::Fired(_)));
+    clock.advance(DurationMs::from_days(2));
+    t.alice.reopen(&t.pki).await;
+    assert_eq!(
+        t.alice.endpoint.arrange_private_quorum(one).await.unwrap(),
+        fired
+    );
+    let mut changes = t.alice.endpoint.changes();
+    let listed = t.alice.endpoint.quorums(None).await.unwrap();
+    assert!(
+        changes.has_changed().unwrap(),
+        "a local decision must notify observers"
+    );
+    changes.mark_unchanged();
+    assert_eq!(t.alice.endpoint.quorums(None).await.unwrap(), listed);
+    assert!(
+        !changes.has_changed().unwrap(),
+        "unchanged reads must stay quiet"
+    );
+    let ended = t.alice.endpoint.arrange_private_quorum(spec).await.unwrap();
+    assert_eq!(ended.arrived, [t.bob.principal].into());
+    assert_eq!(ended.progress, rtk_sdk::QuorumProgress::ExpiredUnmet);
+    t.b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn space_classes_use_the_members_signed_posture_without_a_directory_card() {
+    let t = Team::new(Arc::new(SystemClock), 489).await;
+    let posture = t
+        .pki
+        .posture(&t.bob.endpoint, 2, rtk_types::EnforcementClass::X1)
+        .await;
+    t.alice.endpoint.record_posture(posture).await.unwrap();
+    let info = t.alice.endpoint.space_info(t.space).await.unwrap();
+    assert_eq!(info.member_classes.len(), 2);
+    let remote = info
+        .member_classes
+        .iter()
+        .find(|row| row.device == t.bob.device)
+        .unwrap();
+    assert_eq!(remote.principal, t.bob.principal);
+    assert_eq!(
+        remote.declared_enforcement,
+        Some(rtk_types::EnforcementClass::X1)
+    );
+    assert_eq!(remote.declared_wake_tier, Some(rtk_types::WakeTier::E));
+    assert_eq!(remote.endpoint_reach, rtk_types::ReachClass::R3);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_cannot_admit_a_member() {
+    let t = Team::new(Arc::new(SystemClock), 493).await;
+    let space = t
+        .alice
+        .endpoint
+        .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invite = t
+        .alice
+        .endpoint
+        .invite(space, t.bob.principal)
+        .await
+        .unwrap();
+    t.bob.withdraw_manifest(&t.pki).await;
+    let decision = t.bob.endpoint.consider_invitation(invite).await.unwrap();
+    assert!(!matches!(decision, rtk_sdk::JoinDecision::Offer(_)));
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_cannot_publish_availability() {
+    let t = Team::new(Arc::new(SystemClock), 495).await;
+    t.bob.withdraw_manifest(&t.pki).await;
+    t.bob
+        .endpoint
+        .declare_availability(true, false)
+        .await
+        .unwrap();
+    t.bob_sends(text(t.space, t.thread, "after declaration"))
+        .await;
+    assert!(
+        t.alice
+            .endpoint
+            .member_availability(t.space)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.principal != t.bob.principal)
+    );
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_availability_is_rechecked_after_reconnect() {
+    for withdraw in [false, true] {
+        let mut t = Team::new(Arc::new(SystemClock), 497).await;
+        t.b.close().await;
+        t.bob
+            .endpoint
+            .declare_availability(true, false)
+            .await
+            .unwrap();
+        if withdraw {
+            t.bob.withdraw_manifest(&t.pki).await;
+        }
+        t.b = BrokerClient::start(t.bob.endpoint.clone(), t._broker.connector());
+        t.b.connected(WAIT).await.unwrap();
+        t.bob_sends(text(t.space, t.thread, "after reconnect"))
+            .await;
+        let seen = t.alice.endpoint.member_availability(t.space).await.unwrap();
+        assert_eq!(
+            seen.iter().any(|row| row.principal == t.bob.principal),
+            !withdraw
+        );
+        t.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cached_availability_is_not_forwarded_to_a_new_member_after_withdrawal() {
+    let t = Team::new(Arc::new(SystemClock), 499).await;
+    t.alice
+        .endpoint
+        .declare_availability(true, false)
+        .await
+        .unwrap();
+    for member in [&t.alice, &t.bob] {
+        eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .member_availability(t.space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.principal == t.alice.principal)
+        })
+        .await;
+    }
+    t.alice.withdraw_manifest(&t.pki).await;
+    eventually(&t.bob.endpoint, || async {
+        !t.bob.endpoint.withdrawals().await.unwrap().is_empty()
+    })
+    .await;
+    let carol = Member::enroll(&t.pki, 501, PrincipalKind::Human).await;
+    introduce(&t.alice, &carol).await;
+    introduce(&t.bob, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), t._broker.connector());
+    c.connected(WAIT).await.unwrap();
+    join(&t.pki, &t.alice, &t.a, &carol, t.space).await;
+    eventually(&carol.endpoint, || async {
+        !carol.endpoint.withdrawals().await.unwrap().is_empty()
+    })
+    .await;
+    let id = t
+        .alice
+        .endpoint
+        .send_text(t.space, t.thread, "after admission".into())
+        .await
+        .unwrap();
+    t.delivered(&t.alice, &t.a, id, &carol).await;
+    assert!(
+        carol
+            .endpoint
+            .member_availability(t.space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    c.close().await;
     t.close().await;
 }

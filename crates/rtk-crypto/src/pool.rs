@@ -73,6 +73,7 @@ impl ComputePool {
             let receiver = Arc::clone(&receiver);
             let worker = std::thread::Builder::new()
                 .name(format!("rtk-compute-{index}"))
+                .stack_size(rtk_env::STACK)
                 .spawn(move || work(&receiver))
                 .map_err(|_| PoolError::Spawn)?;
             pool.workers.push(worker);
@@ -213,8 +214,10 @@ where
         done: Condvar::new(),
     });
     let completer = Completer(Some(Arc::clone(&shared)));
+    let context = rtk_env::log::Context::current();
     let packaged: Job = Box::new(move || {
-        let result = catch_unwind(AssertUnwindSafe(job)).map_err(|_| PoolError::JobPanicked);
+        let result = catch_unwind(AssertUnwindSafe(|| context.enter(job)))
+            .map_err(|_| PoolError::JobPanicked);
         completer.finish(result);
     });
     (packaged, Pending { shared })

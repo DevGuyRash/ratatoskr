@@ -3,6 +3,9 @@
 //! an opted-in author's message is mailed once to the conversation partner, a stranger's mail is
 //! read through the custodian's mailbox use and sealed into the space as bridge-asserted data
 //! once, and the bridge's own mail never comes back.
+#[cfg(feature = "openpgp")]
+#[path = "support/certificates.rs"]
+mod certificates;
 #[path = "support/deployment.rs"]
 mod deployment;
 #[path = "support/enrollment.rs"]
@@ -80,6 +83,7 @@ impl Gate for Mailbox {
             },
             ledger: None,
             reserve: None,
+            retry_ready: false,
             before_call: false,
         }))
     }
@@ -330,8 +334,9 @@ async fn relay_sealed() {
     };
     let _serial = SERIAL.lock().await;
     let mut rng = SeededRng::from_u64(23);
-    let secret = mail::recipient(&mut rng);
-    let public = secret.to_public_key();
+    let secret = mail::recipient_with_two_encryption_subkeys(&mut rng);
+    let mut public = secret.to_public_key();
+    certificates::certify_with_p256(&mut rng, &mut public);
     let primary = public.primary_key.fingerprint().as_bytes().to_vec();
     let bound = rtk_proto::KeyMaterial::OpenPgp {
         fingerprint: primary.clone(),
@@ -345,10 +350,7 @@ async fn relay_sealed() {
         Arc::new(rtk_env::SystemClock),
         Platform::Email,
         world::Terms {
-            relay: Some((
-                public.to_armored_string(Default::default()).unwrap(),
-                bound.clone(),
-            )),
+            relay: Some((certificates::unknown_last_subkey(public), bound)),
             ..Default::default()
         },
     )
@@ -518,7 +520,7 @@ async fn signed_mail() {
     };
     let pgp_part = |entity: &str| {
         let signature = DetachedSignature::sign_binary_data(
-            SeededRng::from_u64(31),
+            &mut SeededRng::from_u64(31),
             &openpgp.primary_key,
             &Password::empty(),
             HashAlgorithm::Sha256,
@@ -577,7 +579,7 @@ async fn signed_mail() {
     let old_pgp_part = {
         use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
         let mut config = SignatureConfig::from_key(
-            SeededRng::from_u64(37),
+            &mut SeededRng::from_u64(37),
             &openpgp.primary_key,
             SignatureType::Binary,
         )
@@ -685,7 +687,8 @@ async fn signed_mail() {
     for text in ["signed last week", "for Carol and the space"] {
         assert_eq!(trust(text), std::slice::from_ref(&bob), "{text}");
     }
-    // A reader is told so, by an endpoint that knows the bridge.
+    // A reader is told so, by an endpoint that knows the bridge and asked whether it still is one.
+    s.a.confirm_bridge_messages(s.space).await.unwrap();
     let told = |text: &'static str| {
         let s = &s;
         async move {

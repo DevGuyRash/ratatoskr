@@ -12,21 +12,22 @@ const BROKER_WAIT: Duration = Duration::from_secs(30);
 pub(super) fn routing(
     input: &rtk_api::dto::RequestSubmitRequest,
 ) -> Result<(Audience, WakeRequest)> {
+    let wake = if input.wake == WakeLevel::None {
+        WakeRequest::none()
+    } else {
+        if input.targets.is_empty() {
+            return Err(Error::refused(
+                Outcome::HeaderMismatch,
+                "a request wake needs at least one principal in targets",
+            ));
+        }
+        WakeRequest::new(input.wake, input.targets.iter().copied()).map_err(domain)?
+    };
     let audience = if input.targets.is_empty() {
         Audience::ThreadSubscribers
     } else {
         Audience::Principals(input.targets.iter().copied().collect())
     };
-    if input.wake == WakeLevel::None {
-        return Ok((audience, WakeRequest::none()));
-    }
-    if input.targets.is_empty() {
-        return Err(Error::refused(
-            Outcome::HeaderMismatch,
-            "a request wake needs at least one principal in targets",
-        ));
-    }
-    let wake = WakeRequest::new(input.wake, input.targets.iter().copied()).map_err(domain)?;
     Ok((audience, wake))
 }
 
@@ -343,6 +344,7 @@ pub(super) async fn dispatch(
                         status: input.result.status,
                         output,
                         possible_duplicates: 0,
+                        output_unavailable: false,
                     },
                     input.generation,
                     input.reply_to,
@@ -473,6 +475,15 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::RequestCancel, Request::RequestCancel(input)) => {
+            // Whoever redeemed a join link is no member yet, and its request is this device's alone.
+            if let Some(ended) = endpoint
+                .endpoint()
+                .cancel_redemption(input.space, input.request)
+                .await
+                .map_err(domain)?
+            {
+                return crate::api::completed(operation, super::governance::exchange_view(ended));
+            }
             let id = endpoint
                 .endpoint()
                 .safety_control(

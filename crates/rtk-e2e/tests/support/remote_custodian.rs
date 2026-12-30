@@ -14,46 +14,7 @@ use std::{
 const PATIENCE: Duration = Duration::from_secs(300);
 
 /// What the operator of the custodian's machine types there.
-const OPERATOR: &str = r#"#!/usr/bin/bash
-set -eu
-export PATH=/usr/bin
-cd /proof
-# The host stamps what is written here with its own time, so this clock is off by exactly `clock`.
-keep_time() {
-  local off host
-  off=$(< clock)
-  [ "$off" != "${kept:-}" ] || return 0
-  : > stamp
-  host=$(stat -c %.3Y stamp)
-  host=$((${host/./} + off))
-  date -s "@$((host / 1000)).$(printf %03d $((host % 1000)))"
-  kept=$off
-  echo "$off" > kept.part
-  mv kept.part kept
-}
-keep_time
-modprobe virtio_net
-device=
-until [ -n "$device" ]; do
-  device=$(ls /sys/class/net | grep -v '^lo$' | head -n 1) || sleep 0.1
-done
-ip link set lo up
-ip link set "$device" up
-ip address add 10.0.2.15/24 dev "$device"
-state=/root/custodian
-bin/rtkd remote-custodian init --state-dir $state --url "$(cat url)" --address 127.0.0.1 \
-  --listen 0.0.0.0:8443 --release-trust records/release-trust.rce \
-  --conformance records/conformance.rce > status.part
-mv status.part status
-until [ -e request ]; do sleep 0.1; done
-bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > answer.part
-mv answer.part answer
-bin/rtkd remote-custodian serve --state-dir $state &
-until [ -e stop ]; do kill -0 $!; keep_time; sleep 0.2; done
-kill $!
-wait $!
-touch finished
-"#;
+const OPERATOR: &str = include_str!("remote_custodian.sh");
 
 /// Run one shipped `rtkd remote-custodian` step and read what it prints.
 pub fn step(rtkd: &Path, arguments: &[&str], state: &Path, carried: Option<&str>) -> Value {
@@ -140,7 +101,7 @@ pub fn beside(rtkd: &Path, custodian: &Path, state: &Path) -> (support::Process,
         &home,
         None,
     );
-    assert_eq!(recorded["states"], "SC-1", "{recorded}");
+    assert_eq!(recorded["states"], "SC-3", "{recorded}");
     let request = step(rtkd, &["request"], state, None);
     let answer = step(
         rtkd,
@@ -197,9 +158,69 @@ pub struct Machine {
     /// What the custodian's operator reads on its screen.
     pub status: Value,
 }
+/// A real sealed backup for the guest to restore before pairing (§7.11).
+async fn snapshot(directory: &Path) -> String {
+    use rtk_crypto::OsRng;
+    use rtk_custodian::{CellBackend, ConformanceInput, Custodian, CustodianConfig, StoreConfig};
+    use rtk_secrets::custody::Conformance;
+    use rtk_types::CustodianClass;
+    use std::{num::NonZeroUsize, sync::Arc};
+    let clock = Arc::new(rtk_env::SystemClock);
+    let custodian = Custodian::open(CustodianConfig {
+        deployment_keys: None,
+        verifier: None,
+        store: StoreConfig::Sqlite(directory.join("custodian.db")),
+        key_store: Arc::new(rtk_crypto::MemoryKeyStore::new()),
+        clock: clock.clone(),
+        network: None,
+        compute: Arc::new(
+            rtk_crypto::ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(16).unwrap())
+                .unwrap(),
+        ),
+        conformance: ConformanceInput {
+            issued_at: rtk_env::Clock::now(&*clock),
+            facts: Conformance {
+                claimed: CustodianClass::Sc1,
+                signed_build_statement: true,
+                kt_digest_bound: true,
+                every_construction_listed: true,
+                reproducible_harness_pass: true,
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+            build_digest: [7; 32],
+            constructions: vec![rtkd_core::custody::REMOTE.into()],
+        },
+        cells: CellBackend::Unavailable,
+        rng: Box::new(OsRng),
+        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        reviewed_adapters: Default::default(),
+    })
+    .await
+    .unwrap();
+
+    let recovery = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    let (backup, _) = custodian
+        .backup_custody(
+            recovery.public_key(),
+            rtk_custodian::keys::BACKUP_DECLARATION,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let seed = rtk_custodian::backup::unwrap_key(&backup, &recovery).unwrap();
+    std::fs::write(
+        directory.join("backup"),
+        data_encoding::BASE64.encode(&rtk_codec::to_vec(&backup).unwrap()),
+    )
+    .unwrap();
+    support::private(&directory.join("seed"), seed.as_slice());
+    data_encoding::HEXLOWER.encode(&custodian.identity().custodian_key.to_bytes())
+}
 impl Machine {
     /// Start it with its clock `ahead` milliseconds ahead of this machine's.
-    pub fn start(rtkd: &Path, ahead: i64) -> Self {
+    pub fn start(rtkd: &Path, ahead: i64, driver: &str) -> Self {
         let share = tempfile::Builder::new()
             .prefix("remote-custodian-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -208,10 +229,12 @@ impl Machine {
         std::fs::create_dir(&bin).unwrap();
         std::fs::copy(rtkd, bin.join("rtkd")).unwrap();
         std::fs::write(bin.join("program"), OPERATOR).unwrap();
+        std::fs::write(share.path().join("driver"), driver).unwrap();
         std::fs::write(share.path().join("clock"), ahead.to_string()).unwrap();
         std::fs::set_permissions(bin.join("program"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         records(share.path(), rtkd);
+        let restored = tokio::runtime::Handle::current().block_on(snapshot(share.path()));
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -238,7 +261,14 @@ impl Machine {
             status: Value::Null,
         };
         machine.status = serde_json::from_slice(&machine.wait("status")).unwrap();
+        assert_eq!(machine.status["custodian_key"], restored);
         machine
+    }
+    pub fn restart_after_rotation(&self, key: &Value) {
+        std::fs::write(self.path("restart"), b"").unwrap();
+        let current: Value = serde_json::from_slice(&self.wait("restarted")).unwrap();
+        assert_eq!(&current["custodian_key"], key);
+        assert_eq!(current["statement_key"], self.status["statement_key"]);
     }
     fn path(&self, name: &str) -> PathBuf {
         self.share.path().join(name)
@@ -273,6 +303,15 @@ impl Machine {
     }
     /// Carry the daemon's request there and the answer back, each with its code.
     pub fn connect(&self, rtkd: &Path, state: &Path) -> Value {
+        // The test operator provisions the guest before handing it the daemon request.
+        let pins = rtk_sdk::provision::Connection {
+            broker: rtk_codec::from_slice(&std::fs::read(state.join("remote-broker.rce")).unwrap())
+                .unwrap(),
+            kt: rtk_codec::from_slice(&std::fs::read(state.join("kt-trust.rce")).unwrap()).unwrap(),
+            witness_routes: Default::default(),
+        };
+        std::fs::write(self.path("fingerprint"), pins.fingerprint().unwrap()).unwrap();
+        std::fs::write(self.path("recipients.toml"), pins.to_toml().unwrap()).unwrap();
         let request = step(rtkd, &["request"], state, None);
         std::fs::write(self.path("code"), request["code"].as_str().unwrap()).unwrap();
         std::fs::write(
@@ -281,13 +320,49 @@ impl Machine {
         )
         .unwrap();
         std::fs::rename(self.path("request.part"), self.path("request")).unwrap();
+        let proposal: Value = serde_json::from_slice(&self.wait("proposal")).unwrap();
+        let unsigned: Value = serde_json::from_slice(&self.wait("unsigned")).unwrap();
+        assert_eq!(unsigned["states"], "SC-3", "{unsigned}");
+        // Synthetic ownership for exercising the protocol. This guest is controlled by the test host.
+        let desk = rtk_testkit::private_tempdir().unwrap();
+        let endorsement = step(
+            rtkd,
+            &[
+                "endorse",
+                "--code",
+                proposal["code"].as_str().unwrap(),
+                "--daemon-controller",
+                "fixture-a",
+                "--custodian-controller",
+                "fixture-b",
+            ],
+            desk.path(),
+            proposal["handover"].as_str(),
+        );
+        let owner = endorsement["owner"].as_str().unwrap();
+        std::fs::write(self.path("owner"), owner).unwrap();
+        std::fs::write(
+            self.path("endorsement.part"),
+            endorsement["handover"].as_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(self.path("endorsement.part"), self.path("endorsement")).unwrap();
         let answer: Value = serde_json::from_slice(&self.wait("answer")).unwrap();
+        let placed: Value = serde_json::from_slice(&self.wait("placed")).unwrap();
+        assert_eq!(placed["states"], "SC-1", "{placed}");
+        assert_eq!(placed["basis"], "declared");
         // The custodian starts to serve once it has answered.
         let deadline = Instant::now() + PATIENCE;
         loop {
             let connected = step(
                 rtkd,
-                &["connect", "--code", answer["code"].as_str().unwrap()],
+                &[
+                    "connect",
+                    "--owner",
+                    owner,
+                    "--code",
+                    answer["code"].as_str().unwrap(),
+                ],
                 state,
                 answer["handover"].as_str(),
             );
@@ -302,6 +377,9 @@ impl Machine {
     pub fn stop(mut self) {
         std::fs::write(self.path("stop"), b"").unwrap();
         let console = self.guest.take().unwrap().join().unwrap();
+        let ended: Value = serde_json::from_slice(&self.wait("ended")).unwrap();
+        assert_eq!(ended["states"], "SC-3");
+        assert_eq!(ended["daemon_admitted"], false);
         assert!(
             self.path("finished").exists(),
             "the custodian's machine: {}\n{console}",

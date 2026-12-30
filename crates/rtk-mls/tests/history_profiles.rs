@@ -159,8 +159,10 @@ fn archive_policy_labels_and_exclusions_survive_welcome() {
     assert_eq!(bob.info(&w, group).policy.history, history);
     let mut header = alice.header(space()).statement;
     assert!(history.archive_allowed(&header));
-    header.kind = Kind::Secret;
-    assert!(!history.archive_allowed(&header));
+    for kind in [Kind::Secret, Kind::Control] {
+        header.kind = kind;
+        assert!(!history.archive_allowed(&header));
+    }
     header.kind = Kind::Text;
     header.retention_class =
         RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(1))).unwrap();

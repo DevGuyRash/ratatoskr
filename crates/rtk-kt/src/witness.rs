@@ -123,6 +123,23 @@ pub struct WitnessRecord {
     pub declaration_signature: Option<rtk_crypto::Signature>,
 }
 impl WitnessRecord {
+    /// The first timely signature on this note that matches the pinned witness.
+    pub fn timely_signature<'a>(
+        &self,
+        note: &'a CheckpointNote,
+        now: Timestamp,
+        max_staleness: DurationMs,
+    ) -> Option<&'a NoteSignature> {
+        note.signatures().iter().find(|signature| {
+            signature.name == self.name
+                && signature.key_id == self.public_key.key_id_with_type(4)
+                && Cosignature::from_note_signature(signature).is_ok_and(|cosig| {
+                    cosig.is_timely(now, max_staleness)
+                        && cosig.verify(note.text(), &self.public_key)
+                })
+        })
+    }
+
     fn declaration(
         &self,
     ) -> (
@@ -369,18 +386,7 @@ fn cosigned(
 ) -> bool {
     observations.iter().any(|(note, name)| {
         name.is_none_or(|name| name == record.name)
-            && note
-                .signatures
-                .iter()
-                .filter(|signature| {
-                    signature.name == record.name
-                        && signature.key_id == record.public_key.key_id_with_type(4)
-                })
-                .filter_map(|signature| Cosignature::from_note_signature(signature).ok())
-                .any(|cosig| {
-                    cosig.verify(note.text(), &record.public_key)
-                        && cosig.is_timely(now, max_staleness)
-                })
+            && record.timely_signature(note, now, max_staleness).is_some()
     })
 }
 

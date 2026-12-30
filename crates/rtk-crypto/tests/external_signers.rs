@@ -338,6 +338,442 @@ mod openpgp {
             .collect()
     }
 
+    // Split at the first packet of this type, keeping the surrounding bytes intact.
+    fn split_packet(bytes: &[u8], tag: pgp::types::Tag) -> (&[u8], Vec<u8>, &[u8]) {
+        use std::io::Read;
+        let mut rest = bytes;
+        loop {
+            let offset = bytes.len() - rest.len();
+            let mut packet = pgp::packet::PacketParser::new(rest)
+                .next_owned()
+                .unwrap()
+                .unwrap();
+            let mut body = Vec::new();
+            packet.read_to_end(&mut body).unwrap();
+            let found = packet.packet_header().tag() == tag;
+            rest = packet.into_inner().unwrap();
+            if found {
+                return (&bytes[..offset], body, rest);
+            }
+        }
+    }
+
+    fn packet(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xc0 | tag, 255];
+        bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn excess_revocation_or_subkey_bytes_invalidate_the_entire_certificate() {
+        use pgp::types::Tag;
+        for (name, tag) in [
+            ("openpgp-cert-revoked.asc", Tag::Signature),
+            ("openpgp-cert.asc", Tag::PublicSubkey),
+        ] {
+            let bytes = dearmor(&fixture(name));
+            let (before, mut body, after) = split_packet(&bytes, tag);
+            if tag == Tag::Signature {
+                assert_eq!(body[1], 0x20);
+            }
+            let rebuild = |b: &[u8]| [before, &packet(tag.into(), b), after].concat();
+            OpenPgpCert::from_binary(&rebuild(&body)).unwrap();
+            body.push(0);
+            assert!(
+                matches!(
+                    OpenPgpCert::from_binary(&rebuild(&body)),
+                    Err(CryptoError::Malformed)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignorable_packets_preserve_the_statement_and_certificate_revocation() {
+        use pgp::types::Tag;
+        let bytes = dearmor(&fixture("openpgp-cert-revoked.asc"));
+        let (prefix, _, _) = split_packet(&bytes, Tag::Signature);
+        let key = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
+        let sig = dearmor(&fixture("openpgp-sig-primary.asc"));
+        for extra in [packet(10, b"PGP"), packet(50, &[1]), packet(61, &[2])] {
+            let with_extra = [prefix, &extra, &bytes[prefix.len()..]].concat();
+            let revoked = OpenPgpCert::from_binary(&with_extra).unwrap();
+            assert_eq!(revoked.subkey_fingerprints(), key.subkey_fingerprints());
+            assert_eq!(
+                revoked.signing_key_expiry(&key.fingerprint()),
+                Err(CryptoError::VerificationFailed)
+            );
+            let text = armor("PGP SIGNATURE", &[extra.as_slice(), &sig].concat());
+            verify_openpgp_detached(
+                &key,
+                &key.fingerprint(),
+                CONTROLLER_TEST,
+                &statement(),
+                &text,
+            )
+            .unwrap();
+        }
+        let unknown = packet(39, &[1]);
+        assert!(matches!(
+            OpenPgpCert::from_binary(&[bytes, unknown.clone()].concat()),
+            Err(CryptoError::Malformed)
+        ));
+        assert_eq!(
+            verify_openpgp_detached(
+                &key,
+                &key.fingerprint(),
+                CONTROLLER_TEST,
+                &statement(),
+                &armor("PGP SIGNATURE", &[sig, unknown].concat())
+            ),
+            Err(CryptoError::Malformed)
+        );
+    }
+
+    #[test]
+    fn unknown_subkey_version_leaves_known_subkeys_and_revocation_intact() {
+        let bytes = dearmor(&fixture("openpgp-cert-revoked.asc"));
+        let original = OpenPgpCert::from_binary(&bytes).unwrap();
+        for tag in [pgp::types::Tag::PublicSubkey, pgp::types::Tag::Signature] {
+            let (before, _, _) = split_packet(&bytes, tag);
+            for version in [5, 42] {
+                let extra = packet(14, &[version, 0x66, 0, 0, 0, 8, 0, 0, 0, 4, 1, 2, 3, 4]);
+                let cert =
+                    OpenPgpCert::from_binary(&[before, &extra, &bytes[before.len()..]].concat())
+                        .unwrap();
+                assert_eq!(cert.subkey_fingerprints(), original.subkey_fingerprints());
+                assert_eq!(
+                    cert.signing_key_expiry(&original.fingerprint()),
+                    Err(CryptoError::VerificationFailed)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn armor_spacing_is_harmless_but_two_certificates_are_ambiguous() {
+        let key = dearmor(&fixture("openpgp-cert.asc"));
+        let cert = OpenPgpCert::from_binary(&key).unwrap();
+        let sig = dearmor(&fixture("openpgp-sig-primary.asc"));
+        let mut text = armor("PGP SIGNATURE", &sig);
+        text.insert_str(text.find("\n\n").unwrap() + 12, " \t ");
+        verify_openpgp_detached(
+            &cert,
+            &cert.fingerprint(),
+            CONTROLLER_TEST,
+            &statement(),
+            &text,
+        )
+        .unwrap();
+        let pair = [key, dearmor(&fixture("openpgp-cert-rsa3072.asc"))].concat();
+        assert!(matches!(
+            OpenPgpCert::from_armored(&armor("PGP PUBLIC KEY BLOCK", &pair)),
+            Err(CryptoError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn one_openpgp_object_must_not_hide_more_data() {
+        let key = fixture("pgp-021/ed25519-cert.asc");
+        let sig = fixture("pgp-021/ed25519-sig.asc");
+        let cert = OpenPgpCert::from_armored(&key).unwrap();
+        let signature = dearmor(&sig);
+        for text in [
+            format!("{sig}extra"),
+            armor("PGP SIGNATURE", &signature.repeat(2)),
+        ] {
+            assert_eq!(
+                verify_openpgp_detached(
+                    &cert,
+                    &cert.fingerprint(),
+                    CONTROLLER_TEST,
+                    &statement(),
+                    &text
+                ),
+                Err(CryptoError::Malformed)
+            );
+        }
+        let mut packets = dearmor(&key);
+        // Public subkey packet with an empty body.
+        packets.extend_from_slice(&[0xce, 0]);
+        for text in [
+            format!("{key}extra"),
+            armor("PGP PUBLIC KEY BLOCK", &packets),
+        ] {
+            assert!(matches!(
+                OpenPgpCert::from_armored(&text),
+                Err(CryptoError::Malformed)
+            ));
+        }
+    }
+
+    #[test]
+    fn pgp_021_requires_a_valid_binding() {
+        for name in ["missing", "wrong"] {
+            let mut key = dearmor(&fixture(&format!("pgp-021/{name}-cert.asc")));
+            if name == "wrong" {
+                // Damage only the direct-key signature, leaving the detached signature intact.
+                *key.last_mut().unwrap() ^= 1;
+            }
+            let cert = OpenPgpCert::from_armored(&armor("PGP PUBLIC KEY BLOCK", &key)).unwrap();
+            let signature = fixture(&format!("pgp-021/{name}-sig.asc"));
+            assert_eq!(
+                verify_openpgp_detached(
+                    &cert,
+                    &cert.fingerprint(),
+                    CONTROLLER_TEST,
+                    &statement(),
+                    &signature
+                ),
+                Err(CryptoError::VerificationFailed),
+                "{name}"
+            );
+        }
+    }
+
+    fn historical(name: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/tests/fixtures/pgp-021/{name}.pgp",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    fn with_direct_signature(cert: &[u8], signature: &[u8]) -> Vec<u8> {
+        let (primary, _, _) = split_packet(cert, pgp::types::Tag::UserId);
+        [primary, signature, &cert[primary.len()..]].concat()
+    }
+
+    #[test]
+    fn primary_revocation_survives_every_packet_boundary_and_trust() {
+        use pgp::packet::PacketParser;
+        let full = historical("full");
+        let revocation = historical("revocation");
+        let trust = packet(12, &[0]);
+        let original = OpenPgpCert::from_binary(&full).unwrap();
+        let signer = &original.subkey_fingerprints()[0];
+        let statement_sig = armor("PGP SIGNATURE", &historical("subkey-sig"));
+        let mut tail = full.as_slice();
+        loop {
+            let prefix = &full[..full.len() - tail.len()];
+            for gap in [&[][..], trust.as_slice()] {
+                let bytes = [prefix, gap, &revocation, tail].concat();
+                let cert = OpenPgpCert::from_binary(&bytes).unwrap();
+                assert_eq!(cert.subkey_fingerprints(), original.subkey_fingerprints());
+                assert_eq!(
+                    cert.signing_key_expiry(&original.fingerprint()),
+                    Err(CryptoError::VerificationFailed)
+                );
+                assert_eq!(
+                    verify_openpgp_detached(
+                        &cert,
+                        signer,
+                        CONTROLLER_TEST,
+                        &statement(),
+                        &statement_sig
+                    ),
+                    Err(CryptoError::VerificationFailed)
+                );
+                assert_eq!(
+                    cert.encryption_subkey(UNIX_EPOCH),
+                    Err(CryptoError::VerificationFailed)
+                );
+                assert_eq!(
+                    cert.into_public_key().details.revocation_signatures.len(),
+                    1
+                );
+            }
+            if tail.is_empty() {
+                break;
+            }
+            tail = PacketParser::new(tail)
+                .next_owned()
+                .unwrap()
+                .unwrap()
+                .skip()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn unrelated_trailing_primary_revocation_is_refused() {
+        let mut bytes = dearmor(&fixture("openpgp-cert.asc"));
+        bytes.extend(historical("revocation"));
+        assert!(matches!(
+            OpenPgpCert::from_binary(&bytes),
+            Err(CryptoError::OpenPgpUnassignedRevocation)
+        ));
+    }
+
+    #[test]
+    fn pgp_021_user_id_binds_signing_and_encryption_subkeys_until_revocation() {
+        use pgp::types::KeyDetails;
+        let bytes = historical("full");
+        let cert = OpenPgpCert::from_binary(&bytes).unwrap();
+        let [signing, encryption] = cert.subkey_fingerprints().try_into().unwrap();
+        let signature = armor("PGP SIGNATURE", &historical("subkey-sig"));
+        verify_openpgp_detached(&cert, &signing, CONTROLLER_TEST, &statement(), &signature)
+            .unwrap();
+        assert_eq!(cert.encryption_subkey(UNIX_EPOCH), Ok((encryption, None)));
+        let revocation = historical("revocation");
+        let compromised = cert
+            .verify_revocation(&signing, &armor("PGP SIGNATURE", &revocation))
+            .unwrap();
+        let key = cert.into_public_key();
+        assert_eq!(key.details.users.len(), 1);
+        let created = u64::from(key.primary_key.created_at().as_secs());
+        assert_eq!(
+            compromised,
+            Some(UNIX_EPOCH + Duration::from_secs(created + 1))
+        );
+        let revoked =
+            OpenPgpCert::from_binary(&with_direct_signature(&bytes, &revocation)).unwrap();
+        assert_eq!(
+            verify_openpgp_detached(
+                &revoked,
+                &signing,
+                CONTROLLER_TEST,
+                &statement(),
+                &signature
+            ),
+            Err(CryptoError::VerificationFailed)
+        );
+        assert_eq!(
+            revoked.encryption_subkey(UNIX_EPOCH),
+            Err(CryptoError::VerificationFailed)
+        );
+    }
+
+    #[test]
+    fn pgp_021_signed_unknown_subpacket_only_invalidates_a_critical_signature() {
+        use pgp::types::KeyDetails;
+        let full = historical("full");
+        // Isolate the primary so no user ID can provide a fallback self-signature.
+        let (primary, _, _) = split_packet(&full, pgp::types::Tag::UserId);
+        let parse =
+            |name| OpenPgpCert::from_binary(&[primary, &historical(name)].concat()).unwrap();
+        let regular = parse("regular");
+        let fingerprint = regular.fingerprint();
+        let expiry = regular.signing_key_expiry(&fingerprint);
+        let key = regular.into_public_key();
+        let created = u64::from(key.primary_key.created_at().as_secs());
+        // Signed one second after creation, with signature lifetimes 0, 60 and 120.
+        assert_eq!(
+            expiry,
+            Ok(Some(UNIX_EPOCH + Duration::from_secs(created + 61)))
+        );
+        assert_eq!(
+            parse("critical").signing_key_expiry(&fingerprint),
+            Err(CryptoError::VerificationFailed)
+        );
+    }
+
+    const SHORT_DIGEST: &str =
+        "The OpenPGP signature digest is too short for the primary key's ECDSA curve.";
+
+    #[test]
+    fn short_digest_self_signatures_and_revocations_are_refused_before_verification() {
+        use pgp::types::Tag;
+        // Exercise the parser's digest policy, not signature validity. Changing the
+        // signed header invalidates the signature. The specific error matters.
+        for (curve, expected, short) in [("p384", 9, 8), ("p521", 10, 9)] {
+            let bytes = dearmor(&fixture(&format!("pgp-021/{curve}-cert.asc")));
+            let cert = OpenPgpCert::from_binary(&bytes).unwrap();
+            let (primary, mut body, _) = split_packet(&bytes, Tag::Signature);
+            assert_eq!(&body[..4], &[4, 0x1f, 19, expected]);
+            body[3] = short;
+            for typ in [0x1f, 0x20] {
+                body[1] = typ;
+                let sig = packet(2, &body);
+                let combined = [primary, &sig, &bytes[primary.len()..]].concat();
+                let error = OpenPgpCert::from_binary(&combined).err().unwrap();
+                assert_eq!(error.to_string(), SHORT_DIGEST, "{curve} {typ}");
+            }
+            let doc = armor("PGP SIGNATURE", &packet(2, &body));
+            let error = cert
+                .verify_revocation(&cert.fingerprint(), &doc)
+                .unwrap_err();
+            assert_eq!(error.to_string(), SHORT_DIGEST, "{curve}");
+        }
+    }
+
+    #[test]
+    fn short_digest_issuer_rules_depend_on_signature_type() {
+        use pgp::types::Tag;
+        // As above, exercise policy before verification. Replace both v4
+        // subpacket areas with either no hints or a foreign issuer key ID.
+        for curve in ["p384", "p521"] {
+            let bytes = dearmor(&fixture(&format!("pgp-021/{curve}-cert.asc")));
+            let (primary, body, _) = split_packet(&bytes, Tag::Signature);
+            let end = |i: usize| i + 2 + usize::from(u16::from_be_bytes([body[i], body[i + 1]]));
+            let values = &body[end(end(4))..];
+            for foreign in [false, true] {
+                for (typ, algorithm) in [
+                    (0x18, 19),
+                    (0x28, 19),
+                    (0x18, 17),
+                    (0x28, 17),
+                    (0x1f, 19),
+                    (0x20, 19),
+                ] {
+                    let mut header = vec![4, typ, algorithm, 8, 0, 0];
+                    if foreign {
+                        header.extend([0, 10, 9, 16, 1, 2, 3, 4, 5, 6, 7, 8]);
+                    } else {
+                        header.extend([0, 0]);
+                    }
+                    header.extend_from_slice(values);
+                    let sig = packet(2, &header);
+                    let bytes = [primary, &sig, &bytes[primary.len()..]].concat();
+                    let result = OpenPgpCert::from_binary(&bytes);
+                    if foreign && typ == 0x1f {
+                        result.unwrap();
+                    } else if foreign && typ == 0x20 {
+                        assert!(matches!(
+                            result,
+                            Err(CryptoError::OpenPgpUnassignedRevocation)
+                        ));
+                    } else {
+                        assert!(
+                            matches!(result, Err(CryptoError::OpenPgpDigestTooShort)),
+                            "{curve} {typ} {algorithm} {foreign}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pgp_021_signatures_keep_their_statement_and_expiry() {
+        for name in [
+            "legacy", "ed25519", "p256", "p384", "p521", "rsa3072", "expiry", "reverse", "zero",
+            "future",
+        ] {
+            let cert =
+                OpenPgpCert::from_armored(&fixture(&format!("pgp-021/{name}-cert.asc"))).unwrap();
+            let signature = fixture(&format!("pgp-021/{name}-sig.asc"));
+            let signer = cert.fingerprint();
+            for (class, expected) in [
+                (CONTROLLER_TEST, Ok(())),
+                (OTHER_CLASS, Err(CryptoError::VerificationFailed)),
+            ] {
+                assert_eq!(
+                    verify_openpgp_detached(&cert, &signer, class, &statement(), &signature),
+                    expected,
+                    "{name}"
+                );
+            }
+            // Both orders of one and two hours, and no limit followed by one hour.
+            // Verification itself is clock-free, including for future and expired keys.
+            let expiry = matches!(name, "expiry" | "reverse" | "zero")
+                .then_some(UNIX_EPOCH + Duration::from_secs(1_700_003_600));
+            assert_eq!(cert.signing_key_expiry(&signer), Ok(expiry), "{name}");
+        }
+    }
+
     #[test]
     fn signatures_by_the_primary_or_a_cross_certified_signing_subkey_verify() {
         let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();

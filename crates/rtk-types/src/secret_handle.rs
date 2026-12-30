@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 /// The words every handle shows when any pass-through (MRA-4) use is allowed (§7.11).
 pub const REVEAL_EQUIVALENT_LABEL: &str = "reveal-equivalent if your agent tries.";
 
+/// What the server can still conceal about a revocation or burn (§7.11, §18.5).
+pub const SECRET_END_NOTICE: &str = "A server can hide a revocation or burn from other devices for up to 72 hours after the maker’s last confirmation (longer with a slow clock), or until expiry if it hides the end from the maker too.";
+
 /// One allowed use as the handle shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HandleUse {
@@ -84,8 +87,16 @@ impl SecretHandle {
         &self.uses
     }
 
-    /// The budget remaining as the custodian last knew it; `None` when the budget mode has
-    /// no count.
+    /// A published count is not evidence of what this custodian can still use (§7.11).
+    pub fn without_budget_evidence(mut self) -> Self {
+        if self.budget_remaining.take().is_some() {
+            self.labels.push("remaining uses not known".to_owned());
+        }
+        self
+    }
+
+    /// The budget remaining as the custodian last knew it. Unknown counts carry a label
+    /// to distinguish them from policies with no count.
     pub fn budget_remaining(&self) -> Option<u64> {
         self.budget_remaining
     }

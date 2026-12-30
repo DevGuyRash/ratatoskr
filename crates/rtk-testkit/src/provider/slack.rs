@@ -402,17 +402,17 @@ pub(super) async fn converse(
             .filter(|envelope| !sent.contains(&envelope.id))
             .cloned()
             .collect();
+        // Check after taking the snapshot. A wake for a later message can
+        // race the disconnect, but that message belongs to the next socket.
+        if dropped.has_changed().unwrap_or(true) {
+            break;
+        }
         for envelope in unsent {
             socket.send(text(&envelope.frame)).await.ok()?;
             sent.insert(envelope.id);
         }
         tokio::select! {
-            _ = dropped.changed() => {
-                let goodbye = json!({"type": "disconnect", "reason": "refresh_requested"});
-                let _ = socket.send(text(&goodbye)).await;
-                let _ = socket.close(None).await;
-                return None;
-            }
+            _ = dropped.changed() => break,
             event = events.recv() => {
                 event.ok()?;
             }
@@ -431,4 +431,8 @@ pub(super) async fn converse(
             }
         }
     }
+    let goodbye = json!({"type": "disconnect", "reason": "refresh_requested"});
+    let _ = socket.send(text(&goodbye)).await;
+    let _ = socket.close(None).await;
+    None
 }

@@ -1,0 +1,200 @@
+//! OPAQUE backup retrieval over the pinned organization connection (§4.11, §7.9).
+//! The OPAQUE export key protects the complete portable file, including its plan.
+//! The server has the session key but never receives the export key or passphrase.
+use super::super::{OpaqueOperation as Op, domain};
+use super::{
+    AuthorityResponse as Response, Client, DaemonResult as Result, EndpointRuntime, Error,
+};
+use rtk_authority::{OpaquePurpose::BackupRetrieval, OpaqueRegistration, OpaqueRegistrationUpload};
+use rtk_crypto::{
+    AeadKey, AeadNonce, KeyStore, OpaqueClientLogin, OpaqueClientRegistration, OsRng, Passphrase,
+    sha256,
+};
+use rtk_proto::Signed;
+use rtk_types::{DurationMs, Outcome, PrincipalId};
+use zeroize::Zeroizing;
+
+fn wrapping_key(export: &rtk_crypto::OpaqueSecret, principal: PrincipalId) -> Result<AeadKey> {
+    let mut key = Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        principal.as_bytes(),
+        export.as_ref(),
+        b"ratatoskr.backup.opaque/1",
+        key.as_mut(),
+    )
+    .map_err(domain)?;
+    Ok(AeadKey::from_bytes(key))
+}
+
+async fn exchange(client: &Client, op: Op, private: Option<&[u8]>) -> Result<Response> {
+    match client.call(op, private).await {
+        Ok((reply, None)) => Ok(reply),
+        Ok(_) => Err(Error::malformed("unexpected private backup reply")),
+        Err(failure) => Err(backup_failure(failure)),
+    }
+}
+
+fn backup_failure(failure: super::AuthorityFailure) -> Error {
+    if let Some(wait) = failure.retry_after {
+        let seconds = wait.as_millis().div_ceil(1000);
+        return Error::Explained {
+            outcome: failure.outcome,
+            reason: format!(
+                "The organization's backup service is busy. Try again in {seconds} seconds."
+            ),
+        };
+    }
+    Error::refused(failure.outcome, "the organization's OPAQUE backup service")
+}
+
+pub(crate) async fn store(
+    runtime: &EndpointRuntime,
+    phrase: Passphrase,
+    bytes: &[u8],
+) -> Result<()> {
+    use rand_core::RngCore;
+    if bytes.len() + rtk_crypto::AEAD_NONCE_LEN + rtk_crypto::AEAD_TAG_LEN
+        > rtk_authority::MAX_ENCRYPTED_BACKUP
+    {
+        return Err(Error::refused(
+            Outcome::Overloaded,
+            "the authority holds up to 960 KiB including encryption. Choose less history or keep the file locally",
+        ));
+    }
+    let client = Client::new(runtime.enrollment()?)?;
+    let principal = runtime.principal();
+    let device = runtime.device();
+    let expiry = runtime
+        .endpoint()
+        .now()
+        .saturating_add(DurationMs::from_mins(4));
+    let signer = runtime
+        .identity_keys()?
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .map_err(domain)?
+        .ok_or_else(|| Error::denied("the backup needs this device's signature"))?;
+    let (state, request) = OpaqueClientRegistration::start(&mut OsRng, &phrase).map_err(domain)?;
+    let registration = Signed::sign(
+        OpaqueRegistration {
+            principal,
+            device,
+            purpose: BackupRetrieval,
+            request,
+            expiry,
+        },
+        &signer,
+    )
+    .map_err(domain)?;
+    let Response::OpaqueMessage {
+        login: None,
+        response,
+        ..
+    } = exchange(&client, Op::Register(registration), None).await?
+    else {
+        return Err(Error::malformed("OPAQUE registration"));
+    };
+    let (record, export) = tokio::task::spawn_blocking(move || {
+        state
+            .finish(&mut OsRng, &phrase, &response)
+            .map(|(record, key)| (Zeroizing::new(record), key))
+    })
+    .await
+    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "OPAQUE registration"))?
+    .map_err(domain)?;
+    let iv = AeadNonce::random(&mut OsRng);
+    let mut encrypted = iv.0.to_vec();
+    encrypted.extend(
+        wrapping_key(&export, principal)?
+            .seal(&iv, principal.as_bytes(), bytes)
+            .map_err(domain)?,
+    );
+    let mut nonce = [0; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let authorization = Signed::sign(
+        OpaqueRegistrationUpload {
+            principal,
+            device,
+            purpose: BackupRetrieval,
+            expiry,
+            nonce,
+            record_digest: sha256(&record),
+            backup_digest: Some(sha256(&encrypted)),
+        },
+        &signer,
+    )
+    .map_err(domain)?;
+    let upload = Op::Upload {
+        authorization,
+        encrypted_backup: Some(encrypted),
+    };
+    match exchange(&client, upload, Some(&record)).await? {
+        Response::Done => Ok(()),
+        _ => Err(Error::malformed("OPAQUE backup receipt")),
+    }
+}
+
+pub(crate) async fn fetch(
+    runtime: &EndpointRuntime,
+    phrase: Passphrase,
+) -> Result<(Zeroizing<Vec<u8>>, Passphrase)> {
+    let principal = runtime.principal();
+    let client = Client::new(runtime.enrollment()?)?;
+    let (state, request) = OpaqueClientLogin::start(&mut OsRng, &phrase).map_err(domain)?;
+    let login = Op::Login {
+        principal,
+        purpose: BackupRetrieval,
+        request,
+    };
+    let Response::OpaqueMessage {
+        login: Some(id),
+        response,
+        ..
+    } = exchange(&client, login, None).await?
+    else {
+        return Err(Error::malformed("OPAQUE challenge"));
+    };
+    let (proof, export, phrase) = tokio::task::spawn_blocking(move || {
+        state
+            .finish(&phrase, &response)
+            .map(|(proof, _, export)| (Zeroizing::new(proof), export, phrase))
+    })
+    .await
+    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "OPAQUE login"))?
+    .map_err(|_| {
+        Error::refused(
+            Outcome::DecryptFailed,
+            "this passphrase did not open an authority backup",
+        )
+    })?;
+    let Response::OpaqueAccess {
+        principal: owner,
+        purpose: BackupRetrieval,
+        encrypted_backup: Some(bytes),
+        ..
+    } = exchange(&client, Op::FinishBackup(id), Some(&proof)).await?
+    else {
+        return Err(Error::malformed("OPAQUE backup"));
+    };
+    if owner != principal || bytes.len() > rtk_authority::MAX_ENCRYPTED_BACKUP {
+        return Err(Error::malformed("OPAQUE backup"));
+    }
+    let (nonce, ciphertext) = bytes
+        .split_first_chunk()
+        .ok_or_else(|| Error::malformed("OPAQUE backup"))?;
+    let file = wrapping_key(&export, principal)?
+        .open(&AeadNonce(*nonce), principal.as_bytes(), ciphertext)
+        .map_err(domain)?;
+    Ok((file, phrase))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_backup_refusal_reports_the_remaining_account_wait() {
+        let mut failure = super::super::AuthorityFailure::of(Outcome::Overloaded);
+        failure.retry_after = Some(DurationMs::from_millis(12_001));
+        let err = backup_failure(failure);
+        assert!(err.to_string().contains("13 seconds"));
+    }
+}

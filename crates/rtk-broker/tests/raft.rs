@@ -97,11 +97,21 @@ impl Drop for Gate {
     }
 }
 
+#[cfg(unix)]
+fn signal(signal: &str, broker: &Process) {
+    let sent = std::process::Command::new("kill")
+        .args([signal, &broker.child.id().unwrap().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
 fn private_space(creator: &Identity) -> SpaceCreate {
     SpaceCreate {
         space: SpaceId::from_bytes(random16()),
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(creator.principal),
+        retention: None,
     }
 }
 
@@ -193,6 +203,20 @@ async fn cluster(env: Env) {
     create_when_led(&mut first, &create, "Raft establishes a majority").await;
     add_members(&mut first, space, 0, &[&successor]).await;
     let mut before = send_text(&mut first, space, 1, b"before partition").await;
+    // The three share one store, so one that says nothing has no space that the others do not know
+    // (§13.9).
+    let missing = CursorRead {
+        space: SpaceId::from_bytes(random16()),
+        after: rtk_types::Seq(0),
+        max: 1,
+    };
+    #[cfg(unix)]
+    {
+        signal("-STOP", &brokers[2]);
+        let answer = first.call(&missing).await;
+        signal("-CONT", &brokers[2]);
+        assert_eq!(refused(&answer), Outcome::NotFound);
+    }
     first_gate.partition();
     second_gate.partition();
     let partitioned = tokio::time::Instant::now();
@@ -284,12 +308,7 @@ async fn cluster(env: Env) {
         "the restarted member rejoins the quorum",
     )
     .await;
-    // The three share one store, so the stopped one has no space that the others do not know (§13.9).
-    let missing = CursorRead {
-        space: SpaceId::from_bytes(random16()),
-        after: rtk_types::Seq(0),
-        max: 1,
-    };
+    // Nor has one that is stopped.
     assert_eq!(refused(&next.call(&missing).await), Outcome::NotFound);
     let (holder, author, latest) = match regained {
         Some(accepted) => (&mut restarted, &owner, accepted),

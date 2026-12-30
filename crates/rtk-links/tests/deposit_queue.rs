@@ -43,7 +43,10 @@ macro_rules! both_backends {
                     key: &key,
                     compute: pool(),
                 };
-                tokio::time::timeout(Duration::from_secs(60), async $body)
+                // The bound that the broker sets around a request. Without one each call to the store
+                // sets its own of 25 ms (§13.4), and on a slow machine that answers in its place.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                rtk_links::serving::lookup_until(deadline, async $body)
                     .await
                     .expect("nothing about a deposit waits inside the store");
             }
@@ -343,6 +346,8 @@ both_backends!(
                 let header = Signed::sign(header, &signer()).unwrap();
                 let annotation = rtk_proto::DeliveryAnnotation {
                     wake_window: None,
+                    readmitted: None,
+                    claim_exhausted: false,
                     space: space(),
                     seq: Seq(9),
                     generation: Generation(1),

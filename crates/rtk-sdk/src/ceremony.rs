@@ -41,11 +41,7 @@ pub enum TypedDecision {
     /// CER-6b for newly declared plaintext recipients, bound to the sequenced change.
     EgressExpansion {
         space: SpaceId,
-        sequence: rtk_types::Seq,
-        destinations: std::collections::BTreeMap<
-            rtk_labels::inventory::DestinationId,
-            rtk_labels::inventory::Destination,
-        >,
+        changes: Vec<crate::EgressGrowth>,
     },
     /// An outgoing invitation is a proposal; it carries no Welcome or group key.
     OutgoingInvitation {
@@ -252,6 +248,12 @@ pub struct GrowthDecision {
 /// Joining a space whose invitation waits in the airlock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirlockDecision {
+    /// Archive mode bound to the signed invitation, distinct from member re-sharing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// A partner is already present according to the signed invitation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_with_partner: bool,
     /// Pinned from the signed invitation, absent for home and older proposals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreign_sequencer: Option<rtk_proto::BrokerId>,
@@ -361,6 +363,29 @@ fn render_disputed(members: &BTreeSet<PrincipalId>) -> String {
     text
 }
 
+fn invitation_route(
+    text: &mut String,
+    shared: bool,
+    inviter: &crate::Who,
+    foreign: Option<rtk_proto::BrokerId>,
+) {
+    if let Some(id) = foreign {
+        text.push_str(&crate::operator_labels::exposure(true, id));
+        text.push('\n');
+    } else if shared || (!inviter.same_org && inviter.credential.is_some()) {
+        if shared {
+            text.push_str("The inviter shares this space with a partner organization. ");
+        }
+        // The inviter can live across the link even when this server
+        // sequences the space. Two organizations can also share one server.
+        text.push_str("When sharing across servers, both operators handle traffic. ");
+        text.push_str(crate::PARTNER_EXPOSURE);
+        text.push(' ');
+        text.push_str(crate::GUEST_ROUTE);
+        text.push('\n');
+    }
+}
+
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
@@ -373,18 +398,20 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::CallRecording(value) => {
             text.push_str(&format!("Record the call announced at sequence {} in space {}. Recorder: {}. Plaintext destination: {} (this endpoint's disk). Every participant is notified before recording starts. Call media is unproven in this build.\n", value.announcement.seq.0, value.announcement.space, value.recorder, value.destination.name));
         }
-        TypedDecision::EgressExpansion {
-            space,
-            sequence,
-            destinations,
-        } => {
-            text.push_str(&format!("Resume sending to space {space} after its new destinations were declared at sequence {}:\n", sequence.0));
-            for destination in destinations.values() {
-                text.push_str(&format!(
-                    "+ {} ({:?})\n",
-                    destination.display_name(),
-                    destination.placement
-                ));
+        TypedDecision::EgressExpansion { space, changes } => {
+            text.push_str(&format!(
+                "Resume sending to space {space} after these changes:\n"
+            ));
+            for change in changes {
+                text.push_str(&change.describe());
+                if change.added.values().any(|d| {
+                    matches!(
+                        d.kind,
+                        rtk_labels::inventory::DestinationKind::Bridge { .. }
+                    )
+                }) {
+                    text.push_str("To opt in separately, use rtk consent bridge-opt-in. This confirmation does not opt you in.\n");
+                }
             }
             text.push_str("Declarations are statements by members, not verified facts.\n");
         }
@@ -392,6 +419,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             let i = &invitation.statement;
             text.push_str(&format!("Principal {} proposes that principal {} join space {}. No Welcome or group key is created until the recipient's endpoint signs join consent. Policy generation: {}. Membership kind: {:?}.\n", i.inviter, i.invitee, i.space, i.policy.generation.0, i.policy.kind));
             text.push_str(&transparent_notice(&i.policy));
+            if let Some(warning) = crate::archive_warning(&i.group.history) {
+                text.push_str(warning);
+                text.push('\n');
+            }
         }
         TypedDecision::SpaceFork {
             sources,
@@ -401,6 +432,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         } => {
             text.push_str("Create a separately keyed derived space from the following immutable sources. Scoped project and declassify authority, authors' derivative consent, and an approval of the complete destination and selection are required before any content is copied.\n");
             text.push_str(&render_sources(sources));
+            if let Some(warning) = crate::archive_warning(&group.history) {
+                text.push_str(warning);
+                text.push('\n');
+            }
             text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
             text.push_str(&transparent_notice(policy));
         }
@@ -509,10 +544,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
         }
         TypedDecision::AirlockAsk(airlock) => {
-            if let Some(id) = airlock.foreign_sequencer {
-                text.push_str(&crate::operator_labels::exposure(true, id));
-                text.push('\n');
-            }
+            invitation_route(
+                &mut text,
+                airlock.shared_with_partner,
+                &airlock.inviter,
+                airlock.foreign_sequencer,
+            );
             if let crate::SpaceKind::BridgedPair {
                 bridge,
                 platform,
@@ -521,6 +558,9 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             } = &airlock.policy.kind
             {
                 let shown = crate::platform_display(platform)?;
+                if !airlock.inviter.same_org {
+                    text.push_str(&format!("The invitation comes from {}.\n", airlock.inviter));
+                }
                 // The person's answers cross only if they agree to that, and this is where they do.
                 text.push_str(&format!(
                     "{platform_user:?} on {shown} asks to talk with you through bridge {bridge}, in space {}. The bridge operator and {shown} read everything here.\n\
@@ -529,7 +569,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 ));
             } else {
                 text.push_str(&format!("Who asks: {}.\n", airlock.inviter));
-                text.push_str(&if airlock.direct {
+                text.push_str(&if let crate::SpaceKind::Direct { peer } = &airlock.policy.kind
+                    && airlock.inviter.principal == proposal.principal
+                {
+                    let peer = if *peer == proposal.principal { airlock.policy.creator } else { *peer };
+                    format!("Another device of yours asks this device to join your direct space {} with {peer}.\n", airlock.space)
+                } else if airlock.direct {
                     format!(
                         "They ask to open a direct space {} with you, locked to you and them.\n",
                         airlock.space
@@ -547,7 +592,14 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     "Messages sent before you join may be shown to you, and later members may be shown yours."
                 }
             ));
-            if !airlock.direct && airlock.policy.policy.floor.without_separation() {
+            if airlock.archived {
+                text.push_str(crate::space_archive::WARNING);
+                text.push('\n');
+            }
+            if airlock.policy.kind == crate::SpaceKind::Group {
+                text.push_str(&crate::space::controller_label(&airlock.policy));
+                text.push('\n');
+            } else if !airlock.direct && airlock.policy.policy.floor.without_separation() {
                 text.push_str(crate::space::WITHOUT_SEPARATION);
                 text.push('\n');
             }
@@ -556,10 +608,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
         TypedDecision::IntroductionAccept(intro) => {
-            if let Some(id) = intro.foreign_sequencer {
-                text.push_str(&crate::operator_labels::exposure(true, id));
-                text.push('\n');
-            }
+            invitation_route(&mut text, false, &intro.sender, intro.foreign_sequencer);
             text.push_str(&format!(
                 "Who asks: {}.\nThey share no space with you, and propose a direct space {} with \
                  you, locked to you and them.\nAccept the introduction?\n",
@@ -579,12 +628,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 (None, true) => "This device's own copy of the space was not stopped. Whether to go on with these members is your decision.\n".into(),
             });
             text.push_str(&render_disputed(&recovery.disputed));
-            if let Some(excluded) = plan.excluded {
+            for &excluded in &plan.excluded {
                 text.push_str(&format!(
                     "Principal {excluded} stays out and can't be invited to the new space.\n"
                 ));
                 if recovery.named != Some(excluded) {
-                    text.push_str(if recovery.proven {
+                    text.push_str(if recovery.proven.contains(&excluded) {
                         "The proposer sent two statements signed by them that can't both be true. This device checked that.\n"
                     } else {
                         "Only the proposer says that they conflicted. This device has no evidence of it.\n"
@@ -608,7 +657,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
             let policy = &plan.template.policy;
             text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nSettings do not carry over: the old space's retention limits, approval threshold, declared moderator and how recently members must have compared their views return to what the template says, and its owner sets them again.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
-            text.push_str("The old space stays stopped. No role, grant, approval, claim, effect key or message key carries over.\n");
+            text.push_str("The old space stays as it is. No role, grant, emergency stop, approval, claim, effect key or message key carries over: raise a stop again in the new space if it still has to hold.\n");
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
             text.push_str(&format!(
@@ -625,7 +674,8 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::AcknowledgeRegression(lost) => {
             let since = "The broker was restored from an older state, or withholds part of its record. Since this was found, this device started no work with outside effects through it";
             text.push_str(&match lost.space {
-                Some(space) => format!("The broker's record of space {space} ends at sequence {}, and this device holds the space up to sequence {}. {since}, and sent nothing in this space.\nStart such work through this broker again? This space can't go on here: the broker would give whatever is sent next a position this device already holds. What you send in it waits on this device, and goes out only if the broker gets its record back. Otherwise go on with its members in a new space.\n", lost.broker, lost.held),
+                Some(space) if lost.only_told() => format!("The broker says that it was restored from an older state and lost messages of space {space}, which other members may have. This device has nothing up to sequence {} that it lacks. Since then this device started no work with outside effects through the broker, and sent nothing in this space.\nStart such work through this broker again? This space takes nothing new, from nobody, until the broker has its record back. What you send there waits here. Otherwise go on with its members in a new space.\n", lost.held),
+                Some(space) => format!("The broker reported that space {space} ended at sequence {}. This device has evidence that the space reached up to sequence {}. {since}, and sent nothing in this space.\nStart such work through this broker again? The broker could reuse the missing positions for different messages. What you send in this space waits here, and new messages of others are not shown there, until this device can verify that the original record is back. Otherwise go on with its members in a new space.\n", lost.broker, lost.held),
                 None => format!("The broker's record of this device is at state generation {}, and this device is at {}. {since}, and sent nothing in any space.\nWork through this broker again? It is told of this device's present state. A space the broker lost part of asks on its own.\n", lost.broker, lost.held),
             });
         }
@@ -1093,26 +1143,24 @@ pub(crate) fn separated_device(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
-    separated_device_at(ctx, principal, device, ctx.now)
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
+        .filter(|p| p.principal == principal)
+        .ok_or(Outcome::SeparationRequired)?;
+    check_separation(ctx, &posture)
 }
 
-/// A decision replayed after the posture expired was made at the confirmation time.
-pub(crate) fn separated_device_at(
-    ctx: &Ctx<'_>,
-    principal: PrincipalId,
-    device: DeviceId,
-    at: Timestamp,
-) -> Result<()> {
+/// Apply the same separation and custody rules to a verified declaration,
+/// whether it came from the local store or accompanied a recorded decision.
+pub(crate) fn check_separation(ctx: &Ctx<'_>, posture: &crate::MemberPosture) -> Result<()> {
+    let principal = posture.principal;
+    let device = posture.device;
     let refused = || SdkError::Outcome(Outcome::SeparationRequired);
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, at)?
-        .filter(|p| p.principal == principal)
-        .ok_or_else(refused)?;
     if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
         return Err(refused());
     }
     if posture.issued.is_some() {
         let facts = crate::facts::load(ctx.tx, principal)?.ok_or_else(refused)?;
-        let set = crate::declaration::set_of(ctx.tx, &facts, &posture)?.ok_or_else(refused)?;
+        let set = crate::declaration::set_of(ctx.tx, &facts, posture)?.ok_or_else(refused)?;
         let (records, active) = crate::identity_journal::custody(ctx, principal)?;
         if !records.decides(device, &set, &active) {
             return Err(refused());

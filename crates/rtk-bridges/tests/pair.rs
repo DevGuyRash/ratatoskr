@@ -36,7 +36,7 @@ fn dan() -> Account {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_called_direct() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let mut s = Scenario::new().await;
     let registration = s.adopted().await;
     let bridge = s.member.principal;
     let started = s
@@ -180,6 +180,127 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
         .find(|body| body["text"] == "hello Dan")
         .expect("the opted-in counterpart's message reaches the platform user");
     assert_eq!(to_dan["channel"], "U-dan");
+    let root = format!("post-{}", s.fake.count());
+    let second = s
+        .bridge
+        .start_talking(
+            &registration,
+            dan(),
+            s.carol.principal,
+            s.world.pki.template(SpaceTemplate::Team),
+            false,
+        )
+        .await
+        .unwrap()
+        .registration
+        .unwrap();
+    s.base.restart_bridge();
+    let reader = s.bridge.registration(second).await.unwrap();
+    let reply = s
+        .slack_delivery(
+            "after-restart",
+            serde_json::json!({
+                "user":"U-dan", "channel_type":"im", "channel":"D-42", "ts":"reply-ts",
+                "thread_ts":root, "text":"answer to Bob"
+            }),
+        )
+        .await;
+    assert!(
+        s.bridge
+            .ingest_event(&reader, Inbound::Event(reply), &NoFiles, &*s.m)
+            .await
+            .unwrap()
+    );
+    // An unknown root never defaults to the reader.
+    let unknown = s
+        .slack_delivery(
+            "lost-root",
+            serde_json::json!({
+                "user":"U-dan", "channel_type":"im", "channel":"D-42", "ts":"new-ts",
+                "thread_ts":"not-seen", "text":"unplaced"
+            }),
+        )
+        .await;
+    assert!(matches!(
+        s.bridge
+            .ingest_event(&reader, Inbound::Event(unknown), &NoFiles, &*s.m)
+            .await,
+        Err(rtk_bridges::Error(Outcome::TargetMismatch))
+    ));
+    for (id, expected) in [(pair_registration.config().id, true), (second, false)] {
+        assert_eq!(
+            s.member
+                .endpoint
+                .ingest_receipt(id, "after-restart".into())
+                .await
+                .unwrap()
+                .is_some(),
+            expected
+        );
+    }
+}
+
+/// Neither the registration reading the connection nor the first pair gets priority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_pairs_for_one_platform_account_refuse_an_unqualified_reply() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let mirror = s.adopted().await;
+    let mut readers = vec![mirror];
+    for counterpart in [s.bob.principal, s.carol.principal] {
+        let pair = s
+            .bridge
+            .start_talking(
+                &readers[0],
+                dan(),
+                counterpart,
+                s.world.pki.template(SpaceTemplate::Team),
+                false,
+            )
+            .await
+            .unwrap();
+        readers.push(
+            s.bridge
+                .registration(pair.registration.unwrap())
+                .await
+                .unwrap(),
+        );
+    }
+    assert_ne!(readers[1].config().space, readers[2].config().space);
+    // Choosing a registration at the SDK handoff cannot bypass the refusal.
+    let event = s
+        .slack_event("unrouted", "U-dan", "U-dan", "ts-unrouted", "private reply")
+        .await;
+    let taken = s
+        .bridge
+        .ingest(readers[1].config().id)
+        .accept(&s.member.endpoint, event, "team", s.world.pki.now())
+        .await;
+    assert!(matches!(
+        taken,
+        Err(rtk_bridges::Error(Outcome::TargetMismatch))
+    ));
+    for (index, reader) in readers.iter().enumerate() {
+        let id = format!("ambiguous-{index}");
+        let event = s
+            .slack_event(&id, "U-dan", "U-dan", &id, "private reply")
+            .await;
+        let outcome = s
+            .bridge
+            .ingest_event(reader, Inbound::Event(event), &NoFiles, &*s.m)
+            .await;
+        assert_eq!(outcome.unwrap_err().outcome(), Outcome::TargetMismatch);
+        for pair in &readers[1..] {
+            assert!(
+                s.member
+                    .endpoint
+                    .ingest_receipt(pair.config().id, id.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 }
 
 /// Bob, who lets the bridge of `pair` carry what he says, writes `text` there.
@@ -240,6 +361,7 @@ fn hold(s: &Scenario, spaces: &[rtk_types::SpaceId], from_commit: bool) {
     s.world.held.send_replace(deployment::Held {
         spaces: spaces.to_vec(),
         from_commit,
+        ..Default::default()
     });
 }
 fn let_go(s: &Scenario) {

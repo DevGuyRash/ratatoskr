@@ -144,30 +144,52 @@ async fn daemon_labels_keep_history_and_enforce_signed_destination_policy_after_
     )
     .await;
     let allowed = destination("local model");
-    let approved = policy(
-        &daemon,
-        space,
-        next.generation,
-        SpaceLabelPolicy {
-            approved_destinations: Some(BTreeSet::from([allowed.id])),
-            ..Default::default()
-        },
-    )
-    .await;
-    let declaration = EgressDeclaration {
+    let mut declaration = EgressDeclaration {
         space,
         member: up.principal,
         device: up.device,
-        policy_generation: approved.generation,
+        policy_generation: next.generation,
         issued_at: rtk_env::Clock::now(&rtk_env::SystemClock),
         refresh_interval: DurationMs::from_days(1),
-        destinations: vec![allowed.clone()],
+        destinations: Vec::new(),
         persists_plaintext_to_disk: true,
         user_backup: false,
         backup_includes_custodian_keys: false,
         unmediated_paths: Vec::new(),
         unknown_paths: Vec::new(),
     };
+    // The daemon and the test harness can have different diagnostics builds.
+    // Read the actual local destination before restricting the space.
+    completed(
+        daemon
+            .call::<ops::EgressPublish>(&EgressPublishRequest {
+                space,
+                declaration: Rce::new(&declaration).unwrap(),
+                org_attestation: None,
+            })
+            .await,
+    );
+    let initial = inventory(&daemon, space).await;
+    let recorded = initial.egress_declarations[0].declaration.decode().unwrap();
+    let [logs] = recorded.statement.destinations.as_slice() else {
+        panic!("expected only local diagnostics");
+    };
+    assert_eq!(logs.kind, DestinationKind::Telemetry);
+    assert_eq!(logs.placement, Placement::EndpointLocal);
+    assert_eq!(logs.id, logs.expected_id().unwrap());
+    let approved = policy(
+        &daemon,
+        space,
+        next.generation,
+        SpaceLabelPolicy {
+            approved_destinations: Some(BTreeSet::from([allowed.id, logs.id])),
+            ..Default::default()
+        },
+    )
+    .await;
+    declaration.policy_generation = approved.generation;
+    declaration.issued_at = rtk_env::Clock::now(&rtk_env::SystemClock);
+    declaration.destinations.push(allowed.clone());
     completed(
         daemon
             .call::<ops::EgressPublish>(&EgressPublishRequest {

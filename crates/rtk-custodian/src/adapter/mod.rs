@@ -33,6 +33,7 @@ pub mod shlink;
 pub mod slack_sockets;
 #[cfg(feature = "adapter-ssh")]
 pub mod ssh;
+pub mod twin_review;
 
 #[cfg(feature = "adapter-crypto")]
 pub(crate) mod crypto;

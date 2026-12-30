@@ -392,30 +392,49 @@ async fn preserve(
 pub(super) async fn before_burn(
     operation: OperationId,
     runtime: &EndpointRuntime,
-    message: MessageRef,
+    messages: &[MessageRef],
     keep: Option<bool>,
 ) -> Result<Option<Value>> {
-    let (outcome, reason) = match keep {
-        Some(false) => return Ok(None),
-        Some(true) => match preserve(runtime, message).await? {
-            Ok(_) => return Ok(None),
-            Err(outcome) => (
-                outcome,
-                "PRD §9.4: this message could not be preserved for a report from here; nothing was burned",
-            ),
-        },
-        None => match runtime
+    if messages.is_empty() || keep == Some(false) {
+        return Ok(None);
+    }
+    // An ack can retire both a register value and its replacement. Name every
+    // eligible message before asking for one decision covering the set.
+    let mut offers = Vec::new();
+    for &message in messages {
+        if runtime
             .endpoint()
             .preservable(message)
             .await
             .map_err(domain)?
+            .is_some()
         {
-            None => return Ok(None),
-            Some(_) => (
-                Outcome::Malformed,
-                "PRD §9.4: once this message burns it can no longer be reported. Nothing was burned: repeat the request with `preserve_for_report` true, to keep a copy only the space's moderator can open, or false",
-            ),
-        },
-    };
-    crate::api::reported(operation, outcome, None, Some(reason)).map(Some)
+            offers.push(message);
+        }
+    }
+    if keep == Some(true) {
+        // An explicit preservation request must not silently succeed when
+        // reporting is unavailable. Already sealed reports are idempotent.
+        let requested = if offers.is_empty() { messages } else { &offers };
+        for &message in requested {
+            if let Err(outcome) = preserve(runtime, message).await? {
+                return crate::api::reported(operation, outcome, None, Some(
+                    "PRD §9.4: this message could not be preserved for a report from here; nothing was burned",
+                )).map(Some);
+            }
+        }
+        return Ok(None);
+    }
+    if offers.is_empty() {
+        return Ok(None);
+    }
+    let targets = offers
+        .iter()
+        .map(|m| format!("sequence {}", m.seq.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason = format!(
+        "PRD §9.4: after burning, you cannot report {targets}. Nothing was burned. Repeat with `preserve_for_report` true to keep a moderator-only copy of each listed message, or false to decline."
+    );
+    crate::api::reported(operation, Outcome::Malformed, None, Some(&reason)).map(Some)
 }

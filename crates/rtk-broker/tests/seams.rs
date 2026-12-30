@@ -227,7 +227,12 @@ impl rtk_broker::FrameService for Revocable {
                     }
                     for event in events {
                         after = event.head.position;
-                        if matches!(event.change, rtk_broker::AuthorityChange::Core(rtk_proto::AuthorityEvent::RegistrationRemoved { registration, .. }) if registration.as_bytes() == &id)
+                        if let rtk_broker::AuthorityChange::Core(change) = event.change
+                            && let rtk_proto::AuthorityEvent::RegistrationRemoved {
+                                registration,
+                                ..
+                            } = *change
+                            && registration.as_bytes() == &id
                         {
                             found = Some(event.head.position);
                         }

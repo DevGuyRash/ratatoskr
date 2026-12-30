@@ -152,6 +152,7 @@ pub fn handle_panel(
         carry_assurance(mode).into(),
         CHARGED_SCOPE.into(),
         count_claim(state.counts().mode()).into(),
+        rtk_types::SECRET_END_NOTICE.into(),
     ];
     if state.held_generation() != state.generation() {
         labels.push(format!(

@@ -25,6 +25,12 @@ impl SqliteJournalStore {
             database: Database::open(Some(path.as_ref()), migrate)?,
         })
     }
+    /// §5.1. Like [`crate::SqlitePrimaryStore::open_observed`], for a local journal.
+    pub fn open_observed(path: &Path, record: &Path) -> StoreResult<(Self, bool)> {
+        let (database, older) = Database::open_observed(path, migrate, record)?;
+        Ok((Self { database }, older))
+    }
+
     pub fn in_memory() -> StoreResult<Self> {
         Ok(Self {
             database: Database::open(None, migrate)?,
@@ -33,6 +39,65 @@ impl SqliteJournalStore {
 }
 
 impl crate::JournalStore for SqliteJournalStore {
+    async fn recovery(&self) -> StoreResult<Option<crate::Recovery>> {
+        self.database
+            .read(|db| {
+                db.query_row(
+                    "SELECT record FROM journal_recovery WHERE id=1",
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+                .map_err(sqlite_error)?
+                .map(|bytes| {
+                    rtk_codec::from_slice(&bytes).map_err(|e| StoreError::Invalid(e.to_string()))
+                })
+                .transpose()
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
+    async fn save_recovery(&self, record: &crate::Recovery) -> StoreResult<()> {
+        let (next, previous) = record.transition()?;
+        self.database
+            .write(Scope::Deployment, move |tx| {
+                let changed = match previous {
+                    None => tx.execute(
+                        "INSERT INTO journal_recovery VALUES(1,?1) ON CONFLICT DO NOTHING",
+                        [next],
+                    ),
+                    Some(old) => tx.execute(
+                        "UPDATE journal_recovery SET record=?1 WHERE id=1 AND record=?2",
+                        params![next, old],
+                    ),
+                }
+                .map_err(sqlite_error)?;
+                if changed != 1 {
+                    return Err(StoreError::Fenced);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
+    async fn holder(&self, scope: Scope) -> StoreResult<Option<BrokerId>> {
+        self.database
+            .read(move |db| {
+                load_holder_tx(db, &encode_scope(scope)?)?
+                    .map(|bytes| {
+                        bytes
+                            .try_into()
+                            .map(BrokerId::from_bytes)
+                            .map_err(|_| StoreError::Invalid("journal holder length".into()))
+                    })
+                    .transpose()
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         self.database
             .read(|db| {
@@ -47,6 +112,59 @@ impl crate::JournalStore for SqliteJournalStore {
                         .map_err(|e| StoreError::Invalid(e.to_string()))
                 })
                 .collect()
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
+    async fn pending_applications(
+        &self,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
+        let start = after.map(encode_scope).transpose()?.unwrap_or_default();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.database
+            .read(move |db| {
+                let mut q = db
+                    .prepare(
+                        "SELECT scope, position FROM journal_pending
+                 WHERE scope > ?1 ORDER BY scope LIMIT ?2",
+                    )
+                    .map_err(sqlite_error)?;
+                let rows = q
+                    .query_map(params![start, limit], |r| {
+                        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .map_err(sqlite_error)?;
+                rows.map(|row| {
+                    let (key, position) = row.map_err(sqlite_error)?;
+                    let scope = rtk_codec::from_slice(&key)
+                        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+                    Ok((scope, Some(i64_u64(position, "journal position")?)))
+                })
+                .collect()
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
+    async fn acknowledge_applications(&self, applied: &[(Scope, u64)]) -> StoreResult<()> {
+        let page = applied.to_vec();
+        self.database
+            .write(Scope::Deployment, move |tx| {
+                let mut delete = tx
+                    .prepare("DELETE FROM journal_pending WHERE scope = ?1 AND position <= ?2")
+                    .map_err(sqlite_error)?;
+                for (scope, position) in page {
+                    delete
+                        .execute(params![
+                            encode_scope(scope)?,
+                            u64_i64(position, "journal position")?
+                        ])
+                        .map_err(sqlite_error)?;
+                }
+                Ok(())
             })
             .await
             .map_err(journal_failure)
@@ -67,6 +185,15 @@ impl crate::JournalStore for SqliteJournalStore {
         scope: Scope,
         position: u64,
         max: usize,
+    ) -> StoreResult<Vec<JournalEntry>> {
+        self.read_page(scope, position, max, usize::MAX).await
+    }
+    async fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        bytes: usize,
     ) -> StoreResult<Vec<JournalEntry>> {
         self.database
             .read(move |guard| {
@@ -95,9 +222,14 @@ impl crate::JournalStore for SqliteJournalStore {
                     })
                     .map_err(sqlite_error)?;
                 let mut entries = Vec::new();
+                let mut remaining = bytes;
                 for row in rows {
                     let (position, generation, prev_hash, dedup_key, body, hash) =
                         row.map_err(sqlite_error)?;
+                    if !entries.is_empty() && body.len() > remaining {
+                        break;
+                    }
+                    remaining = remaining.saturating_sub(body.len());
                     entries.push(decode_entry(
                         scope, position, generation, &prev_hash, &dedup_key, body, &hash,
                     )?);
@@ -177,6 +309,8 @@ impl crate::JournalStore for SqliteJournalStore {
                 {
                     return Ok(());
                 }
+                rtk_env::failpoint!("journal.advance_generation")
+                    .map_err(|_| StoreError::Unavailable)?;
                 let generation_i = u64_i64(generation.0, "generation")?;
                 let position_i = u64_i64(current.position, "journal position")?;
                 let hash = current.hash.0.to_vec();
@@ -278,6 +412,11 @@ impl crate::JournalStore for SqliteJournalStore {
             ],
         )
         .map_err(sqlite_error)?;
+        tx.execute(
+            "INSERT INTO journal_pending(scope,position) VALUES (?1,?2)
+             ON CONFLICT(scope) DO UPDATE SET position=excluded.position",
+            params![key, u64_i64(position, "journal position")?],
+        ).map_err(sqlite_error)?;
         Ok(AppendOutcome::Committed(entry.head()))
 
         }).await.map_err(journal_failure)
@@ -291,13 +430,16 @@ impl crate::JournalStore for SqliteJournalStore {
 fn migrate(connection: &Connection) -> StoreResult<()> {
     connection
         .execute_batch(
-            "CREATE TABLE IF NOT EXISTS journal_heads(
+            "CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1), record BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS journal_heads(
                 scope BLOB PRIMARY KEY NOT NULL,
                 position INTEGER NOT NULL,
                 generation INTEGER NOT NULL,
                 hash BLOB NOT NULL,
                 holder BLOB
             );
+            CREATE TABLE IF NOT EXISTS journal_pending(
+                scope BLOB PRIMARY KEY NOT NULL, position INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS journal_entries(
                 scope BLOB NOT NULL,
                 position INTEGER NOT NULL,

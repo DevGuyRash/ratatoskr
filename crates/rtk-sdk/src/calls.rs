@@ -127,7 +127,37 @@ impl CallCommand {
 pub(crate) fn without_content(name: &str, body: &[u8]) -> bool {
     name == CONTROL && decode(body).is_ok_and(|command| command.without_content())
 }
-fn decode(bytes: &[u8]) -> Result<CallCommand> {
+/// Whether the call control in `body` ends the call, silences somebody or changes how anybody may
+/// speak.
+pub(crate) fn takes_away(body: &[u8]) -> bool {
+    decode(body).is_ok_and(|command| {
+        matches!(
+            command,
+            CallCommand::End { .. } | CallCommand::Mute { .. } | CallCommand::SpeakingMode { .. }
+        )
+    })
+}
+/// The call and the speaking policy of `space` as this device holds them, its media negotiation
+/// included, to go back to ([`restore`]).
+pub(crate) type Kept = (Option<CallSession>, Option<SpeakingPolicy>);
+pub(crate) fn kept(tx: &Tx<'_>, space: SpaceId) -> Result<Kept> {
+    Ok((
+        tx.get(STATE, space.as_bytes())?,
+        tx.get(MODE, space.as_bytes())?,
+    ))
+}
+pub(crate) fn restore(tx: &Tx<'_>, space: SpaceId, (call, mode): &Kept) -> Result<()> {
+    match call {
+        Some(call) => save(tx, call)?,
+        None => tx.delete(STATE, space.as_bytes())?,
+    }
+    match mode {
+        Some(mode) => tx.put(MODE, space.as_bytes(), mode)?,
+        None => tx.delete(MODE, space.as_bytes())?,
+    }
+    tx.delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
+}
+pub(crate) fn decode(bytes: &[u8]) -> Result<CallCommand> {
     Ok(rtk_codec::from_slice_with_limits(
         bytes,
         rtk_codec::Limits {
@@ -970,11 +1000,9 @@ pub(crate) fn confirm_recording(
     }
     let state = load(ctx.tx, decision.announcement.space)?;
     reference(&state, decision.announcement)?;
-    let existing = crate::gateway_inventory::records(ctx, state.call.space())?
-        .into_iter()
-        .find(|d| d.statement.declaration.statement.device == ctx.inner.device)
+    let existing = crate::gateway_inventory::draft(ctx, state.call.space())?
         .ok_or(Outcome::PolicyInputStale)?;
-    let mut declaration = existing.statement.declaration.statement;
+    let mut declaration = existing.declaration;
     if !declaration.destinations.contains(&decision.destination) {
         declaration.destinations.push(decision.destination.clone());
     }
@@ -984,7 +1012,7 @@ pub(crate) fn confirm_recording(
     let inventory = Signed::sign(
         crate::GatewayInventory {
             declaration: Signed::sign(declaration, ctx.inner.keys().signing())?,
-            host_parties: existing.statement.host_parties,
+            host_parties: existing.host_parties,
             org_attestation: None,
         },
         ctx.inner.keys().signing(),
@@ -1118,7 +1146,58 @@ pub(crate) fn label_facts(
     Ok(facts)
 }
 
+const FORWARDING: &str = "call-forwarding-prepared";
+
+fn disclose_forwarding(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    id: CallId,
+    operator: &OperatingParty,
+) -> Result<()> {
+    crate::derivation::disclose_locally(
+        ctx,
+        crate::derivation::LocalDisclosure {
+            space,
+            path: rtk_proto::DisclosurePath::CallForwarding(id.0),
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            // Only encrypted media and metadata go there, never host-readable content.
+            host_operated: false,
+            // The connection lasts for this call. Metadata already seen cannot be recalled.
+            expiry: None,
+            operation: "call-forwarding",
+        },
+        &id,
+        operator,
+    )?;
+    Ok(())
+}
+
 impl Endpoint {
+    /// Record possible exposure before opening an external forwarder's control connection
+    /// (§6.14, §7.10). Use a fresh nonce for this start only.
+    pub async fn prepare_call_forwarder(
+        &self,
+        space: SpaceId,
+        id: CallId,
+        operator: OperatingParty,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            ready(ctx, space)?;
+            space::require_sendable(&space::load(ctx.tx, space)?)?;
+            require_released(ctx, space)?;
+            let principal = ctx.principal()?;
+            let device = ctx.inner.device;
+            if !authority(ctx, space, principal, device)?.start {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            disclose_forwarding(ctx, space, id, &operator)?;
+            // One outstanding start per space. A failed connection leaves its possible
+            // exposure in the ledger, but the next preparation replaces this reservation.
+            ctx.tx.put(FORWARDING, space.as_bytes(), &(id, operator))
+        })
+        .await
+    }
+
     /// Check a call control against the current state, then queue it for the whole roster.
     /// The preview rolls back: acceptance at the sequencer is the commit point.
     pub async fn call_command(
@@ -1185,6 +1264,24 @@ impl Endpoint {
                 .raw()
                 .execute_batch("ROLLBACK TO call_preview; RELEASE call_preview")?;
             preview?;
+            if let CallCommand::Start {
+                id,
+                forwarded_by: Some(operator),
+                ..
+            } = &command
+            {
+                let prepared: Option<(CallId, OperatingParty)> =
+                    ctx.tx.get(FORWARDING, space.as_bytes())?;
+                if prepared
+                    .as_ref()
+                    .is_some_and(|(nonce, party)| nonce == id && party == operator)
+                {
+                    ctx.tx.delete(FORWARDING, space.as_bytes())?;
+                } else {
+                    // Direct SDK callers can announce a forwarder without using the daemon.
+                    disclose_forwarding(ctx, space, *id, operator)?;
+                }
+            }
             queue_control(ctx, space, thread, &command, wake)
         })
         .await
@@ -1424,9 +1521,12 @@ fn content_hold(
         return Ok(Some((outcome, None)));
     }
     let proposal = match crate::outbox::send_gate(ctx, space)? {
-        SendGate::Refused => return Ok(Some((Outcome::PolicyDenied, None))),
+        SendGate::Waiting(Some(text)) => return Err(SdkError::AudienceChanged(space, text)),
+        SendGate::Waiting(None) | SendGate::Refused => {
+            return Ok(Some((Outcome::PolicyDenied, None)));
+        }
         SendGate::Paused(proposal) => Some(proposal),
-        SendGate::Open => crate::egress::hold(ctx, space)?,
+        SendGate::Open => None,
     };
     Ok(proposal.map(|proposal| (Outcome::CeremonyRequired, Some(proposal))))
 }

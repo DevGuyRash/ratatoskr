@@ -105,6 +105,7 @@ async fn delivery(env: Env) {
             space,
             epoch: 0,
             policy: SpacePolicy::new_private(owner.id.principal),
+            retention: None,
         })
         .await;
     open_or_refusal::<SpaceCreated>(&reply).unwrap();
@@ -159,6 +160,7 @@ async fn https_delivery(env: Env) {
         space,
         epoch: 0,
         policy: SpacePolicy::new_private(id.principal),
+        retention: None,
     };
     let subscribe = SessionResume {
         cursors: vec![
@@ -279,6 +281,7 @@ async fn ranking(env: Env) {
                 space,
                 epoch: 0,
                 policy,
+                retention: None,
             })
             .await;
         open_or_refusal::<SpaceCreated>(&reply).unwrap();
@@ -330,6 +333,7 @@ async fn joined(env: Env) {
             space,
             epoch: 0,
             policy: SpacePolicy::new_private(owner.id.principal),
+            retention: None,
         })
         .await;
     open_or_refusal::<SpaceCreated>(&reply).unwrap();

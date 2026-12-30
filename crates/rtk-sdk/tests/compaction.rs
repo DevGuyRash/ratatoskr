@@ -1299,6 +1299,8 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
         let annotation = Signed::sign(
             rtk_proto::DeliveryAnnotation {
                 wake_window: None,
+                readmitted: None,
+                claim_exhausted: false,
                 space,
                 seq: rtk_types::Seq(info.cursor.0 + 1),
                 generation: delivered.annotation.statement.generation,
@@ -1569,4 +1571,71 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
     }
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test]
+async fn a_lower_ceiling_caps_a_threads_old_floor_offline() {
+    use rtk_types::{DurationMs, RetentionClass};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19140, PrincipalKind::Human).await;
+    let endpoint = &alice.endpoint;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let seconds = DurationMs::from_secs;
+    let thread = endpoint
+        .create_retained_thread(
+            space,
+            "brief".into(),
+            RetentionClass::new(seconds(80), Some(seconds(120))),
+        )
+        .await
+        .unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.thread_announcement(space, thread).await.is_ok()
+    })
+    .await;
+    let id = endpoint
+        .send_text(space, thread, "old floor".into())
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let target = endpoint.sent_ref(id).await.unwrap();
+    let (change, _) = endpoint
+        .change_space_policy(
+            space,
+            Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                retention: RetentionClass::new(DurationMs::ZERO, Some(seconds(60))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(change, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.managed_policy(space).await.unwrap().generation == Generation(2)
+    })
+    .await;
+    client.close().await;
+    clock.advance(seconds(59));
+    assert!(endpoint.body(target).await.is_ok());
+    assert_eq!(
+        endpoint.request_burn(target).await.unwrap_err().outcome(),
+        Outcome::BurnConflictsRetentionFloor,
+        "the floor lasts as long as the ceiling lets it"
+    );
+    clock.advance(seconds(1));
+    endpoint.request_burn(target).await.unwrap();
+    assert_eq!(
+        endpoint.body(target).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
 }

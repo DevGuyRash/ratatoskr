@@ -730,6 +730,34 @@ async fn faults() {
 }
 
 #[test]
+fn a_running_telephone_stops_hearing_members_after_manifest_withdrawal() {
+    world::on_large_stack(withdraw_voice_consent);
+}
+
+async fn withdraw_voice_consent() {
+    let _serial = SERIAL.lock().await;
+    let line = Line::start().await;
+    let telephone = line.joins("voice-consent").await;
+    line.talks(&telephone).await;
+    let r = &line.r;
+    r.base.member.withdraw_manifest(&r.base.world.pki).await;
+
+    // Bob must still hear Alice, so silence on the telephone cannot be
+    // explained by an idle sender or a stopped space call.
+    awaited("Alice audible only inside the space", || async {
+        let time = Duration::from_secs(3);
+        let (_, bob, [alice_on_phone]) = tokio::join!(
+            hums(&r.alice, &line.call, ALICE, time),
+            hums(&r.bob, &line.call, BOB, time),
+            telephone.hears([ALICE], time),
+        );
+        bob.from(r.base.alice.device, ALICE) > LOUD && alice_on_phone < QUIET
+    })
+    .await;
+    line.close().await;
+}
+
+#[test]
 fn a_detached_bridge_and_a_space_that_no_longer_holds_let_the_telephone_go() {
     world::on_large_stack(withdrawn);
 }

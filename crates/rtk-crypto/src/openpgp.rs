@@ -19,13 +19,14 @@
 //! are not trust. Binding lifetime, KT liveness and external revocation evidence are checked by
 //! the caller.
 
+use std::io::BufRead;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
-use pgp::packet::{PublicKey, PublicSubkey, Signature, SignatureType};
+use pgp::composed::{Deserializable, DetachedSignature, PacketBodyReader, SignedPublicKey};
+use pgp::packet::{Marker, PacketParser, PublicKey, PublicSubkey, Signature, SignatureType};
 use pgp::types::{
-    EcdhPublicParams, EcdsaPublicParams, EddsaLegacyPublicParams, KeyDetails, PublicParams, Tag,
-    Timestamp,
+    EcdhPublicParams, EcdhPublicParamsCurve, EcdsaPublicParams, EddsaLegacyPublicParams,
+    KeyDetails, KeyVersion, PublicParams, Tag, Timestamp,
 };
 use rsa::traits::PublicKeyParts;
 use serde::Serialize;
@@ -35,7 +36,81 @@ use crate::{CryptoError, StatementClass, signed_bytes};
 /// Upper bound on armored input we parse (a certificate or a signature).
 const MAX_ARMOR: usize = 1024 * 1024;
 /// Smallest RSA modulus accepted, in bits.
-const MIN_RSA_BITS: usize = 3072;
+const MIN_RSA_BITS: u32 = 3072;
+
+// Single-object entry points must not silently consume the first of multiple objects.
+fn decode_armor(text: &str) -> Result<(pgp::armor::BlockType, Vec<u8>), CryptoError> {
+    use std::io::Read;
+    if text.len() > MAX_ARMOR {
+        return Err(CryptoError::Malformed);
+    }
+    let (_, tail) = text
+        .split_once("-----END PGP ")
+        .ok_or(CryptoError::Malformed)?;
+    if !tail
+        .split_once("-----")
+        .is_some_and(|(_, rest)| rest.trim().is_empty())
+    {
+        return Err(CryptoError::Malformed);
+    }
+    let mut armor = pgp::armor::Dearmor::new(text.as_bytes());
+    let mut bytes = Vec::new();
+    armor
+        .read_to_end(&mut bytes)
+        .map_err(|_| CryptoError::Malformed)?;
+    Ok((armor.typ.ok_or(CryptoError::Malformed)?, bytes))
+}
+
+/// Decode exactly one detached signature for statement or MIME verification.
+pub fn parse_openpgp_signature(text: &str) -> Result<DetachedSignature, CryptoError> {
+    let (typ, bytes) = decode_armor(text)?;
+    if !DetachedSignature::matches_block_type(typ) {
+        return Err(CryptoError::Malformed);
+    }
+    one_signature(&bytes)
+}
+
+// RFC 9580 §§4.3, 5.8. Only skip complete packets. Starting a new header
+// with bytes left in the input must not look like a clean end of stream.
+fn next_packet(mut bytes: &[u8]) -> Result<Option<PacketBodyReader<&[u8]>>, CryptoError> {
+    while !bytes.is_empty() {
+        let mut body = PacketParser::new(bytes)
+            .next_owned()
+            .ok_or(CryptoError::Malformed)?
+            .map_err(|_| CryptoError::Malformed)?;
+        let header = body.packet_header();
+        bytes = match header.tag() {
+            Tag::Marker => {
+                Marker::try_from_reader(header, &mut body).map_err(|_| CryptoError::Malformed)?;
+                body.into_inner()
+            }
+            Tag::UnassignedNonCritical(_) | Tag::Experimental(_) => body.skip(),
+            _ => return Ok(Some(body)),
+        }
+        .map_err(|_| CryptoError::Malformed)?;
+    }
+    Ok(None)
+}
+
+fn read_signature(mut body: PacketBodyReader<&[u8]>) -> Result<(Signature, &[u8]), CryptoError> {
+    let sig = Signature::try_from_reader(body.packet_header(), &mut body)
+        .map_err(|_| CryptoError::Malformed)?;
+    // into_inner rejects leftover bytes that otherwise turn a revocation
+    // into an unknown signature during composition.
+    Ok((sig, body.into_inner().map_err(|_| CryptoError::Malformed)?))
+}
+
+fn one_signature(bytes: &[u8]) -> Result<DetachedSignature, CryptoError> {
+    let body = next_packet(bytes)?.ok_or(CryptoError::Malformed)?;
+    if body.packet_header().tag() != Tag::Signature {
+        return Err(CryptoError::Malformed);
+    }
+    let (sig, rest) = read_signature(body)?;
+    if next_packet(rest)?.is_some() {
+        return Err(CryptoError::Malformed);
+    }
+    Ok(DetachedSignature::new(sig))
+}
 
 /// A parsed OpenPGP certificate (transferable public key).
 #[derive(Debug, Clone)]
@@ -44,12 +119,120 @@ pub struct OpenPgpCert(SignedPublicKey);
 impl OpenPgpCert {
     /// Parse an ASCII-armored public key block.
     pub fn from_armored(text: &str) -> Result<Self, CryptoError> {
-        if text.len() > MAX_ARMOR {
+        let (typ, bytes) = decode_armor(text)?;
+        if !SignedPublicKey::matches_block_type(typ) {
             return Err(CryptoError::Malformed);
         }
-        let (key, _headers) =
-            SignedPublicKey::from_string(text).map_err(|_| CryptoError::Malformed)?;
-        Ok(OpenPgpCert(key))
+        Self::from_binary(&bytes)
+    }
+
+    /// Parse a binary certificate, including Autocrypt key data.
+    pub fn from_binary(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() > MAX_ARMOR {
+            return Err(CryptoError::Malformed);
+        }
+        // rPGP 0.23 skips malformed public subkeys. Check each before composition
+        // so a damaged binding cannot silently disappear from the certificate.
+        let mut rest = bytes;
+        let mut checked = Vec::with_capacity(bytes.len());
+        let mut primary = None;
+        let mut revocations = Vec::new();
+        let mut unknown_subkey = false;
+        while let Some(mut body) = next_packet(rest)? {
+            let start = rest;
+            let header = body.packet_header();
+            rest = match header.tag() {
+                Tag::PublicKey if primary.is_none() => {
+                    primary = Some(
+                        PublicKey::try_from_reader(header, &mut body)
+                            .map_err(|_| CryptoError::Malformed)?,
+                    );
+                    body.into_inner()
+                }
+                Tag::PublicSubkey if primary.is_some() => {
+                    let version = *body
+                        .fill_buf()
+                        .map_err(|_| CryptoError::Malformed)?
+                        .first()
+                        .ok_or(CryptoError::Malformed)?;
+                    unknown_subkey = matches!(
+                        KeyVersion::from(version),
+                        KeyVersion::V5 | KeyVersion::Other(_)
+                    );
+                    if unknown_subkey {
+                        rest = body.skip().map_err(|_| CryptoError::Malformed)?;
+                        continue;
+                    }
+                    PublicSubkey::try_from_reader(header, &mut body)
+                        .map_err(|_| CryptoError::Malformed)?;
+                    body.into_inner()
+                }
+                Tag::Signature => {
+                    let (sig, tail) = read_signature(body)?;
+                    // A primary revocation signs the primary alone. Keep it out of
+                    // rPGP's positional grouping with user IDs and subkeys.
+                    if sig.typ() == Some(SignatureType::KeyRevocation) {
+                        revocations.push(sig);
+                        rest = tail;
+                        continue;
+                    }
+                    if unknown_subkey
+                        && matches!(
+                            sig.typ(),
+                            Some(SignatureType::SubkeyBinding | SignatureType::SubkeyRevocation)
+                        )
+                    {
+                        rest = tail;
+                        continue;
+                    }
+                    check_primary_digest(primary.as_ref().ok_or(CryptoError::Malformed)?, &sig)?;
+                    Ok(tail)
+                }
+                Tag::UserId | Tag::UserAttribute if primary.is_some() => {
+                    unknown_subkey = false;
+                    body.skip()
+                }
+                Tag::Trust | Tag::Padding => {
+                    rest = body.skip().map_err(|_| CryptoError::Malformed)?;
+                    continue;
+                }
+                _ => return Err(CryptoError::Malformed),
+            }
+            .map_err(|_| CryptoError::Malformed)?;
+            checked.extend_from_slice(&start[..start.len() - rest.len()]);
+        }
+        let mut cert =
+            SignedPublicKey::from_bytes(checked.as_slice()).map_err(|_| CryptoError::Malformed)?;
+        for sig in &revocations {
+            check_primary_digest(&cert.primary_key, sig)?;
+            sig.verify_key(&cert.primary_key)
+                .map_err(|_| CryptoError::OpenPgpUnassignedRevocation)?;
+        }
+        cert.details.revocation_signatures = revocations;
+        Ok(Self(cert))
+    }
+
+    /// Verify the owner's bindings for mail (§17.6). rPGP treats every
+    /// attached certification as a self-signature. Exclude certifications
+    /// naming other issuers, then require rPGP to verify each remaining
+    /// binding, including a self-signature on each user ID and attribute.
+    pub fn verify_mail_bindings(mut self) -> Result<Self, CryptoError> {
+        let cert = &mut self.0;
+        let candidate = |sig: &Signature| possible_primary_issuer(&cert.primary_key, sig);
+        for user in &mut cert.details.users {
+            user.signatures.retain(candidate);
+        }
+        for attribute in &mut cert.details.user_attributes {
+            attribute.signatures.retain(candidate);
+        }
+        cert.verify_bindings()
+            .map_err(|_| CryptoError::VerificationFailed)?;
+        Ok(self)
+    }
+
+    /// Transfer the checked packet structure to mail and revocation verifiers.
+    pub fn into_public_key(self) -> SignedPublicKey {
+        self.0
     }
 
     /// Verifies a self-authenticating primary-key revocation or a revocation of exactly
@@ -74,10 +257,9 @@ impl OpenPgpCert {
             return Err(CryptoError::VerificationFailed);
         }
         // GnuPG also emits PUBLIC KEY BLOCK armor for standalone revocation signatures.
-        let armor = pgp::armor::Dearmor::new(armored.as_bytes());
-        let signature = DetachedSignature::from_bytes(std::io::BufReader::new(armor))
-            .map_err(|_| CryptoError::Malformed)?
-            .signature;
+        let (_, bytes) = decode_armor(armored)?;
+        let signature = one_signature(&bytes)?.signature;
+        check_primary_digest(&cert.primary_key, &signature)?;
         let verified = match signature.typ() {
             Some(SignatureType::KeyRevocation) => signature.verify_key(&cert.primary_key).is_ok(),
             Some(SignatureType::SubkeyRevocation) => cert.public_subkeys.iter().any(|subkey| {
@@ -178,9 +360,7 @@ impl OpenPgpCert {
     ///
     /// `UnsupportedAlgorithm` when every such subkey is off the encryption list: X25519
     /// (RFC 9580 or the older ECDH form), and RSA of at least 3072 bits, the floor for signing
-    /// keys. ECDH on the NIST curves and X448 are off it,
-    /// because encrypting to them computes on the message's secrets with `crypto-bigint` 0.5,
-    /// whose timing can depend on them (RUSTSEC-2026-0387).
+    /// keys. Other curves remain outside the mail encryption policy.
     pub fn encryption_subkey(
         &self,
         now: SystemTime,
@@ -300,11 +480,7 @@ pub fn verify_openpgp_detached<T: Serialize + ?Sized>(
     value: &T,
     armored_signature: &str,
 ) -> Result<(), CryptoError> {
-    if armored_signature.len() > MAX_ARMOR {
-        return Err(CryptoError::Malformed);
-    }
-    let (detached, _headers) =
-        DetachedSignature::from_string(armored_signature).map_err(|_| CryptoError::Malformed)?;
+    let detached = parse_openpgp_signature(armored_signature)?;
     if detached.signature.typ() != Some(SignatureType::Binary) {
         return Err(CryptoError::VerificationFailed);
     }
@@ -325,7 +501,7 @@ fn check_allowed(params: &PublicParams) -> Result<(), CryptoError> {
             | EcdsaPublicParams::P384 { .. }
             | EcdsaPublicParams::P521 { .. },
         ) => true,
-        PublicParams::RSA(rsa) => rsa.key.n().bits() >= MIN_RSA_BITS,
+        PublicParams::RSA(rsa) => rsa.key.n().bit_width() >= MIN_RSA_BITS,
         _ => false,
     };
     if allowed {
@@ -337,19 +513,62 @@ fn check_allowed(params: &PublicParams) -> Result<(), CryptoError> {
 
 fn check_encryption(params: &PublicParams) -> Result<(), CryptoError> {
     match params {
-        PublicParams::X25519(_) | PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { .. }) => {
-            Ok(())
-        }
-        PublicParams::RSA(rsa) if rsa.key.n().bits() >= MIN_RSA_BITS => Ok(()),
+        PublicParams::X25519(_)
+        | PublicParams::ECDH(EcdhPublicParams {
+            curve_params: EcdhPublicParamsCurve::Curve25519Legacy { .. },
+            ..
+        }) => Ok(()),
+        PublicParams::RSA(rsa) if rsa.key.n().bit_width() >= MIN_RSA_BITS => Ok(()),
         _ => Err(CryptoError::UnsupportedAlgorithm),
     }
 }
 
+// rPGP 0.21 could verify these signatures. Dropping one as invalid in
+// 0.23 can restore a revoked key or an older, less restrictive binding.
+fn check_primary_digest(primary: &PublicKey, sig: &Signature) -> Result<(), CryptoError> {
+    let (PublicParams::ECDSA(curve), Some(config)) = (primary.public_params(), sig.config()) else {
+        return Ok(());
+    };
+    // RFC 9580 §5.2.3.2 caps the P-521 requirement at 512 bits.
+    if config
+        .hash_alg
+        .digest_size()
+        .zip(curve.field_size())
+        .is_none_or(|(digest, field)| digest >= field.min(64))
+    {
+        return Ok(());
+    }
+    // rPGP's verify_subkey_binding tries the primary regardless of the
+    // declared algorithm and issuer. Its key and certification verifiers
+    // consider issuer hints. Neither path authenticates a key by hint alone.
+    let candidate = match config.typ {
+        SignatureType::SubkeyBinding | SignatureType::SubkeyRevocation => true,
+        SignatureType::Key | SignatureType::KeyRevocation => possible_primary_issuer(primary, sig),
+        _ => sig.is_certification() && possible_primary_issuer(primary, sig),
+    };
+    if candidate {
+        return Err(CryptoError::OpenPgpDigestTooShort);
+    }
+    Ok(())
+}
+
+fn possible_primary_issuer(primary: &PublicKey, sig: &Signature) -> bool {
+    if sig
+        .config()
+        .is_none_or(|config| config.pub_alg != primary.algorithm())
+    {
+        return false;
+    }
+    let ids = sig.issuer_key_id();
+    let fingerprints = sig.issuer_fingerprint();
+    (ids.is_empty() && fingerprints.is_empty())
+        || ids.contains(&&primary.legacy_key_id())
+        || fingerprints.contains(&&primary.fingerprint())
+}
+
 fn primary_revoked(key: &SignedPublicKey) -> bool {
-    key.details
-        .revocation_signatures
-        .iter()
-        .any(|sig| sig.verify_key(&key.primary_key).is_ok())
+    // from_binary verified every primary revocation before attaching it.
+    !key.details.revocation_signatures.is_empty()
 }
 
 /// The primary key's current self-signature: the most recent valid user ID self-certification
@@ -391,21 +610,21 @@ fn latest<'a>(signatures: impl Iterator<Item = &'a Signature>) -> Option<&'a Sig
 /// from the key's creation) or the signature's own expiry (counted from the signature's), if
 /// either is set. A zero duration means "does not expire".
 fn expiry(created: Timestamp, signature: &Signature) -> Option<SystemTime> {
-    let after = |start: Timestamp, duration: Option<pgp::types::Duration>| {
-        duration
-            .filter(|duration| duration.as_secs() != 0)
-            .map(|duration| {
-                UNIX_EPOCH
-                    + Duration::from_secs(
-                        u64::from(start.as_secs()) + u64::from(duration.as_secs()),
-                    )
-            })
-    };
-    let key = after(created, signature.key_expiration_time());
-    let own = signature
-        .created()
-        .and_then(|signed| after(signed, signature.signature_expiration_time()));
-    earliest(key, own)
+    use pgp::packet::SubpacketData;
+    // RFC 9580 §5.2.3 permits resolving conflicts this way so a binding never outlives any signed limit.
+    signature
+        .config()?
+        .hashed_subpackets()
+        .filter_map(|packet| {
+            let (start, duration) = match packet.data {
+                SubpacketData::KeyExpirationTime(d) => (created, d),
+                SubpacketData::SignatureExpirationTime(d) => (signature.created()?, d),
+                _ => return None,
+            };
+            let seconds = duration.as_secs()?;
+            Some(UNIX_EPOCH + Duration::from_secs(u64::from(start.as_secs()) + u64::from(seconds)))
+        })
+        .min()
 }
 
 fn earliest(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {

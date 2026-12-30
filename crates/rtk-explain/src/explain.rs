@@ -300,8 +300,19 @@ pub struct RequestReport {
     pub id: RequestId,
     pub state: rtk_delivery::RequestState,
     pub final_outcome: Option<Outcome>,
-    /// Ambiguous attempts retried with an at-least-once declaration (§10.2).
+    /// Repeated ambiguous calls, including a possible keyed duplicate (§21.3).
     pub possible_duplicates: u64,
+    /// Verified decisions, separate from the execution result (§10.3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reconciliations: Vec<ReconciliationReport>,
+}
+
+/// The effect decision, without the sealed note or the ceremony material.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReconciliationReport {
+    pub attempt: Option<AttemptId>,
+    pub resolution: rtk_proto::Resolution,
+    pub at: Timestamp,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct MessageReport {
@@ -397,6 +408,8 @@ impl RevocationReport {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceReport {
+    pub declared: Option<rtk_identity::DeviceClasses>,
+    pub enforcement_scope: Option<&'static str>,
     pub id: DeviceId,
     pub principal: PrincipalId,
     pub revoked_at: Option<Timestamp>,
@@ -747,6 +760,7 @@ impl DisclosureReport {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct BoundReport {
+    pub by_space: BTreeMap<SpaceId, rtk_labels::guarantees::GuaranteeStates>,
     /// Per readable space, whether the requested bound holds. None means unobserved.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub observations: BTreeMap<SpaceId, Option<bool>>,
@@ -761,6 +775,7 @@ impl BoundReport {
     ) -> Self {
         Self {
             parameter,
+            by_space: BTreeMap::new(),
             observations: BTreeMap::new(),
             guarantees: crate::preflight::evaluate_bounds(bounds, unmet),
         }

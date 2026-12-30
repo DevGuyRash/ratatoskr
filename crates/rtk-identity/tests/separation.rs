@@ -299,6 +299,8 @@ fn a_name_counts_while_its_authority_does_and_for_a_week() {
     .unwrap();
     let outcome = |pinned: &SigningKey, (at, expires), now| {
         let named = NamedDevice {
+            kind: Some(rtk_proto::PrincipalKind::Human),
+            controller_set: None,
             principal: PRINCIPAL,
             device: PHONE,
             key: device.verifying_key(),

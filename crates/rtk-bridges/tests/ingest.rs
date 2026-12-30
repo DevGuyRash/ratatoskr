@@ -293,12 +293,12 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
         signature::{SignatureEncoding, Signer},
         traits::PublicKeyParts,
     };
-    let key = rsa::RsaPrivateKey::new(&mut SeededRng::from_u64(19), 2048).unwrap();
+    let key = rsa::PrivateKey::new(&mut SeededRng::from_u64(19), 2048).unwrap();
     let b64 = |v: &[u8]| data_encoding::BASE64URL_NOPAD.encode(v);
     use serde_json::json;
     let key_description = json!({
         "kty":"RSA","kid":"provider","use":"sig","key_ops":["verify"],"alg":"RS256",
-        "endorsements":["msteams","skype"],"n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())
+        "endorsements":["msteams","skype"],"n":b64(&key.n_bytes()),"e":b64(&key.e_bytes())
     });
     let published = |keys: Vec<serde_json::Value>| {
         TeamsKeys::from_published_keys(
@@ -308,6 +308,8 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
         )
     };
     for (field, value) in [
+        // Keep the pre-upgrade 4096-bit limit even though rsa now permits 8192.
+        ("n", json!(b64(&[0xff; 513]))),
         ("endorsements", json!(["telephony"])),
         ("endorsements", json!(null)),
         ("use", json!("enc")),
@@ -357,7 +359,7 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
     let body = br#"{"id":"activity","type":"message","channelId":"msteams","serviceUrl":"https://teams.example.test/region/","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}},{"contentType":"text/plain","name":"notes.txt","contentUrl":"https://sharepoint.example.test/sites/team/notes.txt"}]}"#;
     let pool = pool();
     let unpublished = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(
-        rsa::RsaPrivateKey::new(&mut SeededRng::from_u64(21), 2048).unwrap(),
+        rsa::PrivateKey::new(&mut SeededRng::from_u64(21), 2048).unwrap(),
     );
     for (field, value) in [
         ("iss", json!("https://other.example.test")),
@@ -788,9 +790,9 @@ async fn teams_refreshes_pinned_connector_keys_and_retires_old_endorsements() {
     let b64 = |v: &[u8]| data_encoding::BASE64URL_NOPAD.encode(v);
     let mut rng = SeededRng::from_u64(82);
     let mut generate = |kid: &str| {
-        let key = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        let published = json!({"keys":[{"kid":kid, "kty":"RSA", "n":b64(&key.n().to_bytes_be()),
-            "e":b64(&key.e().to_bytes_be()), "endorsements":["msteams"]}]});
+        let key = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+        let published = json!({"keys":[{"kid":kid, "kty":"RSA", "n":b64(&key.n_bytes()),
+            "e":b64(&key.e_bytes()), "endorsements":["msteams"]}]});
         (
             rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(key),
             published,

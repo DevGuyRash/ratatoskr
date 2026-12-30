@@ -2,14 +2,18 @@
 //!
 //! ```text
 //! rtk-broker [--restore] [--parent-stdin] <config.toml>
+//! rtk-broker --continue-journal-log <new-origin> <config.toml>
+//! rtk-broker --recover-journals <peer> <config.toml>
+//! rtk-broker --import-journals <file> <config.toml>
+//! rtk-broker --mirror-status <owner> <config.toml>
+//! rtk-broker --export-mirror <owner> <new-file> <config.toml>
 //! rtk-broker --export-journal-key <state-dir> <new-file>
 //! ```
 //!
 //! `--restore` marks a start after loading the primary store from a backup (§19): the broker
 //! then fails closed over any journal that cannot prove its completeness. `--export-journal-key`
 //! writes the key of a single broker's object-store journals to a private file, for the cluster it
-//! becomes. Logging follows
-//! `RUST_LOG` (default `info`); nothing secret is ever logged.
+//! becomes.
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
@@ -20,6 +24,11 @@ use rtk_types::HasOutcome;
 fn usage() -> ExitCode {
     eprintln!(
         "usage: rtk-broker [--restore] [--parent-stdin] <config.toml>\n       \
+         rtk-broker --continue-journal-log <new-origin> <config.toml>\n       \
+         rtk-broker --recover-journals <peer> <config.toml>\n       \
+         rtk-broker --import-journals <file> <config.toml>\n       \
+         rtk-broker --mirror-status <owner> <config.toml>\n       \
+         rtk-broker --export-mirror <owner> <new-file> <config.toml>\n       \
          rtk-broker --export-journal-key <state-dir> <new-file>"
     );
     ExitCode::from(2)
@@ -39,7 +48,10 @@ fn export_journal_key(mut args: impl Iterator<Item = std::ffi::OsString>) -> Exi
 }
 
 fn main() -> ExitCode {
-    rtk_env::on_main_stack(serve)
+    rtk_crypto::log::init(rtk_env::log::Program::Broker, None);
+    let code = rtk_env::on_main_stack(serve);
+    rtk_env::log::exit(code == std::process::ExitCode::SUCCESS);
+    code
 }
 
 fn serve() -> ExitCode {
@@ -47,9 +59,29 @@ fn serve() -> ExitCode {
     if args.next_if(|arg| arg == "--export-journal-key").is_some() {
         return export_journal_key(args);
     }
+    let action = args.next_if(|arg| {
+        matches!(
+            arg.to_str(),
+            Some(
+                "--continue-journal-log"
+                    | "--recover-journals"
+                    | "--import-journals"
+                    | "--mirror-status"
+                    | "--export-mirror"
+            )
+        )
+    });
     let mut restore = false;
     let mut parent_stdin = false;
     let mut path: Option<PathBuf> = None;
+    let mut operands = Vec::new();
+    if let Some(option) = &action {
+        let count = if option == "--export-mirror" { 2 } else { 1 };
+        operands.extend(args.by_ref().take(count));
+        if operands.len() != count || args.len() != 1 {
+            return usage();
+        }
+    }
     for arg in args {
         if arg == "--restore" {
             restore = true;
@@ -64,12 +96,6 @@ fn serve() -> ExitCode {
     let Some(path) = path else {
         return usage();
     };
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(rtk_env::STACK)
         .enable_all()
@@ -89,6 +115,37 @@ fn serve() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        if let Some(action) = action {
+            use rtk_broker::mirror::{self, Source};
+            let Some(input) = operands.first() else { return usage() };
+            if action=="--continue-journal-log" {
+                let Some(origin)=input.to_str() else {return usage()};
+                return match mirror::continue_log(&config,origin).await {
+                    Ok(())=> {println!("Signed journal succession. Set the new origin and fresh retained heads path before starting."); ExitCode::SUCCESS}
+                    Err(e)=>{eprintln!("rtk-broker: {e}");ExitCode::FAILURE}
+                };
+            }
+            let result = match (action.to_str(), input.to_str(), operands.get(1)) {
+                (Some("--recover-journals"), Some(name), None) => mirror::recover(&config, Source::Partner(name)).await.map(Some),
+                (Some("--import-journals"), _, None) => mirror::recover(&config, Source::File(input.as_ref())).await.map(Some),
+                (Some("--mirror-status"), Some(name), None) => mirror::status(&config, name).map(|report| {println!("{name} {report}");None}),
+                (Some("--export-mirror"), Some(name), Some(file)) => mirror::export(&config, name, file.as_ref()).map(|report|{println!("{name} {report}");None}),
+                _ => return usage(),
+            };
+            return match result {
+                Ok(None)=>ExitCode::SUCCESS,
+                Ok(Some([authority,evidence])) => {
+                    println!("Verified through witnessed positions, authority={authority} evidence={evidence}");
+                    if let Ok(summary) = std::fs::read_to_string(config.state.dir.join(mirror::RETURN_REPORT)) {println!("{summary}");}
+                    println!("Later activity is unknown. Run the ordinary --restore checks before serving.");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("rtk-broker: {error} ({})",error.outcome());
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let broker = match rtk_broker::launch(&config, restore).await {
             Ok(broker) => broker,
             Err(error) => {
@@ -115,6 +172,13 @@ fn serve() -> ExitCode {
             println!(
                 "journal-failure {} scope={scope:?} {failure:?}",
                 kind.name()
+            );
+        }
+        for (space, missing) in &broker.report.closed_spaces {
+            println!(
+                "space-closed space={space} missing={}: {}",
+                missing.0,
+                rtk_broker::SPACE_CLOSED
             );
         }
         for (kind, scope) in &broker.report.unwitnessed {

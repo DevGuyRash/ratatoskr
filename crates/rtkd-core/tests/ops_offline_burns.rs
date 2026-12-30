@@ -13,7 +13,9 @@ mod support;
 use rtk_api::{dto::*, ops};
 use rtk_proto::{Audience, Payload, TextPayload};
 use rtk_sdk::{BrokerClient, Compose, HistoryStatus, StateConfirmation};
-use rtk_types::{BurnClass, BurnTrigger, DurationMs, MessageRef, Outcome, RetentionClass};
+use rtk_types::{
+    BurnClass, BurnTrigger, DurationMs, HasOutcome, MessageRef, Outcome, RetentionClass,
+};
 use support::{Fixture, WAIT, until};
 
 struct Away {
@@ -100,6 +102,14 @@ impl Away {
     async fn expires_everywhere(&self, message: MessageRef) -> rtk_types::Generation {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         let mut named = None;
+        let accepted = self
+            .endpoint(0)
+            .history_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .at;
+        let deadline = accepted.saturating_add(DurationMs::from_secs(60));
         for member in 0..3 {
             let endpoint = self.endpoint(member);
             until(async || self.status(member, message).await == Some(HistoryStatus::Burned)).await;
@@ -114,6 +124,11 @@ impl Away {
             else {
                 panic!("member {member} has no proof of a ceiling: {proofs:?}")
             };
+            assert!(proofs[0].statement.time >= deadline);
+            assert!(proofs[0].statement.time < deadline.saturating_add(DurationMs::from_secs(30)));
+            if let Some(other) = named {
+                assert_eq!(other, *policy_generation);
+            }
             named = Some(*policy_generation);
         }
         named.unwrap()
@@ -149,13 +164,19 @@ impl Away {
     }
     async fn send(&self, compose: Compose) -> MessageRef {
         let id = self.endpoint(0).send(compose).await.unwrap();
-        let client = self.f.members[0].sequencer().await.unwrap();
-        client.wait_accepted(id, WAIT).await.unwrap();
-        self.endpoint(0).sent_ref(id).await.unwrap()
+        self.accepted(0, id).await
+    }
+    async fn accepted(&self, member: usize, sent: rtk_sdk::OutboxId) -> MessageRef {
+        let client = self.f.members[member].sequencer().await.unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        self.endpoint(member).sent_ref(sent).await.unwrap()
     }
     /// The second member's daemon loses its connection for good.
     async fn leave(&self) {
-        self.f.members[1]
+        self.disconnect(1).await;
+    }
+    async fn disconnect(&self, member: usize) {
+        self.f.members[member]
             .sequencer()
             .await
             .unwrap()
@@ -400,9 +421,8 @@ async fn a_one_minute_space_keeps_its_own_state_for_a_member_that_was_away() {
 }
 
 /// PRD §8.1, §7.7: the ceiling takes every message, a role change among them. A member that was
-/// away for longer knows that it misses one: it says so, vouches for nothing, and once another
-/// member answers with a different state it stops in this space instead of acting on the old role.
-/// Nobody else is held up. While nobody can answer, it stays unconfirmed.
+/// away for longer knows that it misses one: it says so, vouches for nothing, holds its agents, and
+/// asks to be let in again. Its person goes on until somebody does, and nobody else is held up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_change_past_the_ceiling_is_missed_openly() {
     let away = Away::new().await;
@@ -437,7 +457,6 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
     .await;
     let changed = away.endpoint(0).space_info(space).await.unwrap().cursor;
     tokio::time::sleep(std::time::Duration::from_secs(25)).await;
-    let owner_client = away.f.members[0].sequencer().await.unwrap();
     let after = away.send(away.compose("after").await).await;
     let client = away.come_back().await;
     away.reads(1, after).await;
@@ -452,35 +471,141 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
     let shown = api::completed(member.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
     let why = shown.agents_held.expect("its agents are held");
     assert!(why.contains("never read something"), "{why}");
+    assert!(why.contains("a member who may invite"), "{why}");
     member.close().await;
-    // The other member's daemon is gone: asking changes nothing, and nothing is assumed.
-    owner_client.stop().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // The ceiling is proof that a copy may no longer be handed over.
     let asked = away
         .endpoint(1)
         .request_state_confirmations()
         .await
         .unwrap();
-    assert_eq!(asked.len(), 1);
-    client.flush();
-    client.wait_accepted(asked[0], WAIT).await.unwrap();
-    assert_eq!(
-        away.endpoint(1).state_confirmation(space).await.unwrap(),
-        missed
-    );
-    // It returns and answers.
-    let owner_client = away.connect(0).await;
-    until(async || {
-        away.endpoint(1).space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Contradicted
-    })
-    .await;
-    assert_eq!(
-        away.endpoint(0).space_info(space).await.unwrap().state,
-        rtk_sdk::SpaceState::Active
-    );
-    owner_client.close().await;
+    assert!(asked.is_empty());
+    let inviter = away.f.members[0].principal();
+    let request = away.endpoint(1).rejoin_request(space, inviter).await;
+    request.expect("it asks to be let in again");
+    for member in 0..2 {
+        assert_eq!(
+            away.endpoint(member).space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+    }
     client.close().await;
     owner.close().await;
+    away.f.close().await;
+}
+
+/// PRD §4.6 step 4: only a member with `invite` lets a device in again. Where the one person who may
+/// invite missed the change, nobody will come, so what they read says that and what helps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_only_inviter_reads_that_nobody_can_let_them_in_again() {
+    let away = Away::new().await;
+    let space = away.f.space;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let member = api::Api::start(away.f.dirs[1].path(), away.f.members[1].clone()).await;
+    let principal = away.f.members[1].principal();
+    let role = |name: &str, right: &str| RoleWriteRequest {
+        space,
+        role: name.into(),
+        if_generation: rtk_types::Generation(0),
+        rights: vec![rtk_policy::Right::new(right).unwrap()],
+        constraints: Vec::new(),
+        holders: vec![principal],
+        parents: Vec::new(),
+        expires: None,
+        reason: "while the other is away".into(),
+        stop: Vec::new(),
+    };
+    owner
+        .call::<ops::RoleCreate>(&role("maker", "role:create"))
+        .await;
+    until(async || {
+        let held = away.endpoint(1).authority_view(space, principal).await;
+        held.is_ok_and(|held| held.rights.iter().any(|r| r.as_str() == "role:create"))
+    })
+    .await;
+    away.ceiling(&owner, 20, 0..2).await;
+    let alone = async |at: usize| {
+        let info = away.endpoint(at).space_info(space).await.unwrap();
+        info.only_inviter
+    };
+    assert!(alone(0).await && !alone(1).await);
+    away.disconnect(0).await;
+    member
+        .call::<ops::RoleCreate>(&role("unheard", "send"))
+        .await;
+    until(async || {
+        let read = RoleRequest {
+            space,
+            role: "unheard".into(),
+        };
+        let read = member.call::<ops::RoleGet>(&read).await;
+        matches!(read.reply, Reply::Completed { .. })
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+    let client = away.connect(0).await;
+    let held = async || {
+        let shown = owner.call::<ops::SpaceGet>(&SpaceRequest { space }).await;
+        api::completed(shown).agents_held
+    };
+    until(async || held().await.is_some()).await;
+    let why = held().await.unwrap();
+    for said in [
+        "nobody can let this device in again",
+        "`rtk space recover`",
+        "a second member `invite`",
+    ] {
+        assert!(why.contains(said), "{why}");
+    }
+    client.close().await;
+    member.close().await;
+    owner.close().await;
+    away.f.close().await;
+}
+
+async fn keep_little() -> Away {
+    let mut f = Fixture::with_members(3).await;
+    let owner = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let request = serde_json::from_value(serde_json::json!({
+        "name":"handover","template":"template.team","confidentiality":"sealed",
+        "discoverability":"private","required_capabilities":[],"keep_little":true
+    }))
+    .unwrap();
+    f.space = api::completed(owner.call::<ops::SpaceCreate>(&request).await).space;
+    support::admit(&f.members[0], &f.members[1], &f.members[0], f.space).await;
+    owner.close().await;
+    Away { f }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keep_little_answer_before_acknowledging_after_a_minute() {
+    let away = keep_little().await;
+    let question = away.send(away.compose("which day?").await).await;
+    away.reads(1, question).await;
+    tokio::time::sleep(std::time::Duration::from_secs(70)).await;
+    let mut answer = away.compose("Thursday").await;
+    answer.reply_to = Some(question);
+    let sent = away.endpoint(1).send(answer).await.unwrap();
+    away.reads(0, away.accepted(1, sent).await).await;
+    away.endpoint(1).acknowledge(question).await.unwrap();
+    until(async || away.status(0, question).await == Some(HistoryStatus::Burned)).await;
+    away.f.close().await;
+}
+
+/// PRD §8.3, §4.3. The admission survives the old one-minute ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keep_little_member_away_during_admission_goes_on() {
+    let away = keep_little().await;
+    away.leave().await;
+    let (host, third) = (&away.f.members[0], &away.f.members[2]);
+    support::admit(host, third, host, away.f.space).await;
+    tokio::time::sleep(std::time::Duration::from_secs(70)).await;
+    let after = away.send(away.compose("after").await).await;
+    let client = away.come_back().await;
+    away.reads(1, after).await;
+    let info = away.endpoint(1).space_info(away.f.space).await.unwrap();
+    assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+    client.close().await;
     away.f.close().await;
 }
 
@@ -641,8 +766,34 @@ async fn a_ceiling_between_two_role_changes_still_burns() {
     for member in 1..3 {
         away.reads(member, gone).await;
     }
-    let latest = away.sent_under(gone).await;
-    assert_eq!(away.expires_everywhere(gone).await, latest);
+    // The independent source is the broker's ordered policy notice. Its
+    // rights-only change must preserve the one-minute ceiling.
+    use rtk_store::PrimaryStore;
+    let store =
+        rtk_store::SqlitePrimaryStore::open(away.f.dirs[0].path().join("broker/primary.db"))
+            .unwrap();
+    let rows = store
+        .read_space_from(space, earlier.seq, 128)
+        .await
+        .unwrap();
+    let published = rows
+        .iter()
+        .filter(|row| row.seq < gone.seq)
+        .rev()
+        .find_map(|row| {
+            let rtk_broker::wire::LogRecord::Notice(record) =
+                rtk_broker::wire::LogRecord::decode(&row.ciphertext).unwrap()
+            else {
+                return None;
+            };
+            match record.notice {
+                rtk_broker::wire::Notice::Policy(policy) => Some(policy.generation),
+                _ => None,
+            }
+        })
+        .expect("the helper role was published before the message");
+    assert!(published > in_force);
+    assert_eq!(away.expires_everywhere(gone).await, published);
     owner.close().await;
     away.f.close().await;
 }
@@ -866,5 +1017,291 @@ async fn three_thousand_burned_positions_hold_nothing_up() {
         rtk_sdk::ClientStatus::Connected { .. }
     ));
     back.close().await;
+    away.f.close().await;
+}
+
+#[derive(serde::Serialize)]
+struct LeaveBody {
+    principal: rtk_types::PrincipalId,
+    devices: std::collections::BTreeSet<rtk_types::DeviceId>,
+}
+const STOP: &str = "rtk-sdk.andon/2";
+const LEAVE: &str = "rtk-sdk.leave-request";
+impl Away {
+    async fn control(&self, member: usize, name: &str, body: Vec<u8>) -> Compose {
+        let info = self
+            .endpoint(member)
+            .space_info(self.f.space)
+            .await
+            .unwrap();
+        let name = name.into();
+        let payload = Payload::Control(rtk_proto::ControlPayload::Domain { name, body });
+        Compose::new(self.f.space, info.main_thread, payload)
+    }
+    /// The third member's modified client sends a control whose content the broker drops after `kept`.
+    /// Its own device holds it for void. An honest client sends no such thing.
+    async fn short_lived(&self, name: &str, body: Vec<u8>, kept: DurationMs) -> MessageRef {
+        let kept = RetentionClass::new(DurationMs::ZERO, Some(kept)).unwrap();
+        let mut honest = self.control(2, name, body.clone()).await;
+        honest.retention = Some(kept);
+        let refused = self.endpoint(2).send(honest).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+        let under = (kept, rtk_proto::HeaderBurnClass::default());
+        let compose = self.control(2, name, body).await;
+        let sent = self.endpoint(2).send_under(compose, under);
+        let sent = sent.await.unwrap();
+        let client = self.f.members[2].sequencer().await.unwrap();
+        let void = client.wait_accepted(sent, WAIT).await.unwrap_err();
+        assert_eq!(void.outcome(), Outcome::HeaderMismatch);
+        self.last_of(2).await
+    }
+    /// What `member` sent last, void or not.
+    async fn last_of(&self, member: usize) -> MessageRef {
+        let history = self.endpoint(member).history(self.f.space).await.unwrap();
+        let sender = self.f.members[member].principal();
+        let own = history.iter().filter(|entry| entry.sender == sender);
+        own.map(|entry| entry.message)
+            .max_by_key(|of| of.seq)
+            .unwrap()
+    }
+    /// The daemon of `member` loses its connection.
+    async fn stopped(&self, member: usize) {
+        let client = self.f.members[member].sequencer().await.unwrap();
+        client.stop().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    /// The broker dropped the content of `message` by its ceiling: the second member, who is online,
+    /// holds the proof of that for this very message.
+    async fn dropped(&self, message: MessageRef) {
+        self.reaches(1, message.seq).await;
+        until(async || {
+            let proofs = self.endpoint(1).message_tombstones(message).await.unwrap();
+            proofs.iter().any(|proof| {
+                let burned = &proof.statement;
+                burned.seq == message.seq
+                    && matches!(
+                        burned.burn_authorization,
+                        rtk_proto::BurnAuthorization::Ceiling { .. }
+                    )
+            })
+        })
+        .await;
+    }
+    /// The ceiling in the header of `message`, as the broker's store holds it.
+    async fn ceiling_named_by(&self, message: MessageRef) -> Option<DurationMs> {
+        use rtk_broker::wire::LogRecord;
+        use rtk_store::PrimaryStore;
+        let path = self.f.dirs[0].path().join("broker/primary.db");
+        let store = rtk_store::SqlitePrimaryStore::open(path).unwrap();
+        let items = store.read_space_from(message.space, message.seq, 1).await;
+        let item = items.unwrap().remove(0);
+        assert_eq!(item.seq, message.seq);
+        let LogRecord::Message(sent) = LogRecord::decode(&item.ciphertext).unwrap() else {
+            panic!("the broker holds no message at {:?}", message.seq)
+        };
+        sent.header.statement.retention_class.ceiling()
+    }
+    async fn reaches(&self, member: usize, seq: rtk_types::Seq) {
+        until(async || {
+            let info = self.endpoint(member).space_info(self.f.space).await;
+            info.unwrap().cursor >= seq
+        })
+        .await;
+    }
+}
+
+/// PRD §8.3: the broker drops a control's content when the ceiling in its header is over. The third
+/// member may stop agents, and stops them for a millisecond while everybody is there, and then for a
+/// second while the owner is away. Everybody sees by the header that it stops nobody. The owner lacks
+/// nothing by it, its agents go on, and it removes that member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_is_gone_before_it_is_read_holds_nobody() {
+    let away = Away::of_three().await;
+    let space = away.f.space;
+    let write = rtk_sdk::RoleWrite {
+        role: "stopper".into(),
+        expected: rtk_types::Generation(0),
+        rights: [rtk_policy::Right::new("andon").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [away.f.members[2].principal()].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "may stop agents".into(),
+        stop: Default::default(),
+    };
+    let role = away
+        .endpoint(0)
+        .write_role(space, write, rtk_sdk::RoleMutation::Create);
+    let client = away.f.members[0].sequencer().await.unwrap();
+    client
+        .wait_accepted(role.await.unwrap(), WAIT)
+        .await
+        .unwrap();
+    for member in 1..3 {
+        until(async || {
+            let role = away.endpoint(member).role_record(space, "stopper".into());
+            role.await.is_ok()
+        })
+        .await;
+    }
+    let stop = (
+        rtk_sdk::AndonScope::Space,
+        rtk_proto::AndonControl::StopExecution,
+        true,
+    );
+    let stop = rtk_codec::to_vec(&stop).unwrap();
+    let at_once = DurationMs::from_millis(1);
+    let first = away.short_lived(STOP, stop.clone(), at_once).await;
+    away.reaches(0, first.seq).await;
+    away.dropped(first).await;
+    away.stopped(0).await;
+    let second = away.short_lived(STOP, stop, DurationMs::from_secs(1)).await;
+    away.dropped(second).await;
+    let back = away.connect(0).await;
+    for member in 0..2 {
+        away.reaches(member, second.seq).await;
+        let endpoint = away.endpoint(member);
+        let info = endpoint.space_info(space).await.unwrap();
+        assert!(!info.agents_held, "member {member}");
+        assert!(endpoint.andons(space).await.unwrap().is_empty());
+        let sure = endpoint.state_confirmation(space).await.unwrap();
+        assert_eq!(sure, StateConfirmation::Confirmed, "member {member}");
+    }
+    let device = away.endpoint(2).device();
+    let removal = away.endpoint(0).remove_device(space, device).await;
+    back.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    back.close().await;
+    away.f.close().await;
+}
+
+/// PRD §4.6, §8.3: a request to leave that is gone after a second takes nobody out. Otherwise those who
+/// read it would remove the member, and the owner, who was away, would take their commit for one that
+/// nobody had the right to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_to_leave_that_is_gone_before_it_is_read_removes_nobody() {
+    let away = Away::of_three().await;
+    let space = away.f.space;
+    away.stopped(0).await;
+    let leave = LeaveBody {
+        principal: away.f.members[2].principal(),
+        devices: [away.endpoint(2).device()].into(),
+    };
+    let leave = rtk_codec::to_vec(&leave).unwrap();
+    let asked = away
+        .short_lived(LEAVE, leave, DurationMs::from_secs(1))
+        .await;
+    away.dropped(asked).await;
+    let back = away.connect(0).await;
+    away.reaches(0, asked.seq).await;
+    // Whoever may remove a member that asked to leave does so within that time.
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    for member in 0..2 {
+        let info = away.endpoint(member).space_info(space).await.unwrap();
+        assert_eq!(info.state, rtk_sdk::SpaceState::Active, "member {member}");
+        assert_eq!(info.members.len(), 3, "member {member}");
+        assert!(!info.agents_held, "member {member}");
+    }
+    back.close().await;
+    away.f.close().await;
+}
+
+/// PRD §8.6: whoever holds `burn`, as the owner does, cannot burn a request to leave, nor the
+/// certificate of a key that grants are signed with. Whoever had not read it would miss it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_burns_a_request_to_leave_or_a_certificate() {
+    let away = Away::new().await;
+    let client = away.f.members[0].sequencer().await.unwrap();
+    for name in [LEAVE, "rtk-sdk.capability-issuer/1"] {
+        // Its header says what it is, whatever it contains.
+        let compose = away.control(0, name, vec![0]).await;
+        let sent = away.endpoint(0).send(compose).await.unwrap();
+        let void = client.wait_accepted(sent, WAIT).await;
+        void.map(drop).unwrap_err();
+        let sent = away.last_of(0).await;
+        let request = away.endpoint(0).request_burn(sent).await.unwrap();
+        let refused = client.burn(request).await.map(drop).unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied, "{name}");
+    }
+    away.f.close().await;
+}
+
+/// PRD §8.3: the space's ceiling is absolute from its creation on. Here nobody changes the space's rules
+/// afterwards. The others obey a stop that names no ceiling, and the broker drops its content at the
+/// space's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ceiling_a_space_was_made_with_ends_a_control_that_names_none() {
+    let mut away = Away::of_three().await;
+    let (owner, template) = (&away.f.members[0], rtk_policy::SpaceTemplate::Team);
+    let template = owner.release_template(template).unwrap();
+    let mut policy = template.policy.clone();
+    policy.andon_pre_wired = true;
+    let ceiling = DurationMs::from_secs(20);
+    let options = rtk_sdk::space_management::CreationOptions {
+        default_burn: None,
+        name: "brief".into(),
+        confidentiality: policy.confidentiality,
+        discoverability: policy.discoverability,
+        policy: Some(policy),
+        retention: RetentionClass::new(DurationMs::ZERO, Some(ceiling)),
+        group: Default::default(),
+        witness_k: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let made = owner
+        .endpoint()
+        .create_named_space(template, rtk_sdk::SpaceKind::Group, options);
+    let space = made.await.unwrap();
+    owner.publish_space(space).await.unwrap();
+    for member in 1..3 {
+        support::admit(owner, &away.f.members[member], owner, space).await;
+    }
+    away.f.space = space;
+    let joined = away.endpoint(0).space_info(space).await.unwrap().cursor;
+    away.reaches(1, joined).await;
+    let (scope, stop) = (
+        rtk_sdk::AndonScope::Space,
+        rtk_proto::AndonControl::StopExecution,
+    );
+    let sent = away.endpoint(1).andon(space, scope, stop, true).await;
+    let sent = away.accepted(1, sent.unwrap()).await;
+    for member in [0, 2] {
+        away.reaches(member, sent.seq).await;
+        let held = away.endpoint(member).andons(space).await.unwrap();
+        assert!(held[0].1.stop_execution, "member {member}");
+    }
+    let generation = away.sent_under(sent).await;
+    assert_eq!(
+        generation,
+        rtk_types::Generation(1),
+        "nobody changed the rules"
+    );
+    away.dropped(sent).await;
+    away.f.close().await;
+}
+
+/// The same after the ceiling was lowered, for what was sent before that and for what is sent after it.
+/// Neither names a ceiling itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowered_ceiling_ends_controls_that_name_none() {
+    use rtk_proto::DerivativeValue::{Allow, WithinSpace};
+    let away = Away::of_three().await;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let decides = async |value| {
+        let endpoint = away.endpoint(2);
+        let sent = endpoint.publish_derivative_consent(away.f.space, value);
+        away.accepted(2, sent.await.unwrap()).await
+    };
+    away.ceiling(&owner, 3600, 0..3).await;
+    let before = decides(Allow).await;
+    away.ceiling(&owner, 20, 0..3).await;
+    let after = decides(WithinSpace).await;
+    for message in [before, after] {
+        assert_eq!(away.ceiling_named_by(message).await, None);
+    }
+    for message in [before, after] {
+        away.dropped(message).await;
+    }
+    owner.close().await;
     away.f.close().await;
 }

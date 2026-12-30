@@ -107,6 +107,8 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
             discoverability: Discoverability::Listed,
             required_capabilities: vec![],
             required_proven: Vec::new(),
+            keep_little: false,
+            default_burn: None,
             retention: None,
             policy: None,
             profile: CryptoProfile::Standard,
@@ -152,6 +154,7 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
                 space: Some(forum),
                 link: None,
                 note: "let me in".into(),
+                accept_disclosure: false,
                 introduction: None,
             })
             .await,

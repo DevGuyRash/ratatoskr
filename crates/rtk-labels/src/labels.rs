@@ -158,7 +158,16 @@ impl LabelDecision {
         {
             self.append_device_disclosures(&mut rendered);
         }
+        self.append_operator_statements(&mut rendered);
         rendered
+    }
+
+    /// The same operator references accompany full and short labels (§3.8).
+    pub fn append_operator_statements(&self, rendered: &mut String) {
+        for statement in &self.operator_statements {
+            rendered.push('\n');
+            rendered.extend(statement.chars().filter(|c| !c.is_control()));
+        }
     }
 
     /// Short labels, including bridged conversations, omit the ordinary sealed path list.

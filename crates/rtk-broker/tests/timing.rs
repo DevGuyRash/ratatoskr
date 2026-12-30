@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use rtk_broker::config::{Rate, RateLimits};
 use rtk_broker::{LinkAnswer, LinkRequest, LinkService};
-use rtk_proto::{CursorRead, Frame};
+use rtk_proto::{Cursor, CursorEnd, CursorRead, Frame, SessionResume};
 use rtk_types::{Outcome, Seq, SpaceId};
 
 const SAMPLES: usize = 60;
@@ -103,6 +103,59 @@ impl LinkService for Expiring {
     }
 }
 
+#[tokio::test]
+async fn a_queued_member_read_does_not_report_lost_history() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut owner).await;
+    let kept = send_text(&mut owner, space, 0, b"kept").await;
+    let after = kept.annotation.statement.seq;
+    assert!(after.0 > 0);
+    let pg = env.pg.as_ref().unwrap();
+    let pool = pg.pool(&pg.primary, 1);
+    let mut db = pool.get().await.unwrap();
+    let lock = db.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE registers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let read = CursorRead {
+        space,
+        after,
+        max: 0,
+    };
+    let resume = SessionResume {
+        cursors: vec![Cursor { space, after }],
+    };
+    // Keep the lock until all replies have arrived. In the old implementation
+    // the stranger blocked the actor's departure read ahead of the member.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for client in [&mut other, &mut owner] {
+            assert_eq!(
+                refused(&client.call(&read).await),
+                Outcome::TargetUnavailable
+            );
+            assert_eq!(
+                refused(&client.call(&resume).await),
+                Outcome::TargetUnavailable
+            );
+        }
+    })
+    .await
+    .expect("membership waits must be bounded");
+    lock.rollback().await.unwrap();
+    assert_eq!(refused(&other.call(&read).await), Outcome::NotFound);
+    let end = owner.call(&read).await.open::<CursorEnd>().unwrap();
+    assert_eq!((end.space, end.through), (space, after));
+    assert!(owner.call(&resume).await.is::<rtk_broker::wire::Accepted>());
+    owner.close().await;
+    other.close().await;
+    broker.stop().await;
+}
+
 async fn measure(env: Env) {
     let service = Arc::new(Expiring::default());
     let broker = env
@@ -147,7 +200,7 @@ async fn measure(env: Env) {
     }
     inseparable(&format!("{:?} cursor read", env.backend), &wss[0], &wss[1]);
 
-    // An access check on the live private space needs a departure lookup.
+    // Private and absent spaces both require the same visibility check.
     // Keep its table locked until the reply, so a floor without a deadline fails.
     if let Some(pg) = &env.pg {
         let pool = pg.pool(&pg.primary, 1);
@@ -165,7 +218,7 @@ async fn measure(env: Env) {
             let reply = tokio::time::timeout(Duration::from_secs(2), prober.call(&read))
                 .await
                 .expect("a locked table must not hold the refusal");
-            assert_eq!(refused(&reply), Outcome::NotFound);
+            assert_eq!(refused(&reply), Outcome::TargetUnavailable);
         }
         lock.rollback().await.unwrap();
     }

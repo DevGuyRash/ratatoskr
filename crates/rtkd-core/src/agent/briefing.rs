@@ -62,7 +62,7 @@ pub(crate) async fn assemble(
                 (known, Body::Unreadable)
             }
         };
-        messages.push(content.shown(&entry, true, body));
+        messages.push(content.shown(&entry, true, false, body));
     }
     let woken: BTreeSet<_> = wakes.iter().map(|wake| wake.message).collect();
     let unread = endpoint.unread(MAX_ITEMS).await.map_err(domain)?;
@@ -86,7 +86,7 @@ pub(crate) async fn assemble(
         } else {
             Body::Text(std::mem::take(&mut content.text).into())
         };
-        messages.push(content.shown(&unread.entry, false, body));
+        messages.push(content.shown(&unread.entry, false, unread.context_only, body));
     }
 
     let now = endpoint.now();
@@ -96,8 +96,12 @@ pub(crate) async fn assemble(
     };
     let mut constraints: BTreeMap<Constraint, Own> = BTreeMap::new();
     let mut open_requests = Vec::new();
-    let mut unreadable_requests = 0;
-    for request in endpoint.open_requests(MAX_ITEMS).await.map_err(domain)? {
+    let requests = endpoint
+        .open_request_page(MAX_ITEMS)
+        .await
+        .map_err(domain)?;
+    let mut unreadable_requests = requests.unreadable;
+    for request in requests.items {
         // Shown without its restrictions it would ask for more than it may.
         let inherited = match endpoint
             .inherited_constraints(request.space, request.request)
@@ -163,11 +167,11 @@ pub(crate) async fn assemble(
         active_notices.push(Item::new(own).quote(format!("{}: {}", notice.scope, notice.text)));
     }
     let mut followed_registers = Vec::new();
-    for register in endpoint
-        .followed_registers(MAX_ITEMS)
+    let (registers, more_registers) = endpoint
+        .followed_register_page(MAX_ITEMS)
         .await
-        .map_err(domain)?
-    {
+        .map_err(domain)?;
+    for register in registers {
         let own = Own::new("in ").fact(&register.space);
         let own = transparent
             .name(register.space, own)
@@ -180,6 +184,7 @@ pub(crate) async fn assemble(
             register_text(&register.value)
         )));
     }
+    let (secret_handles, more_handles) = secret_handles(context, runtime, state_dir).await;
     Ok(Briefing {
         agent: runtime.principal(),
         occasion,
@@ -190,13 +195,20 @@ pub(crate) async fn assemble(
         open_requests,
         unreadable_requests,
         followed_registers,
-        secret_handles: secret_handles(context, runtime, state_dir).await,
+        secret_handles,
         inherited_constraints: constraints
             .into_iter()
             .map(|(constraint, source)| constraint_item(constraint, source))
             .collect(),
     }
-    .render_with_more_notices(limit, more_notices))
+    .render_with_omissions(
+        limit,
+        requests.omitted,
+        more_notices,
+        more_registers,
+        more_handles,
+        requests.omitted_constraints,
+    ))
 }
 
 fn unreadable(error: &Error) {
@@ -294,7 +306,13 @@ pub(super) struct Content {
 }
 
 impl Content {
-    fn shown(self, entry: &InboxEntry, wake: bool, body: Body) -> BriefingMessage {
+    fn shown(
+        self,
+        entry: &InboxEntry,
+        wake: bool,
+        context_only: bool,
+        body: Body,
+    ) -> BriefingMessage {
         BriefingMessage {
             message: entry.message,
             sender: entry.sender,
@@ -304,6 +322,7 @@ impl Content {
             shared: self.shared,
             host_readable: self.host_readable == Some(true),
             wake,
+            context_only,
             flags: NotificationFlags {
                 mentioned: entry.mentioned,
                 replied_to: entry.replied_to,
@@ -391,10 +410,10 @@ async fn secret_handles(
     context: &DispatchContext,
     runtime: &EndpointRuntime,
     state_dir: &Path,
-) -> Vec<SecretHandleInfo> {
+) -> (Vec<SecretHandleInfo>, usize) {
     use rtk_custodian::protocol::{GateAnswer, GateCall};
     let Some(peer) = &context.custodian else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let inventory = peer
         .gate(GateCall::Inventory {
@@ -405,27 +424,32 @@ async fn secret_handles(
     let handles = match inventory {
         Ok(GateAnswer::Inventory(handles)) => handles,
         // A custodian that is down withholds no message from the agent.
-        Ok(_) => return Vec::new(),
+        Ok(_) => return (Vec::new(), 0),
         Err(error) => {
             tracing::warn!(outcome = %error.outcome(), "secret handles are missing from a briefing");
-            return Vec::new();
+            return (Vec::new(), 0);
         }
     };
-    handles
-        .into_iter()
-        .take(MAX_ITEMS)
-        .map(|handle| SecretHandleInfo {
-            uses: crate::secret_state::load(state_dir, handle.id())
-                .map(|record| {
-                    record
-                        .policy
-                        .uses
-                        .iter()
-                        .map(|clause| (clause.name.clone(), clause.class))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            handle,
-        })
-        .collect()
+    let more = handles.len().saturating_sub(MAX_ITEMS);
+    (
+        handles
+            .into_iter()
+            .take(MAX_ITEMS)
+            .map(|(handle, generation)| SecretHandleInfo {
+                uses: crate::secret_state::briefing_policy(state_dir, handle.id())
+                    .ok()
+                    .filter(|policy| policy.generation == generation)
+                    .map(|policy| {
+                        policy
+                            .uses
+                            .iter()
+                            .map(|clause| (clause.name.clone(), clause.class))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                handle,
+            })
+            .collect(),
+        more,
+    )
 }

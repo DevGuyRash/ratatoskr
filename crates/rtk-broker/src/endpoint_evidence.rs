@@ -5,7 +5,7 @@ use rtk_proto::{Frame, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// A bounded sync request, authenticated by the member's session and device signature.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,12 +19,16 @@ impl Statement for SyncRequest {
         StatementClass::new("ratatoskr.gateway.sync-request/1", KeyClass::Device)
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Signed replay and claim snapshot. The primary's outstanding restore
+/// marks remain authoritative even after missing journal objects return.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceHead {
     pub space: SpaceId,
     pub nonce: [u8; 32],
     pub head: rtk_proto::JournalHead,
     pub at: rtk_types::Timestamp,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub gaps: BTreeSet<rtk_types::RequestId>,
     pub claims: std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation>,
 }
 impl Statement for EvidenceHead {
@@ -32,8 +36,8 @@ impl Statement for EvidenceHead {
         StatementClass::new("ratatoskr.sdk.evidence-head", KeyClass::Broker)
     }
 }
-/// Asks whether a restore left a request `outcome-unknown: evidence-gap` (§19 step 4). The replay
-/// of the journal cannot say so: what it is about is missing from the journal.
+/// Asks whether a request is still marked (§19 step 4), including while
+/// an incomplete evidence journal prevents the broker recording its marks.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GapRequest {
     pub space: SpaceId,
@@ -62,7 +66,11 @@ pub fn evidence_event(
         }
         return Ok(Some(event));
     }
-    if crate::ping_hook::Evidence::from_entry(entry)?.is_some() {
+    // Restore marks advance the chain. The endpoint asks for the current
+    // decision through EVIDENCE_GAP, which also sees later reconciliation.
+    if crate::journal::gap_record(entry)?.is_some()
+        || crate::ping_hook::Evidence::from_entry(entry)?.is_some()
+    {
         return Ok(None);
     }
     let envelope: crate::e1::Envelope = crate::wire::decode(entry.body())?;
@@ -148,6 +156,7 @@ pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
     frame: &Frame,
+    visibility: &crate::session::Visibility,
 ) -> BrokerResult<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -161,7 +170,10 @@ where
     let signed: Signed<SyncRequest> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?;
     sync_rights(shared, caller.clone(), query.space).await?;
-    let head = shared
+    visibility.established().await;
+    // Taken first: what is appended from here on may be missing below, and the proof must not cover it.
+    let at = shared.now();
+    let mut head = shared
         .journals
         .evidence
         .head(Scope::Space(query.space))
@@ -188,15 +200,27 @@ where
     let final_page = entries
         .last()
         .is_none_or(|entry| entry.position() >= head.position);
+    let mut gaps = std::collections::BTreeSet::new();
     let claims = if final_page {
         let mut tx = shared
             .journals
             .primary
             .begin_apply(JournalKind::Evidence, Scope::Space(query.space), None)
             .await?;
-        let claims = tx.claims().await?;
+        // A reader can reconcile another holder's request. Include the same
+        // outstanding decisions for everyone allowed to replay this space,
+        // but keep the claim proof specific to the requesting device.
+        let all = tx.claims().await?;
+        // The backup may predate a claim whose mark was in a returned journal.
+        gaps.extend(rtk_store::locked_evidence_marks(&mut tx).await?.into_keys());
         drop(tx);
-        relevant_claims(claims, caller.device)
+        // Nor what came before a claim that was made since. The caller goes on reading to this head.
+        head = shared
+            .journals
+            .evidence
+            .head(Scope::Space(query.space))
+            .await?;
+        relevant_claims(all, caller.device)
     } else {
         std::collections::BTreeMap::new()
     };
@@ -204,7 +228,8 @@ where
         space: query.space,
         nonce: query.nonce,
         head,
-        at: shared.now(),
+        at,
+        gaps,
         claims,
     };
     let key = shared.keys.signing().clone();

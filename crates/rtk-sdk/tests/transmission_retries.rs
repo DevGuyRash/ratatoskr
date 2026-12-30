@@ -692,9 +692,10 @@ async fn stale_during_backoff(burn: bool) {
         sender.reopen(&pki).await;
         let messages = common::exported_messages(&sender, space).await;
         assert!(messages.iter().all(|m| m.header != original.header));
+        // The copy exported last was sealed for the epoch that still runs, and can arrive.
         assert_eq!(
             sender.endpoint.outbox_status(id).await.unwrap(),
-            OutboxStatus::Failed(Outcome::BurnedBeforeDelivery)
+            OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None })
         );
         for client in clients {
             client.close().await;
@@ -1323,6 +1324,15 @@ async fn automatic_recovery_cannot_extend_manual_redrive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_acceptance_is_recovered_without_a_reconnect_or_second_send() {
+    recover_acceptance(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_answer_recovers_the_acceptance_without_another_attempt() {
+    recover_acceptance(true).await;
+}
+
+async fn recover_acceptance(explicit: bool) {
     let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
@@ -1337,7 +1347,11 @@ async fn a_silent_acceptance_is_recovered_without_a_reconnect_or_second_send() {
         .await
         .unwrap();
     let thread = ep.space_position(space).await.unwrap().main_thread;
-    broker.drop_next_acceptance();
+    if explicit {
+        broker.unknown_next_acceptance();
+    } else {
+        broker.drop_next_acceptance();
+    }
     let id = ep
         .send_text(space, thread, "lost reply".into())
         .await
@@ -1347,7 +1361,13 @@ async fn a_silent_acceptance_is_recovered_without_a_reconnect_or_second_send() {
     clock.advance(DurationMs::from_secs(2));
     client.flush();
     eventually(ep, || async { ep.sent_ref(id).await.is_ok() }).await;
-    assert_eq!(broker.readers(space), 1);
     assert_eq!(broker.send_attempts(), 1);
+    let next = ep
+        .send_text(space, thread, "behind it".into())
+        .await
+        .unwrap();
+    assert!(client.wait_accepted(next, WAIT).await.unwrap() > ep.sent_ref(id).await.unwrap().seq);
+    assert_eq!(broker.readers(space), 1);
+    assert_eq!(broker.send_attempts(), 2);
     client.close().await;
 }

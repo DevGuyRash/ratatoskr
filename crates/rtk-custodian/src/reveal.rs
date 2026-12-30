@@ -1,10 +1,10 @@
 //! `reveal` (§7.11, §12.9, §17.5): the one case where the custodian lets a value out, and only
 //! after a ceremony on a separate device of the recipient (§20.1). The creator's policy must
-//! permit it (`controller` with the creator controller's signed reveal grant, or
+//! permit it (`controller` with the recipient controller's signed reveal grant, or
 //! `human-recipient` for a human); rtk-secrets decides. The value is HPKE-sealed to the
 //! ephemeral key the confirming device generated for this reveal, so the endpoint that relays it
 //! holds only ciphertext. A custodian that stands apart from that endpoint checks itself whose key
-//! the confirming device's is ([`crate::KeyEvidence`]) and then reveals to the creator alone, on the
+//! the confirming device's is ([`crate::KeyEvidence`]) and then reveals to the named recipient, on the
 //! device that person decides with. The reveal makes the secret S3 (rotate at source) and is recorded in
 //! the use ledger.
 use crate::custodian::Custodian;
@@ -62,11 +62,13 @@ impl Custodian {
         &self,
         call: RevealCall,
     ) -> Result<(SecretEnvelope, Signed<UseLedgerEntry>)> {
+        if self.serves_bridge() {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         let now = self.now();
         let policy = PolicyBundle::decode(&call.payload.policy)?.policy;
         if !self.takes_named_keys() {
-            // The confirming device's key, the grants' keys and what is said of them are the
-            // endpoint's word.
+            // The authority and the current log must agree on the controller set.
             let named = self
                 .deciding_device(
                     call.recipient,
@@ -80,9 +82,30 @@ impl Custodian {
                     .controllers
                     .contains(&rtk_proto::KeyMaterial::Ed25519(facts.key))
             };
-            if call.recipient != policy.creator || !call.grants.iter().all(held) {
+            if !policy.recipients.iter().any(|r| {
+                r.principal == call.recipient && r.custodian == self.inner.keys.named_in(&policy)
+            }) || !call.grants.iter().all(held)
+                || policy.reveal == rtk_secrets::policy::Reveal::HumanRecipient
+                    && named.kind != Some(rtk_proto::PrincipalKind::Human)
+            {
                 return Err(Error::policy(
                     "a reveal to somebody else, or on a grant of a key the deciding device does not hold",
+                ));
+            }
+            if policy.reveal == rtk_secrets::policy::Reveal::Controller
+                && !named.controller_set.as_ref().is_some_and(|set| {
+                    rtk_identity::effective_without_window(
+                        set,
+                        &rtk_proto::ControllerStatementBody::Reveal {
+                            secret: policy.handle,
+                        },
+                        call.grants.len(),
+                    )
+                })
+            {
+                return Err(Error::new(
+                    Outcome::CeremonyRequired,
+                    "controller grant threshold",
                 ));
             }
         }
@@ -111,7 +134,8 @@ impl Custodian {
             .confirmation
             .verify(&call.device_key)
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "reveal confirmation signature"))?;
-        if statement.decision != CeremonyDecision::Confirm
+        if statement.class != rtk_proto::CeremonyClass::SecretReveal
+            || statement.decision != CeremonyDecision::Confirm
             || statement.channel != CeremonyChannel::SeparateDevice
             || statement.device != call.device
             || statement.rendered
@@ -136,7 +160,12 @@ impl Custodian {
             return Err(Error::new(Outcome::PolicyDenied, "reveal gate facts"));
         }
         let held = self
-            .read(|state, _| Ok(state.handles.contains_key(&call.handle)))
+            .read(|state, _| {
+                Ok(state
+                    .handles
+                    .get(&call.handle)
+                    .is_some_and(|held| held.bundle.policy.generation >= policy.generation))
+            })
             .await?;
         if !held {
             self.accept_for_reveal(call.payload.clone(), call.accept.clone())
@@ -171,6 +200,16 @@ impl Custodian {
                     .handle(&call.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                // A concurrent acceptance or retirement can change custody since the read.
+                if record.bundle.policy != policy || record.envelope.is_none() {
+                    return Err(Error::new(Outcome::EpochStale, "reveal generation changed"));
+                }
+                if keys.local_recipient(&record.bundle.policy)?.principal != call.recipient {
+                    return Err(Error::denied(
+                        "the revealed secret belongs to another recipient",
+                    ));
+                }
+                self.check_feed(&record, self.now())?;
                 let signers = record.signers();
                 let (credential, root) =
                     record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;
@@ -223,10 +262,14 @@ impl Custodian {
                     now,
                 )?;
                 record.state = state;
+                let scope = record.scope(call.recipient);
                 txn.put_handle(call.handle, record);
-                txn.record(
+                let signed = txn.record(
                     keys,
                     UseLedgerEntry {
+                        receipt: None,
+                        readers: crate::state::ledger_readers(&policy),
+                        scope: Some(scope),
                         seq: 0,
                         use_class: None,
                         handle: call.handle,
@@ -244,7 +287,11 @@ impl Custodian {
                         attempt: None,
                         on_behalf_of: None,
                     },
-                )
+                )?;
+                // The reply can be lost before the endpoint records its own
+                // duty. Both paths enqueue by the same signed record.
+                txn.put_unposted(signed.statement.seq, scope.principal);
+                Ok(signed)
             })
             .await?;
         let policy = record.bundle.policy.clone();

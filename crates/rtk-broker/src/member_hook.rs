@@ -7,9 +7,9 @@ use crate::{
     wire::{self, MemberHook, MemberHookAction, MemberHookStatus},
 };
 use rtk_crypto::OsRng;
-use rtk_proto::{RegistrationKind, Signed};
+use rtk_proto::{RegistrationKind, Scope, Signed};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencedTxn, StateTable};
-use rtk_types::{DeviceId, DurationMs, Generation, MessageRef, Outcome, SpaceId};
+use rtk_types::{DeviceId, DurationMs, Generation, MessageRef, OpClass, Outcome, SpaceId};
 use rtk_webhooks::{
     registration::{Kind, Registration, RegistrationChecks, Stance, State},
     workers::{WorkerLimits, Workers},
@@ -183,6 +183,16 @@ pub(crate) enum Operation {
 type Index = std::collections::BTreeMap<DeviceId, rtk_types::Timestamp>;
 
 impl Operation {
+    pub(crate) fn stores_event(&self) -> bool {
+        matches!(
+            self,
+            Self::Ingest {
+                event: Some((_, Some(_))),
+                ..
+            }
+        )
+    }
+
     pub(crate) async fn submit<P, J>(
         self,
         shared: &Arc<Shared<P, J>>,
@@ -637,9 +647,9 @@ where
                 }
             };
 
-            match result {
-                Ok(false) => break,
-                Ok(true) => {}
+            let online = match result {
+                Ok(None) => break,
+                Ok(Some(online)) => online,
                 Err(ref e)
                     if matches!(
                         e.outcome(),
@@ -649,13 +659,16 @@ where
                     tracing::debug!(%space,"member transport no longer authorized");
                     break;
                 }
-                Err(e) => tracing::warn!(%space,%e,"retrying member transport"),
-            }
+                Err(e) => {
+                    tracing::warn!(%space,%e,"retrying member transport");
+                    false
+                }
+            };
             tokio::select! {
                 ()=broker.cancel.cancelled()=>break,
                 ()=tokio::time::sleep(delay)=>{}
             }
-            if !broker.hub.is_online(device) {
+            if !online {
                 delay = (delay * 2).min(Duration::from_secs(3600));
             } else {
                 delay = Duration::from_secs(5);
@@ -676,7 +689,7 @@ async fn visit<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     device: DeviceId,
-) -> BrokerResult<bool>
+) -> BrokerResult<Option<bool>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -687,7 +700,7 @@ where
         .read_register(space, key(device))
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut binding: Binding = wire::decode(&bytes)?;
     let cfg = binding.registration.config();
@@ -702,9 +715,10 @@ where
         || shared.is_revoked(cfg.registrant, device).await?
     {
         binding.save(shared, Some(bytes), false, false).await?;
-        return Ok(false);
+        return Ok(None);
     }
     let now = shared.now();
+    let address = (cfg.registrant, device);
     if binding.registration.challenge_due(now)
         && binding.registration.pending_challenge(now).is_none()
     {
@@ -714,8 +728,8 @@ where
             .map_err(mapped)?;
         binding.save(shared, Some(bytes), true, false).await?;
     }
-    if shared.hub.is_online(device) {
-        return Ok(true);
+    if shared.hub.is_online(address) {
+        return Ok(Some(true));
     }
     live(shared, &binding).await?;
     let sessions = shared.member_hooks.sessions.upgrade().ok_or_else(denied)?;
@@ -732,7 +746,39 @@ where
         ()=shared.cancel.cancelled()=>Ok(())
     };
     sessions.end(shared, &session);
-    result.map(|()| true)
+    result.map(|()| Some(false))
+}
+
+/// When the first of `messages`, each a header and when it was delivered, passes a ceiling: its own or the
+/// one that the space has now. While a legal hold is pending this may be too early, and then the next visit
+/// delivers it.
+async fn ends<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+    messages: &[(rtk_proto::PublicHeader, rtk_types::Timestamp)],
+) -> BrokerResult<Option<rtk_types::Timestamp>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let policy = shared
+        .journals
+        .authority_state(Scope::Space(space), crate::retention_policy::key())
+        .await?
+        .map(|bytes| wire::decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+        .transpose()?;
+    let mut first = None;
+    for (header, delivered_at) in messages {
+        // A commit stays: nobody could follow the group past it.
+        if header.op_class == OpClass::Membership {
+            continue;
+        }
+        let end = crate::space::retention_envelope(header, policy, None)
+            .ceiling_at(*delivered_at)
+            .map_err(|error| BrokerError::from_outcome(&error))?;
+        first = first.into_iter().chain(end).min();
+    }
+    Ok(first)
 }
 
 async fn deliver<P, J>(
@@ -755,10 +801,7 @@ where
         .submit(shared, space, cfg.device)
         .await?;
     session
-        .outbox
-        .lock()
-        .await
-        .subscribe(shared, session, rtk_proto::Cursor { space, after })
+        .subscribe(shared, rtk_proto::Cursor { space, after })
         .await?;
     let service = &shared.member_hooks;
     let network = service.network(shared.clock.clone())?;
@@ -797,7 +840,7 @@ where
         while frames.peek().is_some() {
             let mut page = Vec::new();
             let mut targets = Vec::new();
-            let mut until = cfg.expires;
+            let mut messages = Vec::new();
             // A batch adds its session ID, number and length to the RCE frames.
             let mut size = 64usize;
             while let Some(next) = frames.peek() {
@@ -807,35 +850,21 @@ where
                 }
                 let Some(frame) = frames.next() else { break };
 
-                let (annotation, ceiling) = if frame.is::<rtk_proto::Deliver>() {
+                let annotation = if frame.is::<rtk_proto::Deliver>() {
                     let message: rtk_proto::Deliver = frame.open()?;
                     let annotation = message.annotation.statement;
-                    let ceiling = message
-                        .header
-                        .statement
-                        .retention_class
-                        .ceiling()
-                        .map_or(cfg.expires, |t| {
-                            annotation.delivered_at.saturating_add(t).min(cfg.expires)
-                        });
-                    (annotation, ceiling)
+                    messages.push((message.header.statement, annotation.delivered_at));
+                    annotation
                 } else if frame.is::<wire::NoticeDeliver>() {
-                    (
-                        frame.open::<wire::NoticeDeliver>()?.annotation.statement,
-                        cfg.expires,
-                    )
+                    frame.open::<wire::NoticeDeliver>()?.annotation.statement
                 } else if frame.is::<wire::WelcomeDeliver>() {
-                    (
-                        frame.open::<wire::WelcomeDeliver>()?.annotation.statement,
-                        cfg.expires,
-                    )
+                    frame.open::<wire::WelcomeDeliver>()?.annotation.statement
                 } else {
                     continue;
                 };
                 if annotation.space != space {
                     return Err(denied());
                 }
-                until = until.min(ceiling);
                 size = size.saturating_add(encoded);
                 targets.push(annotation.message_ref());
                 page.push(frame);
@@ -847,24 +876,6 @@ where
                 continue;
             };
             batch += 1;
-            let delivery = MemberDelivery::new(
-                &binding.registration,
-                rtk_proto::FrameBatch {
-                    session: session.id,
-                    batch,
-                    frames: page,
-                },
-                SessionBinding {
-                    principal: cfg.registrant,
-                    device: cfg.device,
-                    session: session.id,
-                    broker_key: shared.keys.verifying_key(),
-                    expires: session.expires,
-                },
-                last,
-                until,
-            )
-            .map_err(mapped)?;
             let mut nonce = [0; 16];
             rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
             let result = shared
@@ -882,6 +893,26 @@ where
                     if current >= first {
                         return Ok(MemberStatus::CursorAdvanced);
                     }
+                    // The space's ceiling may have been lowered while this waited.
+                    let until = ends(shared, space, &messages).await?;
+                    let delivery = MemberDelivery::new(
+                        &binding.registration,
+                        rtk_proto::FrameBatch {
+                            session: session.id,
+                            batch,
+                            frames: page,
+                        },
+                        SessionBinding {
+                            principal: cfg.registrant,
+                            device: cfg.device,
+                            session: session.id,
+                            broker_key: shared.keys.verifying_key(),
+                            expires: session.expires,
+                        },
+                        last,
+                        until.map_or(cfg.expires, |at| at.min(cfg.expires)),
+                    )
+                    .map_err(mapped)?;
                     delivery
                         .send(
                             &binding.registration,

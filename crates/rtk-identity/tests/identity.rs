@@ -57,9 +57,11 @@ fn device_set_requires_an_enrolled_admitter_and_records_the_signer() {
         Admitter::Device(first_id),
     );
     let signed = Signed::sign(second, &first_key).unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&signed, &second_key).unwrap();
     set.admit_certificate(
         signed,
         &first_key.verifying_key(),
+        &evidence,
         Timestamp::from_millis(2),
     )
     .unwrap();
@@ -69,9 +71,15 @@ fn device_set_requires_an_enrolled_admitter_and_records_the_signer() {
     let third_id = rtk_types::DeviceId::from_bytes([4; 16]);
     let third = certificate(principal, third_id, &outsider, Admitter::Device(third_id));
     let signed = Signed::sign(third, &outsider).unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&signed, &outsider).unwrap();
     assert!(
-        set.admit_certificate(signed, &outsider.verifying_key(), Timestamp::from_millis(2))
-            .is_err()
+        set.admit_certificate(
+            signed,
+            &outsider.verifying_key(),
+            &evidence,
+            Timestamp::from_millis(2)
+        )
+        .is_err()
     );
 
     let removal = DeviceSetRemoval {
@@ -112,9 +120,11 @@ fn recorded_device_certificate_remains_valid_after_its_admitter_is_removed() {
         Admitter::Device(first_id),
     );
     let signed_candidate = Signed::sign(candidate, &first_key).unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&signed_candidate, &candidate_key).unwrap();
     set.admit_certificate(
         signed_candidate.clone(),
         &first_key.verifying_key(),
+        &evidence,
         Timestamp::from_millis(2),
     )
     .unwrap();
@@ -158,10 +168,12 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     );
     let signed_candidate = Signed::sign(candidate.clone(), &first_key).unwrap();
     let mut authenticated_candidate_set = set.clone();
+    let evidence = rtk_identity::DeviceProof::direct(&signed_candidate, &candidate_key).unwrap();
     authenticated_candidate_set
         .admit_certificate(
             signed_candidate.clone(),
             &first_key.verifying_key(),
+            &evidence,
             Timestamp::from_millis(10),
         )
         .unwrap();
@@ -415,9 +427,10 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         .device_set
         .apply_device_key_rotation(
             DeviceKeyRotation::sign(
+                principal,
                 candidate_id,
                 &candidate_key,
-                new_key.verifying_key(),
+                &new_key,
                 Timestamp::from_millis(12),
             )
             .unwrap(),
@@ -622,23 +635,62 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
         device_key: swapped_key.verifying_key(),
         ..linked_certificate.clone()
     };
+    let issued = Signed::sign(swapped, &approving_key).unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &swapped_key).unwrap();
     assert_eq!(
         device_set
             .clone()
             .admit_certificate_linked(
-                Signed::sign(swapped, &approving_key).unwrap(),
+                issued,
                 &approving_key.verifying_key(),
                 &approved,
-                Timestamp::from_millis(3),
+                &evidence,
+                Timestamp::from_millis(3)
             )
             .unwrap_err(),
         IdentityError::NotAdmitted
     );
+    let issued = Signed::sign(linked_certificate, &approving_key).unwrap();
+    let invitation = LinkInvitation {
+        principal,
+        org: rtk_types::OrgId::from_bytes([5; 16]),
+        approving_device,
+        approving_key: approving_key.verifying_key(),
+        nonce: [1; 32],
+        expires: Timestamp::from_millis(2),
+    };
+    let offer = Signed::sign(
+        LinkOffer {
+            invitation: invitation.digest().unwrap(),
+            device: new_device,
+            device_key: new_key.verifying_key(),
+            nonce: [2; 32],
+        },
+        &new_key,
+    )
+    .unwrap();
+    verify_link_offer(&invitation, &offer, Timestamp::from_millis(1)).unwrap();
+    assert!(verify_link_offer(&invitation, &offer, Timestamp::from_millis(3)).is_err());
+    let evidence = DeviceProof::link(&invitation, &offer);
+    let mut other = invitation.clone();
+    other.nonce[0] += 1;
+    assert!(
+        device_set
+            .admit_certificate(
+                issued.clone(),
+                &approving_key.verifying_key(),
+                &DeviceProof::link(&other, &offer),
+                Timestamp::from_millis(3)
+            )
+            .is_err()
+    );
+    // Historical verification uses the original transcript even after the invitation expires.
     device_set
         .admit_certificate_linked(
-            Signed::sign(linked_certificate, &approving_key).unwrap(),
+            issued,
             &approving_key.verifying_key(),
             &approved,
+            &evidence,
             Timestamp::from_millis(3),
         )
         .unwrap();
@@ -1408,11 +1460,13 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         None,
     )
     .unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&signed, &device_key).unwrap();
     assert!(
         set.admit_certificate(
             signed.clone(),
             &authority_key.verifying_key(),
-            Timestamp::from_millis(2),
+            &evidence,
+            Timestamp::from_millis(2)
         )
         .is_err()
     );
@@ -1436,16 +1490,20 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         Admitter::OrgEnrollment(org),
     );
     let later_signed = Signed::sign(later_certificate, &authority_key).unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&later_signed, &later_key).unwrap();
     assert_eq!(
         set.admit_certificate(
             later_signed,
             &authority_key.verifying_key(),
-            Timestamp::from_millis(1000),
+            &evidence,
+            Timestamp::from_millis(1000)
         )
         .unwrap_err(),
         IdentityError::NotAdmitted
     );
     let credential = PrincipalCredential {
+        enrollment_passkey: None,
+        home_nonce: None,
         principal_id: principal,
         kind: PrincipalKind::Human,
         org,
@@ -1517,9 +1575,11 @@ fn recovery_code_signs_admission_and_removal_statements() {
         signature: recovery_code.sign(&recovered_certificate).unwrap(),
         statement: recovered_certificate,
     };
+    let evidence = rtk_identity::DeviceProof::direct(&recovered_signed, &recovered_key).unwrap();
     set.admit_certificate(
         recovered_signed,
         &recovery_code.verifying_key(),
+        &evidence,
         Timestamp::from_millis(10),
     )
     .unwrap();
@@ -2256,8 +2316,15 @@ fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
     .unwrap();
     let new = SigningKey::generate(&mut rng, KeyClass::Device);
     let rotation =
-        DeviceKeyRotation::sign(device, &old, new.verifying_key(), Timestamp::from_millis(2))
-            .unwrap();
+        DeviceKeyRotation::sign(principal, device, &old, &new, Timestamp::from_millis(2)).unwrap();
+    assert!(rotation.verify(ids(101).0).is_err());
+    let mut incomplete = rotation.clone();
+    incomplete.new_signature = incomplete.old_signature;
+    assert_eq!(
+        set.apply_device_key_rotation(incomplete),
+        Err(IdentityError::SignatureInvalid)
+    );
+    assert_eq!(set.active_with(&old.verifying_key()), Some(device));
     set.apply_device_key_rotation(rotation).unwrap();
     assert_eq!(
         set.device(device).unwrap().current_key(),
@@ -2266,48 +2333,39 @@ fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
 
     let outsider = SigningKey::generate(&mut rng, KeyClass::Device);
     let forged = DeviceKeyRotation::sign(
+        principal,
         device,
         &outsider,
-        old.verifying_key(),
+        &old,
         Timestamp::from_millis(3),
     )
     .unwrap();
     assert!(set.apply_device_key_rotation(forged).is_err());
 
     let fresh = SigningKey::generate(&mut rng, KeyClass::Device);
-    let backdated = DeviceKeyRotation::sign(
-        device,
-        &new,
-        fresh.verifying_key(),
-        Timestamp::from_millis(1),
-    )
-    .unwrap();
+    let backdated =
+        DeviceKeyRotation::sign(principal, device, &new, &fresh, Timestamp::from_millis(1))
+            .unwrap();
     assert_eq!(
         set.apply_device_key_rotation(backdated),
         Err(IdentityError::DeviceSetConflict)
     );
-    let same_timestamp = DeviceKeyRotation::sign(
-        device,
-        &new,
-        fresh.verifying_key(),
-        Timestamp::from_millis(2),
-    )
-    .unwrap();
+    let same_timestamp =
+        DeviceKeyRotation::sign(principal, device, &new, &fresh, Timestamp::from_millis(2))
+            .unwrap();
     assert_eq!(
         set.apply_device_key_rotation(same_timestamp),
         Err(IdentityError::DeviceSetConflict)
     );
 
     let backward =
-        DeviceKeyRotation::sign(device, &new, old.verifying_key(), Timestamp::from_millis(3))
-            .unwrap();
+        DeviceKeyRotation::sign(principal, device, &new, &old, Timestamp::from_millis(3)).unwrap();
     assert_eq!(
         set.apply_device_key_rotation(backward),
         Err(IdentityError::DeviceSetConflict)
     );
     let reused =
-        DeviceKeyRotation::sign(device, &new, new.verifying_key(), Timestamp::from_millis(4))
-            .unwrap();
+        DeviceKeyRotation::sign(principal, device, &new, &new, Timestamp::from_millis(4)).unwrap();
     assert_eq!(
         set.apply_device_key_rotation(reused),
         Err(IdentityError::DeviceSetConflict)
@@ -2863,4 +2921,86 @@ proptest::proptest! {
         let input = String::from_utf8_lossy(&bytes);
         let _ = normalize_handle(&input);
     }
+}
+
+/// §4.5, §8.6. A late reader must judge the deletion by the signed receipt.
+#[test]
+fn burn_cutover_is_at_the_receipt_even_for_an_old_rotation_date() {
+    let stamp = Timestamp::from_millis;
+    let receipt = stamp(500_000);
+    assert!(history::previous_key_may_burn(
+        receipt,
+        stamp(400_000),
+        stamp(450_000)
+    ));
+    assert!(history::previous_key_may_burn(
+        receipt,
+        receipt,
+        stamp(800_000)
+    ));
+    assert!(!history::previous_key_may_burn(
+        receipt,
+        receipt,
+        stamp(800_001)
+    ));
+    assert!(!history::previous_key_may_burn(
+        receipt,
+        stamp(500_001),
+        stamp(500_002)
+    ));
+}
+
+#[test]
+fn a_removed_device_keeps_every_key_it_owned() {
+    let mut rng = SeededRng::from_u64(430);
+    let (principal, first, _) = ids(1);
+    let owner = SigningKey::generate(&mut rng, KeyClass::Device);
+    let signer = owner.verifying_key();
+    let by = Admitter::Device(first);
+    let issue =
+        |id, key: &SigningKey| Signed::sign(certificate(principal, id, key, by), &owner).unwrap();
+    let mut set = DeviceSet::from_initial(issue(first, &owner), &signer, None).unwrap();
+    let second = ids(2).1;
+    let old = SigningKey::generate(&mut rng, KeyClass::Device);
+    let new = SigningKey::generate(&mut rng, KeyClass::Device);
+    let at = Timestamp::from_millis;
+    let admitted = issue(second, &old);
+    let evidence = rtk_identity::DeviceProof::direct(&admitted, &old).unwrap();
+    set.admit_certificate(admitted.clone(), &signer, &evidence, at(2))
+        .unwrap();
+    let change = DeviceKeyRotation::sign(principal, second, &old, &new, at(3)).unwrap();
+    set.apply_device_key_rotation(change).unwrap();
+    assert_eq!(
+        set.validate_certificate(&admitted, &signer, at(4))
+            .unwrap()
+            .device_key,
+        new.verifying_key()
+    );
+    let removal = DeviceSetRemoval {
+        principal,
+        device: second,
+        removed_at: at(5),
+    };
+    set.remove(Signed::sign(removal, &owner).unwrap(), &signer)
+        .unwrap();
+    for key in [&old, &new] {
+        let candidate = issue(ids(3).1, key);
+        assert_eq!(
+            set.validate_certificate(&candidate, &signer, at(6)),
+            Err(IdentityError::DeviceSetConflict)
+        );
+        let evidence = rtk_identity::DeviceProof::direct(&candidate, key).unwrap();
+        assert_eq!(
+            set.admit_certificate(candidate, &signer, &evidence, at(6)),
+            Err(IdentityError::DeviceSetConflict)
+        );
+        let rotation = DeviceKeyRotation::sign(principal, first, &owner, key, at(6)).unwrap();
+        assert_eq!(
+            set.apply_device_key_rotation(rotation),
+            Err(IdentityError::DeviceSetConflict)
+        );
+        assert_eq!(set.active_with(&key.verifying_key()), None);
+        assert!(set.had(second, &key.verifying_key()));
+    }
+    assert_eq!(set.entries().len(), 4);
 }

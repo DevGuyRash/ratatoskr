@@ -73,7 +73,7 @@ rtk-policy.workspace = true
 rtk-delivery.workspace = true
 rtk-mls.workspace = true
 rtk-store.workspace = true
-rtk-sdk = { workspace = true, features = ["surface"] }
+rtk-sdk = { workspace = true, features = ["secret-driver"] }
 rtk-authority.workspace = true
 rtk-broker = { workspace = true, features = ["gateway-links"] }
 rtk-links.workspace = true
@@ -125,10 +125,10 @@ windows-service.workspace = true
 windows-sys.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["mount", "sched", "resource"] }
+nix = { workspace = true, features = ["mount", "sched", "resource", "term"] }
 landlock.workspace = true
 seccompiler.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 rtk-custodian = { workspace = true, features = ["adapter-ci", "cell-test-backend", "remote-custodian"] }
@@ -143,6 +143,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 rtk-store-pg.workspace = true
 rtk-delivery.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
+rtk-sdk = { workspace = true, features = ["test-support"] }
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
 rustls.workspace = true

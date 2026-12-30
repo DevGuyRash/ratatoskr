@@ -15,7 +15,18 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HeadRecord {
     pub anchored: AnchoredHead,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificate: crate::verifier::Certificate,
     pub counter: u64,
+    /// Last signed epoch step, for a member that missed the boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<rtk_proto::Signed<crate::verifier::AuthorizeRequest>>,
+    /// Reserve this exact head for a verifier barrier before any freeze vote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<[u8; 32]>,
+    /// Authenticated intent only. The anchored head and live records are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<serde_bytes::ByteBuf>,
 }
 
 /// What a custodian reads back at start or takeover.
@@ -27,13 +38,35 @@ pub(crate) struct Loaded {
 }
 
 /// One commit: the head it must find, the head it writes, and the record changes.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Write {
-    pub expected: Option<(u64, u64)>,
+    pub expected: Option<HeadRecord>,
     pub head: HeadRecord,
-    pub puts: Vec<(String, Vec<u8>)>,
+    pub puts: Vec<(String, serde_bytes::ByteBuf)>,
     pub deletes: Vec<String>,
+    #[serde(with = "serde_bytes")]
     pub verifier: Vec<u8>,
     pub seeds: Option<Vec<u8>>,
+}
+
+impl Write {
+    /// Compare the complete predecessor, including its reservation. A helper
+    /// may already have finished our intent. Never run that decision again.
+    pub fn check(&self, current: Option<HeadRecord>) -> Result<()> {
+        if current == self.expected {
+            return Ok(());
+        }
+        if let Some((current, expected)) = current.as_ref().zip(self.expected.as_ref())
+            && current.anchored.fencing == expected.anchored.fencing
+        {
+            return Err(if expected.pending.is_some() {
+                Error::unknown("another custodian may have finished the prepared write")
+            } else {
+                Error::new(Outcome::Overloaded, HEAD_MOVED)
+            });
+        }
+        Err(Error::new(Outcome::Fenced, "anchored head superseded"))
+    }
 }
 
 /// Where the custodian keeps its state.
@@ -50,7 +83,7 @@ pub enum StoreConfig {
 pub(crate) enum Store {
     Sqlite(Arc<Mutex<rusqlite::Connection>>),
     #[cfg(feature = "postgres")]
-    Postgres(deadpool_postgres::Pool),
+    Postgres(deadpool_postgres::Pool, Arc<tokio::sync::Notify>),
 }
 
 fn store_error(reason: &'static str) -> impl Fn(rusqlite::Error) -> Error {
@@ -86,13 +119,16 @@ impl Store {
             #[cfg(feature = "postgres")]
             StoreConfig::Postgres(pool) => {
                 crate::store_pg::migrate(&pool).await?;
-                Ok(Self::Postgres(pool))
+                Ok(Self::Postgres(pool, Default::default()))
             }
         }
     }
 
     /// Probe only the anchor. Full record verification is needed only when it changes.
-    pub(crate) async fn head(&self) -> Result<Option<HeadRecord>> {
+    pub(crate) async fn head(
+        &self,
+        #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] lock: bool,
+    ) -> Result<Option<HeadRecord>> {
         match self {
             Self::Sqlite(conn) => {
                 let conn = conn.clone();
@@ -108,7 +144,7 @@ impl Store {
                 .map_err(|_| Error::failed("store task"))?
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(pool) => crate::store_pg::head(pool).await,
+            Self::Postgres(pool, _) => crate::store_pg::head(pool, lock).await,
         }
     }
 
@@ -126,7 +162,7 @@ impl Store {
                 .map_err(|_| Error::failed("store task"))?
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(pool) => crate::store_pg::load(pool).await,
+            Self::Postgres(pool, progress) => crate::store_pg::load(pool, progress).await,
         }
     }
 
@@ -147,7 +183,7 @@ impl Store {
                 .map_err(|_| Error::failed("store task"))??;
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(pool) => crate::store_pg::commit(pool, write).await?,
+            Self::Postgres(pool, _) => crate::store_pg::commit(pool, write).await?,
         }
         rtk_env::failpoint!("custodian.store.after_commit")?;
         Ok(())
@@ -225,30 +261,10 @@ fn commit_sqlite(conn: &mut rusqlite::Connection, write: Write) -> Result<()> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(store_error("begin custodian commit"))?;
-    let current: Option<(u64, u64)> = tx
-        .query_row(
-            "SELECT sequence, fencing FROM custodian_head WHERE id = 1",
-            [],
-            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })
-        .map_err(store_error("read custodian head"))?;
-    if current != write.expected {
-        return Err(
-            if current
-                .zip(write.expected)
-                .is_some_and(|(current, expected)| current.1 == expected.1)
-            {
-                Error::new(Outcome::Overloaded, HEAD_MOVED)
-            } else {
-                Error::new(Outcome::Fenced, "anchored head superseded")
-            },
-        );
-    }
+    let current = optional_blob(&tx, "SELECT head FROM custodian_head WHERE id = 1")?
+        .map(|bytes| rtk_codec::from_slice(&bytes).map_err(Error::unreadable))
+        .transpose()?;
+    write.check(current)?;
     let head = rtk_codec::to_vec(&write.head)?;
     tx.execute(
         "INSERT INTO custodian_head (id, sequence, fencing, head) VALUES (1, ?1, ?2, ?3)
@@ -260,11 +276,14 @@ fn commit_sqlite(conn: &mut rusqlite::Connection, write: Write) -> Result<()> {
         ],
     )
     .map_err(store_error("write custodian head"))?;
+    if write.head.pending.is_some() {
+        return tx.commit().map_err(store_error("prepare custodian state"));
+    }
     for (key, sealed) in &write.puts {
         tx.execute(
             "INSERT INTO custodian_records (key, sealed) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET sealed = excluded.sealed",
-            rusqlite::params![key, sealed],
+            rusqlite::params![key, sealed.as_slice()],
         )
         .map_err(store_error("write custodian record"))?;
     }

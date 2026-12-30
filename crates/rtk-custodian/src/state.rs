@@ -17,12 +17,17 @@ use rtk_types::{
     AttemptId, LineageId, Outcome, PrincipalId, SecretHandleId, SecretKind, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+type PartnerHeads = BTreeMap<rtk_types::OrgId, (u64, [u8; 32])>;
 
 /// The custodian's own facts.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Meta {
     pub custodian: X25519Public,
+    /// The device provisioned to certify rotations (§4.5), retained across restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certifier: Option<(rtk_types::DeviceId, VerifyingKey)>,
     /// Set when this custodian detected its own restoration (§4.6): every slice it held was
     /// discarded, and its leakage ledgers can no longer be shown complete.
     pub restored_at: Option<Timestamp>,
@@ -36,6 +41,8 @@ pub(crate) struct Meta {
     /// Omitted until there is one, which keeps the encoding stores had before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_head: Option<(u64, [u8; 32])>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub partner_heads: PartnerHeads,
 }
 impl<'de> Deserialize<'de> for Meta {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -44,22 +51,37 @@ impl<'de> Deserialize<'de> for Meta {
         #[serde(deny_unknown_fields)]
         struct Fields {
             custodian: X25519Public,
+            #[serde(default)]
+            certifier: compat::Newer<Option<(rtk_types::DeviceId, VerifyingKey)>>,
             restored_at: Option<Timestamp>,
             #[serde(default)]
             count_epoch: u64,
             ledger_seq: u64,
+            #[serde(default)]
+            partner_heads: compat::Newer<PartnerHeads>,
             #[serde(default)]
             log_head: compat::Newer<Option<(u64, [u8; 32])>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(Self {
             custodian: fields.custodian,
+            certifier: fields.certifier.0,
             restored_at: fields.restored_at,
             count_epoch: fields.count_epoch,
             ledger_seq: fields.ledger_seq,
             log_head: fields.log_head.0,
+            partner_heads: fields.partner_heads.0,
         })
     }
+}
+
+/// An endpoint envelope carried over a key rotation before first use.
+/// It confers no acceptance, budget or authority.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Deferred {
+    pub policy: rtk_secrets::policy::UsePolicy,
+    pub original: [u8; 32],
+    pub envelope: SecretEnvelope,
 }
 
 /// One secret this custodian can open.
@@ -90,6 +112,12 @@ pub(crate) struct HandleRecord {
     pub state: UseState,
     /// The sequencer key of the space whose spend register holds a sequenced budget.
     pub sequencer: Option<VerifyingKey>,
+    /// Independent source standing. A restored copy starts without a date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<crate::feed::Carried>,
+    /// Verified journal prefix for precisely this delivery (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<crate::feed::Progress>,
     /// A sequenced budget's authenticated private spend-register prefix (§6.13, §7.11),
     /// persisted under the same anchored head as the use state.
     #[serde(default)]
@@ -172,6 +200,20 @@ pub(crate) struct AttemptBinding {
     /// Where the issuer of an `exchange` closes this key ([`crate::settle`]), if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_url: Option<String>,
+    /// Bind closure to the original OAuth client without retaining the identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_client: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<PairSettlement>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PairSettlement {
+    /// The first issue is certain before the second is attempted.
+    pub first_issued: bool,
+    pub second_issued: bool,
+    pub first_closed: Option<crate::protocol::ExchangeEnd>,
+    pub second_closed: Option<crate::protocol::ExchangeEnd>,
 }
 
 /// Where a bound effect stands on the custodian's side, in `rtk_delivery::AttemptState`'s
@@ -191,7 +233,13 @@ pub(crate) enum AttemptStage {
         output: Vec<u8>,
         echo_detected: bool,
     },
-    /// A definite failure at the destination.
+    /// A sealed answer no longer needed for recovery. Its key remains spent.
+    ExchangeRetired,
+    /// A sealed exchange whose issuer confirmed revocation after its handle ended.
+    ExchangeRevoked,
+    /// A refusal that proves no effect, distinguished from legacy failures.
+    UseRefused { outcome: Outcome },
+    /// A failure without separate proof of non-delivery.
     FailedDefinite { outcome: Outcome },
     /// The call's outcome cannot be known (`outcome-unknown`); the endpoint reconciles.
     OutcomeUnknown,
@@ -208,11 +256,14 @@ impl AttemptStage {
     }
 }
 
-/// A use admitted by the sequenced preflight, waiting for its register winner. The passport's
+/// A sequenced preflight awaiting its winner or an internal reservation awaiting its claim. The passport's
 /// nonce is already consumed; this record lets the same passport complete admission once, and
 /// lets the gate reserve only for the exact passport and cell that passed every check.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Preflight {
+    /// A counted internal use awaiting its first execution permit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<[u8; 32]>,
     #[serde(default)]
     pub cell: Option<CellId>,
     /// The tagged digest of the exact signed passport.
@@ -224,7 +275,7 @@ pub(crate) struct Preflight {
 }
 
 /// An imported value awaiting its activation ceremony (CI-3′ "imported, pending-activation").
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PendingImport {
     pub version: VersionId,
     pub principal: PrincipalId,
@@ -236,8 +287,74 @@ pub(crate) struct PendingImport {
     pub bundle: PolicyBundle,
     pub recipients: Vec<CustodianRecipient>,
     /// The value, sealed to this custodian under the staging binding.
-    pub staged: SecretEnvelope,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "staging_envelope"
+    )]
+    pub staged: Option<SecretEnvelope>,
+    /// Digest of the exact signed ceremony that consumed the registry activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<[u8; 32]>,
+    /// Replaces staging until the endpoint acknowledges durable installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<rtk_proto::SecretPayload>,
     pub exposure: Vec<String>,
+}
+
+/// §7.11 import recovery. Old records encode a required envelope without an Option tag.
+mod staging_envelope {
+    use super::*;
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Option<SecretEnvelope>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let Some(envelope) = value else {
+            return Err(serde::ser::Error::custom("missing staging envelope"));
+        };
+        envelope.serialize(serializer)
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SecretEnvelope>, D::Error> {
+        SecretEnvelope::deserialize(deserializer).map(Some)
+    }
+}
+
+/// Signed provenance of a use (§7.11) or a controller grant (§25 D4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerScope {
+    pub space: SpaceId,
+    pub principal: PrincipalId,
+    pub generation: rtk_types::Generation,
+    /// Only for grants. One controller statement may have several signatures.
+    pub grantee: Option<PrincipalId>,
+    pub grant_digest: Option<[u8; 32]>,
+}
+
+impl HandleRecord {
+    pub(crate) fn scope(&self, principal: PrincipalId) -> LedgerScope {
+        LedgerScope {
+            space: self.space,
+            principal,
+            generation: self.bundle.policy.generation,
+            grantee: None,
+            grant_digest: None,
+        }
+    }
+}
+
+/// Snapshot the audience while this generation is authoritative. Rotation and
+/// deletion cannot change who should see a use still awaiting publication.
+pub(crate) fn ledger_readers(policy: &rtk_secrets::policy::UsePolicy) -> BTreeSet<PrincipalId> {
+    std::iter::once(policy.creator)
+        .chain(
+            policy
+                .recipients
+                .iter()
+                .map(|recipient| recipient.principal),
+        )
+        .collect()
 }
 
 /// One entry of the sealed use ledger (§7.11 "Use ledger"): handle, use, destination, slice
@@ -246,6 +363,16 @@ pub(crate) struct PendingImport {
 /// creator and recipients. It never holds the value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseLedgerEntry {
+    /// The custodian's §9.2 claim, only for a completed use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Box<Signed<rtk_proto::Receipt>>>,
+    /// The creator and recipients at the time of use. Empty only for local or
+    /// historical records without publication evidence, never a broadcast.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub readers: BTreeSet<PrincipalId>,
+    /// Absent on historical entries and events without a caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<LedgerScope>,
     /// The custodian's ledger sequence.
     pub seq: u64,
     /// The secret.
@@ -276,6 +403,51 @@ pub struct UseLedgerEntry {
     pub on_behalf_of: Option<rtk_types::PrincipalId>,
 }
 
+impl UseLedgerEntry {
+    /// Custodians have a device-class statement key, independent of the caller's device.
+    /// Name it by its first 128 SHA-256 bits, as for the verifier principal.
+    pub(crate) fn observation(
+        &self,
+        key: &VerifyingKey,
+    ) -> crate::Result<Option<rtk_proto::Receipt>> {
+        if self.event != LedgerEvent::Use || self.outcome.is_some() {
+            return Ok(None);
+        }
+        let mut id = [0; 16];
+        id.copy_from_slice(&rtk_crypto::sha256(&key.to_bytes())[..16]);
+        Ok(Some(rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::SecretUsed,
+            rtk_proto::ReceiptSubject::SecretUse {
+                handle: self.handle,
+                use_name: self.use_name.clone(),
+                destination: self.destination.clone(),
+            },
+            rtk_proto::Issuer::Device(rtk_types::DeviceId::from_bytes(id)),
+            self.at,
+        )?))
+    }
+
+    /// Check the ledger and its independent claim against the expected custodian's
+    /// statement key. A refusal or unrelated event must have no success claim.
+    pub fn verify_receipt<'a>(
+        entry: &'a Signed<Self>,
+        key: &VerifyingKey,
+    ) -> crate::Result<Option<&'a rtk_proto::Receipt>> {
+        let verified = entry.verify(key)?;
+        let receipt = verified
+            .receipt
+            .as_ref()
+            .map(|signed| signed.verify(key))
+            .transpose()?;
+        if receipt != verified.observation(key)?.as_ref() {
+            return Err(crate::Error::policy(
+                "use receipt does not match the ledger",
+            ));
+        }
+        Ok(receipt)
+    }
+}
+
 impl<'de> Deserialize<'de> for UseLedgerEntry {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -283,8 +455,14 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            #[serde(default)]
+            receipt: rtk_proto::compat::Newer<Option<Box<Signed<rtk_proto::Receipt>>>>,
             seq: u64,
             handle: SecretHandleId,
+            #[serde(default)]
+            scope: rtk_proto::compat::Newer<Option<LedgerScope>>,
+            #[serde(default)]
+            readers: rtk_proto::compat::Newer<BTreeSet<PrincipalId>>,
             use_class: Option<rtk_types::UseClass>,
             event: LedgerEvent,
             use_name: String,
@@ -300,8 +478,11 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
         }
         let fields: Fields = rtk_proto::compat::fields(deserializer)?;
         Ok(Self {
+            receipt: fields.receipt.0,
             seq: fields.seq,
             handle: fields.handle,
+            scope: fields.scope.0,
+            readers: fields.readers.0,
             use_class: fields.use_class,
             event: fields.event,
             use_name: fields.use_name,
@@ -375,6 +556,13 @@ pub(crate) struct OpenRelease {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct IssuanceState {
     pub book: rtk_secrets::issuance::IssuanceBook,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deliveries: BTreeMap<[u8; 32], crate::delivery::Delivery>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_relays: BTreeSet<(rtk_types::PrincipalId, rtk_types::RequestId)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub relays:
+        BTreeMap<(rtk_types::PrincipalId, rtk_types::RequestId), crate::protocol::RelayCopy>,
     pub pending: BTreeMap<SecretHandleId, IssuedSecret>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -415,12 +603,15 @@ pub(crate) struct State {
     pub releases: ReleaseBook,
     pub reflection: ReflectionBook,
     pub issuance: IssuanceState,
+    pub deferred: BTreeMap<SecretHandleId, Deferred>,
     pub handles: BTreeMap<SecretHandleId, HandleRecord>,
     pub cells: BTreeMap<CellId, CellRecord>,
     /// Bound E2/E3 effects by external idempotency key.
     pub attempts: BTreeMap<[u8; 32], AttemptBinding>,
     pub twins: BTreeMap<SecretHandleId, TwinGate>,
     pub issuer_scopes: BTreeMap<VersionId, IssuerScope>,
+    pub unposted: BTreeMap<u64, rtk_types::PrincipalId>,
+    pub open_uses: BTreeMap<[u8; 32], UseLedgerEntry>,
     pub preflights: BTreeMap<[u8; 32], Preflight>,
     pub pending: BTreeMap<SecretHandleId, PendingImport>,
     pub ledger: BTreeMap<u64, Signed<UseLedgerEntry>>,
@@ -437,17 +628,22 @@ impl State {
                 count_epoch: 0,
                 ledger_seq: 0,
                 log_head: None,
+                partner_heads: Default::default(),
+                certifier: None,
             },
             registry: LineageRegistry::default(),
             passports: PassportBook::default(),
             releases: ReleaseBook::default(),
             reflection: ReflectionBook::default(),
             issuance: IssuanceState::default(),
+            deferred: BTreeMap::new(),
             handles: BTreeMap::new(),
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),
             twins: BTreeMap::new(),
             issuer_scopes: BTreeMap::new(),
+            unposted: BTreeMap::new(),
+            open_uses: BTreeMap::new(),
             preflights: BTreeMap::new(),
             pending: BTreeMap::new(),
             ledger: BTreeMap::new(),

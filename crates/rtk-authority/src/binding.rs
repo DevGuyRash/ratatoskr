@@ -141,7 +141,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 Ok(match (&approval, &body.key) {
                     (
                         BindingAuthorization::Controllers(signed),
-                        KeyMaterial::ExternalEd25519(key),
+                        KeyMaterial::ExternalEd25519(key) | KeyMaterial::CloudKms { key, .. },
                     ) => ExternalRoleBinding::new_verified_ed25519(
                         principal,
                         body.role,

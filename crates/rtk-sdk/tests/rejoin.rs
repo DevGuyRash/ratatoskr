@@ -533,6 +533,26 @@ async fn restored_rejoin_case<P, J>(
     b.wait_accepted(id, WAIT).await.unwrap();
     b.close().await;
 
+    // Alice retracts her assertion while Bob cannot observe the sequenced change.
+    // Only the admission snapshot will tell him about this replacement.
+    let omitted_at = if replay_host_assertion {
+        let clear = alice
+            .endpoint
+            .publish_gateway_inventory(space, vec![], Default::default())
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(clear, WAIT).await.unwrap();
+        let inventories = alice.endpoint.gateway_inventories(space).await.unwrap();
+        let current = inventories
+            .iter()
+            .find(|i| i.declaration.statement.device == alice.device)
+            .unwrap();
+        assert!(current.host_parties.is_empty());
+        Some(seq)
+    } else {
+        None
+    };
+
     // The disk comes back from the snapshot.
     bob.restore(pki, &snapshot).await;
     assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
@@ -557,23 +577,7 @@ async fn restored_rejoin_case<P, J>(
         .unwrap();
     let pending = alice.endpoint.readmit(request).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
-    let mut welcome = alice.endpoint.welcome(pending).await.unwrap();
-    if replay_host_assertion {
-        use rtk_crypto::KeyStore;
-        let key = alice
-            .keystore
-            .signing_key(rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap();
-        // The inviter controls its snapshot, but cannot retract local observations.
-        welcome
-            .invitation
-            .statement
-            .label_snapshot
-            .host_parties
-            .clear();
-        welcome.invitation = rtk_proto::Signed::sign(welcome.invitation.statement, &key).unwrap();
-    }
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
     if deny_contact {
         bob.narrow_consent(
             pki,
@@ -607,6 +611,17 @@ async fn restored_rejoin_case<P, J>(
         b.close().await;
         return;
     }
+    // A sequenced Add alone does not show whose leaf was replaced. A
+    // refusal must leave the fresh package usable with the full evidence.
+    let mut unmarked = welcome.clone();
+    unmarked.commit.statement.readmitted = None;
+    unmarked.commit = rtk_proto::Signed::sign(unmarked.commit.statement, &pki.broker).unwrap();
+    let refused = bob.endpoint.accept_welcome(unmarked).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Rejoining
+    );
     bob.endpoint.accept_welcome(welcome).await.unwrap();
     let info = bob.endpoint.space_info(space).await.unwrap();
     assert_eq!(info.state, SpaceState::Active);
@@ -645,7 +660,14 @@ async fn restored_rejoin_case<P, J>(
     broker.replay_evidence(&bob.endpoint, space).await;
     bob.endpoint.complete_resync().await.unwrap();
     assert!(!bob.endpoint.resync_pending().await.unwrap());
-    if replay_host_assertion {
+    if let Some(seq) = omitted_at {
+        let joined = bob.endpoint.space_inventories(space).await.unwrap();
+        assert!(
+            joined
+                .declarations
+                .iter()
+                .any(|(at, d)| *at == seq && d.statement.device == alice.device)
+        );
         let mut destination = rtk_labels::inventory::Destination {
             id: rtk_labels::inventory::DestinationId([0; 16]),
             name: "known host service".into(),
@@ -1105,4 +1127,66 @@ async fn a_hold_ends_once_a_clock_that_was_days_ahead_is_set_right() {
     bob.endpoint.complete_resync().await.unwrap();
     a.close().await;
     b.close().await;
+}
+
+/// A snapshot includes the encrypted key file. The independent NV reading alone
+/// is sufficient to discard stale MLS state before any network contact (§4.6).
+#[tokio::test]
+async fn independent_counter_survives_a_whole_directory_restore() {
+    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, StateCounter, Unlock};
+    use std::{
+        io,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+    struct Counter(Arc<AtomicU64>);
+    impl StateCounter for Counter {
+        fn read(&self) -> io::Result<u64> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+        fn advance(&self, next: u64) -> io::Result<()> {
+            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst) + 1, next);
+            Ok(())
+        }
+    }
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 3974, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let snapshot = common::process::snapshot(&member, pki.now());
+    let dir = snapshot.path();
+    let path = dir.join("keys");
+    let before = std::fs::read(&path).unwrap();
+    let key = MachineKey::load_or_create(&dir.join("machine-key")).unwrap();
+    let machine = MachineId::detect().unwrap();
+    let nv = Arc::new(AtomicU64::new(member.keystore.state_counter()));
+    let open = || {
+        FileKeyStore::open(&path, Unlock::MachineKey(&key), &machine)
+            .unwrap()
+            .with_counter(Counter(nv.clone()))
+            .unwrap()
+    };
+    let keys = open();
+    let next = keys.advance_state_counter().unwrap();
+    drop(keys);
+    assert_eq!(nv.load(Ordering::SeqCst), next);
+    std::fs::write(&path, before).unwrap();
+    let mut config = pki.config(Arc::new(rtk_crypto::MemoryKeyStore::new()), 3974);
+    config.keystore = Arc::new(open());
+    let endpoint = rtk_sdk::Endpoint::open(
+        rtk_store::EndpointStore::open(dir.join("endpoint.db")).unwrap(),
+        config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(endpoint.startup_state(), StartupState::Restored);
+    assert!(endpoint.space_info(space).await.unwrap().devices.is_empty());
 }

@@ -62,6 +62,11 @@ async fn status(
     space: rtk_types::SpaceId,
 ) -> Result<SpaceRecoveryView> {
     let trouble = endpoint.trouble(space).await.map_err(domain)?;
+    let only_inviter = endpoint
+        .space_info(space)
+        .await
+        .map_err(domain)?
+        .only_inviter;
     let recovered_from = match endpoint
         .managed_policy(space)
         .await
@@ -70,7 +75,7 @@ async fn status(
     {
         Some(recovery) => Some(RecoveredFromView {
             source: recovery.source,
-            excluded: recovery.excluded,
+            excluded: recovery.excluded.into_iter().collect(),
             agreed: recovery.checkpoint,
             carried: endpoint
                 .recovered_history(space)
@@ -86,7 +91,11 @@ async fn status(
     Ok(SpaceRecoveryView {
         space,
         contradiction: trouble.contradiction.map(|(fork, acknowledged_at)| {
-            let (fault, guidance) = respond(fork.response);
+            let behind = fork.kind == "missing-control";
+            let (fault, mut guidance) = respond(fork.response);
+            if behind && matches!(fault, ForkFault::Unattributed) {
+                guidance = if only_inviter { BEHIND_ALONE } else { BEHIND };
+            }
             ContradictionView {
                 evidence: fork.kind,
                 evidence_digest: data_encoding::HEXLOWER.encode(&fork.evidence),
@@ -101,11 +110,13 @@ async fn status(
             .into_iter()
             .map(|(of, acknowledged_at)| BrokerRegressionView {
                 guidance: match (of.space, acknowledged_at) {
+                    (Some(_), None) if of.only_told() => "PRD §19: the server says that it was restored from a backup and lost messages of this space. This device has nothing the server lacks, but another member may. Nobody can write there, and what the server still has can be read. Other spaces go on, but no work with outside effects starts. Ask whoever runs the server whether there is a newer backup. If the record is lost for good, take the loss with `rtk space recover --args '{\"step\":\"acknowledge-regression\",\"space\":\"SPACE\"}'` and go on with the members in a new space. What this device holds of this one stays readable here.",
                     // The server showed nothing of the space at all.
                     (Some(_), None) if of.broker == 0 => &nothing_known,
-                    (Some(_), None) => "PRD §4.6, §19: the server's record of this space ends before what this device holds, as after a restore from a backup. Nothing is sent in this space. Other spaces go on, but no work with outside effects starts. Ask whoever runs the server whether the record comes back. If it does, this space goes on by itself. If it is lost for good, take the loss with `rtk space recover --args '{\"step\":\"acknowledge-regression\",\"space\":\"SPACE\"}'` and go on with the members in a new space. What this device holds of this one stays readable here.",
+                    (Some(_), None) => "PRD §4.6, §19: the server reported a shorter record of this space than this device had seen, as after a restore from a backup. Nothing is sent in this space, and new messages of others are not shown there. Other spaces go on, but no work with outside effects starts. Ask whoever runs the server whether the record comes back. This space resumes automatically only if this device can verify the missing entries. If the record is lost for good or this device saw only its signed length, take the loss with `rtk space recover --args '{\"step\":\"acknowledge-regression\",\"space\":\"SPACE\"}'` and go on with the members in a new space. What this device holds of this one stays readable here.",
                     (None, None) => DEVICE_LOSS,
-                    (Some(_), Some(_)) => "PRD §19: this space can't go on here. What is sent in it waits on this device until the server has its record again. Other spaces go on. To go on without it, start a new space with its members: `rtk dm PRINCIPAL` for a conversation of two, `rtk space create` for a group. Then say again what the others may have missed.",
+                    (Some(_), Some(_)) if of.only_told() => "You accepted the loss the server reported. Unread messages the server still has can still arrive. What you write waits on this device while the space is closed. Other spaces go on. To continue the conversation now, start a new space with its members.",
+                    (Some(_), Some(_)) => "PRD §19: this space can't go on here. Until this device can verify that the original record is back, what you write there waits on it, and new messages of others are not shown there. Other spaces go on. To go on without it, start a new space with its members: `rtk dm PRINCIPAL` for a conversation of two, `rtk space create` for a group. Then say again what the others may have missed.",
                     (None, Some(_)) => "PRD §4.6: the broker is told of this device's present state when it is attached again.",
                 }
                 .into(),
@@ -129,6 +140,12 @@ async fn status(
         recovered_from,
     })
 }
+
+/// What a person reads where this device stopped because it is behind the members, or cannot tell.
+const BEHIND: &str = "PRD §4.6, §7.7: this device never read something that was sent in this space, for example a changed role or an emergency stop, or was told a state of the space that another member contradicts. It stopped here so that it does not act on rights that may be gone. No other space is touched, and everything it holds stays readable. By itself it asks a member who may invite to let it in again, but none that `disputed_with` names. That takes one of them online; if it takes long, ask over another channel whether you are still a member. What waited to be sent here is not sent then, and what others write between the stop and the return stays unreadable on this device. To give the space up instead, run `rtk space leave`; you can be invited again like anybody else. If nobody can let you in, agree over another channel who goes on, and one of you runs `rtk space recover` with the step `propose` and names them in `members`.";
+
+/// The same where only this person may invite, on this device alone (§4.6 step 4).
+const BEHIND_ALONE: &str = "PRD §4.6, §7.7: this device never read something that was sent in this space, for example a changed role or an emergency stop, or was told a state of the space that another member contradicts. It stopped here so that it does not act on rights that may be gone. No other space is touched, and everything it holds stays readable. Only you may invite here, so nobody can let this device in again. What waited to be sent here is not sent. To go on, agree over another channel who goes on, and one of you runs `rtk space recover` with the step `propose` and names them in `members`: that starts a new space. If you give a second member `invite` there beforehand, this can't happen to you again. To give the space up instead, run `rtk space leave`.";
 
 fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str) {
     match response {

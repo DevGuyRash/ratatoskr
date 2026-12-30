@@ -49,6 +49,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
@@ -81,14 +82,13 @@ pub(crate) struct Server<P, J> {
     pub(crate) tls: rtk_net::tls::ServerTls,
     #[cfg(feature = "ohttp")]
     pub(crate) oblivious_gateways: Vec<Arc<rtk_net::oblivious::Gateway>>,
+    pub(crate) relay_lookups: std::collections::BTreeMap<IpAddr, crate::config::Rate>,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) behind_proxy: bool,
     /// Whether this broker dates its KT checkpoints with its own co-signer (§5.1, §7.6).
     pub(crate) member_operated_log: bool,
     pub(crate) links: Option<Arc<dyn crate::router::LinkService>>,
     pub(crate) statement: Bytes,
-    /// The statement's inclusion in the release transparency log, when the operator gave it.
-    pub(crate) inclusion: Option<Bytes>,
 }
 
 impl<P, J> Server<P, J> {
@@ -174,7 +174,7 @@ where
         .export_keying_material(&mut exporter, EXPORTER_LABEL, None)
         .map_err(|_| BrokerError::Failed("TLS exporter"))?;
     let conn = Conn {
-        ip: peer.ip(),
+        ip: peer.ip().to_canonical(),
         exporter,
         permit: Arc::new(std::sync::Mutex::new(Some(permit))),
     };
@@ -547,7 +547,11 @@ where
             let binding = server.binding(browser, exporter);
             session_prove(server, request, ip, binding).await
         }
-        (Method::POST, "/v1/frames") if rtk_env::failpoint!("broker.block_frames").is_err() => {
+        (Method::POST, "/v1/frames")
+            if rtk_env::failpoint!("broker.block_frames").is_err()
+                || (request.uri().query().is_none()
+                    && rtk_env::failpoint!("broker.block_cleanup").is_err()) =>
+        {
             not_found()
         }
         (Method::POST, "/v1/frames") => frames(server, request).await,
@@ -823,7 +827,7 @@ where
         tokio::select! {
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
-            live = session.next_live() => match live {
+            live = session.next_live(), if !pending => match live {
                 Some(live) => session.absorb(live).await,
                 None => return frames_response(&[]),
             },
@@ -897,7 +901,7 @@ where
             tokio::select! {
                 () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
                 _ = delivery_changed.changed() => {}
-                live = session.next_live() => match live {
+                live = session.next_live(), if !pending => match live {
                     Some(live) => session.absorb(live).await,
                     None => return,
                 },
@@ -953,15 +957,16 @@ where
         return not_found();
     };
     let shared = &server.shared;
+    let aggregate = relayed && server.relay_lookups.contains_key(&ip);
     let rate = shared.rates.feeds;
     let rate = crate::config::Rate {
         count: rate
             .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            .saturating_mul(if aggregate { RELAY_RATE_MULTIPLIER } else { 1 }),
         ..rate
     };
     if !shared.limiter.allow(
-        if relayed { "ohttp-feed" } else { "feed" },
+        if aggregate { "ohttp-feed" } else { "feed" },
         &[(Subject::Address(ip), rate)],
         shared.now(),
     ) {
@@ -1008,15 +1013,16 @@ where
     J: JournalStore + Clone + 'static,
 {
     let shared = &server.shared;
+    let aggregate = relayed && server.relay_lookups.contains_key(&ip);
     let rate = shared.rates.directory_searches;
     let rate = crate::config::Rate {
         count: rate
             .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            .saturating_mul(if aggregate { RELAY_RATE_MULTIPLIER } else { 1 }),
         ..rate
     };
     if !shared.limiter.allow(
-        if relayed {
+        if aggregate {
             "ohttp-directory-search"
         } else {
             "directory-search"
@@ -1071,6 +1077,40 @@ where
             Bytes::from(server.shared.journals.restore_refusal().to_string()),
         ));
     }
+    // One address budget covers all public reads of the authority log.
+    if matches!(
+        (&method, path.as_str()),
+        (&Method::POST, "/v1/kt/lookup")
+            | (
+                &Method::GET,
+                "/v1/kt/checkpoint" | "/v1/kt/consistency" | "/v1/operator-statement/consistency"
+            )
+    ) {
+        let shared = &server.shared;
+        // Only an operator-declared transport peer gets an aggregate KT allowance.
+        // OHTTP by itself says nothing about how many people share this address.
+        let declared = server.relay_lookups.get(&ip).filter(|_| relayed);
+        let (bucket, rate, refusal) = match declared {
+            Some(&rate) if shared.rates.lookups.count != 0 => {
+                ("ohttp-kt-lookup", rate, rtk_net::fetch::KT_RELAY_LIMIT)
+            }
+            _ => (
+                "kt-lookup",
+                shared.rates.lookups,
+                rtk_net::fetch::KT_ADDRESS_LIMIT,
+            ),
+        };
+        if !shared
+            .limiter
+            .allow(bucket, &[(Subject::Address(ip), rate)], shared.now())
+        {
+            return respond(
+                StatusCode::TOO_MANY_REQUESTS,
+                "text/plain",
+                Bytes::from_static(refusal),
+            );
+        }
+    }
     match (method, path.as_str()) {
         (Method::GET, "/v1/status") => {
             let (status, label, e1) =
@@ -1085,21 +1125,33 @@ where
             let body = serde_json::json!({"primary_durability": label, "e1": e1});
             respond(status, "application/json", Bytes::from(body.to_string()))
         }
-        (Method::GET, "/v1/operator-statement") => respond(
-            StatusCode::OK,
-            "application/vnd.ratatoskr.operator-statement",
-            server.statement.clone(),
-        ),
-        (Method::GET, "/v1/operator-statement/inclusion") => match &server.inclusion {
-            Some(inclusion) => respond(
-                StatusCode::OK,
-                "application/vnd.ratatoskr.operator-inclusion",
-                inclusion.clone(),
-            ),
-            None => not_found(),
-        },
+        (Method::GET, path @ ("/v1/operator-statement" | "/v1/operator-statement/inclusion")) => {
+            let Some(proof) = server.shared.operator.proof() else {
+                return respond(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "text/plain",
+                    Bytes::from_static(b"operator statement awaiting witnesses"),
+                );
+            };
+            if path.ends_with("/inclusion") {
+                respond(
+                    StatusCode::OK,
+                    "application/vnd.ratatoskr.operator-inclusion",
+                    proof,
+                )
+            } else {
+                respond(
+                    StatusCode::OK,
+                    "application/vnd.ratatoskr.operator-statement",
+                    server.statement.clone(),
+                )
+            }
+        }
+        (Method::GET, "/v1/operator-statement/consistency") => {
+            kt_consistency(server, request).await
+        }
         (Method::GET, "/v1/directory") => directory(server, request, ip, relayed).await,
-        (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
+        (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
         (Method::GET, path) if path.starts_with("/v1/feeds/") => {
@@ -1130,7 +1182,11 @@ where
         &[(
             Subject::Address(conn.ip),
             crate::config::Rate {
-                count: rate.count.saturating_mul(RELAY_RATE_MULTIPLIER),
+                count: if server.relay_lookups.contains_key(&conn.ip) {
+                    rate.count.saturating_mul(RELAY_RATE_MULTIPLIER)
+                } else {
+                    rate.count
+                },
                 per_ms: rate.per_ms,
             },
         )],
@@ -1181,6 +1237,7 @@ where
     };
     let inner = public_read(server, inner, conn.ip, true).await;
     let status = inner.status();
+    let guide = inner.headers().get(rtk_net::fetch::LINK_GUIDE).cloned();
     let Ok(body) =
         http_body_util::Limited::new(inner.into_body(), rtk_net::oblivious::MAX_RESPONSE_BYTES)
             .collect()
@@ -1192,7 +1249,7 @@ where
     let Ok(encoded) = shared
         .journals
         .compute()
-        .submit(move || response.encapsulate(status, &body))
+        .submit(move || response.encapsulate_with_link_guide(status, &body, guide.as_ref()))
     else {
         return unanswered();
     };
@@ -1443,6 +1500,22 @@ where
     }
 }
 
+/// Grow only with bytes received. Wipe each old allocation before releasing it.
+#[derive(Default)]
+struct EnrollmentBody(zeroize::Zeroizing<Vec<u8>>);
+impl EnrollmentBody {
+    fn append(&mut self, data: &[u8]) {
+        let need = self.0.len() + data.len();
+        if need > self.0.capacity() {
+            let mut next =
+                zeroize::Zeroizing::new(Vec::with_capacity(need.max(self.0.capacity() * 2)));
+            next.extend_from_slice(&self.0);
+            self.0 = next;
+        }
+        self.0.extend_from_slice(data);
+    }
+}
+
 async fn device_code<P, J>(
     server: &Server<P, J>,
     request: Request<Incoming>,
@@ -1478,12 +1551,24 @@ where
             rtk_types::DurationMs::from_millis(shared.rates.lookups.per_ms),
         ));
     }
-    // The proof carries a one-use bearer. Allocate once and wipe on every exit.
-    let limit = shared.limits.max_body_bytes.min(8192);
-    let mut body = zeroize::Zeroizing::new(Vec::with_capacity(limit));
+    // The proof carries a one-use bearer. Wipe on every exit.
+    // A backup upload shares the pinned authority transport (§4.11). Leave room for
+    // the request kind and the broker-supplied quota identity in the 1 MiB IPC frame.
+    let announced = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(crate::ENROLLMENT_REQUEST_BYTES);
+    let limit = shared
+        .limits
+        .max_body_bytes
+        .min((1 << 20) - 33)
+        .min(announced);
+    let mut body = EnrollmentBody::default();
     if let Err(error) = read_parts(shared, request.into_body(), limit, |data| {
         use zeroize::Zeroize;
-        body.extend_from_slice(&data);
+        body.append(&data);
         if let Ok(mut exclusive) = data.try_into_mut() {
             exclusive.as_mut().zeroize();
         }
@@ -1494,11 +1579,21 @@ where
     }
     let reply = tokio::select! {
         () = shared.cancel.cancelled() => return closing(not_found()),
-        reply = exchanged(shared, service, ip, Bytes::from_owner(body)) => match reply {
+        reply = exchanged(shared, service, ip, Bytes::from_owner(body.0)) => match reply {
             Ok(reply) => reply,
             Err(error) => return enrollment_failure(error),
         },
     };
+    if let Some(status) = reply.status
+        && let Err(error) = crate::authority::principal_status(
+            shared,
+            &server.sessions,
+            crate::wire::PrincipalStatusSubmit { status },
+        )
+        .await
+    {
+        return enrollment_failure(error);
+    }
     if let Some(listing) = reply.admission {
         match crate::kt::list(shared, listing).await {
             Ok(()) => {}
@@ -1537,76 +1632,76 @@ where
     }
 }
 
-async fn kt_lookup<P, J>(
-    server: Arc<Server<P, J>>,
-    request: Request<Incoming>,
-    ip: IpAddr,
-    relayed: bool,
-) -> Response<Body>
+async fn kt_lookup<P, J>(server: Arc<Server<P, J>>, request: Request<Incoming>) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let shared = server.shared.clone();
-    let rate = shared.rates.lookups;
-    let rate = crate::config::Rate {
-        count: rate
-            .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
-        ..rate
-    };
-    if !shared.limiter.allow(
-        if relayed {
-            "ohttp-kt-lookup"
-        } else {
-            "kt-lookup"
-        },
-        &[(Subject::Address(ip), rate)],
-        shared.now(),
-    ) {
-        return respond(
-            StatusCode::TOO_MANY_REQUESTS,
-            "text/plain",
-            Bytes::from_static(b"overloaded"),
-        );
-    }
     let Ok(body) = read_body(&shared, request.into_body(), 4_096).await else {
         return closing(not_found());
     };
     let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
         return not_found();
     };
+    // A prefix or malformed handle isn't an exact lookup. Only a failure
+    // to answer a valid query should report an unavailable log.
+    if identifier.alpha().is_err() {
+        return not_found();
+    }
     // A handle of a domain a peer hosts resolves through that peer's KT, by exact match
     // (§18.1); its answer passes through unchanged and the client verifies it.
+    let content = "application/vnd.ratatoskr.kt-lookup";
     if let LookupIdentifier::Handle(handle) = &identifier
         && let Some(federation) = &shared.federation
-        && let Some(peer) = federation.kt_home(handle)
     {
-        return match federation.lookup(peer, identifier).await {
-            Some(bytes) => respond(
-                StatusCode::OK,
-                "application/vnd.ratatoskr.kt-lookup",
-                bytes.into(),
-            ),
-            None => not_found(),
-        };
+        match federation.kt_home(handle) {
+            Ok(Some(peer)) => return kt_answer(federation.lookup(peer, identifier).await, content),
+            Err(error) => return kt_answer(Err(error), content),
+            Ok(None) => {}
+        }
+    }
+    kt_answer(home_lookup(&shared, identifier).await, content)
+}
+
+/// A peer asks the same log as a client attached directly to this broker (§18.1).
+pub(crate) async fn home_lookup<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    identifier: LookupIdentifier,
+) -> crate::BrokerResult<Option<Vec<u8>>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_not_fail_closed()?;
+    if let Some(service) = &shared.enrollment {
+        return service
+            .transparency(crate::TransparencyQuery::Lookup(identifier))
+            .await;
     }
     let kt = shared.kt.clone();
-    let result = crate::space::run_compute(&shared, move || {
+    crate::space::run_compute(shared, move || {
         kt.require_complete()?;
-        kt.lookup(identifier.clone())
+        match kt.lookup(identifier.clone())? {
+            LookupResult::Found(found) => Ok(Some(rtk_codec::to_vec(&*found)?)),
+            LookupResult::NotFound => Ok(None),
+        }
     })
-    .await;
+    .await
+}
+
+fn kt_answer(
+    result: crate::BrokerResult<Option<Vec<u8>>>,
+    content: &'static str,
+) -> Response<Body> {
     match result {
-        Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
-            Ok(bytes) => respond(
-                StatusCode::OK,
-                "application/vnd.ratatoskr.kt-lookup",
-                bytes.into(),
-            ),
-            Err(_) => not_found(),
-        },
-        _ => not_found(),
+        Ok(Some(bytes)) => respond(StatusCode::OK, content, bytes.into()),
+        Ok(None) => not_found(),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"transparency log unavailable"),
+        ),
     }
 }
 
@@ -1694,15 +1789,16 @@ where
     {
         return not_found();
     }
+    let aggregate = relayed && server.relay_lookups.contains_key(&ip);
     let rate = shared.rates.link_fetches;
     let rate = crate::config::Rate {
         count: rate
             .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            .saturating_mul(if aggregate { RELAY_RATE_MULTIPLIER } else { 1 }),
         ..rate
     };
     if !shared.limiter.allow(
-        if relayed { "ohttp-links" } else { "links" },
+        if aggregate { "ohttp-links" } else { "links" },
         &[(Subject::Address(ip), rate)],
         shared.now(),
     ) {
@@ -1793,14 +1889,24 @@ where
             () = shared.cancel.cancelled() => LinkAnswer::Served(meanwhile),
         });
     }
+    let guide = match &answer {
+        Ok(LinkAnswer::Object(_, guide)) => Some(guide.clone()),
+        _ => None,
+    };
     match answer {
-        Ok(LinkAnswer::Served(answer)) => {
+        Ok(LinkAnswer::NotAcceptable) => {
+            respond(StatusCode::NOT_ACCEPTABLE, "text/plain", Bytes::new())
+        }
+        Ok(LinkAnswer::Served(answer) | LinkAnswer::Object(answer, _)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
                 return not_found();
             };
             let mut response = respond(StatusCode::OK, "application/octet-stream", answer.body);
             let headers = response.headers_mut();
             headers.insert(header::CONTENT_TYPE, content_type);
+            if let Some(guide) = guide {
+                headers.insert(rtk_net::fetch::LINK_GUIDE, guide);
+            }
             headers.insert(
                 header::REFERRER_POLICY,
                 HeaderValue::from_static("no-referrer"),
@@ -1829,13 +1935,34 @@ where
     J: JournalStore + Clone + 'static,
 {
     let shared = server.shared.clone();
+    let content = "text/plain; charset=utf-8";
+    let remote = if let Some(service) = &shared.enrollment {
+        match service
+            .transparency(crate::TransparencyQuery::Checkpoint)
+            .await
+        {
+            Ok(Some(bytes)) => Some(bytes),
+            _ => {
+                return kt_answer(
+                    Err(BrokerError::refused(Outcome::TargetUnavailable)),
+                    content,
+                );
+            }
+        }
+    } else {
+        None
+    };
     let kt = shared.kt.clone();
     let keys = shared.keys.clone();
     let member_operated = server.member_operated_log;
     let now = shared.now();
     let note = crate::space::run_compute(&shared, move || {
-        kt.require_complete()?;
-        let note = kt.checkpoint(keys.kt_log())?;
+        let note = if let Some(bytes) = &remote {
+            rtk_kt::CheckpointNote::from_note(bytes.clone())?
+        } else {
+            kt.require_complete()?;
+            kt.checkpoint(keys.kt_log())?
+        };
         if !member_operated {
             return Ok(note);
         }
@@ -1844,14 +1971,7 @@ where
         Ok(note.with_signature(dated.to_note_signature(&host.public_key()))?)
     })
     .await;
-    match note {
-        Ok(note) => respond(
-            StatusCode::OK,
-            "text/plain; charset=utf-8",
-            Bytes::copy_from_slice(note.as_bytes()),
-        ),
-        Err(_) => not_found(),
-    }
+    kt_answer(note.map(|note| Some(note.as_bytes().to_vec())), content)
 }
 
 async fn kt_consistency<P, J>(
@@ -1870,16 +1990,37 @@ where
         return not_found();
     };
     let shared = &server.shared;
+    if request.uri().path() == "/v1/operator-statement/consistency" {
+        let Some(local) = &shared.operator.local else {
+            return kt_answer(
+                Ok(shared.operator.consistency.get(&size).cloned()),
+                "application/octet-stream",
+            );
+        };
+        let old = LogHead {
+            origin: local.inclusion.origin.clone(),
+            size,
+            root,
+        };
+        return kt_answer(Ok(local.consistency(&old).ok()), "application/octet-stream");
+    }
+    if let Some(service) = &shared.enrollment {
+        return kt_answer(
+            service
+                .transparency(crate::TransparencyQuery::Consistency { size, root })
+                .await,
+            "application/octet-stream",
+        );
+    }
+    if let Err(error) = shared.kt.require_complete() {
+        return kt_answer(Err(error), "application/octet-stream");
+    }
     let old = LogHead {
         origin: shared.kt.head().origin,
         size,
         root,
     };
-    match shared
-        .kt
-        .require_complete()
-        .and_then(|()| shared.kt.consistency(&old))
-    {
+    match shared.kt.consistency(&old) {
         Ok(proof) => respond(StatusCode::OK, "application/octet-stream", proof.into()),
         Err(_) => not_found(),
     }
@@ -1961,10 +2102,37 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let bytes = frame.encode()?;
+    if frame.op == core_ops::SESSION_READY {
+        rtk_env::failpoint!("broker.write_session_ready")
+            .map_err(|_| BrokerError::Failed("websocket write"))?;
+    }
     tokio::time::timeout(timeout, ws.send(Message::Binary(bytes.into())))
         .await
         .map_err(|_| BrokerError::Failed("slow client"))?
         .map_err(|_| BrokerError::Failed("websocket write"))
+}
+
+/// Publication precedes the ready write. Its deadline, cancellation or a write
+/// failure must release the same registration as a connection that reached service.
+struct WssRegistration<'a, P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    server: &'a Server<P, J>,
+    session: Arc<Session>,
+}
+
+impl<P, J> Drop for WssRegistration<'_, P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    fn drop(&mut self) {
+        // An actor may still own the session after its request lane has gone away.
+        self.server.sessions.end(&self.server.shared, &self.session);
+        tracing::trace!(name: "broker.wss_ended", "WSS session deregistered");
+    }
 }
 
 /// One WSS session: establishment frames, then signed batches in and deliveries out.
@@ -2022,10 +2190,14 @@ where
                     };
                     match proved {
                         Ok(session) => {
-                            let mut ready = ready_frame(&session)?;
+                            let registered = WssRegistration {
+                                server: &server,
+                                session,
+                            };
+                            let mut ready = ready_frame(&registered.session)?;
                             ready.corr = frame.corr;
                             ws_send(&mut ws, &ready, write_timeout).await?;
-                            return Ok(session);
+                            return Ok(registered);
                         }
                         Err(error) => {
                             let mut refused = refusal(&error);
@@ -2039,15 +2211,16 @@ where
             }
         }
     });
-    let session = tokio::select! {
+    let registered = tokio::select! {
         session = establish => session
             .map_err(|_| BrokerError::Failed("session establishment deadline"))??,
         () = shared.cancel.cancelled() => return Ok(()),
     };
     drop(probes);
-    let result = ws_serve(&server, &mut ws, &session, &mut probe_rx).await;
-    server.sessions.end(&shared, &session);
-    if let Some(reason) = session.closer.reason()
+    let result = ws_serve(&server, &mut ws, &registered.session, &mut probe_rx).await;
+    let reason = registered.session.closer.reason();
+    drop(registered);
+    if let Some(reason) = reason
         && let Some(frame) = close_frame(reason)
     {
         let _ = ws_send(&mut ws, &frame, write_timeout).await;
@@ -2079,10 +2252,13 @@ where
     let mut lanes = Lanes::default();
     // Keep a partially consumed page across socket and request wins, even
     // when delivery is waiting for a space actor.
-    let delivery = next_page(&shared, session);
-    tokio::pin!(delivery);
+    let mut delivery = next_page(&shared, session);
     loop {
-        if session.ended(shared.now()).is_some() {
+        if let Some(reason) = session.ended(shared.now()) {
+            if reason == Outcome::Fenced {
+                let last = last_answers(server, ws, session, &mut lanes);
+                let _ = tokio::time::timeout(LAST_ANSWERS, last).await;
+            }
             return Ok(());
         }
         let expires_in =
@@ -2099,16 +2275,18 @@ where
                 }
             }
             page = &mut delivery => {
+                let page = page.map_err(|_| BrokerError::Failed("a delivery's task"))?;
                 let Some(frames) = page? else { return Ok(()) };
                 for frame in frames {
                     ws_send(ws, &frame, write_timeout).await?;
                 }
-                delivery.set(next_page(&shared, session));
+                delivery = next_page(&shared, session);
             }
             Some(probe) = probe_rx.recv() => {
                 ping(ws, &mut probes, probe, write_timeout).await?;
             }
-            () = session.closer.closed() => return Ok(()),
+            // Judged at the top of the loop.
+            () = session.closer.closed() => {}
             () = tokio::time::sleep_until(last_heard + idle) => {
                 return Err(BrokerError::Failed("idle timeout"));
             }
@@ -2121,11 +2299,46 @@ where
     }
 }
 
-/// Only the connection ending cancels a delivery in progress.
-async fn next_page<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    session: &Session,
-) -> BrokerResult<Option<Vec<Frame>>>
+/// How long a connection whose space went to another sequencer waits for answers it still owes.
+const LAST_ANSWERS: Duration = Duration::from_secs(1);
+
+/// A session closed as `fenced` lost no right: its space goes on elsewhere. What was asked before
+/// is answered, so that a refusal does not look like an unknown outcome.
+async fn last_answers<P, J, S>(
+    server: &Arc<Server<P, J>>,
+    ws: &mut WebSocketStream<S>,
+    session: &Arc<Session>,
+    lanes: &mut Lanes,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    while let Some(answers) = lanes.answers(server, session).await {
+        for answer in answers? {
+            ws_send(ws, &answer, LAST_ANSWERS).await?;
+        }
+    }
+    Ok(())
+}
+
+type Page = BrokerResult<Option<Vec<Frame>>>;
+
+/// Only the connection ending cancels a delivery in progress. It goes on in a task of its own while
+/// the connection reads, writes or answers a request: it can hold the store's only writer, which the
+/// request may be waiting for.
+fn next_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Arc<Session>) -> AbortOnDropHandle<Page>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (owner, session) = (shared.clone(), session.clone());
+    let page = async move { wait_for_page(&owner, &session).await };
+    AbortOnDropHandle::new(shared.tracker.spawn(page))
+}
+
+async fn wait_for_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Session) -> Page
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2133,13 +2346,17 @@ where
     let mut delivery_changed = session.delivery_changed.subscribe();
     loop {
         delivery_changed.borrow_and_update();
-        let frames = session
-            .ready_frames(shared, shared.limits.catch_up_page)
-            .await?;
-        if !frames.is_empty() {
-            return Ok(Some(frames));
+        // Ask whether the device still has standing only when there is something to send.
+        let mut pending = session.delivery_pending().await;
+        if pending {
+            let frames = session
+                .ready_frames(shared, shared.limits.catch_up_page)
+                .await?;
+            if !frames.is_empty() {
+                return Ok(Some(frames));
+            }
+            pending = session.delivery_pending().await;
         }
-        let pending = session.delivery_pending().await;
         tokio::select! {
             _ = delivery_changed.changed() => {}
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
@@ -2241,5 +2458,20 @@ where
             session.closer.close(Outcome::Failed);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn enrollment_storage_follows_received_bytes() {
+        let mut body = super::EnrollmentBody::default();
+        assert_eq!(body.0.capacity(), 0);
+        body.append(&[7; 16]);
+        assert!(body.0.capacity() <= 32);
+        body.append(&[8; 4096]);
+        assert_eq!(body.0.len(), 4112);
+        assert_eq!(&body.0[..16], &[7; 16]);
+        assert_eq!(&body.0[16..], &[8; 4096]);
     }
 }

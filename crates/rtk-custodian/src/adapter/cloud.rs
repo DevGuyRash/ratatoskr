@@ -309,10 +309,7 @@ impl Custodian {
                     .ok_or_else(outside)?;
                 let aborted = current.revoked || current.bundle.policy.digest()? != digest;
                 let emitted = vec![EmittedHandle {
-                    id: rtk_secrets::AuthorityHandleId(rtk_proto::tagged_digest(
-                        "ratatoskr.secret.issued-authority",
-                        &handle,
-                    )?),
+                    id: crate::custodian::issued_authority(&handle)?,
                     declared_type: Some("access-token".into()),
                     authority: true,
                     issuer_expires: Some(expires),

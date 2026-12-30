@@ -5,12 +5,13 @@
 //! nobody shows stays in the reconciliation inbox, for a person or a named reconciler
 //! (`rtk reconcile`).
 //!
-//! It never makes the call again. An answer that shows nothing for certain, such as "not found"
+//! Only an extension E2 call can continue under its original allowance. An answer that shows nothing for certain, such as "not found"
 //! from a shortener that may still be working on the request, settles nothing.
 use crate::{
     Error, Result,
     bound_use::BoundUses,
     endpoint::EndpointRuntime,
+    extension::Looked,
     ops::{DispatchContext, domain, secret},
 };
 use rtk_custodian::protocol::AttemptReport;
@@ -28,13 +29,16 @@ const FIRST_WAIT: Duration = Duration::from_secs(30);
 const LONGEST_WAIT: Duration = Duration::from_secs(16 * 60);
 /// How often the shortener or issuer is asked about one call while the daemon runs, which takes
 /// about an hour. Each question to a shortener spends a use of its key, and an answer that late
-/// rarely changes. What the daemon can find out without them has no such end.
+/// rarely changes. The system of an extension's call is asked as often what a call returned that
+/// the journal shows as done. What the daemon can find out without them has no such end.
 const MOST_QUESTIONS: u32 = 8;
 
 /// What the custodian does for this endpoint under the call's own key: every use of a secret with
 /// an effect, of the local API and of `rtk run`, and an exchange, whose secret [`exchanges`]
 /// finishes.
-const IN_CUSTODY: [&str; 2] = ["secret.use", "secret.create"];
+const IN_CUSTODY: [&str; 3] = ["secret.use", "secret.create", WEBHOOK_ONCE];
+/// Only at-most-once deliveries are handed to the reconciler (§17.3).
+pub(crate) const WEBHOOK_ONCE: &str = "rtk.webhooks.egress.once";
 
 /// What became of one unknown outcome in one pass.
 pub(crate) enum Pass {
@@ -65,11 +69,12 @@ impl Waits {
             .get(&request)
             .is_none_or(|wait| Instant::now() >= wait.next)
     }
+    fn asked(&self, request: RequestId) -> u32 {
+        self.0.get(&request).map_or(0, |wait| wait.asked)
+    }
     /// Whether an outside system may be asked about it once more.
     fn may_ask(&self, request: RequestId) -> bool {
-        self.0
-            .get(&request)
-            .is_none_or(|wait| wait.asked < MOST_QUESTIONS)
+        self.asked(request) < MOST_QUESTIONS
     }
     fn again(&mut self, request: RequestId, asked: bool) {
         let wait = self.0.entry(request).or_insert(Wait {
@@ -91,10 +96,21 @@ impl Waits {
 pub(crate) async fn run(context: Arc<DispatchContext>) {
     let uses = BoundUses::default();
     let mut waits = Waits::default();
-    let mut tick = tokio::time::interval(TICK);
+    // Exercise a whole backoff sequence against a real provider in process tests.
+    let fast = rtk_env::failpoint!("reconciler.wait").is_err();
+    let mut tick = tokio::time::interval(if fast {
+        Duration::from_millis(250)
+    } else {
+        TICK
+    });
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        if fast {
+            for wait in waits.0.values_mut() {
+                wait.next = Instant::now();
+            }
+        }
         let Ok(endpoint) = context.endpoint() else {
             continue;
         };
@@ -131,7 +147,7 @@ pub(crate) fn answered(response: Option<rtk_sdk::ExternalResponse>) -> Shown {
     Shown {
         resolution: Resolution::ConfirmedDone,
         response,
-        note: "the custodian made this call and holds its answer".into(),
+        note: "the custodian recorded a completed call".into(),
     }
 }
 
@@ -151,12 +167,26 @@ async fn in_custody(
         if !IN_CUSTODY.contains(&effect.operation.as_str())
             || effect.executor != Some(endpoint.device())
             || effect.evidence_gap
+            || effect.held_answer.is_some()
             || !effect.may_reconcile
             || !waits.due(effect.request)
         {
             continue;
         }
         let settled = async {
+            // Only the activation owner can decide whether to install a sealed
+            // answer or revoke it. An outstanding acknowledgement alone is fine.
+            if effect.operation == "secret.create"
+                && crate::secret_state::find(&context.state_dir, |record| {
+                    record
+                        .exchanging
+                        .as_ref()
+                        .is_some_and(|exchange| exchange.request == effect.request)
+                })?
+                .is_some()
+            {
+                return Ok(Pass::Open);
+            }
             let runner = EffectRunner::new(endpoint.endpoint().clone());
             let client = endpoint.sequencer().await?;
             let Some(permit) = runner
@@ -166,11 +196,33 @@ async fn in_custody(
             else {
                 return Ok(Pass::Open);
             };
-            let AttemptReport::Done { .. } = custodian_report(context, &permit).await? else {
-                return Ok(Pass::Open);
+            let shown = match custodian_report(context, &permit).await? {
+                AttemptReport::Webhook { status } if effect.operation == WEBHOOK_ONCE => {
+                    // ConfirmedNotDone would have the worker send again. A definite
+                    // rejection ends this delivery, just as the live sink response does.
+                    let resolution = match status {
+                        200..=299 => Resolution::ConfirmedDone,
+                        s if rtk_delivery::definite_refusal(s) => Resolution::Abandoned,
+                        _ => return Ok(Pass::Open),
+                    };
+                    Shown {
+                        resolution,
+                        response: None,
+                        note: format!("the custodian recorded HTTP {status} from the webhook sink"),
+                    }
+                }
+                // A direct secret.use asks for the adapter call, not delivery of a queued job.
+                AttemptReport::Webhook { .. } if effect.operation == "secret.use" => answered(None),
+                AttemptReport::Done { .. } if effect.operation != WEBHOOK_ONCE => answered(None),
+                AttemptReport::Refused(_) if effect.operation == "secret.use" => Shown {
+                    resolution: Resolution::ConfirmedNotDone,
+                    response: None,
+                    note: "the destination refused the use without taking effect".into(),
+                },
+                _ => return Ok(Pass::Open),
             };
             runner
-                .settle_shown(&client, &permit, answered(None))
+                .settle_shown(&client, &permit, shown)
                 .await
                 .map(Pass::of)
                 .map_err(domain)
@@ -254,7 +306,6 @@ async fn extension_calls(
             continue;
         };
         if effect.effect_class != Some(EffectClass::E2)
-            || effect.evidence_gap
             || !effect.may_reconcile
             || !waits.due(effect.request)
         {
@@ -275,27 +326,33 @@ async fn extension_calls(
             else {
                 return Ok(Pass::Open);
             };
-            // A crash at PB2 cannot have left a call in flight, but only
-            // this executor knows that, and only for its own one attempt.
-            let never_started = effect.executor == Some(endpoint.device())
-                && effect.attempt == Some(permit.attempt)
-                && effect.call_started == Some(false)
-                && runner
-                    .known_attempts(effect.space, effect.request)
+            let known = match extensions
+                .looked_up(operation, &permit, endpoint.endpoint(), &client)
+                .await
+            {
+                Looked::Shown(shown) => runner
+                    .settle_shown(&client, &permit, shown)
+                    .await
+                    .map_err(domain)?,
+                // note() records this lookup only after the pass.
+                Looked::Unanswered
+                    if waits.asked(effect.request).saturating_add(1) < MOST_QUESTIONS =>
+                {
+                    return Ok(Pass::Unanswered);
+                }
+                Looked::Missing | Looked::Unanswered => false,
+            };
+            // The journal shows that it was done, and the system no longer says what it returned.
+            if known
+                || runner
+                    .close_without_answer(&client, &permit)
                     .await
                     .map_err(domain)?
-                    == [permit.attempt];
-            let Some(shown) = extensions
-                .looked_up(operation, &permit, never_started)
-                .await
-            else {
-                return Ok(Pass::Unanswered);
-            };
-            runner
-                .settle_shown(&client, &permit, shown)
-                .await
-                .map(Pass::of)
-                .map_err(domain)
+            {
+                Ok(Pass::Settled)
+            } else {
+                Ok(Pass::Unanswered)
+            }
         }
         .await;
         note(context, waits, effect.request, settled);
@@ -326,7 +383,8 @@ async fn exchanges(
     endpoint: &Arc<EndpointRuntime>,
     waits: &mut Waits,
 ) -> Result<()> {
-    for (handle, request) in crate::secret_state::all_exchanging(&context.state_dir)? {
+    for entry in crate::secret_state::all_exchanging(&context.state_dir) {
+        let (handle, request) = entry?;
         if waits.due(request) {
             let settled =
                 secret::finish_exchange(handle, request, waits.may_ask(request), context, endpoint)

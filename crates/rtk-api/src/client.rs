@@ -56,18 +56,23 @@ impl LocalClient {
         args: &O::Request,
         deadline: Duration,
     ) -> Result<Response<O::Result>, ApiError> {
-        let bytes = arguments(O::spec(), args)?;
-        if let Some(outcome) = O::spec().build_refusal() {
-            return O::response(Reply::Reported {
-                outcome,
-                result: None,
-                proposal_id: None,
-                retry_after: None,
-                reason: O::spec().build_refusal_reason().map(str::to_owned),
-            });
-        }
-        let bytes = self.unary(O::spec(), bytes, deadline).await?;
-        serde_json::from_slice(&bytes).map_err(|_| invalid_response())
+        use rtk_crypto::log::{Context, Step, observe};
+        crate::operation_context(O::spec().id, Context::client())
+            .scope(observe(Step::Client, Some(deadline), async {
+                let bytes = arguments(O::spec(), args)?;
+                if let Some(outcome) = O::spec().build_refusal() {
+                    return O::response(Reply::Reported {
+                        outcome,
+                        result: None,
+                        proposal_id: None,
+                        retry_after: None,
+                        reason: O::spec().build_refusal_reason().map(str::to_owned),
+                    });
+                }
+                let bytes = self.unary(O::spec(), bytes, deadline).await?;
+                serde_json::from_slice(&bytes).map_err(|_| invalid_response())
+            }))
+            .await
     }
 
     async fn unary(
@@ -111,7 +116,12 @@ impl LocalClient {
         args: &O::Request,
         deadline: Duration,
     ) -> Result<LocalStream<O::Result>, ApiError> {
-        self.stream(O::spec(), arguments(O::spec(), args)?, deadline)
+        use rtk_crypto::log::{Context, Step, observe};
+        crate::operation_context(O::spec().id, Context::client())
+            .scope(observe(Step::Stream, Some(deadline), async {
+                self.stream(O::spec(), arguments(O::spec(), args)?, deadline)
+                    .await
+            }))
             .await
     }
 
@@ -170,6 +180,7 @@ impl LocalClient {
             )
             .body(Full::new(Bytes::from(bytes)))
             .map_err(|_| ApiError::new(ErrorKind::InvalidInput))?;
+        crate::local_header(request.headers_mut());
         if let Some(token) = &self.token {
             let mut header = HeaderValue::from_bytes(token.as_str().as_bytes())
                 .map_err(|_| ApiError::new(ErrorKind::InvalidInput))?;

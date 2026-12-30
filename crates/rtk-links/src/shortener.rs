@@ -14,22 +14,29 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use zeroize::Zeroizing;
 
-/// Evidence produced only by the five server-side probes, for this origin and owner key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IsolationConformance {
-    version: String,
-    origin: Origin,
-    owner_key: rtk_types::SecretHandleId,
-    owner: PrincipalId,
-}
-impl IsolationConformance {
-    pub fn version(&self) -> &str {
-        &self.version
+/// Releases qualified by tests/shlink_image.sh (Appendix E5).
+pub const SHARED_VERSIONS: &[&str] = &["4.5.0"];
+
+/// Query only public health through the caller's pinned network, without a key.
+pub async fn listed(network: &Network, origin: &Origin) -> bool {
+    let Ok(target) = rtk_net::Destination::parse(&format!("{}/rest/health", origin.as_str()))
+    else {
+        return false;
+    };
+    let request = HttpRequest::new(http::Method::GET, target, Zeroizing::new(Vec::new()));
+    let Ok(response) = network
+        .send(request, rtk_net::Limits::default(), SendProgress::default())
+        .await
+    else {
+        return false;
+    };
+    #[derive(Deserialize)]
+    struct Health {
+        version: String,
     }
-}
-pub enum Hosting {
-    OwnInstance,
-    SharedOperator(IsolationConformance),
+    response.status.is_success()
+        && serde_json::from_slice::<Health>(&response.body)
+            .is_ok_and(|health| SHARED_VERSIONS.contains(&health.version.as_str()))
 }
 
 /// The exact bound adapter invocation. Contains no API key value. Only this origin's shlink
@@ -52,11 +59,10 @@ pub trait ShlinkCustodian: Sync {
 pub struct EndpointShlink<C> {
     origin: Origin,
     key: SecretHandle,
-    pub owner: PrincipalId,
+    owner: PrincipalId,
     custodian: C,
     lookup: bool,
     retention: DurationMs,
-    conformance: Option<IsolationConformance>,
 }
 impl<C: ShlinkCustodian> EndpointShlink<C> {
     pub fn attach(
@@ -64,21 +70,9 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
         key: SecretHandle,
         owner: PrincipalId,
         custodian: C,
-        hosting: Hosting,
         lookup: bool,
         retention: DurationMs,
     ) -> Result<Self> {
-        let conformance = match hosting {
-            Hosting::OwnInstance => None,
-            Hosting::SharedOperator(proof)
-                if proof.origin == origin
-                    && proof.owner_key == key.id()
-                    && proof.owner == owner =>
-            {
-                Some(proof)
-            }
-            _ => return Err(Error::denied()),
-        };
         crate::urls::require_https(&origin)?;
         Ok(Self {
             origin,
@@ -87,7 +81,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             custodian,
             lookup,
             retention,
-            conformance,
         })
     }
     pub fn classification(&self) -> Result<EffectClassification> {
@@ -159,7 +152,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             &self.origin,
             self.classification()?.class(),
         )?;
-        self.check_version(network).await?;
         let response = self
             .call(
                 network,
@@ -202,7 +194,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
                 "shortener lookup unavailable",
             ));
         }
-        self.check_version(network).await?;
         let response = self
             .call(
                 network,
@@ -240,7 +231,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             &self.origin,
             self.classification()?.class(),
         )?;
-        self.check_version(network).await?;
         let response = self
             .call(
                 network,
@@ -258,123 +248,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             }
             Err(Error::new(Outcome::Failed, "shlink refused cleanup"))
         }
-    }
-    async fn version(&self, network: &Network) -> Result<String> {
-        let response = self
-            .call(network, http::Method::GET, "/rest/health", vec![], None)
-            .await?;
-        let value: serde_json::Value =
-            serde_json::from_slice(&response.body).map_err(|_| Error::malformed())?;
-        if !response.status.is_success() {
-            return Err(Error::denied());
-        }
-        value
-            .get("version")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty() && s.len() <= 128)
-            .map(str::to_owned)
-            .ok_or_else(Error::denied)
-    }
-    async fn check_version(&self, network: &Network) -> Result<()> {
-        if let Some(proof) = &self.conformance
-            && self.version(network).await? != proof.version
-        {
-            return Err(Error::denied());
-        }
-        Ok(())
-    }
-    /// Use a disposable URL created by this owner and a distinct principal's author-only key.
-    /// Probe mutations are journaled effects too. A shared instance is enabled only after
-    /// every probe succeeds, and a server version change invalidates the result.
-    pub async fn probe_isolation<D: ShlinkCustodian>(
-        &self,
-        network: &Network,
-        other: &EndpointShlink<D>,
-        command: &ShortenCommand,
-        edit: EffectCall<'_>,
-        delete: EffectCall<'_>,
-    ) -> Result<IsolationConformance> {
-        if self.origin != other.origin
-            || self.key.id() == other.key.id()
-            || self.owner == other.owner
-        {
-            return Err(Error::denied());
-        }
-        self.check_command(command)?;
-        let version = self.version(network).await?;
-        if self.lookup(network, command).await?.is_none() {
-            return Err(Error::denied());
-        }
-        let path = format!("/rest/v3/short-urls/{}", command.slug);
-        let denied = |r: &HttpResponse| matches!(r.status.as_u16(), 401 | 403 | 404);
-        for path in [&path, &format!("{path}/visits")] {
-            if !denied(
-                &other
-                    .call(network, http::Method::GET, path, vec![], None)
-                    .await?,
-            ) {
-                return Err(Error::denied());
-            }
-        }
-        let list = other
-            .call(
-                network,
-                http::Method::GET,
-                &format!("/rest/v3/short-urls?searchTerm={}", command.slug),
-                vec![],
-                None,
-            )
-            .await?;
-        if !list.status.is_success() {
-            return Err(Error::denied());
-        }
-        {
-            let value: serde_json::Value =
-                serde_json::from_slice(&list.body).map_err(|_| Error::malformed())?;
-            let rows = value
-                .pointer("/shortUrls/data")
-                .and_then(|v| v.as_array())
-                .ok_or_else(Error::denied)?;
-            if !list.status.is_success() || !rows.is_empty() {
-                return Err(Error::denied());
-            }
-        }
-        let permit = edit.start(
-            "shortener.probe-edit",
-            &command.slug,
-            &self.origin,
-            other.classification()?.class(),
-        )?;
-        let edit_body = serde_json::to_vec(&serde_json::json!({"longUrl": command.long_url}))
-            .map_err(|_| Error::malformed())?;
-        if !denied(
-            &other
-                .call(network, http::Method::PATCH, &path, edit_body, Some(permit))
-                .await?,
-        ) {
-            return Err(Error::denied());
-        }
-        let permit = delete.start(
-            "shortener.probe-delete",
-            &command.slug,
-            &self.origin,
-            other.classification()?.class(),
-        )?;
-        if !denied(
-            &other
-                .call(network, http::Method::DELETE, &path, vec![], Some(permit))
-                .await?,
-        ) || self.lookup(network, command).await?.is_none()
-            || self.version(network).await? != version
-        {
-            return Err(Error::denied());
-        }
-        Ok(IsolationConformance {
-            version,
-            origin: self.origin.clone(),
-            owner_key: self.key.id(),
-            owner: self.owner,
-        })
     }
     fn check_command(&self, command: &ShortenCommand) -> Result<()> {
         if command.owner != self.owner

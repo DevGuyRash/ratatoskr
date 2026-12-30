@@ -60,6 +60,17 @@ impl RuleRef {
 }
 
 impl ConsentResult {
+    /// Withdrawal blocks grants to others, including defaults, but preserves our own posture.
+    pub fn after_withdrawal(self, withdrawn: bool, own: bool) -> Self {
+        if withdrawn && !own && self.is_allow() {
+            Self::Deny {
+                revealed_rule: None,
+            }
+        } else {
+            self
+        }
+    }
+
     /// Whether the result permits an action.
     pub fn is_allow(&self) -> bool {
         matches!(self, Self::Allow { .. })
@@ -790,7 +801,8 @@ pub fn default_consent(
     }
 }
 
-fn rule_live(rule: &ConsentRule, now: Timestamp) -> bool {
+/// Whether the rule is in force at the decision time, including its final instant.
+pub fn rule_live(rule: &ConsentRule, now: Timestamp) -> bool {
     match rule.expiry() {
         Some(expiry) => now <= expiry,
         None => rule.decision() != ConsentDecision::Allow,
@@ -1910,6 +1922,40 @@ pub fn validate_agent_bridge_opt_in(
         });
     }
     Ok(())
+}
+
+/// The only replacement the organization can issue automatically (§25 F3). A bridge
+/// opt-in stays at its original end and requires its own ceremony to extend.
+pub fn org_reissue(
+    manifest: &ConsentManifest,
+    base_version: u64,
+    at: Timestamp,
+    reviewed_at: Timestamp,
+) -> Result<rtk_proto::ControllerStatement, PolicyError> {
+    if base_version < manifest.version {
+        return Err(PolicyError::PolicyDenied);
+    }
+    let mut next = manifest.clone();
+    next.base_version = Some(base_version);
+    next.version = base_version
+        .checked_add(1)
+        .ok_or(PolicyError::PolicyDenied)?;
+    next.issued_at = at;
+    let mut any = false;
+    for rule in &mut next.rules {
+        if rule.decision() == ConsentDecision::Allow && rule.bridge().is_none() {
+            *rule = renew_allow_rule(rule, at, reviewed_at)?;
+            any = true;
+        }
+    }
+    if !any {
+        return Err(PolicyError::PolicyDenied);
+    }
+    Ok(rtk_proto::ControllerStatement {
+        principal: manifest.principal,
+        signed_at: at,
+        body: rtk_proto::ControllerStatementBody::ConsentReplace(next),
+    })
 }
 
 #[cfg(test)]

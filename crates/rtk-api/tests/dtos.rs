@@ -103,6 +103,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
 #[test]
 fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() {
     let metadata = SecretMetadataInput {
+        recipient_devices: Default::default(),
         space: message_ref().space,
         display_name: "service credential".into(),
         kind: SecretKind::Token,
@@ -160,7 +161,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
 }
 
 #[test]
-fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
+fn all_explain_targets_are_available_through_the_same_dto() {
     let principal = PrincipalId::from_bytes([1; 16]);
     let registration = RegistrationId::from_bytes([2; 16]);
     let request = RequestId::from_bytes([3; 16]);
@@ -177,6 +178,10 @@ fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
         ExplainTarget::Bridge(registration),
         ExplainTarget::Notify(registration),
         ExplainTarget::Secret(SecretHandleId::from_bytes([8; 16])),
+        ExplainTarget::SecretLedger {
+            handle: SecretHandleId::from_bytes([8; 16]),
+            after: 12,
+        },
         ExplainTarget::Locator(
             Rce::new(&rtk_proto::Locator {
                 key_id: rtk_proto::LocatorKeyId([9; 16]),
@@ -189,7 +194,7 @@ fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
         ExplainTarget::Disclosure(LedgerId([10; 16])),
         ExplainTarget::Bound(Param::QL),
     ];
-    assert_eq!(targets.len(), 17);
+    assert_eq!(targets.len(), 18);
     for target in targets {
         assert_request(Request::Explain(ExplainRequest {
             target,
@@ -201,6 +206,7 @@ fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
 #[test]
 fn preflight_reports_unknown_consent_and_full_template_policy() {
     let result = PreflightResult {
+        conditions: Default::default(),
         unknown: vec![],
         snapshot: PolicySnapshotId([1; 32]),
         cached_only: true,
@@ -225,6 +231,7 @@ fn preflight_reports_unknown_consent_and_full_template_policy() {
         ceremony_required: true,
         unavailable: vec![],
         andons: vec![],
+        absence_warning: None,
         space_creation: None,
         template_policy: Some(rtk_policy::SpaceTemplate::Team.policy()),
     };
@@ -412,4 +419,13 @@ fn listing_edits_preserve_explicit_withdrawals_through_typed_forwarding() {
             assert_request(request);
         }
     }
+}
+
+#[test]
+fn a_burn_request_names_a_message_dependency_only() {
+    let request = RequestId::from_bytes([31; 16]);
+    let choice = json!({"request":request,"triggers":["on-dispute-close"]});
+    let burn: MessageBurnChoice = serde_json::from_value(choice.clone()).unwrap();
+    assert_eq!(burn.request, Some(request));
+    assert!(serde_json::from_value::<BurnChoice>(choice).is_err());
 }

@@ -42,6 +42,8 @@ fn org_enrolled_device_set_cannot_be_relabelled_by_another_org_credential() {
     )
     .unwrap();
     let credential = PrincipalCredential {
+        enrollment_passkey: None,
+        home_nonce: None,
         principal_id: principal,
         org,
         kind: PrincipalKind::Agent,
@@ -221,20 +223,20 @@ fn sponsored_enrollment_binds_the_signed_first_device_without_admitting_its_spon
     );
     let mut another = first.statement;
     another.device = DeviceId::from_bytes([34; 16]);
-    another.device_key = SigningKey::generate(&mut rng, KeyClass::Device).verifying_key();
+    let another_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    another.device_key = another_key.verifying_key();
     let second = Signed::sign(another.clone(), &sponsor).unwrap();
     assert!(start(second.clone(), PrincipalKind::Agent).is_err());
+    let evidence = rtk_identity::DeviceProof::direct(&second, &another_key).unwrap();
     assert_eq!(
-        set.admit_certificate(second, &sponsor.verifying_key(), now)
+        set.admit_certificate(second, &sponsor.verifying_key(), &evidence, now)
             .unwrap_err(),
         IdentityError::NotAdmitted
     );
     another.admitted_by = Admitter::Device(device);
-    set.admit_certificate(
-        Signed::sign(another, &device_key).unwrap(),
-        &device_key.verifying_key(),
-        now,
-    )
-    .unwrap();
+    let issued = Signed::sign(another, &device_key).unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &another_key).unwrap();
+    set.admit_certificate(issued, &device_key.verifying_key(), &evidence, now)
+        .unwrap();
     assert_eq!(set.active_devices().count(), 2);
 }

@@ -281,6 +281,15 @@ async fn refusals(env: Env) {
         refused(&alice.call(&fresh()).await),
         Outcome::DeclinedByRecipientPolicy
     );
+    let mut forged = fresh();
+    forged.step = IntroductionStep::FromMember {
+        shared_space: rtk_types::SpaceId::from_bytes(random16()),
+        sealed: b"hello".to_vec().into(),
+    };
+    assert_eq!(
+        refused(&alice.call(&forged).await),
+        Outcome::DeclinedByRecipientPolicy
+    );
     for client in [alice, bob, newcomer] {
         client.close().await;
     }

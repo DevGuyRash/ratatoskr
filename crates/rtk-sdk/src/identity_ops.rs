@@ -1,4 +1,5 @@
 //! Public identity reads and value-free, operation-bound ceremony preparation (§4, §20.1).
+use crate::endpoint::Ctx;
 use crate::{Endpoint, Result, SdkError, TypedDecision};
 use rtk_proto::{CeremonyClass, DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
@@ -9,7 +10,8 @@ use serde::{Deserialize, Serialize};
 pub struct NamedMembers {
     /// More than one is a fault of whoever keeps the names.
     pub holders: Vec<PrincipalId>,
-    /// Whether what is held of every member who could have the handle is fresh enough to tell.
+    /// Whether what is held of every member is fresh, and as new as the log is known to be. It does not
+    /// depend on the handle.
     pub complete: bool,
 }
 
@@ -127,6 +129,21 @@ impl IdentityDecision {
             ),
         })
     }
+}
+
+/// Whether `removal`, which this device made, counts for nobody because the journal had this device's
+/// next key first (§4.5), so that it has to be made again with that key: `facts` still have the device.
+fn does_not_count(
+    ctx: &Ctx<'_>,
+    facts: &crate::PrincipalFacts,
+    removal: &Signed<rtk_identity::DeviceSetRemoval>,
+) -> bool {
+    let device = removal.statement.device;
+    let mut chain = facts.chain.iter();
+    let mut removals = facts.removals.iter();
+    removal.verify(&ctx.inner.keys().verifying_key()).is_err()
+        && chain.any(|held| held.certificate.statement.device == device)
+        && !removals.any(|held| held.removal.statement.device == device)
 }
 
 impl Endpoint {
@@ -262,8 +279,8 @@ impl Endpoint {
         .await
     }
 
-    /// The members whose expulsion was decided here and then cut off. The broker may have shut one
-    /// out already, without the signed word on which the others put it out of their spaces (§4.7).
+    /// The members whose expulsion was decided here and then cut off, possibly
+    /// after the broker had already accepted it (§4.7).
     pub async fn unfinished_expulsions(&self) -> Result<Vec<PrincipalId>> {
         self.run(|ctx| {
             ctx.tx
@@ -317,7 +334,8 @@ impl Endpoint {
                     .iter()
                     .any(|held| held.removal.statement.device == device);
                 let at = removal.statement.removed_at;
-                let done = ctx.tx.exists(REMOVED, device.as_bytes())?;
+                let done = ctx.tx.exists(REMOVED, device.as_bytes())?
+                    && !does_not_count(ctx, &facts, &removal);
                 if done
                     || (ctx.now.saturating_since(at) < REMOVAL_TAKEN
                         && removal.verify(&ctx.inner.keys().verifying_key()).is_ok()
@@ -357,14 +375,20 @@ impl Endpoint {
 
     /// The removals of own devices that were decided or signed here and then cut off, before the
     /// broker's revocation was recorded here. Until they are finished, the revocation may stand
-    /// without the signed removal that the other members need (§4.7).
+    /// without the signed removal that the other members need (§4.7). So does one that was signed with
+    /// this device's key before, behind whose next key it counts for nobody.
     pub async fn unfinished_removals(&self) -> Result<Vec<DeviceId>> {
         self.run(|ctx| {
-            let signed = ctx
+            let removals = ctx
                 .tx
-                .scan::<Signed<rtk_identity::DeviceSetRemoval>>(PENDING_REMOVAL, &[])?
-                .into_iter()
-                .map(|(key, _)| key);
+                .scan::<Signed<rtk_identity::DeviceSetRemoval>>(PENDING_REMOVAL, &[])?;
+            let mut unfinished = std::collections::BTreeSet::new();
+            if let Some(facts) = crate::facts::load(ctx.tx, ctx.principal()?)? {
+                let made = removals.iter().map(|(_, removal)| removal);
+                let void = made.filter(|removal| does_not_count(ctx, &facts, removal));
+                unfinished.extend(void.map(|removal| removal.statement.device));
+            }
+            let signed = removals.into_iter().map(|(key, _)| key);
             let decided = ctx
                 .tx
                 .scan::<rtk_broker::wire::RemovalGround>(
@@ -373,7 +397,6 @@ impl Endpoint {
                 )?
                 .into_iter()
                 .map(|(key, _)| key);
-            let mut unfinished = std::collections::BTreeSet::new();
             for key in signed.chain(decided) {
                 if !ctx.tx.exists(REMOVED, &key)? {
                     let device = <[u8; 16]>::try_from(key.as_slice())
@@ -436,6 +459,7 @@ impl Endpoint {
                     after_certificates: facts.chain.len(),
                     removal: removal.clone(),
                     signer: ctx.inner.keys().verifying_key(),
+                    signed_after: None,
                 });
                 facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 ctx.tx
@@ -617,29 +641,33 @@ impl Endpoint {
                 };
                 let trust = &ctx.inner.trust;
                 let org = facts.credential.statement.org;
-                // Somebody of an org that is trusted no longer has no name here.
-                let log = crate::partner::log_of(ctx.tx, trust, org);
-                let Ok(log) = crate::receive::verdict(log)? else {
-                    continue;
+                // Whether enough is known of the member, and whether the handle is theirs.
+                let judge = || {
+                    // Somebody of an org that is trusted no longer has no name here.
+                    let log = crate::partner::log_of(ctx.tx, trust, org);
+                    let Ok(log) = crate::receive::verdict(log)? else {
+                        return Ok((true, false));
+                    };
+                    if facts.credential.statement.expiry <= ctx.now {
+                        return Ok((true, false));
+                    }
+                    facts.device_set_with_trust(ctx.tx, ctx.now, trust)?;
+                    let fresh = facts.log_recent(ctx.tx, ctx.now, trust)?;
+                    let Some(proof) = facts.newest_lookup().filter(|_| fresh) else {
+                        return Ok((false, false));
+                    };
+                    let entry = rtk_kt::verify_lookup(&proof.lookup, log.kt.vrf)?;
+                    let holds = crate::trust::root(ctx, org)?.namespace()
+                        == Some(handle.org.as_str())
+                        && entry.principal == member
+                        && facts.names_count(ctx.tx, ctx.now, trust)?
+                        && crate::facts::handles_of(entry).any(|name| name == handle.as_str());
+                    Ok((facts.log_seen(ctx.tx, trust)?, holds))
                 };
-                if crate::trust::root(ctx, org)?.namespace() != Some(handle.org.as_str())
-                    || facts.credential.statement.expiry <= ctx.now
-                {
-                    continue;
-                }
-                let fresh = facts.log_recent(ctx.tx, ctx.now, trust)?;
-                let Some(proof) = facts.newest_lookup().filter(|_| fresh) else {
-                    named.complete = false;
-                    continue;
-                };
-                // An entry that cannot be read says nothing of this member, and nothing of the others.
-                let Ok(entry) = rtk_kt::verify_lookup(&proof.lookup, log.kt.vrf) else {
-                    named.complete = false;
-                    continue;
-                };
-                if entry.principal == member
-                    && crate::facts::handles_of(entry).any(|name| name == handle.as_str())
-                {
+                // One that cannot be checked says nothing of this member, and nothing of the others.
+                let (known, holds) = crate::receive::verdict(judge())?.unwrap_or((false, false));
+                named.complete &= known;
+                if holds {
                     named.holders.push(member);
                 }
             }
@@ -723,7 +751,12 @@ impl Endpoint {
                         && crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
                 }
                 IdentityDecision::Expel { member } => {
-                    if crate::facts::load(ctx.tx, *member)?.is_none() {
+                    if crate::facts::load(ctx.tx, *member)?.is_none()
+                        && ctx
+                            .tx
+                            .get::<PrincipalId>(crate::resumption::UNMET, member.as_bytes())?
+                            .is_none()
+                    {
                         return Err(Outcome::NotFound.into());
                     }
                     *member != principal

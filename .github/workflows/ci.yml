@@ -112,6 +112,7 @@
       },
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Check out with complete history",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -120,10 +121,13 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "env": { "RTK_SETUP_BTRFS": "${{ startsWith(matrix.part, 'tests-') }}" },
           "run": ".github/linux/setup.sh"
         },
         {
+          "timeout-minutes": 10,
           "name": "Install the supply-chain tools",
           "uses": "taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b",
           "with": {
@@ -131,6 +135,7 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Fetch the toolchain, locked dependencies and advisory databases",
           "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\ncargo deny fetch db\ngit clone --depth=1 https://github.com/RustSec/advisory-db.git \"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\n"
         },
@@ -156,16 +161,25 @@
       "name": "Workspace on macos-15",
       "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
       "runs-on": "macos-15",
-      "timeout-minutes": 45,
+      "timeout-minutes": 90,
       "steps": [
         {
+          "timeout-minutes": 10,
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
             "persist-credentials": false
           }
         },
         {
+          "timeout-minutes": 10,
           "run": "rustup toolchain install"
+        },
+        {
+          "name": "Check user classes, delivery and retry after restart",
+          "env": {
+            "TESTS": "-p rtk-e2e --test first_use native_user_restart_and_retry -- --exact"
+          },
+          "run": "bash .github/run-tests.sh"
         },
         {
           "run": "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"
@@ -176,23 +190,33 @@
       "name": "Workspace on windows-2025",
       "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
       "runs-on": "windows-2025",
-      "timeout-minutes": 45,
+      "timeout-minutes": 90,
       "env": {
         "AWS_LC_SYS_PREBUILT_NASM": "1"
       },
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Keep line endings and long paths",
           "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
         },
         {
+          "timeout-minutes": 10,
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
             "persist-credentials": false
           }
         },
         {
+          "timeout-minutes": 10,
           "run": "rustup toolchain install"
+        },
+        {
+          "name": "Check user classes, delivery and retry after restart",
+          "env": {
+            "TESTS": "-p rtk-e2e --test first_use native_user_restart_and_retry -- --exact"
+          },
+          "run": "bash .github/run-tests.sh"
         },
         {
           "run": "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"
@@ -210,6 +234,7 @@
       "timeout-minutes": 30,
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Check out with complete history",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -218,10 +243,12 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Fetch the toolchain and locked dependencies",
           "run": "set -euo pipefail\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends lld\nrustup toolchain install\ncargo fetch --locked\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Collect the results of every part",
           "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
           "with": {
@@ -269,6 +296,7 @@
       },
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Check out the commit under test",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -278,6 +306,7 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Check out the setup of this workflow",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -287,14 +316,18 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Move the setup out of the checkout",
           "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "env": { "RTK_SETUP_BTRFS": "${{ contains(matrix.tests, 'ops_agents') }}" },
           "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
         },
         {
+          "timeout-minutes": 10,
           "name": "Install the supply-chain tools",
           "if": "${{ startsWith(matrix.tests, 'ci ') }}",
           "uses": "taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b",
@@ -303,10 +336,12 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Fetch the toolchain and locked dependencies",
           "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Fetch the advisory databases",
           "if": "${{ startsWith(matrix.tests, 'ci ') }}",
           "run": "set -euo pipefail\ncargo deny fetch db\ngit clone --depth=1 https://github.com/RustSec/advisory-db.git \"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\n"
@@ -374,10 +409,12 @@
       },
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Keep line endings and long paths",
           "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Check out the commit under test",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -386,6 +423,7 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Check out the setup of this workflow",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -395,15 +433,18 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Move the setup out of the checkout",
           "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Prepare the machine",
           "shell": "pwsh",
           "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/setup.ps1\""
         },
         {
+          "timeout-minutes": 10,
           "name": "Fetch the toolchain and locked dependencies",
           "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
         },
@@ -451,10 +492,12 @@
       },
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Keep line endings and long paths",
           "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Check out the commit under test",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -463,6 +506,7 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Check out the setup of this workflow",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -472,17 +516,23 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Move the setup out of the checkout",
           "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Prepare the machine",
           "shell": "pwsh",
           "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/setup.ps1\""
         },
         {
+          "timeout-minutes": 10,
+          "run": "rustup toolchain install"
+        },
+        {
           "name": "Build as the README says",
-          "run": "set -euo pipefail\nrustup toolchain install\ncargo build --locked ${{ matrix.profile == 'release' && '--release' || '' }} -p rtk-cli -p rtkd -p rtk-mcp\n"
+          "run": "set -euo pipefail\ncargo build --locked ${{ matrix.profile == 'release' && '--release' || '' }} -p rtk-cli -p rtkd -p rtk-mcp\n"
         },
         {
           "name": "Walk through the first use",
@@ -498,6 +548,7 @@
       "timeout-minutes": 150,
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Check out the commit under test",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -507,6 +558,7 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Check out the setup of this workflow",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -516,14 +568,17 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Move the setup out of the checkout",
           "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
           "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
         },
         {
+          "timeout-minutes": 10,
           "name": "Fetch the toolchain and locked dependencies",
           "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
         },
@@ -544,6 +599,7 @@
       "timeout-minutes": 150,
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Check out the commit under test",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -552,10 +608,12 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Fetch the toolchain and locked dependencies",
           "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Ask administrators for their password",
           "run": "set -euo pipefail\ncsrutil status\nsudo grep -rnE '^[^#]*(NOPASSWD|%admin)' /etc/sudoers /etc/sudoers.d || true\n# This job keeps the right it needs; every other administrator is asked for a password, as on any Mac.\nprintf '%s ALL=(ALL) NOPASSWD: ALL\\n' \"$(id -un)\" | sudo tee /private/etc/sudoers.d/zz-this-job\nsudo chmod 0440 /private/etc/sudoers.d/zz-this-job\nsudo find /private/etc/sudoers /private/etc/sudoers.d -type f ! -name zz-this-job -exec sed -i '' -E '/^[[:space:]]*%admin/s/NOPASSWD:[[:space:]]*//' {} +\nsudo visudo -c\n"
         },
@@ -565,6 +623,11 @@
             "RTK_PROVE_ON_THIS_MAC": "1"
           },
           "run": "cargo test --locked -p rtk-e2e --test system_install_macos"
+        },
+        {
+          "name": "Check interrupted HTTP uses in a separate custodian process",
+          "if": "${{ !cancelled() }}",
+          "run": "cargo test --locked -p rtk-custodian --features adapter-reference --test http_use an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call -- --exact"
         },
         {
           "name": "Keep the proof",
@@ -585,10 +648,12 @@
       "timeout-minutes": 150,
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Keep line endings and long paths",
           "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Check out the commit under test",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -597,6 +662,7 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Check out the setup of this workflow",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -606,15 +672,18 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Move the setup out of the checkout",
           "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Prepare the machine",
           "shell": "pwsh",
           "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/setup.ps1\""
         },
         {
+          "timeout-minutes": 10,
           "name": "Fetch the toolchain and locked dependencies",
           "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
         },

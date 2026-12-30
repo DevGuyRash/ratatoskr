@@ -493,6 +493,61 @@ async fn epoch_rotation_removes_future_media_keys_through_the_public_endpoint() 
 }
 
 #[tokio::test]
+async fn recording_and_other_pending_edits_reach_the_call_peer_together() {
+    use rtk_labels::inventory::DestinationKind;
+    let t = Team::new().await;
+    let message = t.start().await;
+    t.command(&t.a, &t.ac, t.join_command(&t.a, message).await)
+        .await;
+    t.gate.hold();
+    let class = rtk_types::DelegateClass::D2;
+    let delegate =
+        t.a.endpoint
+            .publish_delegate(t.space, rtk_types::PrincipalId::from_bytes([81; 16]), class)
+            .await
+            .unwrap()
+            .unwrap();
+    let recording = fixture::confirm_recording(&t.a, message).await;
+    let backup = t.a.endpoint.declare_backup(t.space, false).await.unwrap();
+    t.gate.release();
+    t.ac.wait_accepted(delegate, WAIT).await.unwrap();
+    t.ac.wait_accepted(recording, WAIT).await.unwrap();
+    let seq = t.ac.wait_accepted(backup, WAIT).await.unwrap();
+    eventually(&t.b.endpoint, || async {
+        t.b.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let seen = t.b.endpoint.space_inventories(t.space).await.unwrap();
+    let (at, signed) = seen
+        .declarations
+        .iter()
+        .find(|(_, d)| d.statement.device == t.a.device)
+        .unwrap();
+    assert_eq!(*at, seq);
+    let d = &signed.statement;
+    assert!(d.user_backup && d.persists_plaintext_to_disk);
+    assert!(
+        d.destinations
+            .iter()
+            .any(|item| item.kind == DestinationKind::Delegate { class })
+    );
+    assert!(
+        d.destinations
+            .iter()
+            .any(|item| item.kind == DestinationKind::Archive)
+    );
+    assert!(
+        t.b.endpoint
+            .call_session(message)
+            .await
+            .unwrap()
+            .recordings
+            .contains_key(&t.a.device)
+    );
+    t.close().await;
+}
+
+#[tokio::test]
 async fn confirming_the_ceremony_declares_ledgers_and_announces_the_recording() {
     use rtk_crypto::KeyStore;
     use rtk_proto::*;
@@ -1889,5 +1944,73 @@ async fn a_start_given_up_on_rings_nowhere_later() {
     );
     t.settled().await;
     assert!(!t.contradicted(&t.a).await);
+    t.close().await;
+}
+
+#[tokio::test]
+async fn external_forwarding_requires_a_durable_disclosure_before_connection() {
+    let t = Team::new().await;
+    let operator: rtk_types::OperatingParty = "outside relay".parse().unwrap();
+    let mut start = start_command();
+    let CallCommand::Start {
+        id, forwarded_by, ..
+    } = &mut start
+    else {
+        unreachable!()
+    };
+    *forwarded_by = Some(operator.clone());
+    let nonce = *id;
+    let endpoint = &t.a.endpoint;
+    let db = rusqlite::Connection::open(&t.a.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_forwarding BEFORE INSERT ON exposure_marks
+        BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END;",
+    )
+    .unwrap();
+    assert!(
+        endpoint
+            .prepare_call_forwarder(t.space, nonce, operator.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        endpoint
+            .call_command(t.space, t.thread, start.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        endpoint
+            .disclosures(t.space, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.execute_batch("DROP TRIGGER refuse_forwarding").unwrap();
+
+    endpoint
+        .prepare_call_forwarder(t.space, nonce, operator)
+        .await
+        .unwrap();
+    let before = endpoint.disclosures(t.space, None, 10).await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        before[0].intent.statement.path,
+        rtk_proto::DisclosurePath::CallForwarding(nonce.0)
+    );
+    t.command(&t.a, &t.ac, start).await;
+    assert_eq!(
+        endpoint.disclosures(t.space, None, 10).await.unwrap(),
+        before
+    );
+    eventually(&t.b.endpoint, || async {
+        t.b.endpoint
+            .disclosures(t.space, None, 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.intent == before[0].intent)
+    })
+    .await;
     t.close().await;
 }

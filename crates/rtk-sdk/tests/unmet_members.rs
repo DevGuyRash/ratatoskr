@@ -286,21 +286,29 @@ async fn a_strangers_card_counts_only_with_its_devices_in_the_log() {
 
     // Whoever holds one of Bob's devices can certify another. For somebody who never met Bob as for
     // Carol, who then knows him, the log has the last word.
-    let certified = bob
-        .endpoint
-        .certify_device(rtk_proto::DeviceCertificate {
+    let sibling = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(99),
+        rtk_crypto::KeyClass::Device,
+    );
+    let certified = rtk_proto::Signed::sign(
+        rtk_proto::DeviceCertificate {
             device: rtk_types::DeviceId::from_bytes([99; 16]),
+            device_key: sibling.verifying_key(),
             admitted_by: rtk_proto::Admitter::Device(bob.device),
             ..bob.facts.chain[0].certificate.statement.clone()
-        })
-        .await
-        .unwrap();
+        },
+        &rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let mut forged: serde_json::Value = serde_json::to_value(&genuine).unwrap();
     for card in forged["introductions"].as_array_mut().unwrap() {
         let chain = card["facts"]["chain"].as_array_mut().unwrap();
         if chain[0] == serde_json::to_value(&bob.facts.chain[0]).unwrap() {
             chain.push(
                 serde_json::to_value(rtk_sdk::ChainEntry {
+                    proof: rtk_identity::DeviceProof::direct(&certified, &sibling).unwrap(),
                     certificate: certified.clone(),
                     signer: bob.endpoint.device_key(),
                 })
@@ -394,9 +402,10 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
     rotating.rotations.push(rtk_sdk::KeyRotationRecord {
         after_certificates: 1,
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            erin.principal,
             erin.device,
             &own_key(&erin),
-            key(1).verifying_key(),
+            &key(1),
             pki.now(),
         )
         .unwrap(),
@@ -410,8 +419,10 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
             admitted_by: rtk_proto::Admitter::Device(admitted_by),
             ..frank.facts.chain[0].certificate.statement.clone()
         };
+        let certificate = rtk_proto::Signed::sign(certificate, by).unwrap();
         rtk_sdk::ChainEntry {
-            certificate: rtk_proto::Signed::sign(certificate, by).unwrap(),
+            proof: rtk_identity::DeviceProof::direct(&certificate, &key(n.into())).unwrap(),
+            certificate,
             signer: by.verifying_key(),
         }
     };
@@ -435,20 +446,23 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
         )
         .unwrap(),
         signer: own_key(&frank).verifying_key(),
+        signed_after: None,
     });
     bob.endpoint.record_principal(cleared).await.unwrap();
 
-    let unpublished = alice
-        .endpoint
-        .certify_device(rtk_proto::DeviceCertificate {
+    let unpublished = rtk_proto::Signed::sign(
+        rtk_proto::DeviceCertificate {
             device: rtk_types::DeviceId::from_bytes([98; 16]),
+            device_key: key(98).verifying_key(),
             admitted_by: rtk_proto::Admitter::Device(alice.device),
             ..alice.facts.chain[0].certificate.statement.clone()
-        })
-        .await
-        .unwrap();
+        },
+        &own_key(&alice),
+    )
+    .unwrap();
     let mut announced = alice.facts.clone();
     announced.chain.push(rtk_sdk::ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&unpublished, &key(98)).unwrap(),
         certificate: unpublished,
         signer: alice.endpoint.device_key(),
     });
@@ -916,12 +930,52 @@ async fn a_requester_that_was_away_comes_in_after_its_request_lapsed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "adds 300 members one by one; run with --ignored"]
 async fn a_stranger_joins_300_members() {
-    let world = world().await;
-    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    // Admission capacity is independent of the host's speed. Keep the
+    // signed authority feeds fresh throughout the 299 individual commits.
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
     let alice = &world.alice;
+    // The default community stops at 100 probationary members. This
+    // community admits 299 invitees, then Carol and one link guest.
+    let template = world.pki.template(SpaceTemplate::Community);
+    let mut policy = template.policy.clone();
+    policy.probationary_member_limit = Some(301);
+    let space = alice
+        .endpoint
+        .create_named_space(
+            template,
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "Large community".into(),
+                policy: Some(policy),
+                discoverability: rtk_types::Discoverability::Listed,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                default_burn: None,
+                retention: None,
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .publish_space(&world.client, space)
+        .await
+        .unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
     let mut principals = std::collections::BTreeSet::from([alice.principal]);
     for seed in 0..299 {
+        clock.advance(rtk_types::DurationMs::from_millis(500));
         let member = Member::enroll(&world.pki, 20_000 + seed, PrincipalKind::Human).await;
+        // With a KT entry the broker can verify each joiner's permission
+        // and charge that principal instead of the inviter's fallback quota.
+        publish_member(&world, &member).await;
         introduce(alice, &member).await;
         let invitation = alice
             .endpoint
@@ -942,12 +996,16 @@ async fn a_stranger_joins_300_members() {
             .prepare_introductions(&world.client, None, space, member.principal)
             .await
             .unwrap();
-        let pending = alice.endpoint.admit(offer).await.unwrap();
+        let pending = alice
+            .endpoint
+            .admit(offer)
+            .await
+            .unwrap_or_else(|err| panic!("admission {}: {err:?}", seed + 1));
         world
             .client
             .wait_accepted(pending.commit, WAIT)
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("commit {}: {err:?}", seed + 1));
         principals.insert(member.principal);
     }
     let carol = Member::enroll(&world.pki, 9771, PrincipalKind::Human).await;

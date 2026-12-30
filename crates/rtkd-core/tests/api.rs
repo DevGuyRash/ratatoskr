@@ -45,6 +45,10 @@ impl ApiExecutor for Inbox {
                     Some("authority answered"),
                 )
             }
+            Request::Preflight(_) => Err(rtkd_core::Error::refused(
+                Outcome::CasConflict,
+                "the proposed send conflicts with an earlier one",
+            )),
             Request::Pair(_) => reported(
                 request.operation(),
                 Outcome::CapabilityAbsent,
@@ -132,6 +136,30 @@ async fn unix_http_checks_tokens_before_dispatch_and_curl_reads_openapi() {
         let callers = inbox.callers.lock().unwrap();
         assert_ne!(callers[0].token, callers[1].token);
     }
+    // A refusal from the previewed action crosses the socket just like a refusal from send.
+    let preview = PreflightRequest {
+        action: PreflightAction::Send(
+            serde_json::from_value(serde_json::json!({
+                "space": rtk_types::SpaceId::from_bytes([1; 16]),
+                "idempotency_key": rtk_types::RequestId::from_bytes([61; 16]),
+                "text": "would you see this?!",
+                "wake": "none"
+            }))
+            .unwrap(),
+        ),
+        cached_only: true,
+    };
+    let response = client
+        .call::<ops::Preflight>(&preview, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::CasConflict,
+            ..
+        }
+    ));
     tokens.revoke(other.id());
     assert_eq!(
         client

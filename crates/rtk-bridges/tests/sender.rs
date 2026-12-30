@@ -81,7 +81,15 @@ impl Scenario {
     }
     /// As [`Self::new`], notifying through `platform`'s registration.
     async fn on(platform: Platform, mode: Mode, registrant_is_creator: bool) -> Self {
-        let world = deployment::Deployment::start().await;
+        Self::with_clock(platform, mode, registrant_is_creator, clock()).await
+    }
+    async fn with_clock(
+        platform: Platform,
+        mode: Mode,
+        registrant_is_creator: bool,
+        time: Arc<dyn rtk_env::Clock>,
+    ) -> Self {
+        let world = deployment::Deployment::start_on(time).await;
         let bob = world
             .member(9101, PrincipalKind::Human, KeyCustody::PrincipalHeld)
             .await;
@@ -543,4 +551,181 @@ async fn a_crash_after_the_attempt_record_resumes_the_same_notice_without_a_dupl
         .filter(|row| row.kind == rtk_types::Kind::Request)
         .count();
     assert_eq!(requests, 1, "the interrupted request itself was resumed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_notice_releases_its_batch_after_the_carrier_expires() {
+    let _serial = SERIAL.lock().await;
+    delayed_notice("executor.pb4").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_unsent_expired_notice_is_planned_again() {
+    let _serial = SERIAL.lock().await;
+    for boundary in [
+        "bridge.outbound.planned",
+        "outbound.queued",
+        "outbound.accepted",
+        "bridge.outbound.submitted",
+        "executor.pb2",
+        "executor.pb3",
+    ] {
+        delayed_notice(boundary).await;
+    }
+}
+
+async fn delayed_notice(boundary: &'static str) {
+    // Time passes, so that what is sent again later goes out.
+    let time = Arc::new(deployment::OffsetClock::default());
+    let s = Scenario::with_clock(Platform::Slack, immediate(), true, time.clone()).await;
+    s.peer_says("first batch").await;
+    if boundary == "outbound.queued" {
+        s.world.held.send_replace(deployment::Held {
+            spaces: vec![s.carrier],
+            ..Default::default()
+        });
+    }
+    rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
+    let first = s
+        .sender(time.clone())
+        .pass(&s.registration, &s.aliases)
+        .await;
+    rtk_env::failpoints::remove(boundary);
+    assert!(!first.unwrap().delivered);
+    let called = matches!(boundary, "executor.pb3" | "executor.pb4");
+    assert_eq!(s.fake.count(), usize::from(called));
+    let old = s.registration.flight().await.unwrap().unwrap();
+    if boundary == "outbound.queued" {
+        let due = s.registration.retry().await.unwrap().until;
+        let worker = s.sender(Arc::new(rtk_env::ManualClock::new(due)));
+        let waiting = worker.pass(&s.registration, &s.aliases).await;
+        s.world.held.send_replace(Default::default());
+        assert_eq!(
+            waiting.unwrap().deferred,
+            Some(rtk_types::Outcome::DurablyQueued)
+        );
+        assert_eq!(s.registration.flight().await.unwrap().as_ref(), Some(&old));
+        assert_eq!(s.fake.count(), 0);
+        sdk::eventually(&s.bob.endpoint, || async {
+            s.bob
+                .endpoint
+                .request_message(s.carrier, old.request)
+                .await
+                .is_ok()
+        })
+        .await;
+    }
+    time.advance(DurationMs::from_mins(61));
+    for client in [&s.a, &s.b] {
+        sdk::eventually(&s.bob.endpoint, || async {
+            client.refresh_authority().await.is_ok()
+        })
+        .await;
+    }
+    let later = s.sender(time);
+    let recovered = later.pass(&s.registration, &s.aliases).await.unwrap();
+    if boundary == "executor.pb3" {
+        assert!(!recovered.delivered);
+        assert_eq!(
+            s.registration.flight().await.unwrap().unwrap().request,
+            old.request
+        );
+        assert_eq!(s.fake.count(), 1);
+        return;
+    }
+    assert!(recovered.delivered, "{boundary}: {recovered:?}");
+    assert!(s.registration.flight().await.unwrap().is_none());
+    assert!(s.registration.pending().await.unwrap().is_empty());
+    assert_eq!(s.fake.count(), 1);
+    s.peer_says("next batch").await;
+    assert!(
+        later
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(s.fake.count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_repeat_keeps_the_original_notice_in_flight() {
+    let _serial = SERIAL.lock().await;
+    let mut s = Scenario::new(immediate(), true).await;
+    s.fake = HttpsFake::with(
+        &s.transport_ca,
+        Arc::new(|_, n| match n {
+            1 => (503, Vec::new()),
+            2 => (422, Vec::new()),
+            _ => (200, br#"{"ok":true,"ts":"next"}"#.to_vec()),
+        }),
+    )
+    .await;
+    s.peer_says("the first post may have arrived").await;
+    let sender = s.sender(clock());
+    let report = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!(s.fake.count(), 2, "{report:?}");
+    assert_eq!(
+        report.deferred,
+        Some(rtk_types::Outcome::OutcomeUnknown { reason: None })
+    );
+    let flight = s.registration.flight().await.unwrap().unwrap();
+    let endpoint = &s.bob.endpoint;
+    let in_inbox = async || {
+        let open = endpoint.unknown_effects(Some(s.carrier)).await.unwrap();
+        open.effects.iter().any(|e| e.request == flight.request)
+    };
+    assert!(in_inbox().await, "missing after the refused repeat");
+    s.peer_says("waiting behind the first post").await;
+    let later = s.sender(Arc::new(rtk_env::ManualClock::new(
+        s.world.pki.now().saturating_add(DurationMs::from_mins(10)),
+    )));
+    let again = later.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(!again.delivered);
+    assert_eq!(
+        s.registration.flight().await.unwrap().as_ref(),
+        Some(&flight)
+    );
+    assert_eq!(s.fake.count(), 2);
+    assert!(in_inbox().await, "missing after resuming the flight");
+
+    // The earlier post arrived. Confirm separately because the last attempt was refused.
+    let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
+    let decision = runner
+        .reconcile(
+            &s.b,
+            s.carrier,
+            flight.request,
+            rtk_proto::Resolution::ConfirmedDone,
+            String::new(),
+        )
+        .await;
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = decision else {
+        panic!("{decision:?}");
+    };
+    runner
+        .reconcile_evidence_gap(&s.b, proposal, sdk::confirmed(&s.bob, proposal).await)
+        .await
+        .unwrap();
+    assert!(!in_inbox().await);
+    s.b.synchronize_evidence(s.carrier).await.unwrap();
+    assert!(!in_inbox().await);
+    let disclosures = endpoint.disclosures(s.carrier, None, 128).await.unwrap();
+    let states: Vec<_> = disclosures
+        .iter()
+        .filter_map(|e| e.outcome.as_ref()?.statement.disclosure_state)
+        .collect();
+    assert_eq!(states.len(), 2);
+    assert!(states.contains(&rtk_proto::DisclosureState::Possible));
+    assert!(states.contains(&rtk_proto::DisclosureState::Rejected));
+    let settled = later.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(settled.delivered, "{settled:?}");
+    assert!(s.registration.flight().await.unwrap().is_none());
+    assert_eq!(s.fake.count(), 2);
+
+    let next = later.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(next.delivered, "{next:?}");
+    assert_eq!(s.fake.count(), 3);
+    assert_ne!(s.notices()[0]["locator"], s.notices()[2]["locator"]);
+    assert!(s.registration.pending().await.unwrap().is_empty());
 }

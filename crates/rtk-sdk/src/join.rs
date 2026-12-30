@@ -798,7 +798,10 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     let value = &card.statement;
     let owner = crate::facts::load(ctx.tx, value.owner)?
         .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
-    if owner.credential.statement.expiry <= ctx.now {
+    let credential = &owner.credential.statement;
+    crate::partner::check_home(&ctx.inner.trust, credential)?;
+    crate::partner::log_of(ctx.tx, &ctx.inner.trust, credential.org)?;
+    if credential.expiry <= ctx.now {
         return Ok(false);
     }
     let devices = owner.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
@@ -828,22 +831,8 @@ fn verify_card_by_kt(
     log: &crate::partner::OrgLog,
     proof: &crate::KtProof,
 ) -> Result<bool> {
-    let trust = &log.kt;
-    let freshness = rtk_kt::evaluate_freshness(
-        &proof.checkpoint,
-        None,
-        &[],
-        &trust.witnesses,
-        ctx.now,
-        rtk_types::defaults::KT_MAX_STALENESS,
-        &trust.origin,
-        &trust.log_key,
-    )?;
-    if freshness.require_fresh(ctx.now)?.head() != &proof.lookup.head {
-        return Err(Outcome::PolicyInputStale.into());
-    }
-    let entry = rtk_kt::verify_lookup(&proof.lookup, trust.vrf)?;
     let owner = card.statement.owner;
+    let entry = log.principal_entry(ctx, owner, proof)?;
     // An entry may leave its credential to the authority's own feed; one it states has to live.
     let mut stated = entry
         .credentials
@@ -934,9 +923,21 @@ fn space_card(
         let info = rtk_mls::Group::from_space(record.space).info(provider, validation)?;
         Ok((info.members, info.epoch))
     })?;
-    let label =
-        crate::space::earned_label(ctx, record.space, &record.policy, &roster, epoch)?.label;
+    let label = crate::space::earned_label(
+        ctx,
+        record.space,
+        &record.policy,
+        &record.group.history,
+        &roster,
+        epoch,
+    )?
+    .label;
     let inventories = crate::label_state::inventories(ctx, record.space)?;
+    let mut label_history = inventories.history.render();
+    if let Some(warning) = crate::archive_warning(&record.group.history) {
+        label_history.push('\n');
+        label_history.push_str(warning);
+    }
     let card = record.policy.card.clone();
     Ok(rtk_proto::Card {
         subject: rtk_proto::CardSubject::Space(record.space),
@@ -948,7 +949,7 @@ fn space_card(
         join_mode: Some(record.policy.policy.join_mode),
         admission_key: Some(key.public),
         label: Some(label),
-        label_history: inventories.history.render(),
+        label_history,
         owner: ctx.principal()?,
         egress: Some(crate::directory::egress_summary(&inventories)),
         availability: None,

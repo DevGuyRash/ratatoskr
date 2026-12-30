@@ -34,6 +34,37 @@ const OPERATIONS: [OperationId; 6] = [
     OperationId::Result,
 ];
 
+/// A spend-register replay can take time. Check again immediately before the
+/// custodian can make an outside call, independently of the release check.
+struct DelegateGate<'a> {
+    gateway: &'a Gateway,
+    auth: &'a Authenticated,
+    gift: rtk_sdk::SecretGift,
+}
+
+impl rtk_sdk::secret_driver::Gate for DelegateGate<'_> {
+    async fn ask(
+        &self,
+        call: rtk_sdk::services::custodian::protocol::GateCall,
+    ) -> rtk_sdk::Result<rtk_sdk::services::custodian::protocol::GateAnswer> {
+        use rtk_sdk::services::custodian::protocol::{GateAnswer, GateCall};
+        if matches!(&call, GateCall::Use(_)) {
+            if let Err(error) = self.gateway.auth.require_grant(self.auth, self.gift).await {
+                return Ok(GateAnswer::Refused(error.outcome));
+            }
+            if let Err(error) = self
+                .gateway
+                .endpoint
+                .require_secret_standing(self.gift)
+                .await
+            {
+                return Ok(GateAnswer::Refused(error.outcome()));
+            }
+        }
+        rtk_sdk::secret_driver::Gate::ask(&self.gateway.custodian, call).await
+    }
+}
+
 pub struct Gateway {
     pub(crate) endpoint: Endpoint,
     pub(crate) broker: Arc<BrokerClient>,
@@ -227,7 +258,8 @@ impl Gateway {
             .render();
             let mut text = String::from_utf8_lossy(page.body()).into_owned();
             text.push_str("\nGateway API: POST /v1/operations/message.read with {\"message\": <MessageRef>}; POST /v1/operations/message.send with space, thread, text and idempotency_key. Claim and return work with /v1/operations/claim and /v1/operations/result. Poll /v1/operations/inbox, stream /v1/operations/inbox.watch, or use MCP at /mcp. Pass next_cursor back unchanged with the same filters, even on empty pages. A `withheld.` prefix means some mail awaits permission. Renewed mail can arrive after newer mail. Obtain a scoped credential from the operator; put it only in Authorization: Bearer. See /openapi.json for exact JSON schemas. R0 receives no content. No gateway delegate is woken. External tools remain X0.\n");
-            text.push_str(&format!("\nOperator: {}. Infrastructure: {}. The gateway operator, your fetch/model services and their logs can read responses. These services are outside Ratatoskr's control.\n",self.declaration.operator,self.declaration.infrastructure));
+            text.push_str("\nFor a granted handle, use MCP secret_use or POST /v1/operations/secret.use. Keep the same credential, request ID and arguments on retry. A new ID can repeat an action. Treat outcome-unknown as possibly completed and ask the operator to reconcile it. A policy denial on replay says nothing about the earlier action.\n");
+            text.push_str(&format!("\nOperator: {}. Infrastructure: {}. The gateway operator holds the secret values used for delegates. The gateway operator, your fetch/model services and their logs can read responses. These services are outside Ratatoskr's control.\n",self.declaration.operator,self.declaration.infrastructure));
             return Ok(response(
                 200,
                 "text/plain; charset=utf-8",
@@ -318,14 +350,96 @@ impl Gateway {
             return self.stream(authenticated, args).await;
         }
         let value = self.execute(&authenticated, request).await;
-        Ok(json_response(200, operation_response(id, value)))
+        let mut response = json_response(200, operation_response(id, value));
+        if id == OperationId::SecretUse {
+            response.headers_mut().insert(
+                "x-ratatoskr-agent-enforcement",
+                http::HeaderValue::from_static("X0"),
+            );
+            response.headers_mut().insert(
+                "x-ratatoskr-custodian",
+                http::HeaderValue::from_static(self.custodian.class().as_str()),
+            );
+        }
+        Ok(response)
     }
+    async fn secret_use(
+        &self,
+        auth: &Authenticated,
+        args: dto::SecretUseRequest,
+        digest: [u8; 32],
+    ) -> Result<serde_json::Value> {
+        let registration = &auth.registration;
+        self.custodian.conformance().await?;
+        if self.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3 {
+            return Err(Error::new(
+                Outcome::UnsupportedForRecipient,
+                "SC-3 custody cannot serve S2 uses. External tools remain X0",
+            ));
+        }
+        let gift = registration
+            .gifts
+            .iter()
+            .find(|gift| args.space == registration.space && gift.handle == args.handle)
+            .copied()
+            .ok_or_else(|| {
+                Error::new(Outcome::NotFound, "no such handle in this delegate's grant")
+            })?;
+        self.auth.require_grant(auth, gift).await?;
+        let gate = DelegateGate {
+            gateway: self,
+            auth,
+            gift,
+        };
+        let result = Box::pin(self.endpoint.use_gateway_secret(
+            &self.broker,
+            &self.observer,
+            &gate,
+            registration.principal,
+            digest,
+            registration.secret_scope()?,
+            gift,
+            args,
+        ))
+        .await;
+        let output = result.map_err(|error| match error.outcome() {
+            outcome @ Outcome::SecretUseDenied { .. } => Error::new(
+                outcome,
+                "this generation has ended or its policy refuses the use",
+            ),
+            Outcome::UnsupportedForReachClass => Error::new(
+                Outcome::UnsupportedForReachClass,
+                "only bound uses are available to a gateway delegate. Its tools remain X0",
+            ),
+            _ => Error::from(error),
+        })?;
+        self.auth.require_grant(auth, gift).await?;
+        value(output)
+    }
+
     async fn execute(
         &self,
         auth: &Authenticated,
         request: api::Request,
     ) -> Result<serde_json::Value> {
-        self.custodian.conformance().await?;
+        use rtk_sdk::services::env::log::{self, Context, Step};
+        api::operation_context(request.operation(), Context::incoming(None))
+            .scope(log::observe(
+                Step::Gateway,
+                None,
+                self.execute_inner(auth, request),
+            ))
+            .await
+    }
+
+    async fn execute_inner(
+        &self,
+        auth: &Authenticated,
+        request: api::Request,
+    ) -> Result<serde_json::Value> {
+        if !matches!(&request, api::Request::SecretUse(_)) {
+            self.custodian.conformance().await?;
+        }
         let registration = &auth.registration;
         if let Some(outcome) = request.operation().spec().build_refusal() {
             return Err(Error::new(
@@ -403,13 +517,43 @@ impl Gateway {
                 let page = self.inbox(auth, args).await?;
                 value(page)
             }
-            api::Request::SecretUse(_args) => {
-                // This build always runs an SC-3 custodian and exposes X0 remote tools.
-                // §7.11 forbids S2 uses on either construction, before handle evaluation.
-                Err(Error::new(
-                    Outcome::UnsupportedForRecipient,
-                    "gateway user-install custody and remote-tool enforcement do not meet the S2 floor",
-                ))
+            api::Request::SecretUse(args) => {
+                use rtk_sdk::secret_driver::bound;
+                let space = args.space;
+                let digest = auth.credential_digest();
+                let request =
+                    bound::gateway_request(digest, registration.principal, space, args.request)?;
+                let runner = rtk_sdk::EffectRunner::new(self.endpoint.clone());
+                let intent = bound::gateway_intent(&args)?;
+                self.endpoint
+                    .request_submission(space, request, intent)
+                    .await?;
+                let error = match self.secret_use(auth, args, digest).await {
+                    Ok(output) => return Ok(output),
+                    Err(error) => error,
+                };
+                // A competing submission may have won since the first check. Never use
+                // its record without confirming that we asked for exactly that action.
+                if !bound::begun(&runner, space, request).await {
+                    return Err(error);
+                }
+                match self
+                    .endpoint
+                    .request_submission(space, request, intent)
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Err(error),
+                    Err(e) if e.outcome() == Outcome::CasConflict => return Err(e.into()),
+                    Err(_) => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
+                }
+                let (outcome, reason) = bound::recorded(&runner, space, request).await;
+                if matches!(outcome, Outcome::OutcomeUnknown { reason: None })
+                    && matches!(error.outcome, Outcome::OutcomeUnknown { reason: Some(_) })
+                {
+                    return Err(Error::new(error.outcome, reason));
+                }
+                Err(Error::new(outcome, reason))
             }
             api::Request::Claim(args) => {
                 if args.space != registration.space {
@@ -531,6 +675,7 @@ impl Gateway {
                             status: args.result.status,
                             output,
                             possible_duplicates: 0,
+                            output_unavailable: false,
                         },
                         args.generation,
                         args.reply_to,
@@ -807,7 +952,11 @@ impl Gateway {
                 return Ok(response(202, "application/json", Vec::new()));
             }
             Some("tools/list") => {
-                let offered: Vec<_> = OPERATIONS.iter().map(|id| id.spec().mcp_name()).collect();
+                let mut offered: Vec<_> =
+                    OPERATIONS.iter().map(|id| id.spec().mcp_name()).collect();
+                if !auth.registration.gifts.is_empty() {
+                    offered.push(OperationId::SecretUse.spec().mcp_name());
+                }
                 let tools: Vec<_> = api::mcp_tools()
                     .into_iter()
                     .filter(|tool| offered.contains(&tool.name))

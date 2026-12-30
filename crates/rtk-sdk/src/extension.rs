@@ -47,6 +47,7 @@ fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Verif
     if held.history_only || held.result.is_some() || ctx.now >= held.deadline {
         return Err(Outcome::PolicyDenied.into());
     }
+    crate::dispatch::require_asked_since(ctx, &held)?;
     let message = held.message();
     let record = crate::space::load(ctx.tx, space)?;
     if crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?

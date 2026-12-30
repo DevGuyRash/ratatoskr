@@ -33,6 +33,11 @@ impl OpenedLink {
         self.opened.provenance.statement.creator
     }
 
+    /// The view kind authenticated by the creating device, if recorded.
+    pub fn view_kind(&self) -> Option<linkbox::ViewKind> {
+        self.opened.provenance.statement.view_kind
+    }
+
     /// The authenticated content: a snapshot (see [`rtk_links::snapshot`]), pasted bytes, or a
     /// drop box descriptor.
     pub fn content(&self) -> &[u8] {
@@ -44,6 +49,7 @@ impl OpenedLink {
 /// factor stays in this endpoint's private store.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DropBoxInfo {
+    pub level: LinkLevel,
     pub link: LinkId,
     pub receiver: rtk_links::machine::DropReceiver,
     pub origin: String,
@@ -80,6 +86,43 @@ impl Endpoint {
         redeem: bool,
         network: &rtk_net::Network,
     ) -> Result<OpenedLink> {
+        self.open_box(url, passphrase, redeem, network, false).await
+    }
+
+    /// Ask the broker to serve only messages and verify the creator signed that kind.
+    pub async fn open_snapshot(
+        &self,
+        url: &str,
+        passphrase: Option<Zeroizing<Vec<u8>>>,
+        redeem: bool,
+        network: &rtk_net::Network,
+    ) -> Result<rtk_links::snapshot::Snapshot> {
+        let opened = self
+            .open_box(url, passphrase, redeem, network, true)
+            .await?;
+        if opened.view_kind() != Some(linkbox::ViewKind::Snapshot) {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        rtk_links::snapshot::Snapshot::decode(opened.content()).map_err(mapped)
+    }
+
+    async fn open_box(
+        &self,
+        url: &str,
+        passphrase: Option<Zeroizing<Vec<u8>>>,
+        redeem: bool,
+        network: &rtk_net::Network,
+        snapshot_only: bool,
+    ) -> Result<OpenedLink> {
+        // The URL hides the level. Check the requested opening before a
+        // one-time redemption, then the authenticated level before handoff.
+        let level = if passphrase.is_some() {
+            LinkLevel::L2
+        } else {
+            LinkLevel::L1
+        };
+        self.run(move |ctx| super::require_level(ctx.tx, level))
+            .await?;
         let mut open = OpenUrl::parse(url).map_err(mapped)?;
         let public = PublicLinkUrl::parse(open.destination().url()).map_err(mapped)?;
         let origin = public.origin().as_str().to_owned();
@@ -90,9 +133,11 @@ impl Endpoint {
                     .map_err(|_| SdkError::from(Outcome::Malformed))
             })
             .transpose()?;
-        let boxed = rtk_links::client::fetch_box(network, &mut open, redeem)
-            .await
-            .map_err(mapped)?;
+        let boxed = if snapshot_only {
+            rtk_links::client::fetch_snapshot_box(network, &mut open, redeem).await?
+        } else {
+            rtk_links::client::fetch_box(network, &mut open, redeem).await?
+        };
         let fragment = open.fragment;
         let id = public.id();
         let (unverified, known) = self
@@ -136,6 +181,9 @@ impl Endpoint {
                     .map_err(mapped)
             })
             .await?;
+        let verified = opened.provenance.statement.level;
+        self.run(move |ctx| super::require_level(ctx.tx, verified))
+            .await?;
         Ok(OpenedLink {
             link: id,
             origin,
@@ -151,8 +199,10 @@ impl Endpoint {
         network: &rtk_net::Network,
     ) -> Result<DropBoxInfo> {
         let opened = self.open_link(url, passphrase, false, network).await?;
+        let level = opened.level();
         let descriptor = OpenedDropBox::from_verified(opened.opened).map_err(mapped)?;
         let info = DropBoxInfo {
+            level,
             link: opened.link,
             receiver: descriptor.receiver.clone(),
             origin: opened.origin,

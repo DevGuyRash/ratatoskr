@@ -56,6 +56,9 @@ pub struct DelegateRegistration {
     /// What its capability was made with, for the operator to read. The capability decides.
     #[serde(default)]
     pub rights: BTreeSet<Right>,
+    /// Exact accepted generations. A replacement never inherits an earlier grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gifts: Vec<rtk_sdk::SecretGift>,
     pub assistant: Option<Assistant>,
     pub services: Vec<DelegateService>,
     /// The credential expiry when the trusted provisioner knows it. File-configured
@@ -63,8 +66,21 @@ pub struct DelegateRegistration {
     #[serde(default)]
     pub expires: Option<Timestamp>,
 }
+impl DelegateRegistration {
+    pub(crate) fn secret_scope(&self) -> Result<rtk_sdk::DelegateScope> {
+        Ok(rtk_sdk::DelegateScope {
+            space: self.space,
+            threads: self.threads.clone(),
+            rights: self.rights.clone(),
+            expires: self.expires.ok_or(Outcome::PolicyDenied)?,
+            secrets: self.gifts.iter().map(|gift| gift.handle).collect(),
+        })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
+    credential_expiry: Timestamp,
     registration: DelegateRegistration,
     revoked: bool,
     /// Operator revocation is permanent and must not be cleared by a later assistant
@@ -72,6 +88,16 @@ struct Record {
     operator_revoked: bool,
     revoked_at: Option<Timestamp>,
 }
+impl Record {
+    fn expired(&self, now: Timestamp) -> bool {
+        self.credential_expiry <= now
+            || self
+                .registration
+                .expires
+                .is_some_and(|expiry| expiry <= now)
+    }
+}
+
 fn decode_record(bytes: &[u8]) -> std::result::Result<Record, StoreError> {
     codec::from_slice(bytes).map_err(|e| StoreError::unreadable("delegate record", &e))
 }
@@ -93,12 +119,7 @@ fn active_record(
     now: Timestamp,
 ) -> std::result::Result<Record, StoreError> {
     let record = get_record(tx, key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
-    if record.revoked
-        || record
-            .registration
-            .expires
-            .is_some_and(|expiry| expiry <= now)
-    {
+    if record.revoked || record.expired(now) {
         return Err(StoreError::Refused(Outcome::PolicyDenied));
     }
     if let Some(assistant) = &record.registration.assistant
@@ -122,6 +143,10 @@ pub struct Authenticated {
     pub(crate) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Authenticated {
+    pub(crate) fn credential_digest(&self) -> [u8; 32] {
+        rtk_sdk::services::crypto::sha256(&Zeroizing::new(self.token.to_bytes()))
+    }
+
     pub fn context(&self, request: RequestId) -> Result<DelegateContext> {
         Ok(DelegateContext::new(
             self.registration.principal,
@@ -183,10 +208,7 @@ fn sweep_records(
     for (key, bytes) in records {
         let record = decode_record(&bytes)?;
         let pair = (record.registration.principal, record.registration.space);
-        let elapsed = record
-            .registration
-            .expires
-            .is_some_and(|expires| expires <= now);
+        let elapsed = record.expired(now);
         if !record.revoked && !elapsed {
             live.insert(pair);
             continue;
@@ -420,6 +442,24 @@ impl AuthStore {
             }
             Ed25519VerifyingKey::from_bytes(&key).map_err(|e| Error::from(e.outcome()))?;
         }
+        if !registration.gifts.is_empty() {
+            let scope = registration.secret_scope()?;
+            if scope.secrets.len() != registration.gifts.len() {
+                return Err(Outcome::Malformed.into());
+            }
+            self.endpoint.check_delegate_scope(scope).await?;
+            for gift in &registration.gifts {
+                if self
+                    .endpoint
+                    .gateway_secret(registration.space, gift.handle)
+                    .await?
+                    .gift
+                    != *gift
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+            }
+        }
         let context = DelegateContext::new(
             registration.principal,
             CapabilityToken::from_bytes(token.to_bytes()).map_err(|e| Error::from(e.outcome()))?,
@@ -466,6 +506,7 @@ impl AuthStore {
                 "delegate provisioning authority refused",
             ));
         }
+        let credential_expiry = delegated.credential_expiry(registration.space).await?;
         let mut takes_requests = false;
         for thread in &registration.threads {
             takes_requests |= delegated
@@ -508,12 +549,7 @@ impl AuthStore {
                     let mut count = 0usize;
                     for bytes in rows {
                         let record = decode_record(&bytes.map_err(store_error)?)?;
-                        if !record.revoked
-                            && !record
-                                .registration
-                                .expires
-                                .is_some_and(|expires| expires <= now)
-                        {
+                        if !record.revoked && !record.expired(now) {
                             count += 1;
                         }
                     }
@@ -524,6 +560,7 @@ impl AuthStore {
                         tx,
                         &key,
                         &Record {
+                            credential_expiry,
                             registration,
                             revoked: false,
                             operator_revoked: false,
@@ -765,6 +802,55 @@ impl AuthStore {
             .try_acquire_owned()
             .map_err(|_| Outcome::Overloaded.into())
     }
+    /// Recheck the exact credential after waits, including before dispatch and release.
+    pub(crate) async fn require_grant(
+        &self,
+        auth: &Authenticated,
+        gift: rtk_sdk::SecretGift,
+    ) -> Result<()> {
+        let token = Zeroizing::new(auth.token.to_bytes());
+        let key = credential_key(&token);
+        let private = self.private.clone();
+        let clock = self.endpoint.clock();
+        let (principal, space) = (auth.registration.principal, auth.registration.space);
+        self.compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    // A gift names the space it was made in, or an alias where it was carried in.
+                    // Registration checked that it is held in the delegate's own.
+                    let current = active_record(tx, &key, clock.now())?.registration;
+                    if current.principal != principal
+                        || current.space != space
+                        || !current.gifts.contains(&gift)
+                    {
+                        return Err(StoreError::Refused(Outcome::NotFound));
+                    }
+                    Ok(())
+                })
+            })?
+            .await??;
+        // A file-provisioned credential may have an earlier caveat than its registration.
+        let delegated = self
+            .endpoint
+            .delegate(auth.context(RequestId::from_bytes([0; 16]))?);
+        for thread in &auth.registration.threads {
+            for op in [rtk_sdk::GATEWAY_READ, "send", "claim", "secret.use"] {
+                if delegated
+                    .authorize(OperationRequest {
+                        space: Some(space),
+                        thread: Some(*thread),
+                        ..OperationRequest::new(op, Vec::new())
+                    })
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Err(Outcome::PolicyDenied.into())
+    }
+
     pub async fn authenticate(
         &self,
         method: http::Method,

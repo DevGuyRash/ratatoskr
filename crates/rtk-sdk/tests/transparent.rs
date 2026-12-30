@@ -780,7 +780,40 @@ async fn what_was_written_before_a_listing_waits_for_its_author() {
     pair.say(&pair.bob, b, "hello").await;
 
     // To decline withdraws the message.
+    let allowed = pair
+        .bob
+        .endpoint
+        .publish_derivative_consent(pair.space, rtk_proto::DerivativeValue::WithinSpace)
+        .await
+        .unwrap();
+    let seq = pair
+        .b
+        .as_ref()
+        .unwrap()
+        .wait_accepted(allowed, WAIT)
+        .await
+        .unwrap();
+    pair.reaches(&pair.bob, seq).await;
     let waiting = pair.overtaken("better not said").await;
+    // A withdrawal carries no public content. It reaches the sequencer even while the
+    // exported draft is held, and moving it ahead cannot take that draft out of the decision.
+    let end = pair
+        .bob
+        .endpoint
+        .publish_derivative_consent(pair.space, rtk_proto::DerivativeValue::Deny)
+        .await
+        .unwrap();
+    pair.b
+        .as_ref()
+        .unwrap()
+        .wait_accepted(end, WAIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        pair.bob.endpoint.outbox_status(waiting).await.unwrap(),
+        held
+    );
+    assert!(!pair.public("better not said").await);
     let (_, refused) = pair.decide(Decline).await;
     assert_eq!(refused, Some(Outcome::DeclinedByRecipientPolicy));
     let status = pair.bob.endpoint.outbox_status(waiting).await.unwrap();
@@ -1018,6 +1051,7 @@ async fn an_announcement_space_can_be_created_transparent() {
                 policy: None,
                 confidentiality: Confidentiality::Transparent,
                 discoverability: rtk_types::Discoverability::Listed,
+                default_burn: None,
                 retention: None,
                 group: Default::default(),
                 witness_k: None,
@@ -1035,4 +1069,254 @@ async fn an_announcement_space_can_be_created_transparent() {
     let inventory = alice.endpoint.space_inventories(space).await.unwrap();
     let first = format!("{:?}", inventory.history);
     assert!(first.contains("Transparent"), "{first}");
+}
+
+const SAID: &str = "what alice took back";
+
+/// Alice says something in a transparent space, and Bob's reply, which quotes it, waits offline.
+async fn quoted_in_the_clear(seed: u64) -> (Pair, MessageRef, rtk_sdk::OutboxId) {
+    let mut pair = pair(SpaceTemplate::Forum, seed).await;
+    let target = pair.say(&pair.alice, &pair.a, SAID).await;
+    pair.reaches(&pair.bob, target.seq).await;
+    pair.offline().await;
+    let endpoint = &pair.bob.endpoint;
+    let reply = endpoint.reply(target, pair.thread, "I agree".into(), Some(SAID.into()));
+    let reply = reply.await.unwrap();
+    (pair, target, reply)
+}
+
+/// What `member` hands out in a file of the history after `after`: where each message stood, and what
+/// goes with its header.
+async fn handed_out(member: &Member, after: MessageRef) -> Vec<(Seq, Vec<u8>)> {
+    let (length, items) = (rtk_proto::MAX_BUNDLE_LEN, rtk_proto::MAX_BUNDLE_ITEMS);
+    let endpoint = &member.endpoint;
+    let files = endpoint.export_bundle(after.space, after.seq, length, items);
+    let mut frames = Vec::new();
+    for file in files.await.unwrap() {
+        let bundle = rtk_proto::UnverifiedBundle::decode(&file).unwrap();
+        let bundle = bundle.verify(&endpoint.device_key()).unwrap();
+        for item in bundle.items() {
+            if let rtk_proto::BundleItem::Sequenced(item) = item {
+                frames.push((item.annotation.statement.seq, item.mls.clone()));
+            }
+        }
+    }
+    frames
+}
+
+/// A reply in a transparent space travels with its excerpt in the clear. Once the message it quotes
+/// burned, neither its author nor another member keeps or hands out that frame, whether the author
+/// heard of the burn before or after the broker's answer (§6.7, §8.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burned_quote_leaves_no_clear_frame_behind() {
+    for (seed, late) in [(7951, false), (7961, true)] {
+        let (pair, target, reply) = quoted_in_the_clear(seed).await;
+        let endpoint = pair.bob.endpoint.clone();
+        if late {
+            let copy = endpoint.outbox_batch(16).await.unwrap().remove(0).1;
+            let answer = pair.broker.sequence_raw(pair.bob.device, copy).await;
+            assert!(answer.is::<rtk_proto::SendAccepted>());
+        } else {
+            let b = BrokerClient::start(endpoint.clone(), pair.broker.connector());
+            b.wait_accepted(reply, WAIT).await.unwrap();
+            b.close().await;
+        }
+        let other = pair.say(&pair.alice, &pair.a, "something else").await;
+        let burn = pair.pki.global_burn(&pair.broker, &pair.alice, target, 2);
+        let burn = burn.await;
+        for member in [&pair.alice, &pair.bob] {
+            member.endpoint.apply_feeds(burn.clone()).await.unwrap();
+        }
+        let b = BrokerClient::start(endpoint.clone(), pair.broker.connector());
+        b.wait_accepted(reply, WAIT).await.unwrap();
+        pair.reaches(&pair.bob, other.seq).await;
+        let reply = endpoint.sent_ref(reply).await.unwrap();
+        for member in [&pair.alice, &pair.bob] {
+            let body = member.endpoint.body(reply).await.unwrap();
+            assert!(matches!(body.payload, Payload::Text(t) if t.text == "I agree"));
+            assert_eq!(body.reply, Some(rtk_sdk::ReplyState::TargetBurned));
+            let frames = handed_out(member, target).await;
+            let frame = |message: MessageRef| {
+                let mut frames = frames.iter();
+                &frames.find(|(seq, _)| *seq == message.seq).unwrap().1
+            };
+            assert!(frame(reply).is_empty(), "late: {late}");
+            assert!(!frame(other).is_empty());
+            assert!(!holds(frame(other), "something else"));
+            assert!(!holds(&member.snapshot(), SAID), "late: {late}");
+        }
+        b.close().await;
+        pair.a.close().await;
+    }
+}
+
+/// Such a file was prepared before the burn and not given to anybody yet. It stays that way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_prepared_before_a_burn_is_not_handed_over() {
+    let (pair, target, reply) = quoted_in_the_clear(7971).await;
+    let endpoint = &pair.bob.endpoint;
+    let b = BrokerClient::start(endpoint.clone(), pair.broker.connector());
+    b.wait_accepted(reply, WAIT).await.unwrap();
+    let prepared = async || {
+        let (length, items) = (rtk_proto::MAX_BUNDLE_LEN, rtk_proto::MAX_BUNDLE_ITEMS);
+        let files = endpoint.stage_bundle_files(pair.space, target.seq, length, items, false);
+        files.await.unwrap()
+    };
+    let (files, receipt) = prepared().await;
+    assert!(!files.iter().any(|file| holds(file, SAID)));
+    assert!(files.iter().any(|file| {
+        let bundle = rtk_proto::UnverifiedBundle::decode(file).unwrap().verify(&endpoint.device_key()).unwrap();
+        bundle.items().iter().any(|item| matches!(item, rtk_proto::BundleItem::Sequenced(delivery) if !delivery.mls.is_empty()))
+    }));
+    let burn = pair.pki.global_burn(&pair.broker, &pair.alice, target, 2);
+    endpoint.apply_feeds(burn.await).await.unwrap();
+    let given = endpoint.publish_bundles(vec![receipt]).await;
+    assert_eq!(given.unwrap_err().outcome(), Outcome::BundleStale);
+    let (files, receipt) = prepared().await;
+    endpoint.publish_bundles(vec![receipt]).await.unwrap();
+    assert!(!files.iter().any(|file| holds(file, SAID)));
+    b.close().await;
+    pair.a.close().await;
+}
+
+#[tokio::test]
+async fn transparent_bundle_history_stays_private_across_an_admission() {
+    let mut pair = pair(SpaceTemplate::Forum, 7811).await;
+    let after = pair.set_listed(false).await;
+    pair.reaches(&pair.bob, after).await;
+    pair.offline().await;
+    let words = "minutes before the new member joined";
+    let post = pair.say(&pair.alice, &pair.a, words).await;
+    assert!(holds(&pair.raw(post).await.mls, words));
+
+    // Move the exporter on to another epoch while the recipient is offline.
+    let carol = Member::enroll(&pair.pki, 7813, PrincipalKind::Human).await;
+    introduce(&pair.alice, &carol).await;
+    introduce(&pair.bob, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), pair.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    join(&pair.pki, &pair.alice, &pair.a, &carol, pair.space).await;
+    let files = pair
+        .alice
+        .endpoint
+        .export_bundle(pair.space, after, rtk_proto::MAX_BUNDLE_LEN, 1)
+        .await
+        .unwrap();
+    assert!(files.len() > 1);
+    for file in files {
+        assert!(!holds(&file, words));
+        pair.bob.endpoint.import_bundle(file).await.unwrap();
+    }
+    assert_eq!(
+        pair.bob.endpoint.body(post).await.unwrap().payload,
+        text(words)
+    );
+    let forwarded = pair
+        .bob
+        .endpoint
+        .export_bundle(pair.space, after, rtk_proto::MAX_BUNDLE_LEN, 128)
+        .await
+        .unwrap();
+    for file in forwarded {
+        assert!(!holds(&file, words));
+        carol.endpoint.import_bundle(file).await.unwrap();
+    }
+    assert!(carol.endpoint.body(post).await.is_err());
+    c.close().await;
+    pair.a.close().await;
+}
+
+#[tokio::test]
+async fn transparent_bundle_qr_keeps_the_broker_frame_private() {
+    let mut pair = pair(SpaceTemplate::Forum, 7821).await;
+    let after = pair.set_listed(false).await;
+    pair.reaches(&pair.bob, after).await;
+    pair.offline().await;
+    let words = "read from a scanned message";
+    let post = pair.say(&pair.alice, &pair.a, words).await;
+    let mut scanner = rtk_sdk::QrReceiver::new(pair.bob.endpoint.clone());
+    for sequence in pair
+        .alice
+        .endpoint
+        .export_qr(pair.space, after)
+        .await
+        .unwrap()
+    {
+        let mut file = Vec::new();
+        for part in sequence {
+            file.extend_from_slice(rtk_proto::QrPart::decode(&part).unwrap().data());
+            scanner.scan(&part).await.unwrap();
+        }
+        assert!(!holds(&file, words));
+    }
+    assert_eq!(
+        pair.bob.endpoint.body(post).await.unwrap().payload,
+        text(words)
+    );
+    pair.a.close().await;
+}
+
+#[tokio::test]
+async fn transparent_bundle_outbox_pages_carry_each_signed_send_once() {
+    let mut pair = pair(SpaceTemplate::Forum, 7831).await;
+    let after = pair.set_listed(false).await;
+    pair.reaches(&pair.bob, after).await;
+    pair.offline().await;
+    let letters = ["a letter from the road", "a second note from the road"];
+    let endpoint = &pair.bob.endpoint;
+    let mut expected = Vec::new();
+    for words in letters {
+        let id = endpoint
+            .send_text(pair.space, pair.thread, words.into())
+            .await
+            .unwrap();
+        expected.push(id);
+    }
+    let files = endpoint
+        .export_bundle(pair.space, after, rtk_proto::MAX_BUNDLE_LEN, 128)
+        .await
+        .unwrap();
+    for file in &files {
+        assert!(letters.iter().all(|words| !holds(file, words)));
+    }
+
+    // Rebuilding the remaining page uses fresh transport nonces. The same
+    // signed sends must still be recognized by the continuation.
+    endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            bundle_max_items: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut cursor = None;
+    let mut exported = Vec::new();
+    loop {
+        let (parts, next) = endpoint
+            .export_qr_page(vec![pair.space], after, true, cursor)
+            .await
+            .unwrap();
+        let mut file = Vec::new();
+        for part in parts {
+            file.extend_from_slice(rtk_proto::QrPart::decode(&part).unwrap().data());
+        }
+        assert!(letters.iter().all(|words| !holds(&file, words)));
+        let bundle = rtk_proto::UnverifiedBundle::decode(&file)
+            .unwrap()
+            .verify(&endpoint.device_key())
+            .unwrap();
+        let [rtk_proto::BundleItem::SignedOutbound(send)] = bundle.items() else {
+            panic!("one signed send per page");
+        };
+        exported.push(rtk_sdk::OutboxId(
+            send.statement.header.statement.idempotency_key.0,
+        ));
+        assert!(exported.len() <= expected.len());
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(exported, expected);
+    pair.a.close().await;
 }

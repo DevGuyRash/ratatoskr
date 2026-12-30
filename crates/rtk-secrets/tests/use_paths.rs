@@ -14,6 +14,7 @@ fn discarded_slice_spending_still_requires_a_signed_carry_basis() {
     p.budget.count = Some(5);
     p.budget.slices[0].size = 5;
     p.recipients.push(Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: CustodianId([2; 32]),
@@ -110,6 +111,49 @@ fn run(
     let mut book = PassportBook::default();
     let passport = book.redeem(&req, &att, caller, req.statement.request_id, at)?;
     s.admit(&verified, &passport, c, l, at)
+}
+
+#[test]
+fn an_interrupted_internal_admission_claims_the_same_count_once() {
+    let p = policy();
+    let d = destination();
+    let a = adapter();
+    let c = context(&d, &a);
+    let mut s = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    let mut rng = SeededRng::from_seed([2; 32]);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let cred = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let verified = cred
+        .verify(issuer.root().unwrap(), &verification(&key))
+        .unwrap();
+    let req = request(&p, &key, 1);
+    let att = attestation(&key);
+    let passport = PassportBook::default()
+        .redeem(&req, &att, att.caller, req.statement.request_id, now())
+        .unwrap();
+    let debit = s
+        .reserve_internal(&verified, &passport, &c, &mut l, now())
+        .unwrap();
+    let mut restored: UseState = rtk_codec::from_slice(&rtk_codec::to_vec(&s).unwrap()).unwrap();
+    let claimed = restored
+        .admit(&verified, &passport, &c, &mut l, now())
+        .unwrap();
+    assert_eq!(claimed.count(), debit.count());
+    assert!(
+        restored
+            .admit(&verified, &passport, &c, &mut l, now())
+            .is_err()
+    );
 }
 fn grant(p: &UsePolicy, kind: ControllerGrantKind) -> VerifiedControllerGrant {
     let mut rng = SeededRng::from_u64(300);
@@ -325,6 +369,30 @@ fn a_pass_through_grant_to_a_person_is_taken_and_reveals_to_no_agent() {
         assert_eq!(recorded.is_ok(), named, "agent {agent}, named {named}");
         assert_eq!(state.revealed_agents().contains(&principal(2)), agent);
         assert_eq!(state.rotate_at_source(), agent);
+    }
+}
+
+#[test]
+fn only_fixed_contained_inputs_need_no_position_name() {
+    let mut p = policy();
+    p.acknowledgments.reveal_equivalent = true;
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+    p.uses[0].name = "contained".into();
+    for (form, fixed) in [
+        (ContainedForm::HttpBasic, true),
+        (ContainedForm::Stdin, true),
+        (ContainedForm::Env, false),
+        (ContainedForm::File, false),
+        (ContainedForm::FormFill, false),
+        (ContainedForm::HttpHeader, false),
+    ] {
+        p.uses[0].form = UseForm::Contained {
+            form,
+            position: String::new(),
+            method: None,
+            path_prefix: None,
+        };
+        assert_eq!(p.validate(now()).is_ok(), fixed, "{form:?}");
     }
 }
 
@@ -672,6 +740,7 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
     let mut child = p.clone();
     child.depth = 1;
     child.recipients = vec![Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: CustodianId([2; 32]),
@@ -812,6 +881,7 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
     let signer = SigningKey::generate(&mut rng, KeyClass::Device);
     let cert = Signed::sign(
         RelayCertificate {
+            after: rtk_types::Seq(1),
             source: CustodianId([1; 32]),
             parent_digest: p.digest().unwrap(),
             child: child.clone(),
@@ -1077,6 +1147,7 @@ fn sequenced_last_slot_is_shared_across_independent_custodian_states() {
         slices: vec![],
     };
     p.recipients.push(Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: CustodianId([2; 32]),
@@ -1221,6 +1292,7 @@ fn sequenced_relay_requires_a_winner_for_the_exact_transferred_count() {
     let mut child = p.clone();
     child.depth = 1;
     child.recipients = vec![Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: grant.custodian,
@@ -1529,7 +1601,9 @@ fn sequenced_admission_preflights_before_writing_the_register() {
         run(&p, &mut state, &mut l, &c, 2, now())
             .unwrap_err()
             .outcome(),
-        Outcome::SecretUseDenied { reason: None }
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::RateLimit)
+        }
     );
     assert_eq!(register.remaining(), 1);
     assert_eq!(l.reserved_factor(), 2);
@@ -1567,6 +1641,7 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
     let mut child = p.clone();
     child.depth = 1;
     child.recipients = vec![Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: grant.custodian,
@@ -1939,6 +2014,7 @@ fn carried_rotation_applies_new_signed_budget_and_preserves_spending() {
 fn carried_rotation_keeps_lifetime_uses_within_the_signed_count_across_custodian_states() {
     let mut p = policy();
     p.recipients.push(Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: CustodianId([2; 32]),
@@ -2549,6 +2625,7 @@ fn maximum_relay_depth_applies_even_when_child_disables_further_relay() {
     child.relay = None;
     child.depth = 4;
     child.recipients = vec![Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: grant.custodian,

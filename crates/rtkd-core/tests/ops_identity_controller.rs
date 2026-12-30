@@ -25,6 +25,18 @@ use support::{Fixture, WAIT, until};
 
 const REQUEST: Duration = Duration::from_secs(20);
 
+#[test]
+fn key_list_reports_an_invalid_contact_proof() {
+    let answer = rtkd_core::api::reported(
+        rtk_api::OperationId::KeyList,
+        Outcome::SignatureInvalid,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(answer["reply"]["outcome"], "signature-invalid");
+}
+
 /// A path-2 controller change: one key of the set signs, so an objection window opens.
 fn one_key_change(
     principal: PrincipalId,
@@ -254,6 +266,62 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
     a.close().await;
     b.close().await;
     drop(d_runtime);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_writes_name_the_device_outside_the_note_to_self() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (dir, runtime) = new_device(&f).await;
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    let (other, d) = install(&f, &dir, d, runtime, approval).await;
+    let endpoint = f.members[0].endpoint();
+    let principal = f.members[0].principal();
+    for replace in [true, false] {
+        let base = endpoint
+            .consent_manifest(principal)
+            .await
+            .unwrap()
+            .map_or(0, |m| m.statement.version);
+        let next = rtk_proto::ConsentManifest {
+            principal,
+            base_version: Some(base),
+            version: base + 1,
+            rules: vec![],
+            issued_at: endpoint.now(),
+        };
+        let body = if replace {
+            ControllerStatementBody::ConsentReplace(next)
+        } else {
+            ControllerStatementBody::ConsentLoosen(next)
+        };
+        let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal,
+                signed_at: endpoint.now(),
+                body: body.sealed(&mut rand_core::OsRng).unwrap(),
+            },
+            &[&f.working, &f.recovery],
+        )
+        .unwrap();
+        let input = ControllerStatementRequest {
+            statement: Rce::new(&signed).unwrap(),
+        };
+        let reply = if replace {
+            a.call::<ops::ConsentReplace>(&input).await
+        } else {
+            a.call::<ops::ConsentLoosen>(&input).await
+        };
+        assert!(
+            matches!(reply.reply, Reply::Reported { outcome: Outcome::DurablyQueued, reason: Some(ref reason), .. } if reason.contains(&other.device().to_string())),
+            "{reply:?}"
+        );
+    }
+    d.close().await;
+    drop(other);
+    a.close().await;
     f.close().await;
 }
 
@@ -542,11 +610,20 @@ impl Clocked {
 
     /// Another endpoint of this deployment on the same clock, with no identity yet.
     async fn device(&self, seed: u64) -> (tempfile::TempDir, rtk_sdk::Endpoint) {
+        self.device_with_store(seed, Arc::new(rtk_crypto::MemoryKeyStore::new()))
+            .await
+    }
+
+    async fn device_with_store(
+        &self,
+        seed: u64,
+        keystore: Arc<rtk_crypto::MemoryKeyStore>,
+    ) -> (tempfile::TempDir, rtk_sdk::Endpoint) {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = rtk_sdk::Endpoint::create(
             rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap(),
             rtk_sdk::EndpointConfig {
-                keystore: Arc::new(rtk_crypto::MemoryKeyStore::new()),
+                keystore,
                 clock: self.clock.clone(),
                 rng: Box::new(SeededRng::from_u64(seed)),
                 pool: Arc::new(
@@ -569,6 +646,133 @@ impl Clocked {
         .unwrap();
         (dir, endpoint)
     }
+}
+
+fn confirm_enrollment(
+    device: &rtk_sdk::Endpoint,
+    keys: &rtk_crypto::MemoryKeyStore,
+    view: rtk_sdk::RenderedProposal,
+) -> (
+    Signed<rtk_proto::CeremonyConfirmation>,
+    rtk_identity::EnrollmentAuthentication,
+) {
+    use identity::{ORIGIN, PRESENT, Passkey, VERIFIED};
+    let confirmation = Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal: view.proposal.id,
+            class: view.proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: view.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: device.device(),
+            confirmed_at: device.now(),
+        },
+        &keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
+    )
+    .unwrap();
+    let auth = Passkey::new().authenticate(&view.proposal, ORIGIN, PRESENT | VERIFIED);
+    (confirmation, auth)
+}
+
+/// §4.2: expiry stops a new admission, but a lost reply to the exact confirmed
+/// presentation must still install the original principal and release its working code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_redeemed_first_device_can_finish_after_ticket_expiry() {
+    use identity::{ORIGIN, RP_ID};
+    use rtk_sdk::TicketPresented;
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let configure = |endpoint: &rtk_sdk::Endpoint| {
+        rtkd_core::identity::install_webauthn(
+            endpoint,
+            rtk_crypto::WebAuthnRelyingParty::new(RP_ID, ORIGIN).unwrap(),
+        )
+        .unwrap();
+    };
+    configure(daemon.runtime.endpoint());
+    for (seed, admitted) in [(85, true), (86, false)] {
+        let keys = Arc::new(rtk_crypto::MemoryKeyStore::new());
+        let (_dir, device) = daemon.device_with_store(seed, keys.clone()).await;
+        configure(&device);
+        let native = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
+        let grant = api::completed(
+            a.call::<ops::Enroll>(&enroll(EnrollLink::IssueTicket {
+                recipient: native.public_key().to_bytes(),
+                principal: TicketPrincipal::Human,
+                lifetime: Some(DurationMs::from_mins(1)),
+            }))
+            .await,
+        )
+        .ticket
+        .unwrap()
+        .decode()
+        .unwrap();
+        let handoff = rtk_sdk::TicketHandoff::open(grant, &native).unwrap();
+        let principal = handoff.ticket.principal.unwrap();
+        let controllers =
+            rtk_proto::ControllerSet::new(1, vec![new_controller(80), new_controller(81)], 1, 2)
+                .unwrap();
+        let present = async |confirmation, authentication| {
+            device
+                .present_enrollment_ticket(
+                    rtk_codec::from_slice(&rtk_codec::to_vec(&handoff.ticket).unwrap()).unwrap(),
+                    controllers.clone(),
+                    Some(native.public_key()),
+                    confirmation,
+                    authentication,
+                )
+                .await
+                .unwrap()
+        };
+        let TicketPresented::Ceremony(id) = present(None, None).await else {
+            panic!("expected ceremony")
+        };
+        let view = device.proposal(id).await.unwrap();
+        let (confirmation, auth) = confirm_enrollment(&device, &keys, view);
+        let TicketPresented::Presentation(original) = present(Some(confirmation), Some(auth)).await
+        else {
+            panic!("expected presentation")
+        };
+        let redeem = |presentation| {
+            enroll(EnrollLink::RedeemTicket {
+                claim: Rce::new(&handoff.bearer.claim(presentation).unwrap()).unwrap(),
+            })
+        };
+        if admitted {
+            drop(api::completed(
+                a.call::<ops::Enroll>(&redeem((*original).clone())).await,
+            ));
+        }
+        daemon.clock.advance(DurationMs::from_mins(2));
+        let TicketPresented::Presentation(retry) = present(None, None).await else {
+            panic!("second ceremony")
+        };
+        assert_eq!(retry.digest().unwrap(), original.digest().unwrap());
+        let reply = a.call::<ops::Enroll>(&redeem(*retry)).await;
+        if !admitted {
+            reported(reply, Outcome::NotAdmitted);
+            continue;
+        }
+        let approval = api::completed(reply).approval.unwrap().decode().unwrap();
+        let installed = device.install_link(approval).await.unwrap();
+        assert_eq!(installed.certificate.statement.principal, principal);
+        let released = device.first_device_recovery_code().await.unwrap().unwrap();
+        let bytes = rtk_crypto::hpke_open(
+            &native,
+            rtk_sdk::RECOVERY_CODE_CONTEXT,
+            id.as_bytes(),
+            &released.code,
+        )
+        .unwrap();
+        let signer = rtk_identity::RecoveryCode::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            device.identity_facts(principal).await.unwrap().recovery_key,
+            Some(signer.verifying_key())
+        );
+    }
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -682,16 +886,24 @@ fn allows_contact(manifest: &rtk_proto::ConsentManifest) -> bool {
     rules.any(|rule| rule.action() == rtk_proto::ConsentAction::Contact)
 }
 
-fn replace_consent(
+/// The event that carries `statement` into the journal.
+fn journaled(statement: &rtk_proto::SignedControllerStatement) -> rtk_proto::AuthorityEvent {
+    rtk_identity::IdentityEvent::Statement(statement.clone())
+        .to_authority()
+        .unwrap()
+}
+
+/// `body` as controllers sign it for the journal.
+fn controller_request(
     daemon: &Clocked,
-    manifest: rtk_proto::ConsentManifest,
+    body: ControllerStatementBody,
     keys: &[&SigningKey],
 ) -> ControllerStatementRequest {
     let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
         rtk_proto::ControllerStatement {
             principal: daemon.runtime.principal(),
             signed_at: daemon.runtime.endpoint().now(),
-            body: ControllerStatementBody::ConsentReplace(manifest),
+            body: body.sealed(&mut rand_core::OsRng).unwrap(),
         },
         keys,
     )
@@ -699,6 +911,31 @@ fn replace_consent(
     ControllerStatementRequest {
         statement: Rce::new(&statement).unwrap(),
     }
+}
+
+fn replace_consent(
+    daemon: &Clocked,
+    manifest: rtk_proto::ConsentManifest,
+    keys: &[&SigningKey],
+) -> ControllerStatementRequest {
+    controller_request(
+        daemon,
+        ControllerStatementBody::ConsentReplace(manifest),
+        keys,
+    )
+}
+
+fn owner_shell(a: &api::Api) -> (rtkd_core::ops::DispatchContext, rtkd_core::api::ApiCaller) {
+    let mut context = (*a.context()).clone();
+    let token = context.tokens.mint(&mut rand_core::OsRng).unwrap();
+    context.agents = rtkd_core::api::AgentDirectory::new(token.id());
+    let caller = rtkd_core::api::ApiCaller {
+        uid: rtk_ipc::current_user_id(),
+        token: token.id(),
+        frontend: None,
+        administrator: false,
+    };
+    (context, caller)
 }
 
 /// §12.9: what one controller key signed waits out its objection window and then applies, however
@@ -722,6 +959,20 @@ async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
     daemon.clock.advance(DurationMs::from_days(19));
     assert_eq!(round().await, decided);
 
+    let (shell, owner) = owner_shell(&a);
+    let review = async || {
+        shell
+            .consent_step(
+                owner,
+                rtkd_core::consent::Request {
+                    agent: None,
+                    step: rtkd_core::consent::Step::Review { code: None },
+                },
+            )
+            .await
+            .unwrap()
+    };
+    let before = review().await;
     // A day before that renewal, one key of two withdraws the contact allowance.
     let withdrawn = without_contact(&decided, decided.version);
     let change = replace_consent(&daemon, withdrawn, &[&daemon.working]);
@@ -729,11 +980,27 @@ async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
         a.call::<ops::ConsentReplace>(&change).await,
         Outcome::DurablyQueued,
     );
+    let waiting = review().await;
+    assert_ne!(
+        before["reply"]["proposal_id"],
+        waiting["reply"]["proposal_id"]
+    );
+    assert!(
+        waiting["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unless vetoed")
+    );
     daemon.clock.advance(DurationMs::from_days(2));
     assert_eq!(
         round().await,
         decided,
         "nothing is renewed while a controller's statement is pending"
+    );
+    // Time passing changes a hint but neither the rules nor the pending decision.
+    assert_eq!(
+        waiting["reply"]["proposal_id"],
+        review().await["reply"]["proposal_id"]
     );
     // A version issued all the same says what the controller decided about.
     let endpoint = daemon.runtime.endpoint();
@@ -755,6 +1022,11 @@ async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
     // A round may renew it on the same day; it says nothing else than what was decided.
     assert!(settled.version >= 3);
     assert_eq!(settled.rules.len(), decided.rules.len() - 1);
+    daemon.clock.advance(DurationMs::from_days(100));
+    let expired = review().await;
+    let reason = expired["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("lapsed"), "{reason}");
+    drop(shell);
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
@@ -799,7 +1071,7 @@ async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
         .client
         .request(
             &rtk_broker::wire::IdentitySubmit {
-                event: rtk_proto::AuthorityEvent::ControllerSetChange(statement),
+                event: journaled(&statement),
                 authority: None,
             },
             REQUEST,
@@ -836,6 +1108,688 @@ async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
         "{reason}"
     );
     assert_eq!(consent_of(&daemon).await.rules, lifted.rules);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §12.9: a consent statement counts once. Anybody who reads the journal can hand it over a second
+/// time with its signatures in another order, which gives it another digest: an opt-in that the
+/// controllers took back since does not return with that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opt_in_that_was_taken_back_does_not_return_with_a_repeated_statement() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    // The initial agent opt-in requires a separated signer (§12.9).
+    daemon.declare_separated().await;
+    let both = [&daemon.working, &daemon.recovery];
+    let expiry = daemon
+        .runtime
+        .endpoint()
+        .now()
+        .saturating_add(DurationMs::from_days(20));
+    let opt_in = controller_request(
+        &daemon,
+        ControllerStatementBody::BridgeOptIn {
+            target: rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes(
+                [91; 16],
+            )),
+            space: None,
+            expiry,
+        },
+        &both,
+    );
+    reported(
+        a.call::<ops::ConsentBridgeOptIn>(&opt_in).await,
+        Outcome::DurablyQueued,
+    );
+    let opted = consent_of(&daemon).await;
+    let bridged = |manifest: &rtk_proto::ConsentManifest| {
+        manifest.rules.iter().any(|rule| rule.bridge().is_some())
+    };
+    assert!(bridged(&opted));
+    let mut without = opted.clone();
+    without.rules.retain(|rule| rule.bridge().is_none());
+    without.base_version = Some(opted.version);
+    without.version += 1;
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(&daemon, without, &both))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(!bridged(&consent_of(&daemon).await));
+
+    let mut again = opt_in.statement.decode().unwrap();
+    again.signatures.reverse();
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: journaled(&again),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    maintain_clocked(&daemon).await;
+    assert!(
+        !bridged(&consent_of(&daemon).await),
+        "a repeated statement brought the opt-in back"
+    );
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// `request` with the signature of the bound key `external` too.
+fn also_signed(
+    request: ControllerStatementRequest,
+    external: &SigningKey,
+) -> ControllerStatementRequest {
+    let mut signed = request.statement.decode().unwrap();
+    let signature = external
+        .sign(
+            rtk_proto::Statement::statement_class(&signed.statement),
+            &*signed.statement.closed(),
+        )
+        .unwrap();
+    signed.signatures.push((
+        external_material(external).id().unwrap(),
+        rtk_proto::ControllerSignature::Ed25519(signature),
+    ));
+    ControllerStatementRequest {
+        statement: Rce::new(&signed).unwrap(),
+    }
+}
+
+/// §12.9: a start anew ends what stands before it in the journal, also a statement that one key signed
+/// and whose time to object is over only afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_anew_ends_a_statement_that_was_still_waiting() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.read_feeds().await;
+    let endpoint = daemon.runtime.endpoint();
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let external = external_controller(342);
+    let start = endpoint.now();
+    let until = start.saturating_add(DurationMs::from_days(20));
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &external,
+                &daemon.working,
+                &both,
+                &[],
+                start,
+                until,
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &external, 1).await;
+
+    let first = consent_of(&daemon).await;
+    // An opt-in names no version that it was made from.
+    let opt_in = ControllerStatementBody::BridgeOptIn {
+        target: rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes(
+            [92; 16],
+        )),
+        space: None,
+        expiry: until,
+    };
+    let waiting = controller_request(&daemon, opt_in, &[&daemon.working]);
+    proposed(
+        a.call::<ops::ConsentBridgeOptIn>(&waiting).await,
+        Outcome::DurablyQueued,
+    );
+    let follows = endpoint.last_consent_statement().await.unwrap();
+    let body = ControllerStatementBody::ConsentReset {
+        follows,
+        manifest: rtk_proto::ConsentManifest {
+            version: 1,
+            base_version: None,
+            ..first.clone()
+        },
+    };
+    let anew = also_signed(
+        controller_request(&daemon, body, &[&daemon.recovery]),
+        &external,
+    );
+    reported(
+        a.call::<ops::ConsentReplace>(&anew).await,
+        Outcome::DurablyQueued,
+    );
+    let held = consent_of(&daemon).await;
+    assert!(held.version > first.version);
+    daemon.clock.advance(DurationMs::from_hours(73));
+    maintain_clocked(&daemon).await;
+    assert_eq!(consent_of(&daemon).await, held);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// A recorded CAS refusal never replaced anything. Revoking one of
+/// its signers cannot roll back somebody else's later decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suspect_but_refused_reset_does_not_roll_back_a_good_change() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.read_feeds().await;
+    let endpoint = daemon.runtime.endpoint();
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    endpoint.install_reference_consent().await.unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let external = external_controller(343);
+    let start = endpoint.now();
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &external,
+                &daemon.working,
+                &both,
+                &[],
+                start,
+                start.saturating_add(DurationMs::from_days(1)),
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &external, 1).await;
+    daemon.clock.advance(DurationMs::from_secs(1));
+    let since = endpoint.now();
+    daemon.clock.advance(DurationMs::from_secs(1));
+    daemon.read_feeds().await;
+    let first = consent_of(&daemon).await;
+    let bad = also_signed(
+        controller_request(
+            &daemon,
+            ControllerStatementBody::ConsentReset {
+                follows: Some([9; 32]),
+                manifest: rtk_proto::ConsentManifest {
+                    base_version: None,
+                    version: 1,
+                    ..first.clone()
+                },
+            },
+            &[&daemon.working],
+        ),
+        &external,
+    );
+    let signed = bad.statement.decode().unwrap();
+    let digest = signed.digest().unwrap();
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: journaled(&signed),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    reported(
+        a.call::<ops::ConsentReplace>(&bad).await,
+        Outcome::CasConflict,
+    );
+    daemon.clock.advance(DurationMs::from_secs(1));
+    let good = without_contact(&first, first.version);
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(&daemon, good, &both))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    let held = consent_of(&daemon).await;
+    assert!(held.version > first.version);
+    daemon.clock.advance(DurationMs::from_secs(1));
+    revoke_compromised(&a, &daemon, &external, Some(since)).await;
+    daemon.read_feeds().await;
+    maintain_clocked(&daemon).await;
+    assert!(
+        endpoint
+            .identity_state()
+            .await
+            .unwrap()
+            .statements
+            .iter()
+            .any(|record| record.digest == digest
+                && record.state == rtk_identity::StatementState::Suspect)
+    );
+    assert_eq!(consent_of(&daemon).await, held);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §4.11, §12.9: a start anew that a compromised key signed is undone. What it overtook counts again,
+/// also a statement that no device can read any more. Nothing is more permissive than before, and the
+/// person starts anew again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undone_start_anew_leaves_nothing_wider_and_a_way_on() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.read_feeds().await;
+    let endpoint = daemon.runtime.endpoint();
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let rule = |action, decision, expires| {
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            action,
+            decision,
+            None,
+            rtk_proto::ConsentScope::Global,
+            expires,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let apply = async |request: &ControllerStatementRequest| {
+        reported(
+            a.call::<ops::ConsentReplace>(request).await,
+            Outcome::DurablyQueued,
+        );
+    };
+    let second = async || {
+        daemon.clock.advance(DurationMs::from_secs(1));
+        daemon.read_feeds().await;
+    };
+    let external = external_controller(341);
+    let start = endpoint.now();
+    let day = start.saturating_add(DurationMs::from_days(1));
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &external,
+                &daemon.working,
+                &both,
+                &[],
+                start,
+                day,
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &external, 1).await;
+
+    // The controllers block, and one more change of theirs is known to no device any more.
+    let block = rule(
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+    );
+    let next = |held: rtk_proto::ConsentManifest| rtk_proto::ConsentManifest {
+        base_version: Some(held.version),
+        version: held.version + 1,
+        ..held
+    };
+    let mut blocked = next(consent_of(&daemon).await);
+    blocked.rules.push(block.clone());
+    apply(&replace_consent(&daemon, blocked, &both)).await;
+    let unread = replace_consent(&daemon, next(consent_of(&daemon).await), &both);
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: journaled(&unread.statement.decode().unwrap()),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    maintain_clocked(&daemon).await;
+    let before = consent_of(&daemon).await;
+    assert!(before.rules.contains(&block));
+
+    // Whoever has the external key starts the rules anew, with everything open.
+    second().await;
+    let since = endpoint.now();
+    second().await;
+    let anew = |follows, rules| ControllerStatementBody::ConsentReset {
+        follows,
+        manifest: rtk_proto::ConsentManifest {
+            principal,
+            version: 1,
+            base_version: None,
+            rules,
+            issued_at: endpoint.now(),
+        },
+    };
+    let wide = rule(
+        rtk_proto::ConsentAction::Observation,
+        rtk_proto::ConsentDecision::Allow,
+        Some(day),
+    );
+    let last = endpoint.last_consent_statement().await.unwrap();
+    let taken = also_signed(
+        controller_request(&daemon, anew(last, vec![wide.clone()]), &[&daemon.working]),
+        &external,
+    );
+    apply(&taken).await;
+    let opened = consent_of(&daemon).await;
+    assert!(opened.rules.contains(&wide) && !opened.rules.contains(&block));
+
+    second().await;
+    revoke_compromised(&a, &daemon, &external, Some(since)).await;
+    daemon.read_feeds().await;
+    maintain_clocked(&daemon).await;
+    let undone = consent_of(&daemon).await;
+    assert!(undone.rules.contains(&block) && !undone.rules.contains(&wide));
+    for rule in &undone.rules {
+        assert!(
+            before.rules.contains(rule),
+            "{rule:?} came with the undoing"
+        );
+    }
+
+    // The way on names the last statement in the journal, which is the one that was undone.
+    let last = endpoint.last_consent_statement().await.unwrap();
+    let taken = taken.statement.decode().unwrap().digest().unwrap();
+    assert_eq!(last, Some(taken));
+    apply(&controller_request(
+        &daemon,
+        anew(last, vec![block.clone()]),
+        &both,
+    ))
+    .await;
+    assert_eq!(consent_of(&daemon).await.rules, vec![block]);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undone_start_anew_gives_back_what_was_unread() {
+    late_refusal(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_unread_refusal_counts_without_a_start_anew() {
+    late_refusal(false).await;
+}
+
+/// The same sealed statement opens against its original base or after
+/// a rollback advanced the version (§4.11, §12.9).
+async fn late_refusal(reset: bool) {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.read_feeds().await;
+    let endpoint = daemon.runtime.endpoint();
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let rule = |action, decision, expires| {
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            action,
+            decision,
+            None,
+            rtk_proto::ConsentScope::Global,
+            expires,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let apply = async |request: &ControllerStatementRequest| {
+        reported(
+            a.call::<ops::ConsentReplace>(request).await,
+            Outcome::DurablyQueued,
+        );
+    };
+    let second = async || {
+        daemon.clock.advance(DurationMs::from_secs(1));
+        daemon.read_feeds().await;
+    };
+    let external = external_controller(341);
+    let start = endpoint.now();
+    let day = start.saturating_add(DurationMs::from_days(1));
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &external,
+                &daemon.working,
+                &both,
+                &[],
+                start,
+                day,
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &external, 1).await;
+
+    // The controllers block, and one more change of theirs is known to no device any more.
+    let block = rule(
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+    );
+    let next = |held: rtk_proto::ConsentManifest| rtk_proto::ConsentManifest {
+        base_version: Some(held.version),
+        version: held.version + 1,
+        ..held
+    };
+    let mut blocked = next(consent_of(&daemon).await);
+    blocked.rules.push(block.clone());
+    apply(&replace_consent(&daemon, blocked, &both)).await;
+    let refused_there = rule(
+        rtk_proto::ConsentAction::Wake,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+    );
+    let mut unread_next = next(consent_of(&daemon).await);
+    unread_next.rules.push(refused_there.clone());
+    let permission = rule(
+        rtk_proto::ConsentAction::Observation,
+        rtk_proto::ConsentDecision::Allow,
+        Some(day),
+    );
+    unread_next.rules.push(permission.clone());
+    let unread = replace_consent(&daemon, unread_next, &both);
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: journaled(&unread.statement.decode().unwrap()),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    maintain_clocked(&daemon).await;
+    let before = consent_of(&daemon).await;
+    assert!(before.rules.contains(&block));
+
+    let id = rtk_sdk::proposal_id(&unread.statement.decode().unwrap().digest().unwrap());
+    let view = api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
+    assert!(view.pending.is_empty());
+    assert_eq!(view.unread_consent, [id]);
+    let trace = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Controller(principal),
+            diagram: false,
+        })
+        .await,
+    );
+    assert_eq!(trace.controller.unwrap().unread_consent, [id]);
+    let (context, caller) = owner_shell(&a);
+    let review = context
+        .consent_step(
+            caller,
+            rtkd_core::consent::Request {
+                agent: None,
+                step: rtkd_core::consent::Step::Review { code: None },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(review.outcome(), Outcome::PolicyInputStale);
+    assert!(review.to_string().contains(&id.to_string()));
+    drop(context);
+
+    if reset {
+        // Whoever has the external key starts the rules anew, with everything open.
+        second().await;
+        let since = endpoint.now();
+        second().await;
+        let anew = |follows, rules| ControllerStatementBody::ConsentReset {
+            follows,
+            manifest: rtk_proto::ConsentManifest {
+                principal,
+                version: 1,
+                base_version: None,
+                rules,
+                issued_at: endpoint.now(),
+            },
+        };
+        let wide = rule(
+            rtk_proto::ConsentAction::Observation,
+            rtk_proto::ConsentDecision::Allow,
+            Some(day),
+        );
+        let last = endpoint.last_consent_statement().await.unwrap();
+        let taken = also_signed(
+            controller_request(&daemon, anew(last, vec![wide.clone()]), &[&daemon.working]),
+            &external,
+        );
+        apply(&taken).await;
+        assert!(endpoint.unread_consent().await.unwrap().is_empty());
+        let opened = consent_of(&daemon).await;
+        assert!(opened.rules.contains(&wide) && !opened.rules.contains(&block));
+
+        second().await;
+        revoke_compromised(&a, &daemon, &external, Some(since)).await;
+        daemon.read_feeds().await;
+        maintain_clocked(&daemon).await;
+        let undone = consent_of(&daemon).await;
+        assert!(undone.rules.contains(&block) && !undone.rules.contains(&wide));
+        for rule in &undone.rules {
+            assert!(
+                before.rules.contains(rule),
+                "{rule:?} came with the undoing"
+            );
+        }
+    }
+    assert_eq!(endpoint.unread_consent().await.unwrap(), [id]);
+    // Another device of the person is back and says what the unread statement refuses.
+    let signed = unread.statement.decode().unwrap();
+    let ControllerStatementBody::ConsentSealed(sealed) = &signed.statement.body else {
+        unreachable!()
+    };
+    endpoint
+        .take_consent_openings(vec![sealed.opening().unwrap().clone()])
+        .await
+        .unwrap();
+    maintain_clocked(&daemon).await;
+    assert!(
+        consent_of(&daemon).await.rules.contains(&refused_there),
+        "a refusal of the controllers is lost with the undone start anew"
+    );
+    assert_eq!(
+        consent_of(&daemon).await.rules.contains(&permission),
+        !reset
+    );
+    assert!(endpoint.unread_consent().await.unwrap().is_empty());
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §12.9: a statement that was vetoed is still the last one in the journal, so a start anew names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_anew_names_the_last_statement_also_when_it_was_vetoed() {
+    let daemon = Clocked::start().await;
+    let endpoint = daemon.runtime.endpoint();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let first = consent_of(&daemon).await;
+    let change = replace_consent(&daemon, without_contact(&first, 1), &[&daemon.working]);
+    proposed(
+        a.call::<ops::ConsentReplace>(&change).await,
+        Outcome::DurablyQueued,
+    );
+    let digest = change.statement.decode().unwrap().digest().unwrap();
+    let veto = ControllerStatementBody::Veto { change: digest };
+    reported(
+        a.call::<ops::ControllerVeto>(&controller_request(&daemon, veto, &[&daemon.recovery]))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    // A key that signed a change signs no second one before the time to object to the first is over.
+    daemon.clock.advance(DurationMs::from_hours(73));
+    maintain_clocked(&daemon).await;
+    assert_eq!(consent_of(&daemon).await, first);
+    let last = endpoint.last_consent_statement().await.unwrap();
+    assert_eq!(last, Some(digest));
+    let both = [&daemon.working, &daemon.recovery];
+    let anew = |follows| ControllerStatementBody::ConsentReset {
+        follows,
+        manifest: rtk_proto::ConsentManifest {
+            version: 1,
+            base_version: None,
+            rules: Vec::new(),
+            ..first.clone()
+        },
+    };
+    reported(
+        a.call::<ops::ConsentReplace>(&controller_request(&daemon, anew(None), &both))
+            .await,
+        Outcome::CasConflict,
+    );
+    assert_eq!(consent_of(&daemon).await, first);
+    reported(
+        a.call::<ops::ConsentReplace>(&controller_request(&daemon, anew(last), &both))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(consent_of(&daemon).await.rules.is_empty());
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
@@ -1739,6 +2693,59 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
         Some(from.saturating_add(day))
     );
 
+    let kms = SigningKey::generate(&mut SeededRng::from_u64(89), KeyClass::Controller);
+    let kms_material: KeyMaterial = serde_json::from_value(serde_json::json!({
+        "cloud-kms": {"key": kms.verifying_key(), "operator": "example-provider"}
+    }))
+    .unwrap();
+    let kms_signs = |direction: &Attestation| {
+        rtk_identity::AttestationSignature::Ed25519(kms.sign(class, direction).unwrap())
+    };
+    bind(binding_request(
+        &kms_material,
+        &kms_signs,
+        from,
+        from.saturating_add(day),
+        None,
+        None,
+    ))
+    .await;
+    let cards = api::completed(
+        a.call::<ops::KeyList>(&PrincipalPageRequest {
+            principal,
+            cursor: None,
+            limit: 20,
+        })
+        .await,
+    );
+    let disclosure = |key: &KeyMaterial| {
+        let card = cards
+            .items
+            .iter()
+            .find(|item| item.material.decode().unwrap() == *key)
+            .unwrap();
+        serde_json::to_value(card).unwrap()["signer_disclosure"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(disclosure(&material).contains("device-bound passkey"));
+    assert!(disclosure(&kms_material).contains("example-provider"));
+    let listing = f.members[0]
+        .sequencer()
+        .await
+        .unwrap()
+        .list_principal(rtk_sdk::CardEdit {
+            name: Some("signers".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let description = listing.card.unwrap().description;
+    assert!(description.contains("example-provider"));
+    assert!(description.contains("the KMS operator can sign whenever its policy allows"));
+    assert!(description.contains("device-bound passkey"));
+
     // A second passkey, authorized by the first; its renewal authorized and attested by it.
     let second = identity::Passkey {
         credential_id: vec![0x5b; 32],
@@ -2325,7 +3332,9 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
             base_version: Some(old.version),
             rules: [old.rules.clone(), vec![observation.clone()]].concat(),
             ..old.clone()
-        }),
+        })
+        .sealed(&mut rand_core::OsRng)
+        .unwrap(),
         signed_at: endpoint.now(),
     };
     let mut loosen =
@@ -2337,7 +3346,7 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
             external
                 .sign(
                     rtk_proto::Statement::statement_class(&statement),
-                    &statement,
+                    &*statement.closed(),
                 )
                 .unwrap(),
         ),
@@ -2489,7 +3498,9 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
             version: old.version + 1,
             base_version: Some(old.version),
             ..old.clone()
-        }),
+        })
+        .sealed(&mut rand_core::OsRng)
+        .unwrap(),
         signed_at: endpoint.now(),
     };
     let alone = rtk_proto::SignedControllerStatement {
@@ -2499,7 +3510,7 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
                 external
                     .sign(
                         rtk_proto::Statement::statement_class(&statement),
-                        &statement,
+                        &*statement.closed(),
                     )
                     .unwrap(),
             ),
@@ -3072,7 +4083,7 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     // Two more devices of the principal: one that will be lost, and a linked device that learned
     // of it before it was removed.
-    let (lost_dir, lost_runtime) = new_device(&f).await;
+    let (lost_dir, lost_runtime, lost_key) = new_device_with_key(&f).await;
     let lost = api::Api::start(lost_dir.path(), lost_runtime.clone()).await;
     let lost_device = approve_link(&f, &a, &lost)
         .await
@@ -3082,7 +4093,7 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
         .statement
         .device;
     lost.close().await;
-    drop(lost_runtime);
+
     let (d_dir, d_runtime) = new_device(&f).await;
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = approve_link(&f, &a, &d).await;
@@ -3102,6 +4113,22 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
             .any(|certificate| certificate.device == lost_device)
     };
     assert!(listed().await);
+
+    // A pending link, confirmed by the device about to be removed, is still on the way.
+    let (_place, next) = new_device(&f).await;
+    let owner = d_runtime.endpoint();
+    let invitation = owner.link_invitation().await.unwrap();
+    let (offer, _) = next
+        .endpoint()
+        .link_offer(invitation.clone())
+        .await
+        .unwrap();
+    let proposed_link = owner.propose_link(invitation, offer).await.unwrap();
+    let rtk_sdk::LinkProposal::Pending(link) = proposed_link else {
+        panic!("a new link needs a ceremony");
+    };
+    let answer = confirmation(&d, lost_runtime.endpoint(), &lost_key, link).await;
+    drop(lost_runtime);
 
     // The first device removes the lost one (§4.6, first loss case) and publishes the shrunk set.
     let proposal = proposed(
@@ -3125,8 +4152,19 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
     );
     assert!(!listed().await);
 
-    // The linked device's maintenance learns the removal from the principal's journal before it
-    // publishes: the removed device never comes back.
+    // Before maintenance, the computer has not seen the removal. Confirmation itself
+    // must catch up, even though this is a signed separate-device answer.
+    assert!(owner.identity_certificate(lost_device).await.is_ok());
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            proposal: link,
+            confirmation: Some(answer),
+            secret_grants: vec![],
+        })
+        .await,
+        Outcome::NotAdmitted,
+    );
+    assert!(owner.identity_certificate(next.device()).await.is_err());
     rtkd_core::identity::maintain(&d_runtime).await.unwrap();
     assert!(!listed().await);
     assert!(
@@ -3475,8 +4513,146 @@ async fn a_re_established_controller_set_takes_effect_after_its_window_and_reach
     daemon.broker.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continuity() {
+#[test]
+fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continuity() {
+    reissue(Reissue::Open);
+}
+
+#[test]
+fn reissue_survives_a_cut_after_submission_and_expiry_of_the_unclaimed_ticket() {
+    reissue(Reissue::LostReply);
+}
+
+#[test]
+fn reissue_survives_restoring_the_authority_during_the_window() {
+    reissue(Reissue::Restore);
+}
+
+#[test]
+fn reissue_does_not_enroll_a_replacement_already_logged_since_the_copy() {
+    reissue(Reissue::AlreadyLogged);
+}
+
+#[test]
+fn reissue_cannot_be_claimed_after_expulsion() {
+    reissue(Reissue::Expelled);
+}
+
+#[test]
+fn reissue_checks_expulsion_after_showing_the_first_device_ceremony() {
+    reissue(Reissue::DuringCeremony);
+}
+
+#[test]
+fn reissue_restore_never_reuses_an_expelled_replacement() {
+    reissue(Reissue::Ended);
+}
+
+#[test]
+fn reissue_requested_after_the_backup_can_finish_after_restore() {
+    reissue(Reissue::AfterBackup);
+}
+
+#[test]
+fn reissue_started_and_redeemed_since_backup_cannot_be_repeated() {
+    reissue(Reissue::AfterBackupUsed);
+}
+
+async fn expel(daemon: &Clocked, a: &api::Api, principal: PrincipalId) {
+    daemon.declare_separated().await;
+    let proposal = proposed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Expel { principal }))
+            .await,
+        Outcome::CeremonyRequired,
+    );
+    in_force(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(a, daemon.runtime.endpoint(), &daemon.device, proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+    );
+    let kt: KtCurrent = daemon
+        .client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    assert!(kt.entry.unwrap().devices.is_empty());
+}
+
+impl Clocked {
+    fn backup(&self) {
+        let dir = self.dir.path();
+        rusqlite::Connection::open(dir.join("endpoint.db"))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [dir.join("backup.db").to_str().unwrap()])
+            .unwrap();
+    }
+
+    // Restore the authority from its older database, retaining the broker's complete log.
+    async fn restore(self, a: api::Api) -> (Self, api::Api, usize) {
+        a.close().await;
+        let daemon = self
+            .restart_with(|dir| {
+                for name in ["endpoint.db-wal", "endpoint.db-shm"] {
+                    let path = dir.join(name);
+                    if path.exists() {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+                std::fs::rename(dir.join("backup.db"), dir.join("endpoint.db")).unwrap();
+            })
+            .await;
+        let config =
+            rtk_broker::BrokerConfig::load(&daemon.dir.path().join("broker/broker.toml")).unwrap();
+        let logged = rtk_broker::logged_principals(&config).unwrap();
+        let unknown = daemon
+            .runtime
+            .endpoint()
+            .resume_from_copy(logged)
+            .await
+            .unwrap();
+        daemon.read_feeds().await;
+        let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+        (daemon, a, unknown)
+    }
+}
+
+enum Reissue {
+    Expelled,
+    DuringCeremony,
+    Ended,
+    AfterBackup,
+    AfterBackupUsed,
+    Open,
+    LostReply,
+    Restore,
+    AlreadyLogged,
+}
+
+// Run the full enrollment and restore journey with the daemon's debug-build stack.
+fn reissue(case: Reissue) {
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_reissue(case));
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn run_reissue(case: Reissue) {
+    let interrupted = matches!(case, Reissue::LostReply);
     use rtk_crypto::X25519Secret;
     let daemon = Clocked::start().await;
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
@@ -3559,21 +4735,303 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
     // The authority's re-identification procedure re-issues it: the new principal's ticket
     // redeems only once the re-issuance stood unvetoed through its window.
     let operator = X25519Secret::generate(&mut rand_core::OsRng);
-    let reissued = api::completed(
-        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+    if matches!(case, Reissue::AfterBackup | Reissue::AfterBackupUsed) {
+        daemon.backup();
+    }
+    let request = enroll(EnrollLink::Reissue {
+        principal: previous,
+        recipient: operator.public_key().to_bytes(),
+        kind: if matches!(case, Reissue::DuringCeremony) {
+            TicketPrincipal::Human
+        } else {
+            TicketPrincipal::Agent
+        },
+    });
+    let (daemon, a) = if interrupted {
+        let cut = format!("reissue.submitted.{previous}");
+        rtk_env::failpoints::set(&cut, rtk_env::failpoints::Action::Error);
+        // Neither the reply nor the recipient key survived. No ticket is available to cancel.
+        let lost = enroll(EnrollLink::Reissue {
             principal: previous,
-            recipient: operator.public_key().to_bytes(),
+            recipient: X25519Secret::generate(&mut rand_core::OsRng)
+                .public_key()
+                .to_bytes(),
             kind: TicketPrincipal::Agent,
-        }))
-        .await,
-    );
+        });
+        let response = a.call::<ops::Enroll>(&lost).await;
+        rtk_env::failpoints::remove(&cut);
+        reported(response, Outcome::Failed);
+        let state = daemon
+            .runtime
+            .endpoint()
+            .identity_events(previous)
+            .await
+            .unwrap();
+        assert_eq!(state.recoveries.len(), 1);
+        assert!(matches!(
+            state.recoveries[0].state,
+            rtk_identity::RecoveryState::WindowOpen { .. }
+        ));
+        a.close().await;
+        let daemon = daemon.restart().await;
+        let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+        daemon.clock.advance(DurationMs::from_hours(73));
+        daemon.read_feeds().await;
+        (daemon, a)
+    } else {
+        (daemon, a)
+    };
+    let reissued = api::completed(a.call::<ops::Enroll>(&request).await);
+    let proposal = reissued.proposal.unwrap();
     let grant = reissued.ticket.unwrap().decode().unwrap();
     let principal = grant.ticket.principal.unwrap();
-    let (_new_dir, new) = daemon.device(94).await;
-    let redeem = enroll_with(&new, &grant, &operator, 103).await;
-    reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
-    daemon.clock.advance(DurationMs::from_hours(72));
+    let (reserved_for, signed) = daemon
+        .runtime
+        .endpoint()
+        .reissued_by(grant.ticket.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reserved_for, previous);
+    let home = signed.statement.replacement.unwrap();
+    assert_eq!(
+        rtk_proto::PrincipalCredential::id_for_home(grant.ticket.org, home),
+        principal
+    );
     daemon.clock.advance(DurationMs::from_mins(1));
+    let repeated = api::completed(a.call::<ops::Enroll>(&request).await);
+    assert_eq!(repeated.proposal, Some(proposal));
+    assert!(repeated.ticket.unwrap().decode().unwrap() == grant);
+    if matches!(case, Reissue::DuringCeremony) {
+        use identity::{ORIGIN, RP_ID};
+        let keys = Arc::new(rtk_crypto::MemoryKeyStore::new());
+        let (_dir, device) = daemon.device_with_store(94, keys.clone()).await;
+        for endpoint in [daemon.runtime.endpoint(), &device] {
+            rtkd_core::identity::install_webauthn(
+                endpoint,
+                rtk_crypto::WebAuthnRelyingParty::new(RP_ID, ORIGIN).unwrap(),
+            )
+            .unwrap();
+        }
+        daemon.clock.advance(DurationMs::from_hours(72));
+        daemon.read_feeds().await;
+        let handoff = rtk_sdk::TicketHandoff::open(grant, &operator).unwrap();
+        let present = async |confirmation, authentication| {
+            device
+                .present_enrollment_ticket(
+                    rtk_codec::from_slice(&rtk_codec::to_vec(&handoff.ticket).unwrap()).unwrap(),
+                    controllers(103),
+                    Some(operator.public_key()),
+                    confirmation,
+                    authentication,
+                )
+                .await
+                .unwrap()
+        };
+        let rtk_sdk::TicketPresented::Ceremony(id) = present(None, None).await else {
+            panic!("expected ceremony")
+        };
+        let view = device.proposal(id).await.unwrap();
+        expel(&daemon, &a, previous).await;
+        let (confirmation, auth) = confirm_enrollment(&device, &keys, view);
+        let rtk_sdk::TicketPresented::Presentation(presentation) =
+            present(Some(confirmation), Some(auth)).await
+        else {
+            panic!("expected presentation")
+        };
+        let claim = handoff.bearer.claim(*presentation).unwrap();
+        let result = a
+            .call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+                claim: Rce::new(&claim).unwrap(),
+            }))
+            .await;
+        assert_eq!(result.reply.outcome(), Some(&Outcome::PolicyDenied));
+        a.close().await;
+        drop(daemon.runtime);
+        daemon.broker.shutdown().await;
+        return;
+    }
+    if matches!(case, Reissue::Expelled) {
+        expel(&daemon, &a, previous).await;
+        daemon.clock.advance(DurationMs::from_hours(72));
+        daemon.read_feeds().await;
+    }
+    // A mistaken kind or a lost recipient must not cost the replacement its marking.
+    let (_new_dir, new) = daemon.device(94).await;
+    let old_claim = enroll_with(&new, &grant, &operator, 103).await;
+    if matches!(case, Reissue::Expelled) {
+        let result = a.call::<ops::Enroll>(&old_claim).await;
+        assert_eq!(result.reply.outcome(), Some(&Outcome::PolicyDenied));
+        a.close().await;
+        drop(daemon.runtime);
+        daemon.broker.shutdown().await;
+        return;
+    }
+    if matches!(case, Reissue::Ended | Reissue::AfterBackupUsed) {
+        if matches!(case, Reissue::Ended) {
+            daemon.backup();
+        }
+        daemon.clock.advance(DurationMs::from_hours(72));
+        let approval = completes::<ops::Enroll>(&a, &old_claim)
+            .await
+            .approval
+            .unwrap()
+            .decode()
+            .unwrap();
+        new.install_link(approval).await.unwrap();
+        if matches!(case, Reissue::Ended) {
+            expel(&daemon, &a, principal).await;
+        }
+        let (daemon, a, unknown) = daemon.restore(a).await;
+        assert_eq!(
+            unknown,
+            usize::from(matches!(case, Reissue::AfterBackupUsed))
+        );
+        let result = a.call::<ops::Enroll>(&request).await;
+        assert_eq!(result.reply.outcome(), Some(&Outcome::PolicyDenied));
+        a.close().await;
+        drop(daemon.runtime);
+        daemon.broker.shutdown().await;
+        return;
+    }
+    if matches!(case, Reissue::AlreadyLogged) {
+        // The copy predates redemption but the complete transparency log does not.
+        daemon.clock.advance(DurationMs::from_hours(73));
+        daemon
+            .runtime
+            .endpoint()
+            .resume_from_copy([(previous, false), (principal, true)].into())
+            .await
+            .unwrap();
+        daemon.read_feeds().await;
+        reported(a.call::<ops::Enroll>(&request).await, Outcome::PolicyDenied);
+        reported(
+            a.call::<ops::Enroll>(&old_claim).await,
+            Outcome::NotAdmitted,
+        );
+        a.close().await;
+        drop(daemon.runtime);
+        daemon.broker.shutdown().await;
+        return;
+    }
+    let (daemon, a, redeem) = if matches!(case, Reissue::AfterBackup) {
+        let (daemon, a, unknown) = daemon.restore(a).await;
+        assert_eq!(unknown, 0);
+        let result = a.call::<ops::Enroll>(&old_claim).await;
+        let Reply::Reported {
+            outcome: Outcome::NotAdmitted,
+            reason,
+            ..
+        } = result.reply
+        else {
+            panic!("the old ticket must be refused");
+        };
+        let resumed = a.call::<ops::Enroll>(&request).await;
+        assert_eq!(resumed.reply.outcome(), None);
+        assert!(reason.is_some_and(|text| text.contains("re-issue")));
+        let resumed = api::completed(resumed);
+        assert_eq!(resumed.proposal, Some(proposal));
+        let replacement = resumed.ticket.unwrap().decode().unwrap();
+        assert_ne!(replacement.ticket.id, grant.ticket.id);
+        assert_eq!(replacement.ticket.principal, Some(principal));
+        let redeem = enroll_with(&new, &replacement, &operator, 103).await;
+        daemon.clock.advance(DurationMs::from_mins(72 * 60 - 2));
+        daemon.read_feeds().await;
+        reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
+        daemon.clock.advance(DurationMs::from_mins(1));
+        (daemon, a, redeem)
+    } else {
+        if matches!(case, Reissue::Restore) {
+            daemon
+                .runtime
+                .endpoint()
+                .resume_from_copy([(previous, true)].into())
+                .await
+                .unwrap();
+            reported(
+                a.call::<ops::Enroll>(&old_claim).await,
+                Outcome::NotAdmitted,
+            );
+            let restored = api::completed(a.call::<ops::Enroll>(&request).await);
+            assert_eq!(restored.proposal, Some(proposal));
+            let restored = restored.ticket.unwrap().decode().unwrap();
+            assert_ne!(restored.ticket.id, grant.ticket.id);
+            assert_eq!(restored.ticket.principal, Some(principal));
+        } else {
+            let corrected = api::completed(
+                a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+                    principal: previous,
+                    recipient: operator.public_key().to_bytes(),
+                    kind: TicketPrincipal::Human,
+                }))
+                .await,
+            );
+            assert_eq!(corrected.proposal, Some(proposal));
+            let corrected = corrected.ticket.unwrap().decode().unwrap();
+            assert_eq!(
+                corrected.ticket.mode,
+                rtk_identity::EnrollmentMode::HumanFirstDevice
+            );
+            assert_eq!(corrected.ticket.principal, Some(principal));
+            reported(
+                a.call::<ops::Enroll>(&old_claim).await,
+                Outcome::NotAdmitted,
+            );
+        }
+        let new_operator = X25519Secret::generate(&mut rand_core::OsRng);
+        let redirect = enroll(EnrollLink::Reissue {
+            principal: previous,
+            recipient: new_operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        });
+        let redirected = api::completed(a.call::<ops::Enroll>(&redirect).await);
+        assert_eq!(redirected.proposal, Some(proposal));
+        let grant = redirected.ticket.unwrap().decode().unwrap();
+        assert_eq!(grant.ticket.principal, Some(principal));
+        let old_claim = enroll_with(&new, &grant, &new_operator, 103).await;
+        let cancellation = api::completed(
+            a.call::<ops::Enroll>(&enroll(EnrollLink::CancelTicket {
+                ticket: Rce::new(&grant.ticket).unwrap(),
+            }))
+            .await,
+        );
+        assert!(cancellation.note.unwrap().contains("re-issue"));
+        let replaced = api::completed(a.call::<ops::Enroll>(&redirect).await);
+        assert_eq!(replaced.proposal, Some(proposal));
+        let grant = replaced.ticket.unwrap().decode().unwrap();
+        assert_eq!(grant.ticket.principal, Some(principal));
+        reported(
+            a.call::<ops::Enroll>(&old_claim).await,
+            Outcome::NotAdmitted,
+        );
+        let redeem = enroll_with(&new, &grant, &new_operator, 103).await;
+        let redeem = if interrupted {
+            daemon.clock.advance(DurationMs::from_hours(24));
+            let replacement = completes::<ops::Enroll>(&a, &redirect).await;
+            assert_eq!(replacement.proposal, Some(proposal));
+            let renewed = replacement.ticket.unwrap().decode().unwrap();
+            assert_ne!(renewed.ticket.id, grant.ticket.id);
+            assert_eq!(renewed.ticket.principal, Some(principal));
+            reported(a.call::<ops::Enroll>(&redeem).await, Outcome::NotAdmitted);
+            enroll_with(&new, &renewed, &new_operator, 103).await
+        } else {
+            reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
+            daemon.clock.advance(DurationMs::from_hours(72));
+            redeem
+        };
+        (daemon, a, redeem)
+    };
+    let original = daemon
+        .runtime
+        .endpoint()
+        .identity_events(previous)
+        .await
+        .unwrap();
+    assert_eq!(original.recoveries.len(), 1);
+    assert!(matches!(
+        original.recoveries[0].state,
+        rtk_identity::RecoveryState::Applied { .. }
+    ));
     let approval = completes::<ops::Enroll>(&a, &redeem)
         .await
         .approval
@@ -3581,7 +5039,13 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
         .decode()
         .unwrap();
     assert_eq!(approval.credential.statement.principal_id, principal);
+    approval.credential.statement.require_home().unwrap();
     assert_ne!(principal, previous);
+
+    // A lost redemption reply must not restart the marked principal's own window.
+    daemon.clock.advance(DurationMs::from_mins(1));
+    let repeated = completes::<ops::Enroll>(&a, &redeem).await;
+    assert!(repeated.approval.unwrap().decode().unwrap() == approval);
 
     // The replaced identity has ended: no device authenticates as it any more.
     let kt: KtCurrent = daemon
@@ -3603,6 +5067,7 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
         .identity_events(principal)
         .await
         .unwrap();
+    assert_eq!(state.recoveries.len(), 1);
     let record = state.recoveries.last().unwrap();
     assert!(matches!(
         record.state,
@@ -3614,6 +5079,7 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
         event.principal_marking().unwrap().text(),
         "reissued — no continuity"
     );
+    assert_eq!(approval.credential.statement.home_nonce, Some(home));
     new.install_link(approval).await.unwrap();
     assert_eq!(
         new.identity()
@@ -3982,7 +5448,7 @@ async fn a_device_rotates_its_key_through_its_spaces_and_kt() {
         (rotation.device, rotation.old_key, rotation.new_key),
         (device, old, new)
     );
-    rotation.verify().unwrap();
+    rotation.verify(principal).unwrap();
     let shown = rtk_identity::rotation_text(&principal.to_string(), rotation);
     let mut seen = false;
     for entry in f.members[1].endpoint().history(f.space).await.unwrap() {
@@ -4366,6 +5832,135 @@ async fn a_linked_device_rotates_its_key_and_authenticates_with_it_through_kt() 
     f.close().await;
 }
 
+/// A connector that never reaches a broker.
+struct Unreachable;
+
+impl rtk_sdk::Connector for Unreachable {
+    type Transport = rtk_proto::MemoryTransport;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(rtk_proto::MemoryTransport, Option<[u8; 32]>)> {
+        Err(rtk_sdk::SdkError::Outcome(Outcome::TargetUnavailable))
+    }
+}
+
+/// §4.3, §4.5, §4.6: a device links a phone and changes the recovery code, and stops before either is
+/// journaled. Then it gets a new key. The old one signed both, so they count only ahead of the new one
+/// in the journal: the owner and the other members have the phone and the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_device_queued_is_journaled_before_its_next_key() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let own = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (d_dir, d_runtime, _key) = new_device_with_key(&f).await;
+    let phone = d_runtime.device();
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let client = f.members[0].sequencer().await.unwrap();
+    own.prepare_recovery_handoff().await.unwrap();
+    own.submit_device_set_changes(&client).await.unwrap();
+
+    // As `approve_link`, up to where the decision is stored and nothing of it was sent.
+    let invite = a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await;
+    let invitation = api::completed(invite).invitation.unwrap();
+    let offer = enroll(EnrollLink::Offer {
+        invitation: invitation.clone(),
+    });
+    let offer = api::completed(d.call::<ops::Enroll>(&offer).await)
+        .offer
+        .unwrap();
+    let approve = enroll(EnrollLink::Approve { invitation, offer });
+    let proposal = proposed(
+        a.call::<ops::Enroll>(&approve).await,
+        Outcome::CeremonyRequired,
+    );
+    let word = confirmation(&a, own, &f.devices[0], proposal).await;
+    let confirmed = own.confirm_identity(&client, proposal, word.decode().unwrap());
+    confirmed.await.unwrap();
+    // Whoever is not connected can send nothing.
+    let nobody = rtk_sdk::BrokerClient::start(own.clone(), Unreachable);
+    let next = SigningKey::generate(&mut SeededRng::from_u64(84), KeyClass::RecoverySigner);
+    let next = next.verifying_key();
+    let unsent = own.replace_unreleased_code(&nobody, next).await;
+    unsent.unwrap_err();
+    nobody.close().await;
+
+    let device = f.members[0].device();
+    let proposal = proposed(
+        a.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    let word = confirmation(&a, own, &f.devices[0], proposal).await;
+    a.call::<ops::Confirm>(&ConfirmRequest {
+        secret_grants: vec![],
+        confirmation: Some(word),
+        proposal,
+    })
+    .await;
+    for _ in 0..2 {
+        for member in &f.members[..2] {
+            rtkd_core::identity::maintain(member).await.unwrap();
+        }
+    }
+    for member in &f.members[..2] {
+        let facts = member.endpoint().identity_facts(principal).await.unwrap();
+        let mut chain = facts.chain.iter();
+        assert!(chain.any(|entry| entry.certificate.statement.device == phone));
+        let mut codes = facts.recovery_changes.iter();
+        assert!(codes.any(|held| held.rotation.statement.new_key == next));
+        assert_eq!(facts.rotations.len(), 1);
+    }
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+/// A person gives their device a new key and at once removes a lost phone. The journal has the new key
+/// already and the device still signs with the one before, so the removal counts for nobody as it
+/// stands. The device makes it again once it uses the new key: everybody has the phone removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_made_while_the_key_changes_counts_for_everybody() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let device = f.members[0].device();
+    let own = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (lost_dir, lost_runtime) = new_device(&f).await;
+    let lost = lost_runtime.device();
+    let phone = api::Api::start(lost_dir.path(), lost_runtime.clone()).await;
+    approve_link(&f, &a, &phone).await;
+    phone.close().await;
+    drop(lost_runtime);
+
+    let old = own.device_key();
+    let proposal = proposed(
+        a.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    let word = confirmation(&a, own, &f.devices[0], proposal).await;
+    let client = f.members[0].sequencer().await.unwrap();
+    let confirmed = own.confirm_identity(&client, proposal, word.decode().unwrap());
+    confirmed.await.unwrap();
+    own.submit_device_set_changes(&client).await.unwrap();
+    assert_eq!(own.device_key(), old);
+    let _ = a
+        .call::<ops::DeviceRevoke>(&DeviceRequest { device: lost })
+        .await;
+    for _ in 0..4 {
+        for member in &f.members[..2] {
+            rtkd_core::identity::maintain(member).await.unwrap();
+        }
+    }
+    assert_ne!(own.device_key(), old);
+    for member in &f.members[..2] {
+        let devices = member.endpoint().identity_devices(principal).await.unwrap();
+        let mut devices = devices.iter().map(|held| held.statement.device);
+        assert!(!devices.any(|held| held == lost));
+    }
+    a.close().await;
+    f.close().await;
+}
+
 /// §4.5: what KT publishes follows the principal's journal. A rotation a member learned in a
 /// space ahead of it (while the device's other spaces still take the new key, the broker must
 /// keep authenticating the old one) is not published by the identity authority until it is
@@ -4381,9 +5976,10 @@ async fn kt_lists_a_rotated_key_only_once_the_rotation_is_journaled() {
     facts.rotations.push(rtk_sdk::KeyRotationRecord {
         after_certificates: facts.chain.len(),
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            principal,
             device,
             &f.devices[0],
-            next.verifying_key(),
+            &next,
             member.now(),
         )
         .unwrap(),
@@ -5697,6 +7293,8 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
             discoverability: rtk_types::Discoverability::Private,
             required_capabilities: vec![],
             required_proven: Vec::new(),
+            keep_little: false,
+            default_burn: None,
             retention: None,
             policy: None,
             profile: CryptoProfile::Standard,
@@ -5999,4 +7597,121 @@ async fn one_round_declares_a_device_and_publishes_its_custodian() {
     }
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_contact_can_check_a_two_way_ssh_attestation_without_granting_a_role() {
+    #[derive(Clone, serde::Serialize)]
+    struct Direction {
+        principal: PrincipalId,
+        key: KeyMaterial,
+        validity_start: rtk_types::Timestamp,
+        expiry: rtk_types::Timestamp,
+        direction: &'static str,
+    }
+    let f = Fixture::with_stranger(3).await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let principal = f.members[0].principal();
+    let ssh = identity::SshKey::from_seed(89);
+    let key = ssh.material();
+    let KeyMaterial::Ssh(line) = &key else {
+        unreachable!()
+    };
+    let fingerprint = ssh_key::PublicKey::from_openssh(line)
+        .unwrap()
+        .fingerprint(ssh_key::HashAlg::Sha256)
+        .to_string();
+    let now = f.members[0].endpoint().now();
+    let expiry = now.saturating_add(DurationMs::from_days(1));
+    let class = rtk_crypto::StatementClass::new(
+        "ratatoskr.identity.identity-attestation",
+        KeyClass::Controller,
+    );
+    let claim = Direction {
+        principal,
+        key: key.clone(),
+        validity_start: now,
+        expiry,
+        direction: "controller-to-external",
+    };
+    let evidence = rtk_identity::IdentityAttestation::from_signatures(
+        principal,
+        key.clone(),
+        now,
+        expiry,
+        rtk_identity::AttestationSignature::Ed25519(f.working.sign(class, &claim).unwrap()),
+        rtk_identity::AttestationSignature::Sshsig(ssh.sign(
+            class,
+            &Direction {
+                direction: "external-to-controller",
+                ..claim
+            },
+        )),
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: serde_json::from_value(serde_json::json!("identity-attestation")).unwrap(),
+                key: key.clone(),
+                validity_start: now,
+                expiry,
+                status_sources: vec![],
+            }),
+            signed_at: now,
+        },
+        &[&f.working, &f.recovery],
+    )
+    .unwrap();
+    let proposal = proposed(
+        a.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&statement).unwrap(),
+            evidence: Rce::new(&evidence).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let page = api::completed(
+        b.call::<ops::KeyList>(&PrincipalPageRequest {
+            principal,
+            cursor: None,
+            limit: 10,
+        })
+        .await,
+    );
+    let card = page
+        .items
+        .iter()
+        .find(|view| view.material.decode().unwrap() == key)
+        .unwrap();
+    let json = serde_json::to_value(card).unwrap();
+    assert_eq!(json["fingerprint"], fingerprint);
+    assert_eq!(json["attestations"][0]["purpose"], "identity-attestation");
+    assert!(
+        !f.members[0]
+            .endpoint()
+            .controller_set()
+            .await
+            .unwrap()
+            .keys()
+            .contains(&key)
+    );
+    b.close().await;
+    a.close().await;
+    f.close().await;
 }
