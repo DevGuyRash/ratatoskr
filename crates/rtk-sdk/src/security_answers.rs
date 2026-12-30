@@ -219,11 +219,10 @@ impl Endpoint {
                 if !applies {
                     continue;
                 }
-                let access = rtk_labels::ledger::DisclosureAccess {
-                    member: true,
-                    object_visible: true,
-                    inspect_disclosure: false,
-                };
+                let access = crate::ledger_retention::access(ctx, intent)?;
+                if !access.permits() {
+                    continue;
+                }
                 let mut view = ledger
                     .visible_entry(intent.ledger_id, access)
                     .map_err(|error| SdkError::Outcome(error.outcome()))?;

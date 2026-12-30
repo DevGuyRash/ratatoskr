@@ -242,17 +242,14 @@ impl Endpoint {
                         if intent.statement.ledger_id != id {
                             continue;
                         }
-                        let record = crate::space::load(ctx.tx, intent.statement.space)?;
-                        if !record.policy.holds_at(me, "read", ctx.now)
-                            && !record.policy.holds_at(me, "inspect:disclosure", ctx.now)
-                        {
-                            return Err(Outcome::NotFound.into());
+                        if !crate::ledger_retention::access(ctx, &intent.statement)?.permits() {
+                            continue;
                         }
                         let outcome: Option<rtk_proto::Signed<rtk_proto::OutcomeRecord>> =
                             ctx.tx.get(
                                 crate::evidence::OUTCOME,
                                 &crate::evidence::outcome_key(
-                                    record.space,
+                                    intent.statement.space,
                                     intent.statement.attempt_id,
                                 ),
                             )?;

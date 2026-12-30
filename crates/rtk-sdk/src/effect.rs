@@ -4159,41 +4159,53 @@ impl Endpoint {
         }
         self.run(move |ctx| {
             space::load(ctx.tx, space)?;
-            let after =
+            let mut after =
                 after.map(|id| [space.as_bytes().to_vec(), id.as_bytes().to_vec()].concat());
             let mut result = Vec::new();
-            for (_, intent) in ctx.tx.scan_after::<Signed<DisclosureIntent>>(
-                "disclosure-intent",
-                space.as_bytes(),
-                after.as_deref(),
-                limit,
-            )? {
-                intent
-                    .verify(
-                        &crate::receive::verdict(crate::evidence::historical_signer(
-                            ctx,
-                            intent.statement.actor,
-                            &intent,
-                        ))?
-                        .map_err(|_| crate::store::corrupt("disclosure signer"))?,
-                    )
-                    .map_err(|_| crate::store::corrupt("disclosure intent"))?;
-                let key = crate::evidence::outcome_key(space, intent.statement.attempt_id);
-                let outcome: Option<Signed<OutcomeRecord>> =
-                    ctx.tx.get(crate::evidence::OUTCOME, &key)?;
-                if let Some(outcome) = &outcome {
-                    outcome
+            while result.len() < limit {
+                let page = ctx.tx.scan_after::<Signed<DisclosureIntent>>(
+                    "disclosure-intent",
+                    space.as_bytes(),
+                    after.as_deref(),
+                    limit - result.len(),
+                )?;
+                if page.is_empty() {
+                    break;
+                }
+                for (key, intent) in page {
+                    after = Some(key);
+                    intent
                         .verify(
                             &crate::receive::verdict(crate::evidence::historical_signer(
                                 ctx,
-                                outcome.statement.executor,
-                                outcome,
+                                intent.statement.actor,
+                                &intent,
                             ))?
-                            .map_err(|_| crate::store::corrupt("disclosure outcome signer"))?,
+                            .map_err(|_| crate::store::corrupt("disclosure signer"))?,
                         )
-                        .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
+                        .map_err(|_| crate::store::corrupt("disclosure intent"))?;
+                    if intent.statement.space != space
+                        || !crate::ledger_retention::access(ctx, &intent.statement)?.permits()
+                    {
+                        continue;
+                    }
+                    let key = crate::evidence::outcome_key(space, intent.statement.attempt_id);
+                    let outcome: Option<Signed<OutcomeRecord>> =
+                        ctx.tx.get(crate::evidence::OUTCOME, &key)?;
+                    if let Some(outcome) = &outcome {
+                        outcome
+                            .verify(
+                                &crate::receive::verdict(crate::evidence::historical_signer(
+                                    ctx,
+                                    outcome.statement.executor,
+                                    outcome,
+                                ))?
+                                .map_err(|_| crate::store::corrupt("disclosure outcome signer"))?,
+                            )
+                            .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
+                    }
+                    result.push(DisclosureEvidence { outcome, intent });
                 }
-                result.push(DisclosureEvidence { outcome, intent });
             }
             Ok(result)
         })
