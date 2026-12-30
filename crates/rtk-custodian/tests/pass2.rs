@@ -1523,6 +1523,7 @@ async fn a_machines_streams_reach_only_the_sessions_destination() {
         clause.name.clone(),
         cell.key.verifying_key(),
         p.expires,
+        None,
         authorization_channel().0,
     )
     .await
