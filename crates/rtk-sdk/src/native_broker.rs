@@ -108,22 +108,6 @@ pub(crate) async fn outbox_frame(
             let entry = crate::outbox::load(ctx.tx, id)?
                 .ok_or_else(|| crate::store::missing("outbox entry"))?;
             let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
-                if let Some(origin) = ctx.tx.get::<SpaceId>(crate::ops::FOREIGN_PARENT, &id.0)? {
-                    let request = message
-                        .header
-                        .statement
-                        .parent_request
-                        .ok_or(Outcome::DependencyMissing)?;
-                    let held = crate::request::require(ctx.tx, origin, request)?;
-                    let parent = rtk_broker::wire::ParentProof {
-                        header: held.header,
-                        annotation: held.annotation,
-                    };
-                    return Ok(Frame::wrap(
-                        corr,
-                        &rtk_broker::wire::ChildSend { message, parent },
-                    )?);
-                }
                 return Ok(Frame::wrap(corr, &message)?);
             };
             // Even the basic session must tell the sequencer which device is

@@ -1311,7 +1311,7 @@ async fn a_partner_request_follows_a_parent_on_the_home_broker() {
     bob.client.refresh_authority().await.unwrap();
     bob.client.follow_partners().await.unwrap();
     let endpoint = &bob.member.endpoint;
-    let submit = async |space, parent| {
+    let submit = async |space, parent, offline: bool| {
         let thread = endpoint.space_info(space).await.unwrap().main_thread;
         let lifetime = rtk_types::DurationMs::from_mins(5);
         let capability = endpoint
@@ -1328,15 +1328,25 @@ async fn a_partner_request_follows_a_parent_on_the_home_broker() {
                 deadline: endpoint.now().saturating_add(lifetime),
                 parent,
                 audience: rtk_proto::Audience::ThreadSubscribers,
-                wake: rtk_types::WakeLevel::None,
-                wake_targets: Default::default(),
+                wake: if offline {
+                    rtk_types::WakeLevel::Normal
+                } else {
+                    rtk_types::WakeLevel::None
+                },
+                wake_targets: if offline {
+                    [alice.member.principal].into()
+                } else {
+                    Default::default()
+                },
             })
             .await
             .unwrap();
-        bob.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        if !offline {
+            bob.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        }
         request
     };
-    let parent = submit(home, None).await;
+    let parent = submit(home, None, false).await;
     let limit = rtk_policy::Constraint::NoExternalEffects;
     let restriction = endpoint
         .add_request_constraints(home, parent, [limit.clone()].into())
@@ -1346,7 +1356,7 @@ async fn a_partner_request_follows_a_parent_on_the_home_broker() {
         .wait_accepted(restriction, sdk::WAIT)
         .await
         .unwrap();
-    let child = submit(space, Some(parent)).await;
+    let child = submit(space, Some(parent), false).await;
     let recipient = &alice.member.endpoint;
     sdk::eventually(recipient, || async {
         recipient
@@ -1369,6 +1379,30 @@ async fn a_partner_request_follows_a_parent_on_the_home_broker() {
         .authorize_tool(message, "send".into(), Vec::new())
         .await
         .unwrap();
+    bob.client.stop().await.unwrap();
+    let after = endpoint.space_info(space).await.unwrap().cursor;
+    let carried = submit(space, Some(parent), true).await;
+    carry_twice(&alice, &bob, space, after).await;
+    sdk::eventually(recipient, || async {
+        recipient
+            .request_snapshot(space, carried)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert!(
+        recipient
+            .inherited_constraints(space, carried)
+            .await
+            .unwrap()
+            .as_set()
+            .contains(&limit)
+    );
+    let reference = recipient.request_trace_message(carried).await.unwrap();
+    let trace = recipient.message_trace(reference).await.unwrap();
+    assert_eq!(trace.requested, rtk_types::WakeLevel::Normal);
+    assert_eq!(trace.granted, rtk_types::WakeLevel::None);
     world.close([alice, bob]).await;
 }
 

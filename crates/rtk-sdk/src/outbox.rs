@@ -2544,6 +2544,7 @@ pub(crate) fn for_release(
         return Ok(None);
     }
     let mut audit = None;
+    let mut parent_proof = None;
     let mut refusal = match burn_refusal(ctx.tx, &entry)? {
         Some(outcome) => Some(outcome),
         None if excerpt_burned(ctx.tx, &entry)? => {
@@ -2582,8 +2583,32 @@ pub(crate) fn for_release(
             }
         }
         match verdict(
-            check_mechanisms(ctx, &record, &body.payload, &body.refs)
-                .and_then(|()| send_audit(ctx, entry.space, &body.payload)),
+            check_mechanisms(ctx, &record, &body.payload, &body.refs).and_then(|()| {
+                // Both a live send and a signed courier export must still
+                // satisfy the parent's current boundary and restrictions.
+                if let Some(origin) = ctx
+                    .tx
+                    .get::<SpaceId>(crate::ops::FOREIGN_PARENT, &entry.id.0)?
+                {
+                    let request = entry
+                        .meta
+                        .parent_request
+                        .ok_or(Outcome::DependencyMissing)?;
+                    let held = crate::ops::parent_record(ctx, entry.space, request)?;
+                    if held.space != origin
+                        || crate::receive::waiting_at_cursor(ctx.tx, origin)?
+                        || rtk_codec::to_vec(&crate::safety::constraints(ctx, origin, request)?)?
+                            != body.lineage.parent_constraints
+                    {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    parent_proof = Some(Box::new(rtk_proto::ParentProof {
+                        header: held.header,
+                        annotation: held.annotation,
+                    }));
+                }
+                send_audit(ctx, entry.space, &body.payload)
+            }),
         )? {
             Ok(event) => audit = event,
             Err(outcome) => refusal = Some(outcome),
@@ -2635,7 +2660,7 @@ pub(crate) fn for_release(
     }
     Ok(Some(SendMessage {
         audit,
-        parent_proof: None,
+        parent_proof,
         header,
         mls,
         device_generation: generation,

@@ -3778,7 +3778,7 @@ pub(crate) const FOREIGN_PARENT: &str = "outbox-parent-space";
 
 /// Same-space parents take precedence. A scoped delegate may not search other spaces.
 /// Resolve a remote request only from readable, authenticated history (§6.4).
-fn parent_record(
+pub(crate) fn parent_record(
     ctx: &Ctx<'_>,
     space: SpaceId,
     parent: RequestId,

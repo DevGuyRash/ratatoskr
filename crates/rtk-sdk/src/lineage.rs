@@ -15,7 +15,11 @@ pub(crate) fn direct(tx: &Tx<'_>, compose: &Compose) -> Result<BTreeSet<MessageR
     let mut sources = compose.derived_from.clone();
     let copied = compose.attachments.iter();
     sources.extend(copied.filter_map(|attachment| attachment.source));
-    if let Some(parent) = compose.request.as_ref().and_then(|r| r.parent) {
+    // A foreign parent contributes signed ancestry and sealed constraints,
+    // not a copy of a message the child space has no authority to read.
+    if compose.parent_constraints.is_empty()
+        && let Some(parent) = compose.request.as_ref().and_then(|r| r.parent)
+    {
         sources.insert(crate::request::require(tx, compose.space, parent.0)?.message());
     }
     Ok(sources)
