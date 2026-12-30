@@ -1286,7 +1286,7 @@ async fn answer(alice: &Member, space: SpaceId, request: RequestId) -> Option<Ou
     match alice.endpoint.request_result(space, request).await.unwrap() {
         Some(ResultStatus::Failed(outcome)) => Some(outcome),
         Some(ResultStatus::Completed) => None,
-        None => alice.endpoint.denial(work).await.unwrap(),
+        None => alice.endpoint.denial(work?).await.unwrap(),
     }
 }
 
