@@ -5,6 +5,8 @@ use rtk_store::*;
 use rtk_types::{DeviceId, Generation, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::{Arc, Mutex};
 
+type PagePermit = tokio::sync::oneshot::Sender<()>;
+
 struct ApplyFailure {
     /// Nothing fails before a transaction of this scope began.
     after: Option<Scope>,
@@ -91,6 +93,7 @@ pub struct Counting<S> {
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     index_reads: Arc<Mutex<usize>>,
+    before_page: Arc<Mutex<Option<tokio::sync::mpsc::Sender<PagePermit>>>>,
     index_gate: Arc<tokio::sync::RwLock<()>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, StandingReads>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
@@ -103,6 +106,7 @@ pub struct Counting<S> {
     register_stall: Arc<Mutex<Vec<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     begin_stall: Arc<Mutex<Option<ScopeStall>>>,
+    slow_keys: Arc<Mutex<Vec<DedupKey>>>,
     state_stall: Arc<Mutex<Option<(DedupKey, ScopeStall)>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
     begin_waiters: Arc<Mutex<Vec<Scope>>>,
@@ -123,6 +127,7 @@ impl<S> Counting<S> {
             scopes_before_failure: Arc::default(),
             unavailable: Arc::default(),
             index_reads: Arc::default(),
+            before_page: Arc::default(),
             index_gate: Arc::default(),
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
@@ -135,6 +140,7 @@ impl<S> Counting<S> {
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             begin_stall: Arc::default(),
+            slow_keys: Arc::default(),
             state_stall: Arc::default(),
             register_failure: Arc::default(),
             begin_waiters: Arc::default(),
@@ -171,6 +177,13 @@ impl<S> Counting<S> {
     /// Hold every read of the index of revocations until the guard is dropped.
     pub async fn hold_revocations(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         self.index_gate.clone().write_owned().await
+    }
+
+    /// Let another writer commit before each successive index page is read.
+    pub fn pace_revocations(&self) -> tokio::sync::mpsc::Receiver<PagePermit> {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        *self.before_page.lock().unwrap() = Some(tx);
+        rx
     }
 
     pub fn revocation_reads(&self) -> (usize, usize) {
@@ -347,6 +360,22 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.begin_stall, scope)
+    }
+
+    pub fn delay_single_read(&self, key: DedupKey) {
+        self.slow_keys.lock().unwrap().push(key);
+    }
+
+    async fn pause_state(&self, scope: Scope, keys: &[DedupKey]) {
+        let stall = self
+            .state_stall
+            .lock()
+            .unwrap()
+            .take_if(|(held, pending)| keys.contains(held) && pending.scope == scope);
+        if let Some((_, stall)) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
     }
 
     /// Pause before the next read of what `scope` keeps under `key`.
@@ -773,6 +802,15 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
     ) -> StoreResult<Vec<(u64, Scope, u64)>> {
         *self.index_reads.lock().unwrap() += 1;
         let _open = self.index_gate.read().await;
+        let pace = self.before_page.lock().unwrap().clone();
+        if let Some(tx) = pace
+            && after.is_some_and(|cursor| cursor > 0)
+        {
+            let (release, released) = tokio::sync::oneshot::channel();
+            if tx.send(release).await.is_ok() {
+                let _ = released.await;
+            }
+        }
         self.inner.revocations(after, limit).await
     }
     fn applied_head(
@@ -817,16 +855,21 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
         key: DedupKey,
     ) -> StoreResult<Option<Vec<u8>>> {
-        let stall = self
-            .state_stall
-            .lock()
-            .unwrap()
-            .take_if(|(held, pending)| *held == key && pending.scope == scope);
-        if let Some((_, stall)) = stall {
-            let _ = stall.observed.send(());
-            let _ = stall.released.await;
+        self.pause_state(scope, &[key]).await;
+        if self.slow_keys.lock().unwrap().contains(&key) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         self.inner.state(kind, scope, key).await
+    }
+
+    async fn states(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        self.pause_state(scope, keys).await;
+        self.inner.states(kind, scope, keys).await
     }
 }
 

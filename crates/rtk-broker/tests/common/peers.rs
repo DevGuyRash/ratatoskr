@@ -438,6 +438,42 @@ impl FakePeer {
         Some(peer)
     }
 
+    pub async fn expect_resume(&mut self, within: Duration) {
+        let frame = tokio::time::timeout(within, self.ws.next())
+            .await
+            .expect("resume deadline")
+            .unwrap()
+            .unwrap();
+        let Message::Binary(bytes) = frame else {
+            panic!("expected a binary resume")
+        };
+        assert!(matches!(
+            PeerMessage::decode(&bytes).unwrap(),
+            PeerMessage::AuthorityResume { .. }
+        ));
+    }
+
+    /// Observe an actual disconnect, distinguishing it from a quiet socket.
+    pub async fn expect_reset(&mut self, within: Duration) {
+        tokio::time::timeout(within, async {
+            while let Some(Ok(frame)) = self.ws.next().await {
+                if let Message::Binary(bytes) = frame {
+                    assert!(
+                        matches!(
+                            PeerMessage::decode(&bytes).unwrap(),
+                            PeerMessage::Ping
+                                | PeerMessage::AuthorityResume { .. }
+                                | PeerMessage::AuthorityReady
+                        ),
+                        "traffic escaped before replay"
+                    );
+                }
+            }
+        })
+        .await
+        .expect("the broker left the link open");
+    }
+
     /// Complete the §18.6 authority replay handshake before waiting for link readiness.
     pub async fn finish_sync(&mut self) -> Option<()> {
         loop {

@@ -47,6 +47,7 @@ on_both! {
     a_cross_broker_child_needs_its_parents_signed_receipt => cross_broker_ancestry;
     broker_processes_federate_from_their_configuration => configured_processes;
     the_peer_listener_bounds_its_connections => peer_listener_bound;
+    the_dialer_retries_when_the_peer_withholds_hello => dial_hello_deadline;
     a_peer_upgrade_timeout_releases_its_socket_and_admission => peer_upgrade_deadline;
     a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
     a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
@@ -3679,6 +3680,51 @@ async fn peer_listener_bound(env: Env) {
     a.stop().await;
 }
 
+async fn dial_hello_deadline(env: Env) {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let ca = PeerCa::new();
+    let foreign = Org::new(false);
+    let a = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b = Site::other(&env, &ca, "b.peers.test", foreign.id, "b.example").await;
+    let (dialer, peer) = if a.id() < b.id() { (a, b) } else { (b, a) };
+    let listener = tokio::net::TcpListener::bind(peer.address()).await.unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(
+        rtk_net::tls::server_config(
+            &peer.cert.identity(),
+            Some(rtk_net::tls::TrustRoots::Private(vec![ca.root()])),
+            std::sync::Arc::new(rtk_env::SystemClock),
+        )
+        .unwrap(),
+    );
+    let broker = dialer
+        .start(&env, vec![peer.as_peer(&ca)], Pair::options(&env, &foreign))
+        .await;
+    let socket = tokio::time::timeout(WAIT, async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let stream = tls.accept(stream).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let Message::Binary(bytes) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected the dialer's hello");
+        };
+        assert!(matches!(
+            PeerMessage::decode(&bytes).unwrap(),
+            PeerMessage::Hello(_)
+        ));
+        ws
+    })
+    .await
+    .expect("first hello");
+    // Hold the first connection open without answering the hello.
+    tokio::time::timeout(Duration::from_secs(15), listener.accept())
+        .await
+        .expect("dialer did not retry")
+        .unwrap();
+    drop(socket);
+    broker.stop().await;
+}
+
 /// A pinned peer that completes TLS but withholds the HTTP upgrade cannot outlive the
 /// handshake deadline or consume tasks outside the admission bound (F2, §4.9 edge hardening).
 /// Exercise both an idle TLS socket and a partial HTTP header, through the library and the
@@ -5715,8 +5761,6 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
         compromised_since: None,
         requested_at: now(),
     };
-    let ended: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
-    assert!(matches!(ended, SecretRevocationAck::Committed { .. }));
     let revoked: AuthorityAck =
         open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
     assert!(!revoked.deduplicated);
@@ -5751,6 +5795,11 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
         }
     }
     assert!(taken < FLOOD, "every delivery passed the revocation");
+    // A delivery (or a mirror part) is already waiting. A later secret end
+    // must still precede both when the index opens.
+    let ended: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
+    assert!(matches!(ended, SecretRevocationAck::Committed { .. }));
+    assert!(fake.recv(QUIET).await.is_none());
     drop(held);
     let mut revocation = false;
     let mut secret = false;
@@ -5772,6 +5821,7 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
                 if is_end(&frame) {
                     secret = true;
                 } else {
+                    assert!(secret, "an ordinary delivery passed the waiting secret end");
                     taken += 1;
                 }
             }
@@ -5783,6 +5833,8 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
             }) => {
                 assert!(revocation, "the revocation goes first");
                 assert!(bytes.starts_with(&request_id.to_be_bytes()) && bytes.len() > 8);
+                assert!(secret, "a journal copy passed the waiting secret end");
+                assert!(taken >= FLOOD, "a journal copy passed queued deliveries");
                 copy = true;
             }
             Some(_) => {}
