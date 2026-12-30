@@ -2304,3 +2304,50 @@ fn a_partner_that_claims_our_domain_is_refused() {
         before
     );
 }
+
+#[test]
+fn monitoring_audit_reads_the_requested_range_without_initializing_a_database() {
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+    use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
+    use rtk_types::{Generation, SpaceId, Timestamp};
+    let machine = Machine::new();
+    let path = machine.disk.path().join("audit.db");
+    let space = SpaceId::from_bytes([3; 16]);
+    let scope = rtk_proto::Scope::Space(space);
+    let read = || {
+        machine
+            .command(rtkd())
+            .args(["audit-log", "--database"])
+            .arg(&path)
+            .args(["--space", &space.to_string(), "--from", "2"])
+            .output()
+            .unwrap()
+    };
+    let key = SigningKey::generate(&mut SeededRng::from_seed([17; 32]), KeyClass::Broker);
+    let audit = rtk_broker::audit::AuditStore::open(&path).unwrap();
+    for id in [1u8, 2] {
+        let event = AuditEvent {
+            kind: AuditKind::RoleChanged,
+            subject: AuditSubject::Policy(Generation(u64::from(id))),
+            actor: None,
+            at: Timestamp::from_millis(10_000),
+        };
+        audit
+            .append(scope, [id; 32], event, Generation(1), &key)
+            .unwrap();
+    }
+    let all = audit.read(scope, 1, 256).unwrap();
+    assert_eq!(all.len(), 2);
+    let output = read();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!(&all[1..])
+    );
+    drop(audit);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, []).unwrap();
+    let output = read();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    assert!(!output.status.success());
+}
