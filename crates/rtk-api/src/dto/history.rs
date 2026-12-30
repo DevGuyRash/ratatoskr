@@ -227,6 +227,8 @@ pub struct AirlockView {
 /// a model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AirlockItemView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_warning: Option<String>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]

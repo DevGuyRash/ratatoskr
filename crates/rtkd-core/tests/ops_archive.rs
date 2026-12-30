@@ -92,25 +92,38 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
         .collect();
 
     // Bob is the declared custodian of what Alice's space keeps for a week.
-    let created = a
-        .call::<ops::SpaceCreate>(&SpaceCreateRequest {
-            name: "archived".into(),
-            template: "template.team".parse().unwrap(),
-            confidentiality: rtk_types::Confidentiality::Sealed,
-            discoverability: rtk_types::Discoverability::Private,
-            required_capabilities: vec![],
-            required_proven: Vec::new(),
-            retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))),
-            policy: None,
-            profile: Default::default(),
-            history_policy: HistoryPolicy::Archive,
-            archive_custodians: vec![bob.principal()],
-            witnesses: None,
-            kt_max_staleness: None,
-            verified_within: None,
+    let request = SpaceCreateRequest {
+        name: "archived".into(),
+        template: "template.team".parse().unwrap(),
+        confidentiality: rtk_types::Confidentiality::Sealed,
+        discoverability: rtk_types::Discoverability::Private,
+        required_capabilities: vec![],
+        required_proven: Vec::new(),
+        retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))),
+        policy: None,
+        profile: Default::default(),
+        history_policy: HistoryPolicy::Archive,
+        archive_custodians: vec![bob.principal()],
+        witnesses: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let preview = api::completed(
+        a.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Space(request.clone()),
+            cached_only: true,
         })
-        .await;
-    let space = api::completed(created).space;
+        .await,
+    );
+    assert!(
+        preview
+            .open_paths
+            .iter()
+            .any(|line| line.contains("forward secrecy"))
+    );
+    let created = api::completed(a.call::<ops::SpaceCreate>(&request).await);
+    assert!(created.label_text.contains("forward secrecy"));
+    let space = created.space;
     admit(&alice, &bob, space).await;
 
     let kept = say(&alice, space, "kept for later members", |_| {}).await;
@@ -159,12 +172,19 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
 
     // Carol joins afterwards. She can decrypt none of it herself and asks nobody by hand.
     admit(&alice, &carol, space).await;
+    let joined = api::completed(c.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    assert!(joined.label_text.contains("forward secrecy"));
     assert!(carol.endpoint().body(kept).await.is_err());
     let view = eventually(async || {
         let view = read(&c, space, None, 16).await;
         view.complete.then_some(view)
     })
     .await;
+    assert!(
+        serde_json::to_string(&view)
+            .unwrap()
+            .contains("forward secrecy")
+    );
     assert_eq!(texts(&view), eligible);
     assert!(!view.custodian);
     assert_eq!(view.messages[0].author, alice.principal());

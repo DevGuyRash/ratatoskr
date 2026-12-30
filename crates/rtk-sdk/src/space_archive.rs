@@ -290,16 +290,27 @@ pub(crate) fn operator<'a>(
     None
 }
 
+pub(crate) const WARNING: &str = "An archive weakens forward secrecy. Later members can read archived messages. Past messages stay protected only if every recipient deletes the keys. After a compromise, an update or removal protects future messages only once the attacker loses device access.";
+
+/// The warning shown before choosing an archive and when joining (§7.3).
+pub fn archive_warning(history: &HistoryPolicy) -> Option<&'static str> {
+    history.weaker_forward_secrecy().then_some(WARNING)
+}
+
 pub(crate) fn notices<'a>(
     history: &HistoryPolicy,
     roster: impl IntoIterator<Item = &'a rtk_proto::DeviceCertificate>,
 ) -> Vec<String> {
-    roster
+    let operators = roster
         .into_iter()
         .filter_map(|device| operator(history, device))
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|party| format!("{party} can read archived content."))
+        .map(|party| format!("{party} can read archived content."));
+    archive_warning(history)
+        .map(str::to_owned)
+        .into_iter()
+        .chain(operators)
         .collect()
 }
 

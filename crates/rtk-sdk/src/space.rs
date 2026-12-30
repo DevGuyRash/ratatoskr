@@ -3962,6 +3962,7 @@ fn consider_by(
             } else {
                 crate::ceremony::TypedDecision::AirlockAsk(Box::new(
                     crate::ceremony::AirlockDecision {
+                        archived: statement.group.history.weaker_forward_secrecy(),
                         shared_with_partner: statement.shared_with_partner,
                         foreign_sequencer,
                         space: statement.space,

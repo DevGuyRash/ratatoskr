@@ -252,6 +252,9 @@ pub struct GrowthDecision {
 /// Joining a space whose invitation waits in the airlock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirlockDecision {
+    /// Archive mode bound to the signed invitation, distinct from member re-sharing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
     /// A partner is already present according to the signed invitation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_with_partner: bool,
@@ -418,6 +421,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             let i = &invitation.statement;
             text.push_str(&format!("Principal {} proposes that principal {} join space {}. No Welcome or group key is created until the recipient's endpoint signs join consent. Policy generation: {}. Membership kind: {:?}.\n", i.inviter, i.invitee, i.space, i.policy.generation.0, i.policy.kind));
             text.push_str(&transparent_notice(&i.policy));
+            if let Some(warning) = crate::archive_warning(&i.group.history) {
+                text.push_str(warning);
+                text.push('\n');
+            }
         }
         TypedDecision::SpaceFork {
             sources,
@@ -427,6 +434,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         } => {
             text.push_str("Create a separately keyed derived space from the following immutable sources. Scoped project and declassify authority, authors' derivative consent, and an approval of the complete destination and selection are required before any content is copied.\n");
             text.push_str(&render_sources(sources));
+            if let Some(warning) = crate::archive_warning(&group.history) {
+                text.push_str(warning);
+                text.push('\n');
+            }
             text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
             text.push_str(&transparent_notice(policy));
         }
@@ -578,6 +589,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     "Messages sent before you join may be shown to you, and later members may be shown yours."
                 }
             ));
+            if airlock.archived {
+                text.push_str(crate::space_archive::WARNING);
+                text.push('\n');
+            }
             if airlock.policy.kind == crate::SpaceKind::Group {
                 text.push_str(&crate::space::controller_label(&airlock.policy));
                 text.push('\n');

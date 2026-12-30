@@ -314,6 +314,8 @@ A redeemer is shown a code and waits for you. `rtk link get LINK` shows who wait
 
 `rtk dm` to a principal you share no space with introduces you to it: it answers `ceremony-required`, and the daemon seals the invitation to the peer's devices. Add `--note` to say who you are. The peer sees it in `rtk airlock list` and accepts or declines it through `rtk confirm`, or drops it with `rtk airlock decline`. An unanswered introduction burns after 14 days. `rtk airlock list` also shows what became of the ones you sent.
 
+**An archive weakens forward secrecy.** Later members can read archived messages. Deleting a message key protects the past only when every recipient has deleted all copies. After a compromise, an update or removal protects future messages only once the attacker loses access to the device.
+
 If a declared custodian uses a device operated by an organization, the space label and `rtk archive read` name that organization. Principal-held keys do not give the principal’s home organization access.
 
 An archive starts with opt-in. Shortening its retention cannot admit messages that were ineligible when sent. Adding a burn trigger or lowering the ceiling below an archived message’s lifetime deletes its wrapped key on compliant devices, even if the restriction is later lifted.

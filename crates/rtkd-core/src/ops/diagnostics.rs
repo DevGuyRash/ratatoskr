@@ -1955,7 +1955,10 @@ async fn preflight_other(
             cached_only: true,
             advisory: true,
             label,
-            open_paths: vec![],
+            open_paths: rtk_sdk::archive_warning(&preview.group.history)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
             label_history: vec![],
             destinations: vec![],
             recipients: vec![],
