@@ -169,6 +169,7 @@ fn opening(ctx: &mut Ctx<'_>, plan: &Plan) -> Result<Opening> {
     space::verify_policy(ctx, destination, &policy, &statement)?;
     Ok(Opening {
         planned: ProposedSpace {
+            org_template: None,
             space: destination,
             main_thread: ThreadId::from_bytes(ctx.random()),
             policy,

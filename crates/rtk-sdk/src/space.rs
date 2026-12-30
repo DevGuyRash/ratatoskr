@@ -1582,7 +1582,7 @@ pub(crate) fn known_sealed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
 pub(crate) struct ProposedSpace {
     /// Recheck a delayed creation against root rotation, withdrawal and grant expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    org_template: Option<Box<TemplateDocument>>,
+    pub(crate) org_template: Option<Box<TemplateDocument>>,
     pub space: SpaceId,
     pub main_thread: ThreadId,
     pub policy: SpacePolicy,

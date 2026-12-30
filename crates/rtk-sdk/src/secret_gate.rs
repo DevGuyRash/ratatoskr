@@ -685,6 +685,7 @@ pub(crate) async fn read_organizer_home(
             .endpoint
             .run(move |ctx| {
                 let query = FeedQuery {
+                    control_after: None,
                     device: ctx.inner.device,
                     nonce: agreement,
                     spaces: vec![],

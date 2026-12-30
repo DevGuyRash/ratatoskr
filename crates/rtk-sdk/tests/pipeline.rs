@@ -428,6 +428,7 @@ where
     let original = std::mem::replace(
         &mut timed.payload,
         Payload::Request(RequestPayload {
+            feedback_key: None,
             independently_reproducible_evidence: false,
             op: "send".into(),
             args: Vec::new(),
@@ -984,6 +985,7 @@ async fn an_incoming_request_is_refused_for_its_short_lived_evidence() {
         let request = RequestId::from_bytes([salt; 16]);
         let mut body = SealedBody::new(
             Payload::Request(RequestPayload {
+                feedback_key: None,
                 op: "send".into(),
                 args: rtk_codec::to_vec(&args).unwrap(),
                 deadline: pki.now().saturating_add(DurationMs::from_mins(1)),

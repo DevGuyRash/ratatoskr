@@ -1525,6 +1525,7 @@ async fn interrupted_posts() {
         rights: Default::default(),
         paste: false,
         drop: Some(DropSpec {
+            offer: None,
             uses: 5,
             secret_receiver: None,
         }),
