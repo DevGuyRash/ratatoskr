@@ -299,6 +299,7 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
         assert_eq!(up["embedded_broker"], true);
         assert_eq!(up["classes"]["custodian"], "SC-3");
         assert_eq!(up["classes"]["controller"], "CC-3");
+        assert_eq!(up["classes"]["enforcement"], "X1");
     }
 
     machine.run_daemon();
