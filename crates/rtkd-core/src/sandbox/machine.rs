@@ -70,6 +70,26 @@ pub struct Ended {
     pub unread: bool,
 }
 
+/// The variables by which a runtime finds its account's settings and images. The process that
+/// starts one has a cleared environment, and nothing of it reaches the machine.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn account_environment() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    let names: &[&'static str] = if cfg!(windows) {
+        &[
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "ProgramData",
+            "USERNAME",
+        ]
+    } else {
+        &["HOME", "USER", "TMPDIR"]
+    };
+    names
+        .iter()
+        .filter_map(|name| Some((*name, std::env::var_os(name)?)))
+}
+
 /// The program that runs the machines.
 #[derive(Clone, Debug)]
 pub struct Runtime {

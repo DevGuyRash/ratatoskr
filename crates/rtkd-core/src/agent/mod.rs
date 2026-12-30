@@ -1009,6 +1009,8 @@ fn keeper(executable: &Path) -> std::process::Command {
         .envs(crate::process::child_environment())
         .envs(rtk_env::log::child_env())
         .stderr(std::process::Stdio::inherit());
+    #[cfg(any(target_os = "macos", windows))]
+    keeper.envs(crate::sandbox::machine::account_environment());
     keeper
 }
 

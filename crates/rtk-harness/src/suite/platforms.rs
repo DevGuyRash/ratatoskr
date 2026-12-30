@@ -48,9 +48,11 @@ pub(crate) fn matrix(seed: u64) -> Result<Checks, Error> {
                         let name = format!("simulated/{os:?}/{arch}/{install:?}/{sc}/{x}/{cc}");
                         let classes = platform::classify(os, install, sc, x, cc);
                         // Independent expectations from the shipped constructions in §17.5.
-                        let expected_x = match (os, x) {
-                            (_, X::X0) => X::X0,
-                            (Platform::Linux, X::X2) => X::X2,
+                        let expected_x = match (os, install, x) {
+                            (_, _, X::X0) => X::X0,
+                            (Platform::Linux, _, X::X2)
+                            | (Platform::MacOs, InstallType::User | InstallType::System, X::X2)
+                            | (Platform::Windows, InstallType::System, X::X2) => X::X2,
                             _ => X::X1,
                         };
                         let expected_sc = match (os, install, sc, x) {
