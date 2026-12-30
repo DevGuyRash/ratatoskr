@@ -4071,6 +4071,43 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
     );
     assert!(!listed().await);
 
+    let position = f.members[0]
+        .endpoint()
+        .removal_position(lost_device)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Device(lost_device),
+            diagram: true,
+        })
+        .await,
+    );
+    let index = result
+        .authority
+        .iter()
+        .position(|item| item.decode().unwrap().position == position.0)
+        .unwrap();
+    let head = result.authority[index].decode().unwrap();
+    assert_eq!(head.scope, rtk_proto::Scope::Principal(principal));
+    assert_eq!(result.generation, Some(head.generation));
+    assert_eq!(result.role_version, None);
+    let detail = result.detail.unwrap();
+    assert_eq!(detail["authority_events"][index]["category"], "revocation");
+    assert_eq!(detail["device"]["revocation_position"], position.0);
+    assert!(
+        detail["device"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["category"] == "device-removal")
+    );
+    assert!(
+        !detail
+            .to_string()
+            .contains(&d_runtime.endpoint().device().to_string())
+    );
     // The linked device's maintenance learns the removal from the principal's journal before it
     // publishes: the removed device never comes back.
     rtkd_core::identity::maintain(&d_runtime).await.unwrap();

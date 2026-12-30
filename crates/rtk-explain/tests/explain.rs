@@ -237,6 +237,7 @@ fn all_items() -> Vec<Item> {
         Item::Wake(WakeReport { message: message() }),
         Item::Revocation(revocation()),
         Item::Device(DeviceReport {
+            events: vec![],
             id: DeviceId::from_bytes([1; 16]),
             principal: principal(1),
             revoked_at: None,

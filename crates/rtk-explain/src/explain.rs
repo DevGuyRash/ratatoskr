@@ -404,8 +404,17 @@ impl RevocationReport {
 pub struct DeviceReport {
     pub id: DeviceId,
     pub principal: PrincipalId,
+    pub events: Vec<DeviceEvent>,
     pub revoked_at: Option<Timestamp>,
 }
+/// Only the matching device's verified receipt metadata, never the identity record.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeviceEvent {
+    pub position: u64,
+    pub at: Timestamp,
+    pub category: &'static str,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ControllerKey {
     pub id: ControllerKeyId,

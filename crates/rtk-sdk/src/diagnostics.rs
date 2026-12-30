@@ -113,6 +113,7 @@ impl Endpoint {
                         .find(|removal| removal.removal.statement.device == device)
                         .map(|removal| removal.removal.statement.removed_at);
                     Item::Device(DeviceReport {
+                        events: crate::identity_journal::device_events(ctx, principal, device)?,
                         id: device,
                         principal,
                         revoked_at,

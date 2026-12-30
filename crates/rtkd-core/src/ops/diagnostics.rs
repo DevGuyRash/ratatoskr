@@ -631,6 +631,39 @@ async fn explain(
         let client = runtime.sequencer().await?;
         let entries =
             authority_pages(&client, rtk_proto::Scope::Principal(runtime.principal())).await?;
+        let mut heads = Vec::new();
+        let mut summaries = Vec::new();
+        for (head, event) in &entries {
+            let Some(rtk_proto::AuthorityEvent::Revocation {
+                target: rtk_proto::RevocationTarget::ExternalBinding { principal, key },
+                compromised_since,
+                ..
+            }) = event
+            else {
+                continue;
+            };
+            let relevant = match target {
+                rtk_api::dto::ExplainTarget::Controller(owner) => {
+                    *principal == owner && compromised_since.is_some()
+                }
+                rtk_api::dto::ExplainTarget::Key(id) => {
+                    *principal == runtime.principal() && *key == id.into()
+                }
+                _ => false,
+            };
+            if relevant {
+                heads.push(
+                    rtk_api::dto::Rce::new(head)
+                        .map_err(|_| Error::malformed("binding authority head"))?,
+                );
+                summaries.push(authority_summary(head, event.as_ref()));
+                value["reply"]["result"]["generation"] = serde_json::json!(head.generation);
+            }
+        }
+        if !heads.is_empty() {
+            value["reply"]["result"]["authority"] = serde_json::json!(heads);
+            value["reply"]["result"]["detail"]["authority_events"] = Value::Array(summaries);
+        }
         if let rtk_api::dto::ExplainTarget::Controller(principal) = target {
             let ranges = entries
                 .iter()
@@ -655,13 +688,8 @@ async fn explain(
             value["reply"]["result"]["controller"]["suspect_ranges"] = serde_json::to_value(ranges)
                 .map_err(|_| Error::malformed("controller suspect ranges"))?;
         }
-        if let rtk_api::dto::ExplainTarget::Key(key) = target {
-            let revoked = entries.iter().any(|(_, event)| {
-                matches!(event, Some(rtk_proto::AuthorityEvent::Revocation {
-                target: rtk_proto::RevocationTarget::ExternalBinding { principal, key: held }, ..
-            }) if *principal == runtime.principal() && *held == key.into())
-            });
-            let revoked = revoked
+        if matches!(target, rtk_api::dto::ExplainTarget::Key(_)) {
+            let revoked = !heads.is_empty()
                 || value["reply"]["result"]["key"]["revoked"]
                     .as_bool()
                     .unwrap_or(false);
@@ -699,6 +727,94 @@ fn authority_summary(
         None => "withheld",
     };
     serde_json::json!({"position":head.position,"generation":head.generation,"category":category})
+}
+
+/// A device has no single space role. Only its owner can read the principal
+/// journal heads. Peers retain verified notice positions without a generation.
+async fn device_authority(
+    runtime: &EndpointRuntime,
+    device: &rtk_explain::explain::DeviceReport,
+    result: &mut rtk_api::dto::ExplainResult,
+) -> Result<()> {
+    use rtk_proto::{AuthorityEvent, RevocationTarget};
+    if device.principal != runtime.principal() {
+        result
+            .unknown
+            .push("principal journal heads and generations".into());
+        return Ok(());
+    }
+    let removal = runtime
+        .endpoint()
+        .removal_position(device.id)
+        .await
+        .map_err(domain)?;
+    if let Some(position) = removal
+        && let Some(detail) = &mut result.detail
+    {
+        detail["device"]["revocation_position"] = serde_json::json!(position);
+    }
+    let entries = async {
+        let client = runtime.sequencer().await?;
+        authority_pages(&client, rtk_proto::Scope::Principal(device.principal)).await
+    }
+    .await;
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(error) if offline(&error) => {
+            result
+                .unknown
+                .push("principal journal heads and generations".into());
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut events = Vec::new();
+    for (head, event) in entries {
+        let category = match &event {
+            Some(AuthorityEvent::Revocation {
+                target:
+                    RevocationTarget::Device {
+                        principal,
+                        device: id,
+                    },
+                ..
+            }) if *principal == device.principal && *id == device.id => "revocation",
+            Some(AuthorityEvent::DeviceRemoval {
+                principal,
+                device: id,
+            }) if *principal == device.principal && *id == device.id => "device-removal",
+            Some(AuthorityEvent::CustodianKeyRevocation {
+                principal,
+                device: id,
+                ..
+            }) if *principal == device.principal && *id == device.id => "custodian-key-revocation",
+            None => {
+                let Some(observed) = device
+                    .events
+                    .iter()
+                    .find(|event| event.position == head.position)
+                else {
+                    continue;
+                };
+                observed.category
+            }
+            _ => continue,
+        };
+        result.generation = Some(head.generation);
+        result.authority.push(
+            rtk_api::dto::Rce::new(&head).map_err(|_| Error::malformed("device authority head"))?,
+        );
+        events.push(serde_json::json!({"category":category,"position":head.position,"generation":head.generation}));
+    }
+    if result.authority.is_empty() {
+        result
+            .unknown
+            .push("device journal position and generation".into());
+    }
+    if let Some(detail) = &mut result.detail {
+        detail["authority_events"] = Value::Array(events);
+    }
+    Ok(())
 }
 
 fn offline(error: &Error) -> bool {
@@ -925,6 +1041,9 @@ async fn explain_endpoint(
         );
         if let Some(rtk_explain::explain::Item::Bound(bound)) = report.detail() {
             result.bounds = unavailable_guarantees(&bound.guarantees)?;
+        }
+        if let Some(rtk_explain::explain::Item::Device(device)) = report.detail() {
+            device_authority(runtime, device, &mut result).await?;
         }
         result.denials = report
             .trace()
