@@ -1311,10 +1311,11 @@ async fn managed_decide_sends_the_exact_two_key_decision() {
         decision: rtk_api::dto::ApprovalDecisionView::Approve,
     };
     let agent = &w.robot.endpoint;
-    let Err(SdkError::CeremonyRequired(id)) = agent.decide_approval(input.clone()).await else {
+    let Err(SdkError::CeremonyRequired(proposal_id)) = agent.decide_approval(input.clone()).await
+    else {
         panic!("an agent device alone cannot approve an E3 operation");
     };
-    let shown = agent.proposal(id).await.unwrap();
+    let shown = agent.proposal(proposal_id).await.unwrap();
     assert!(shown.text.contains(common::NOTIFY_E3));
     assert!(shown.proposal.expiry > agent.now().saturating_add(DurationMs::from_hours(72)));
     let rtk_sdk::TypedDecision::HumanApproval(value) =
