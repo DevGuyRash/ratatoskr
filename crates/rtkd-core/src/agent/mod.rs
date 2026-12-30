@@ -867,8 +867,12 @@ async fn prepare(
     run: ActivationId,
     wakes: &[WokenMessage],
     token: &rtk_ipc::ClientToken,
-) -> Result<(Ready, Vec<rtk_types::MessageRef>)> {
-    let briefing = briefing::assemble(
+) -> Result<(
+    Ready,
+    Vec<rtk_types::MessageRef>,
+    Vec<rtk_types::MessageRef>,
+)> {
+    let (briefing, references) = briefing::assemble(
         context,
         &agent.runtime,
         &agent.state_dir,
@@ -916,7 +920,7 @@ async fn prepare(
             )
         }
     };
-    Ok((ready, briefing.shown))
+    Ok((ready, briefing.shown, references))
 }
 
 async fn launch_and_wait(
@@ -929,7 +933,7 @@ async fn launch_and_wait(
 ) -> Result<Ended> {
     let endpoint = agent.runtime.endpoint();
     let id = token.id();
-    let (ready, shown) = match prepare(context, agent, run, wakes, &token).await {
+    let (ready, shown, references) = match prepare(context, agent, run, wakes, &token).await {
         Ok(prepared) => prepared,
         // A message that cannot be read is named as that in the briefing, so what fails here is
         // the store, the custodian or the configuration.
@@ -937,7 +941,10 @@ async fn launch_and_wait(
     };
     drop(token);
     rtk_env::failpoint!("agent.prepared").map_err(domain)?;
-    if let Err(error) = endpoint.start_activation(run, shown).await {
+    if let Err(error) = endpoint
+        .authorize_briefing(Some(run), shown, references)
+        .await
+    {
         if error.outcome() == Outcome::DeclinedByExecutor {
             return Ok(Ended {
                 settlement: ActivationEnd::NotStarted,

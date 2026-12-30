@@ -107,7 +107,7 @@ async fn hook(
             return nothing();
         }
     }
-    let briefing = crate::agent::briefing::assemble(
+    let (briefing, mut references) = crate::agent::briefing::assemble(
         context,
         &runtime,
         &context.state_dir,
@@ -116,6 +116,16 @@ async fn hook(
         HOOK_LIMIT,
     )
     .await?;
+    references.extend_from_slice(&briefing.named);
+    if let Err(error) = endpoint
+        .authorize_briefing(None, briefing.shown.clone(), references)
+        .await
+    {
+        if rtk_types::HasOutcome::outcome(&error) == Outcome::DeclinedByExecutor {
+            return nothing();
+        }
+        return Err(domain(error));
+    }
     context
         .changes
         .send_modify(|value| *value = value.wrapping_add(1));

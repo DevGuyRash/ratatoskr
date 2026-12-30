@@ -266,10 +266,18 @@ pub(crate) fn named_roles(
     ctx: &Ctx<'_>,
     sender: PrincipalId,
 ) -> Result<std::collections::BTreeSet<(SpaceId, String)>> {
-    let mut held = std::collections::BTreeSet::new();
     let Some(manifest) = crate::ops::consent_config(ctx.tx)?.0 else {
-        return Ok(held);
+        return Ok(Default::default());
     };
+    roles_in(ctx, sender, &manifest)
+}
+
+fn roles_in(
+    ctx: &Ctx<'_>,
+    sender: PrincipalId,
+    manifest: &ConsentManifest,
+) -> Result<std::collections::BTreeSet<(SpaceId, String)>> {
+    let mut held = std::collections::BTreeSet::new();
     for rule in &manifest.rules {
         if let rtk_proto::ConsentSubject::Role { space, role } = rule.subject()
             && let Some(record) = crate::space::find(ctx.tx, *space)?
@@ -509,7 +517,21 @@ pub(crate) fn at_event(
     }
     let mut allowed = current;
     let mut check = |before: &DecisionRules| -> Result<bool> {
-        match before.evaluate(ctx, action, world, false)? {
+        // The current manifest need no longer mention a role the old one denied.
+        let mut earlier;
+        let facts = if let (Some(sender), Some(manifest)) = (world.sender, &before.manifest)
+            && manifest
+                .rules
+                .iter()
+                .any(|r| matches!(r.subject(), rtk_proto::ConsentSubject::Role { .. }))
+        {
+            earlier = world.clone();
+            earlier.sender_roles = roles_in(ctx, sender, manifest)?;
+            &earlier
+        } else {
+            world
+        };
+        match before.evaluate(ctx, action, facts, false)? {
             ConsentResult::Allow { ceiling } => {
                 if let ConsentResult::Allow { ceiling: now } = &mut allowed {
                     *now = now.iter().copied().chain(ceiling).min();

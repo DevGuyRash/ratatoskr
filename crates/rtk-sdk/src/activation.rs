@@ -634,18 +634,29 @@ impl Endpoint {
     /// Authorize the launch with a briefing that shows `shown`: from here on the run may have
     /// reached the agent. Every wake it carries is reported `dispatch-attempted` through tier D.
     pub async fn start_activation(&self, id: ActivationId, shown: Vec<MessageRef>) -> Result<()> {
+        self.authorize_briefing(Some(id), shown, Vec::new()).await
+    }
+
+    /// Recheck the messages and request metadata supplying a briefing, at launch
+    /// or immediately before returning a hook. Metadata alone earns no receipt.
+    pub async fn authorize_briefing(
+        &self,
+        id: Option<ActivationId>,
+        shown: Vec<MessageRef>,
+        references: Vec<MessageRef>,
+    ) -> Result<()> {
         self.run(move |ctx| {
-            let mut run = require(ctx.tx, id)?;
-            if run.started {
+            let run = id.map(|id| require(ctx.tx, id)).transpose()?;
+            if run.as_ref().is_some_and(|run| run.started) {
                 return Err(Outcome::CasConflict.into());
             }
-            // The briefing was assembled outside this transaction. A denial
-            // intervening before launch also covers its otherwise quiet mail.
-            for &message in run.messages.iter().chain(&shown) {
+            let wakes = run.iter().flat_map(|run| &run.messages);
+            for &message in wakes.chain(&shown).chain(&references) {
                 if !current_consent(ctx, message)? {
                     return Err(Outcome::DeclinedByExecutor.into());
                 }
             }
+            let Some(mut run) = run else { return Ok(()) };
             run.started = true;
             run.shown = shown;
             ctx.tx.put(kind::SINGLETON, RUN, &run)?;

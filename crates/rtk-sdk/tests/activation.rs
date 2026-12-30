@@ -1288,6 +1288,10 @@ async fn a_dispatch_denial_between_preparation_and_launch_stops_the_briefing() {
         ConsentDecision::Deny,
     ));
     bob.narrow_consent(next).await.unwrap();
+    let hook = bob
+        .authorize_briefing(None, Vec::new(), vec![message])
+        .await;
+    assert_eq!(hook.unwrap_err().outcome(), Outcome::DeclinedByExecutor);
     let stopped = bob.start_activation(run, vec![message]).await;
     assert_eq!(stopped.unwrap_err().outcome(), Outcome::DeclinedByExecutor);
     assert!(!bob.open_activation().await.unwrap().unwrap().started);
