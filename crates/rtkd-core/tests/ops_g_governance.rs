@@ -3616,12 +3616,20 @@ async fn role_wake_expiry_releases_only_the_temporary_limit_without_republicatio
             .wake
     };
     assert_eq!(predict(91).await, Some(WakeLevel::None));
-    let held = api::completed(b.call::<ops::MessageSend>(&send(91, target)).await);
+    let MessageSendResult::Accepted(held) =
+        api::completed(b.call::<ops::MessageSend>(&send(91, target)).await)
+    else {
+        panic!("held wake queued")
+    };
     assert_eq!(held.granted, WakeLevel::None);
     assert!(now() < end);
     until(async || now() >= end).await;
     assert_eq!(predict(92).await, Some(WakeLevel::Normal));
-    let granted = api::completed(b.call::<ops::MessageSend>(&send(92, target)).await);
+    let MessageSendResult::Accepted(granted) =
+        api::completed(b.call::<ops::MessageSend>(&send(92, target)).await)
+    else {
+        panic!("granted wake queued")
+    };
     assert_eq!(granted.granted, WakeLevel::Normal);
     until(async || {
         recipient
@@ -3641,10 +3649,12 @@ async fn role_wake_expiry_releases_only_the_temporary_limit_without_republicatio
             .level,
         WakeLevel::Normal
     );
-    let excluded = api::completed(
+    let MessageSendResult::Accepted(excluded) = api::completed(
         b.call::<ops::MessageSend>(&send(93, owner.principal()))
             .await,
-    );
+    ) else {
+        panic!("excluded wake queued")
+    };
     assert_eq!(
         excluded.wake_outcome,
         Some(Outcome::WakeDenied {
@@ -3652,7 +3662,11 @@ async fn role_wake_expiry_releases_only_the_temporary_limit_without_republicatio
         })
     );
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
-    let over = api::completed(b.call::<ops::MessageSend>(&send(94, target)).await);
+    let MessageSendResult::Accepted(over) =
+        api::completed(b.call::<ops::MessageSend>(&send(94, target)).await)
+    else {
+        panic!("over-budget wake queued")
+    };
     assert_eq!(over.granted, WakeLevel::None);
     assert_eq!(
         over.wake_outcome,
@@ -3757,7 +3771,7 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
             (&b, alice, &f.members[0])
         };
         tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
-        let sent = api::completed(
+        let MessageSendResult::Accepted(sent) = api::completed(
             api.call::<ops::MessageSend>(&MessageSendRequest {
                 wake: WakeLevel::Urgent,
                 wake_targets: vec![target],
@@ -3765,7 +3779,9 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
                 ..proposed_send(f.space, None)
             })
             .await,
-        );
+        ) else {
+            panic!("urgent wake queued")
+        };
         assert_eq!(sent.granted, expected, "send {id}");
         until(async || {
             receiver

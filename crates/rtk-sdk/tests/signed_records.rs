@@ -1371,6 +1371,7 @@ async fn a_grant_with_a_stale_signing_key_does_not_block_the_outbox() {
         device: member.device,
         grants: vec![],
         capability: rtk_proto::CapabilityRef(Vec::new()),
+        wake_bounds: None,
         revocation: vec![],
         constraints: Default::default(),
     };

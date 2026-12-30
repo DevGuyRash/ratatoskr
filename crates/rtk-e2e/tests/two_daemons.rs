@@ -1568,12 +1568,18 @@ impl Pair {
             derivative_policy: None,
             wake,
             wake_targets: vec![self.people[1].0],
-            burn: limited.then(|| BurnChoice {
+            burn: limited.then(|| MessageBurnChoice {
+                request: None,
                 triggers: vec![rtk_types::BurnTrigger::ViewOnce],
                 hide_until_floor: true,
             }),
         };
-        completed(self.alice.call::<ops::MessageSend>(&request).await)
+        let MessageSendResult::Accepted(sent) =
+            completed(self.alice.call::<ops::MessageSend>(&request).await)
+        else {
+            panic!("wake send was queued")
+        };
+        sent
     }
 
     async fn wake_bob(&self, key: u8, limited: bool) -> rtk_types::MessageRef {
