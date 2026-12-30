@@ -1432,10 +1432,21 @@ impl Base {
         ts: &str,
         text: &str,
     ) -> rtk_bridges::ingest::VerifiedEvent {
+        self.slack_delivery(
+            event_id,
+            serde_json::json!({"user": user, "channel": channel, "ts": ts, "text": text}),
+        )
+        .await
+    }
+    pub async fn slack_delivery(
+        &self,
+        event_id: &str,
+        event: serde_json::Value,
+    ) -> rtk_bridges::ingest::VerifiedEvent {
         let body = serde_json::to_vec(&serde_json::json!({
             "event_id": event_id,
             "team_id": "team",
-            "event": {"user": user, "channel": channel, "ts": ts, "text": text},
+            "event": event,
         }))
         .unwrap();
         let now = self.world.pki.now();

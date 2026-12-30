@@ -1,0 +1,147 @@
+//! Route a platform reply before sealing it (§6.11, §17.6). A connection and a
+//! callback both serve the whole account. Neither one's reader selects a space.
+use crate::bridge::Bridge;
+use crate::error::mapped;
+use crate::ingest::{InboundMessage, VerifiedEvent};
+use crate::registration::Registration;
+use crate::store::{get, key, put};
+use crate::{Error, Result};
+use rtk_types::{Outcome, RegistrationId};
+use serde::{Deserialize, Serialize};
+
+pub(crate) const CHOOSE: &str = "Start your message with “to name@org” to choose a conversation.";
+
+/// The registration for a prompt carries only the fixed sentence. It never
+/// receives the event, and a reply to that prompt selects no conversation.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum Route {
+    Deliver(RegistrationId),
+    Prompt(RegistrationId),
+}
+
+pub(crate) fn route_key(message: &InboundMessage, event: &VerifiedEvent) -> Result<Vec<u8>> {
+    key("event-route", &(&message.account, event.event_id()))
+}
+
+pub(crate) fn post_key(id: RegistrationId, post: &str) -> Result<Vec<u8>> {
+    key("reply-post", &(id, post))
+}
+
+pub(crate) fn selector(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("to ")?.trim_start();
+    let (name, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    name.contains('@').then_some((name, body.trim_start()))
+}
+
+impl<T> Bridge<T> {
+    pub(crate) async fn serving_registrations(&self) -> Result<Vec<Registration>> {
+        let mut serving = Vec::new();
+        for id in self.attachments().await? {
+            let held = self.registration(id).await?;
+            if self.ready(id).await? {
+                match held.admit(self.clock.now()).await {
+                    Ok(guard) => drop(guard),
+                    Err(Error(Outcome::PolicyDenied)) => continue,
+                    Err(error) => return Err(error),
+                }
+                serving.push(held);
+            }
+        }
+        Ok(serving)
+    }
+
+    /// Pin the decision before acknowledging a callback or starting an effect.
+    /// Even a refusal must survive a restart and a change in the live pairs.
+    pub(crate) async fn route(
+        &self,
+        event: &VerifiedEvent,
+        message: &InboundMessage,
+        serving: Option<Vec<Registration>>,
+    ) -> Result<Route> {
+        if self
+            .store
+            .is_own_post(event.platform(), &message.account.workspace, event.post())
+            .await?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let slot = route_key(message, event)?;
+        if let Some(route) = self.store.get(slot.clone()).await? {
+            return Ok(route);
+        }
+        let serving = match serving {
+            Some(held) => held,
+            None => self.serving_registrations().await?,
+        };
+        let mut candidates = Vec::new();
+        for held in serving {
+            if message.addressed_to(held.config())
+                && (!held.is_pair().await?
+                    || message.account.direct_target() == held.config().target)
+            {
+                candidates.push(held);
+            }
+        }
+        let route = self.choose(event, message, &candidates).await?;
+        self.store
+            .transaction(move |tx| {
+                if let Some(previous) = get(tx, &slot)? {
+                    return Ok(previous);
+                }
+                put(tx, &slot, &route)?;
+                Ok(route)
+            })
+            .await
+    }
+
+    async fn choose(
+        &self,
+        event: &VerifiedEvent,
+        message: &InboundMessage,
+        candidates: &[Registration],
+    ) -> Result<Route> {
+        let first = candidates.first().ok_or(Error(Outcome::TargetMismatch))?;
+        let fallback = first.config().id;
+        // A shared channel belongs to its attachment, including threads begun
+        // on the platform before this bridge joined.
+        if candidates.len() == 1 && !first.is_pair().await? {
+            return Ok(Route::Deliver(fallback));
+        }
+        let name = selector(&message.text).map(|(name, _)| name);
+        let parents = event.reply_posts()?;
+        let mut selected = None;
+        for held in candidates {
+            let config = held.config();
+            if let Some(name) = name {
+                let info = self
+                    .endpoint
+                    .space_info(config.space)
+                    .await
+                    .map_err(mapped)?;
+                let rtk_sdk::SpaceKind::BridgedPair { counterpart, .. } = info.kind else {
+                    continue;
+                };
+                let asked = crate::dialogue::pair_awaited(config, &config.target, counterpart)?;
+                if self.store.get::<String>(asked).await?.as_deref() != Some(name) {
+                    continue;
+                }
+            }
+            let mut matches = true;
+            for post in &parents {
+                if !self
+                    .store
+                    .get::<bool>(post_key(config.id, post)?)
+                    .await?
+                    .unwrap_or(false)
+                {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches && selected.replace(config.id).is_some() {
+                return Ok(Route::Prompt(fallback));
+            }
+        }
+        Ok(selected.map_or(Route::Prompt(fallback), Route::Deliver))
+    }
+}

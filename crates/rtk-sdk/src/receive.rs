@@ -3512,9 +3512,23 @@ impl HistoryEntry {
     }
 }
 
+/// Shared projection for the native and bridge content readers (§7.11).
+pub(crate) fn visible_payload(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<Payload> {
+    let Payload::Secret(secret) = payload else {
+        return Ok(payload.clone());
+    };
+    crate::bridge_approval::check_secret_reader(ctx, space)?;
+    Ok(Payload::Secret(rtk_proto::SecretPayload {
+        handle: secret.handle.clone(),
+        envelopes: Vec::new(),
+        policy: Vec::new(),
+        authority: None,
+    }))
+}
+
 /// A caller-visible message projection used by local API surfaces. The endpoint applies the
 /// retention and visibility gates before returning it; secret payloads are already reduced to
-/// their non-secret handle by the sealed-body projection.
+/// their handle for native readers. A bridge can read only the message facts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisibleMessage {
     pub message: MessageRef,
@@ -3575,15 +3589,7 @@ impl Endpoint {
                 .filter(|held| held.reference() == message && held.has_content())
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let body = held_body(ctx.tx, &held)?;
-            let payload = match &body.payload {
-                Payload::Secret(secret) => Payload::Secret(rtk_proto::SecretPayload {
-                    handle: secret.handle.clone(),
-                    envelopes: Vec::new(),
-                    policy: Vec::new(),
-                    authority: None,
-                }),
-                other => other.clone(),
-            };
+            let payload = visible_payload(ctx, message.space, &body.payload)?;
             Ok(VisibleMessage {
                 message,
                 author: held.sender,

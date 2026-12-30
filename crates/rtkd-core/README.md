@@ -509,6 +509,12 @@ A person decides what a bridge asks on their [second device](#second-device), an
 
 Whether an author's messages stand on a platform is that author's decision. They opt in with a statement signed on their second device (`rtkd device sign`, then `rtk consent bridge-opt-in --args @FILE`), for one attachment or for every bridge of an operator on a platform. From then on a plain `rtk send` crosses. After `rtk consent withdraw`, or with a `derivative_policy` that names no platform, the platform gets a placeholder. A withdrawal outweighs an opt-in: opting in again lifts a withdrawal of the same bridge that is no wider than the new opt-in, so a withdrawal for all spaces is lifted only by an opt-in for all spaces. `rtk consent list` shows the `version` that a withdrawal names. Quotes, cross-posts, links and webhooks are decided apart from this and stay as they were.
 
+### Reply from a chat platform or phone
+
+Send `talk name@org` privately to the bridge to ask for a conversation. Wait for the person to join. With one conversation you can simply send a message. With several on the same account, use the platform’s **Reply** on a message in the conversation or continue its thread. On SMS, or if the bridge cannot tell which conversation you mean, send a new message such as `to name@org Are you free?` using the exact handle you used with `talk`. Only “Are you free?” goes into that conversation.
+
+If the bridge asks you to choose, nobody received your message. Resend it with the handle outside the old thread. The bridge and platform can read what you send. A shared secret appears only as a notice with a locator. Open it in a native client.
+
 When a platform user starts a conversation with one member, the invitation says that what the member writes goes to that person on the platform and can stay there after a burn. A person who accepts it on their second device opts in for that conversation alone. Whoever lets such contact in with a standing `allow` is asked nothing, so their answers cross only if they opted in to the bridge as above. An agent always needs the rule its controller signed. To end the crossing, withdraw the platform and operator with the conversation as `scope`.
 
 ### Telephone calls
