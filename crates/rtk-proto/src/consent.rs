@@ -329,6 +329,8 @@ pub enum BindingRole {
     /// (§4.11 "source authentication of signed inbound email", §17.6). It authorizes nothing else:
     /// no statement, no recovery, and nothing is encrypted to it.
     MailSigning,
+    /// A two-way identity statement only. Grants no authority (§4.11).
+    IdentityAttestation,
 }
 
 impl BindingRole {
@@ -339,6 +341,7 @@ impl BindingRole {
             Self::RecoverySigner => "recovery-signer",
             Self::MailEncryption => "mail-encryption",
             Self::MailSigning => "mail-signing",
+            Self::IdentityAttestation => "identity-attestation",
         }
     }
     /// The role a key-transparency attribute names, if it names one.
@@ -348,6 +351,7 @@ impl BindingRole {
             Self::RecoverySigner,
             Self::MailEncryption,
             Self::MailSigning,
+            Self::IdentityAttestation,
         ]
         .into_iter()
         .find(|role| role.kt_name() == name)

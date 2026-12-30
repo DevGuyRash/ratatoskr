@@ -1207,6 +1207,7 @@ pub struct IdentityVetoRequest {
 /// Public key material and its declared roles, never private material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyView {
+    pub fingerprint: Option<String>,
     pub key: ControllerKeyId,
     #[schemars(
         description = "Canonical RCE artifact: KeyMaterial. Signatures and authority are verified by the executor."

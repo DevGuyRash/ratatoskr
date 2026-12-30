@@ -64,6 +64,14 @@ pub struct KtEntry {
     pub attributes: Vec<KtAttribute>,
 }
 
+impl KtAttribute {
+    /// Neither authenticator credentials nor monitor URLs belong in the public attribute.
+    pub fn attested_key(key: &rtk_proto::KeyMaterial, purpose: rtk_proto::BindingRole, monitored: bool) -> Option<Self> {
+        matches!(key, rtk_proto::KeyMaterial::Ssh(_) | rtk_proto::KeyMaterial::OpenPgp { .. })
+            .then(|| Self::AttestedKey { key: key.clone(), purpose, monitored })
+    }
+}
+
 impl KtEntry {
     /// Replace the §20.1 decision markers from the same journal replay as
     /// the active device list. No earlier marker survives a new publication.
@@ -115,6 +123,9 @@ pub enum KtAttribute {
     Handle(HandleBinding),
     /// An external key's role binding.
     ExternalKeyRole(ExternalKeyRoleBinding),
+    /// Public material for a verified two-way statement (§4.11). Only meaningful
+    /// alongside the corresponding external binding, whose lifetime it shares.
+    AttestedKey { key: rtk_proto::KeyMaterial, purpose: rtk_proto::BindingRole, monitored: bool },
     /// A two-way identity attestation digest.
     IdentityAttestation { peer: PrincipalId, digest: [u8; 32] },
     /// The digest of the conformance statement a custodian key of this entry earns its class

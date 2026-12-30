@@ -261,6 +261,7 @@ pub fn render_statement_body(body: &ControllerStatementBody) -> Result<String, P
         | ControllerStatementBody::Reveal { .. } => return Err(PolicyError::PolicyDenied),
         ControllerStatementBody::RoleBinding(binding) => {
             let role = match binding.role {
+                BindingRole::IdentityAttestation => "attest to this principal’s control at signing time only, with no role",
                 BindingRole::Controller => "decide for this principal as a controller",
                 BindingRole::RecoverySigner => "recover this principal",
                 BindingRole::MailEncryption => "receive this principal's encrypted mail",

@@ -7504,3 +7504,60 @@ async fn one_round_declares_a_device_and_publishes_its_custodian() {
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_contact_can_check_a_two_way_ssh_attestation_without_granting_a_role() {
+    #[derive(Clone, serde::Serialize)]
+    struct Direction {
+        principal: PrincipalId,
+        key: KeyMaterial,
+        validity_start: rtk_types::Timestamp,
+        expiry: rtk_types::Timestamp,
+        direction: &'static str,
+    }
+    let f = Fixture::with_stranger(3).await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let principal = f.members[0].principal();
+    let ssh = identity::SshKey::from_seed(89);
+    let key = ssh.material();
+    let KeyMaterial::Ssh(line) = &key else { unreachable!() };
+    let fingerprint = ssh_key::PublicKey::from_openssh(line).unwrap().fingerprint(ssh_key::HashAlg::Sha256).to_string();
+    let now = f.members[0].endpoint().now();
+    let expiry = now.saturating_add(DurationMs::from_days(1));
+    let class = rtk_crypto::StatementClass::new("ratatoskr.identity.identity-attestation", KeyClass::Controller);
+    let claim = Direction { principal, key: key.clone(), validity_start: now, expiry, direction: "controller-to-external" };
+    let evidence = rtk_identity::IdentityAttestation::from_signatures(
+        principal, key.clone(), now, expiry,
+        rtk_identity::AttestationSignature::Ed25519(f.working.sign(class, &claim).unwrap()),
+        rtk_identity::AttestationSignature::Sshsig(ssh.sign(class, &Direction { direction: "external-to-controller", ..claim })),
+        None,
+    ).unwrap().evidence(None, None);
+    let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: serde_json::from_value(serde_json::json!("identity-attestation")).unwrap(),
+                key: key.clone(), validity_start: now, expiry, status_sources: vec![],
+            }),
+            signed_at: now,
+        }, &[&f.working, &f.recovery],
+    ).unwrap();
+    let proposal = proposed(a.call::<ops::KeyBind>(&KeyBindRequest {
+        statement: Rce::new(&statement).unwrap(), evidence: Rce::new(&evidence).unwrap(),
+    }).await, Outcome::CeremonyRequired);
+    reported(a.call::<ops::Confirm>(&ConfirmRequest {
+        secret_grants: vec![],
+        confirmation: Some(confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await),
+        proposal,
+    }).await, Outcome::DurablyQueued);
+    let page = api::completed(b.call::<ops::KeyList>(&PrincipalPageRequest { principal, cursor: None, limit: 10 }).await);
+    let card = page.items.iter().find(|view| view.material.decode().unwrap() == key).unwrap();
+    let json = serde_json::to_value(card).unwrap();
+    assert_eq!(json["fingerprint"], fingerprint);
+    assert_eq!(json["attestations"][0]["purpose"], "identity-attestation");
+    assert!(!f.members[0].endpoint().controller_set().await.unwrap().keys().contains(&key));
+    b.close().await;
+    a.close().await;
+    f.close().await;
+}

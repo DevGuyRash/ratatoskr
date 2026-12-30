@@ -1065,6 +1065,7 @@ async fn explain_endpoint(
                 .find(|key| key.id().is_ok_and(|key| key == id.into()))
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "controller key"))?;
             result.key = Some(rtk_api::dto::KeyView {
+                fingerprint: None,
                 key: id,
                 material: rtk_api::dto::Rce::new(key)
                     .map_err(|_| Error::malformed("controller key"))?,
@@ -1530,9 +1531,10 @@ async fn external_key_metadata(
                 .map_err(domain)?,
         );
     }
+    let attestation_only = !key.attestations.is_empty() && key.attestations.iter().all(|a| a.purpose == rtk_proto::BindingRole::IdentityAttestation.kt_name());
     let revoked = key.revoked;
     result.key = Some(key);
-    if !kt_live && !revoked {
+    if !kt_live && !revoked && !attestation_only {
         return serde_json::to_value(rtk_api::dto::Response{operation,schema:operation.spec().schema_id(),reply:rtk_api::dto::Reply::Reported{outcome:Outcome::PolicyInputStale,result:Some(result),proposal_id:None,retry_after:None,reason:Some("Fresh witnessed KT role evidence is unavailable; binding acceptance and monitor observations are shown separately (PRD §4.11).".into())}}).map(Some).map_err(|_|Error::malformed("key evidence response"));
     }
     crate::api::completed(operation, result).map(Some)

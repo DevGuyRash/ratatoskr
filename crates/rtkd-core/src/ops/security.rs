@@ -688,6 +688,7 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
         for binding in &view.bindings {
             let binding = binding.decode().map_err(domain)?;
             let role = match binding.role {
+                rtk_proto::BindingRole::IdentityAttestation => continue,
                 rtk_proto::BindingRole::Controller => ux::KeyRole::Controller,
                 rtk_proto::BindingRole::RecoverySigner => ux::KeyRole::RecoverySigner,
                 rtk_proto::BindingRole::MailEncryption => ux::KeyRole::MailEncryption,
@@ -699,7 +700,7 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
                 binding_expiry: Some(binding.expiry),
             });
         }
-        let key = hex(id.as_bytes());
+        let key = view.fingerprint.clone().unwrap_or_else(|| hex(id.as_bytes()));
         if external && !view.revoked && view.external_status_checked_at.is_none() {
             unknown.push(format!(
                 "whether key {key} was revoked by its own issuer: no status was ever read"

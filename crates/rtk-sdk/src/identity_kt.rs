@@ -150,8 +150,14 @@ fn attributes(
         .iter()
         .map(|(key, role)| (key.as_bytes().to_vec(), *role))
         .collect::<Vec<_>>();
+    attributes.retain(|attribute| {
+        let KtAttribute::AttestedKey { key, purpose, .. } = attribute else { return true };
+        !installed.iter().any(|b| b.key() == key && b.role() == *purpose)
+            && !voided_keys.iter().any(|(id, role)| *role == *purpose && key.id().is_ok_and(|k| k == *id))
+    });
     let mut held = Vec::new();
     for binding in &installed {
+        attributes.extend(KtAttribute::attested_key(binding.key(), binding.role(), !binding.status_sources().is_empty()));
         let fingerprint = binding.key().id()?.as_bytes().to_vec();
         let previous = published.iter().find(|published| {
             published.key_fingerprint == fingerprint && published.role == binding.role().kt_name()

@@ -315,9 +315,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
         }
         if record.revoked || entry.attributes.iter().any(|a|matches!(a,rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint==id.0 && b.revoked_at.is_some())) { return Err(denied()); }
-        entry.attributes.retain(
-            |a| !matches!(a,rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint==id.0),
-        );
+        entry.attributes.retain(|a| match a {
+            rtk_kt::KtAttribute::ExternalKeyRole(b) => b.key_fingerprint != id.0,
+            rtk_kt::KtAttribute::AttestedKey {key, ..} => key != binding.key(),
+            _ => true,
+        });
+        entry.attributes.extend(rtk_kt::KtAttribute::attested_key(binding.key(), binding.role(), true));
         let position: u64 = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
         entry.attributes.push(rtk_kt::KtAttribute::ExternalKeyRole(
             rtk_kt::ExternalKeyRoleBinding {
