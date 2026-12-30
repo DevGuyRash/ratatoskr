@@ -8212,6 +8212,240 @@
     }
   },
   {
+    "name": "backup_manage",
+    "description": "List supplied files in order and the authority copy, change protection or remove the authority copy. Use private transfers for all factors.",
+    "inputSchema": {
+      "$defs": {
+        "BackupManageRequest": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "const": "list",
+                  "type": "string"
+                },
+                "at_authority": {
+                  "type": "boolean"
+                },
+                "files": {
+                  "items": {
+                    "$ref": "#/$defs/TransferId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "action",
+                "files",
+                "at_authority"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "const": "change",
+                  "type": "string"
+                },
+                "backup": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Omit for the authority copy. Supply every current factor by private transfer."
+                },
+                "new_passphrase": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "new_prf": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "passphrase": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "prf": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "const": "remove",
+                  "type": "string"
+                },
+                "passphrase": {
+                  "$ref": "#/$defs/TransferId"
+                }
+              },
+              "required": [
+                "action",
+                "passphrase"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.backup.manage/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "list",
+              "type": "string"
+            },
+            "at_authority": {
+              "type": "boolean"
+            },
+            "files": {
+              "items": {
+                "$ref": "#/$defs/TransferId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "action",
+            "files",
+            "at_authority"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "change",
+              "type": "string"
+            },
+            "backup": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Omit for the authority copy. Supply every current factor by private transfer."
+            },
+            "new_passphrase": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "new_prf": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "passphrase": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "prf": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "remove",
+              "type": "string"
+            },
+            "passphrase": {
+              "$ref": "#/$defs/TransferId"
+            }
+          },
+          "required": [
+            "action",
+            "passphrase"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "pair",
     "description": "Pairing is unproven in this build; returns capability-absent.",
     "inputSchema": {

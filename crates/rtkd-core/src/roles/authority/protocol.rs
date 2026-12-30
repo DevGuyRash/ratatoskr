@@ -210,6 +210,7 @@ pub enum AuthorityResponse {
     Consistency(#[serde(with = "serde_bytes")] Vec<u8>),
     ExternalStatus(Box<ExternalStatus>),
     KeyBindings(Vec<rtk_authority::MonitoredBinding>),
+    BackupStatus(rtk_authority::BackupStatus),
     OpaqueMessage {
         login: Option<super::opaque::OpaqueLoginId>,
         #[serde(with = "serde_bytes")]
@@ -435,6 +436,7 @@ mod tests {
         let secret = vec![1; MAX_SECRET];
         let upload = Signed::sign(
             OpaqueRegistrationUpload {
+                previous: 0,
                 purpose: OpaquePurpose::BackupRetrieval,
                 principal,
                 device: DeviceId::from_bytes([2; 16]),

@@ -11079,6 +11079,20 @@
     },
     "schema": "cli.json.backup.restore/2"
   },
+  "backup.manage": {
+    "operation": "backup.manage",
+    "reply": {
+      "result": {
+        "backups": [],
+        "replacement": null,
+        "notices": [
+          "No backup at the authority."
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.backup.manage/1"
+  },
   "backup.read": {
     "operation": "backup.read",
     "reply": {

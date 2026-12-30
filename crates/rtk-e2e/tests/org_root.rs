@@ -1156,6 +1156,58 @@ async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_res
         assert_eq!(restored["spaces"], saved["spaces"]);
     };
     fetch(&home);
+    let list = ["backup", "list", "--at-authority"];
+    let old = home.done(&list);
+    assert_eq!(
+        old["backups"][0]["opens"],
+        serde_json::json!(["opaque-passphrase"])
+    );
+    let change = [
+        "backup",
+        "change",
+        "--at-authority",
+        "--passphrase-file",
+        "words",
+        "--new-passphrase-file",
+        "next",
+    ];
+    let remove = [
+        "backup",
+        "remove",
+        "--at-authority",
+        "--passphrase-file",
+        "words",
+    ];
+    let lost_reply = |member: &Member, args: &[&str]| {
+        let output = member
+            .command(args)
+            .env("RTK_FAILPOINTS", "backup.after_reply=error")
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["reply"]["outcome"], "outcome-unknown", "{reply}");
+        assert!(
+            reply["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("backup list")
+        );
+    };
+    let next_words = "harvest rose chamber meadow ridge summer";
+    let path = |name: &str| home.workspace.path().join(name);
+    std::fs::rename(path("words"), path("next")).unwrap();
+    phrase(&home, next_words);
+    assert_eq!(home.run(&change)["outcome"], "decrypt-failed");
+    assert_eq!(home.done(&list), old);
+    std::fs::rename(path("words"), path("new")).unwrap();
+    std::fs::rename(path("next"), path("words")).unwrap();
+    std::fs::rename(path("new"), path("next")).unwrap();
+    lost_reply(&home, &change);
+    let changed = home.done(&list);
+    assert_ne!(
+        changed["backups"][0]["version"],
+        old["backups"][0]["version"]
+    );
     home.stop();
     drop(home);
     running.stop().await;
@@ -1166,11 +1218,32 @@ async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_res
     let (proof, _) = recovered_with(&code, &request);
     new.done(&["enroll", "--recovery-proof", &proof]);
     assert_eq!(new.up(&provision)["result"]["principal"], principal);
+    assert_eq!(new.done(&list), changed);
     phrase(&new, words);
+    let restore = [
+        "backup",
+        "restore",
+        "--at-authority",
+        "--passphrase-file",
+        "words",
+    ];
+    assert_eq!(new.run(&restore)["outcome"], "decrypt-failed");
+    assert_eq!(new.run(&remove)["outcome"], "decrypt-failed");
+    std::fs::remove_file(new.workspace.path().join("words")).unwrap();
+    phrase(&new, next_words);
     fetch(&new);
+    lost_reply(&new, &remove);
+    assert_eq!(new.done(&list)["backups"], serde_json::json!([]));
+    assert_ne!(new.run(&restore)["status"], "completed");
     assert_eq!(enrolled_home(&org, &new, &principal), number);
     new.stop();
     restarted.stop().await;
+    let again = host(&org).await;
+    assert_eq!(new.up(&provision)["result"]["principal"], principal);
+    assert_eq!(new.done(&list)["backups"], serde_json::json!([]));
+    assert_ne!(new.run(&restore)["status"], "completed");
+    new.stop();
+    again.stop().await;
 }
 
 /// Only the host setup supplies the pins. Every invitation, approval and

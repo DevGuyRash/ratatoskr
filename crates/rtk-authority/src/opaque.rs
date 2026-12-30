@@ -58,6 +58,8 @@ pub struct OpaqueRegistrationUpload {
     pub purpose: OpaquePurpose,
     pub principal: PrincipalId,
     pub device: DeviceId,
+    /// Generation seen before starting a backup write. Zero for web records.
+    pub previous: u64,
     pub record_digest: [u8; 32],
     pub backup_digest: Option<[u8; 32]>,
     pub nonce: [u8; 16],
@@ -67,6 +69,27 @@ impl Statement for OpaqueRegistrationUpload {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.authority.opaque-upload", KeyClass::Device)
     }
+}
+
+/// Only an admitted device can inspect or retire its principal's backup (§4.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupControl {
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub expiry: Timestamp,
+    /// None reads the slot. A removal names the exact generation being retired.
+    pub remove: Option<u64>,
+}
+impl Statement for BackupControl {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.backup-control", KeyClass::Device)
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupStatus {
+    pub generation: u64,
+    pub present: bool,
 }
 
 #[cfg(feature = "opaque")]
@@ -91,6 +114,23 @@ mod server {
         encrypted_backup: Option<Vec<u8>>,
         version: [u8; 32],
     }
+
+    // The journal is append-only. Neither the OPAQUE verifier nor the file may remain
+    // recoverable from it with the long-lived authority storage key after removal.
+    #[derive(Serialize, Deserialize)]
+    struct SealedBackup {
+        public: rtk_crypto::X25519Public,
+        envelope: HpkeEnvelope,
+    }
+    fn backup_key(public: rtk_crypto::X25519Public) -> String {
+        let mut name = String::from("backup.");
+        for byte in public.to_bytes() {
+            use std::fmt::Write;
+            let _ = write!(name, "{byte:02x}");
+        }
+        name
+    }
+    const BACKUP_DOMAIN: &[u8] = b"ratatoskr.authority.backup-storage";
 
     /// Single-use, connection-owned exchange state. Drop it on disconnect/timeout. It cannot
     /// be cloned, serialized, or logged, and the finish handler consumes it even on failure.
@@ -202,6 +242,134 @@ mod server {
                 .submit(move || setup.registration_response(&request_bytes, &credential))?
                 .await??)
         }
+        // All backup writers hold the authority writer guard and finish the previous
+        // retirement before replacing this single durable cleanup record.
+        pub(crate) async fn finish_retirement(&self) -> Result<()> {
+            if let Some(public) = self
+                .db
+                .read::<rtk_crypto::X25519Public>(key("backup-retired", &())?)
+                .await?
+            {
+                let keys = self.keys.clone();
+                self.compute
+                    .submit(move || keys.remove(&backup_key(public)))?
+                    .await??;
+            }
+            Ok(())
+        }
+        async fn backup_status(&self, principal: PrincipalId) -> Result<BackupStatus> {
+            self.finish_retirement().await?;
+            Ok(self
+                .db
+                .read(key("backup-status", &principal)?)
+                .await?
+                .unwrap_or_default())
+        }
+        pub async fn control_backup(&self, request: Signed<BackupControl>) -> Result<BackupStatus> {
+            let r = &request.statement;
+            let tx = self.begin_write().await?;
+            self.registration_device(&request, r.principal, r.device, r.expiry)
+                .await?;
+            let status = self.backup_status(r.principal).await?;
+            let Some(previous) = r.remove else {
+                return Ok(status);
+            };
+            if !status.present || previous != status.generation {
+                return Err(Error::Refused(Outcome::CasConflict));
+            }
+            self.commit_backup(tx, r.principal, status, None).await
+        }
+        async fn commit_backup(
+            &self,
+            mut tx: Transaction,
+            principal: PrincipalId,
+            status: BackupStatus,
+            backup: Option<StoredOpaqueRecord>,
+        ) -> Result<BackupStatus> {
+            use crate::persistence::Change;
+            let storage = key(
+                "opaque-record",
+                &(principal, OpaquePurpose::BackupRetrieval),
+            )?;
+            let old: Option<SealedBackup> = self.db.read(storage).await?;
+            if status.present != old.is_some() {
+                return Err(Error::Refused(Outcome::JournalUnavailable));
+            }
+            let next = BackupStatus {
+                generation: status.generation.checked_add(1).ok_or_else(denied)?,
+                present: backup.is_some(),
+            };
+            if let Some(old) = old {
+                tx.changes.push(
+                    self.db
+                        .change(key("backup-retired", &())?, &old.public)
+                        .await?,
+                );
+            }
+            if let Some(record) = backup {
+                let keys = self.keys.clone();
+                let sealed = self
+                    .compute
+                    .submit(move || -> Result<_> {
+                        let secret = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng);
+                        let public = secret.public_key();
+                        let envelope = rtk_crypto::hpke_seal(
+                            &public,
+                            BACKUP_DOMAIN,
+                            principal.as_bytes(),
+                            &encode(&record)?,
+                        )?;
+                        keys.put_agreement_key(&backup_key(public), &secret)?;
+                        Ok(SealedBackup { public, envelope })
+                    })?
+                    .await??;
+                tx.changes.push(self.db.change(storage, &sealed).await?);
+            } else {
+                tx.changes.push(Change {
+                    key: storage,
+                    after: None,
+                });
+            }
+            tx.changes.push(
+                self.db
+                    .change(key("backup-status", &principal)?, &next)
+                    .await?,
+            );
+            let _guard = tx.writer_guard.take();
+            self.db.commit(tx).await?;
+            self.finish_retirement()
+                .await
+                .map_err(|_| Error::Refused(Outcome::OutcomeUnknown { reason: None }))?;
+            Ok(next)
+        }
+        async fn stored_record(
+            &self,
+            principal: PrincipalId,
+            purpose: OpaquePurpose,
+        ) -> Result<Option<StoredOpaqueRecord>> {
+            let storage = key("opaque-record", &(principal, purpose))?;
+            if purpose != OpaquePurpose::BackupRetrieval {
+                return self.db.read(storage).await;
+            }
+            let Some(blob) = self.db.read::<SealedBackup>(storage).await? else {
+                return Ok(None);
+            };
+            let keys = self.keys.clone();
+            self.compute
+                .submit(move || {
+                    let secret = keys
+                        .agreement_key(&backup_key(blob.public))?
+                        .ok_or_else(missing)?;
+                    let bytes = rtk_crypto::hpke_open(
+                        &secret,
+                        BACKUP_DOMAIN,
+                        principal.as_bytes(),
+                        &blob.envelope,
+                    )?;
+                    Ok(Some(crate::persistence::decode(&bytes)?))
+                })?
+                .await?
+        }
         pub async fn store_opaque_record(
             &self,
             authorization: Signed<OpaqueRegistrationUpload>,
@@ -256,12 +424,21 @@ mod server {
             if self.db.raw(nonce).await?.is_some() {
                 return Err(denied());
             }
+            tx.changes.push(self.db.change(nonce, &true).await?);
+            if a.purpose == OpaquePurpose::BackupRetrieval {
+                let status = self.backup_status(a.principal).await?;
+                if a.previous != status.generation {
+                    return Err(Error::Refused(Outcome::CasConflict));
+                }
+                self.commit_backup(tx, a.principal, status, Some(backup))
+                    .await?;
+                return Ok(());
+            }
             tx.changes.push(
                 self.db
                     .change(key("opaque-record", &(a.principal, a.purpose))?, &backup)
                     .await?,
             );
-            tx.changes.push(self.db.change(nonce, &true).await?);
             self.db.commit(tx).await
         }
         /// Start a login using the broker's opaque connection identity for quota accounting.
@@ -311,10 +488,7 @@ mod server {
                 *count += 1;
             }
             self.db.sync().await?;
-            let stored: Option<StoredOpaqueRecord> = self
-                .db
-                .read(key("opaque-record", &(principal, purpose))?)
-                .await?;
+            let stored: Option<StoredOpaqueRecord> = self.stored_record(principal, purpose).await?;
             let envelope: HpkeEnvelope = self
                 .db
                 .read(key("opaque-setup", &())?)
@@ -380,8 +554,7 @@ mod server {
                 return Err(missing());
             }
             let backup: StoredOpaqueRecord = self
-                .db
-                .read(key("opaque-record", &(login.principal, login.purpose))?)
+                .stored_record(login.principal, login.purpose)
                 .await?
                 .ok_or_else(missing)?;
             if Some(backup.version) != login.version {

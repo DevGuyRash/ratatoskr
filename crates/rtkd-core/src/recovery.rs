@@ -51,7 +51,7 @@ use zeroize::Zeroizing;
 const MAX_TEXT: usize = crate::device_handover::PAGE;
 const CODE_BYTES: usize = 16;
 /// A backup as `rtk backup create` or `rtk secret backup` hands it out.
-const MAX_BACKUP: u64 = 24 * 1024 * 1024;
+pub const MAX_BACKUP: u64 = 24 * 1024 * 1024;
 /// The admission a replacing device printed, beside its keys.
 const ADMISSION: &str = "recovery-admission.rce";
 /// How long a person has to find and type a code.
@@ -498,11 +498,7 @@ fn carried_backup(path: &Path) -> Result<Carried> {
     if bytes.len() as u64 > MAX_BACKUP {
         return Err(Error::malformed(what));
     }
-    let limits = rtk_codec::Limits {
-        max_size: bytes.len(),
-        ..rtk_codec::Limits::DEFAULT
-    };
-    match rtk_codec::from_slice_with_limits(&bytes, limits) {
+    match crate::ops::parse_backup(&bytes) {
         Ok(envelope) => Ok(Carried::Endpoint(Box::new(envelope))),
         Err(_) => {
             printed(&bytes, "backup", what).map(|custody| Carried::Custody(Box::new(custody)))

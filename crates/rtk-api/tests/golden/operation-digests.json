@@ -149,6 +149,12 @@
     "response": "33de458d89eadc022d61c062147d31374280bec4bba1acf94453082417fe51b0",
     "schema": "cli.json.backup.create/2"
   },
+  "backup.manage": {
+    "outcomes": "cdfc26df96f1be4dc5263058270f19ad3a3c371b8b72171896b47d293cd7da91",
+    "request": "a3e9f976824089d09316d26cb3dc2b1f87fe7b6971ceb4e8d139d63488006b12",
+    "response": "ba58518175a17751536d9d5672fda5bccba25b2d8fd3f07283466accfc0a80db",
+    "schema": "cli.json.backup.manage/1"
+  },
   "backup.read": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "56df13cad321c1c838e1a6ffce1eb0b5994fc9fbfe9d5f384257148d0a1bff7c",

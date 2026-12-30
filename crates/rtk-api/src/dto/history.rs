@@ -281,3 +281,40 @@ pub struct SentIntroductionView {
     /// whether it joined, or that it refused to, and how it is taken out.
     pub notice: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BackupManageRequest {
+    List {
+        files: Vec<TransferId>,
+        at_authority: bool,
+    },
+    Change {
+        /// Omit for the authority copy. Supply every current factor by private transfer.
+        backup: Option<TransferId>,
+        passphrase: Option<TransferId>,
+        prf: Option<TransferId>,
+        new_passphrase: Option<TransferId>,
+        new_prf: Option<TransferId>,
+    },
+    Remove {
+        passphrase: TransferId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupEntry {
+    pub at_authority: bool,
+    pub version: String,
+    pub opens: Vec<String>,
+    pub recovery_key: Option<String>,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expires: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupManageView {
+    pub backups: Vec<BackupEntry>,
+    pub replacement: Option<CompletedTransfer>,
+    pub notices: Vec<String>,
+}

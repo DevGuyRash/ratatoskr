@@ -292,6 +292,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::BackupCreate(args) => unary::<ops::BackupCreate>(client, args),
         Request::BackupRestore(args) => unary::<ops::BackupRestore>(client, args),
         Request::BackupRead(args) => unary::<ops::BackupRead>(client, args),
+        Request::BackupManage(args) => unary::<ops::BackupManage>(client, args),
         Request::DirectorySearch(args) => unary::<ops::DirectorySearch>(client, args),
         Request::HandleResolve(args) => unary::<ops::HandleResolve>(client, args),
     }

@@ -1079,6 +1079,7 @@ async fn probe_n4_existence_oracle_under_saturation() {
     a.store_opaque_record(
         Signed::sign(
             OpaqueRegistrationUpload {
+                previous: 0,
                 principal,
                 device,
                 purpose,

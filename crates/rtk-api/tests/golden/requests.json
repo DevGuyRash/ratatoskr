@@ -163,6 +163,11 @@
     "at_authority": false,
     "expires": 5000
   },
+  "backup.manage": {
+    "action": "list",
+    "files": [],
+    "at_authority": true
+  },
   "backup.read": {
     "after": null,
     "limit": 16

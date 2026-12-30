@@ -1564,6 +1564,41 @@ simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => Egres
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {
+    /// Inspect local files in order (repeat --backup) and/or the 960 KiB authority slot.
+    List {
+        #[arg(long, required_unless_present = "at_authority")]
+        backup: Vec<PathBuf>,
+        #[arg(long)]
+        at_authority: bool,
+    },
+    /// Replace one backup in place. Supply every current factor and at least one new one.
+    /// Other copies keep their old keys.
+    Change {
+        #[arg(long, required_unless_present = "at_authority")]
+        backup: Option<PathBuf>,
+        #[arg(long, conflicts_with = "backup", requires = "passphrase_file")]
+        at_authority: bool,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        #[arg(long)]
+        passkey: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "passphrase_file",
+            required_unless_present = "new_passkey"
+        )]
+        new_passphrase_file: Option<PathBuf>,
+        /// Create a fresh credential after using the old one. Keep this file.
+        #[arg(long, requires = "passkey")]
+        new_passkey: Option<PathBuf>,
+    },
+    /// Remove the authority copy and its verifier. Other copies remain readable.
+    Remove {
+        #[arg(long, required = true)]
+        at_authority: bool,
+        #[arg(long)]
+        passphrase_file: PathBuf,
+    },
     /// Back up contacts, consent and verification state, and history when asked to. Your recovery
     /// code opens it.
     Create {
@@ -1615,6 +1650,65 @@ pub enum BackupCommand {
     Read(JsonArgs),
 }
 
+fn backup_file(path: PathBuf) -> PathBuf {
+    if path.is_dir() {
+        path.join("000001.rtk")
+    } else {
+        path
+    }
+}
+
+fn read_backup(path: &Path) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
+    let meta = path
+        .symlink_metadata()
+        .map_err(|_| SurfaceError::TargetUnavailable)?;
+    if !meta.is_file() {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    let max = rtkd_core::recovery::MAX_BACKUP;
+    std::fs::File::open(path)
+        .and_then(|f| f.take(max + 1).read_to_end(&mut bytes))
+        .map_err(|_| SurfaceError::TargetUnavailable)?;
+    if bytes.len() as u64 > max {
+        return Err(SurfaceError::Malformed);
+    }
+    Ok(bytes)
+}
+
+async fn replace_backup(
+    client: &SurfaceClient,
+    path: &Path,
+    original: &[u8],
+    transfer: CompletedTransfer,
+    timeout: Duration,
+) -> Result<(), Outcome> {
+    let failed = |_| Outcome::TargetUnavailable;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
+    let mut writer = tokio::fs::File::from_std(temp.reopen().map_err(failed)?);
+    crate::transfer::download(client, transfer.upload, transfer.size, timeout, &mut writer).await?;
+    writer.sync_all().await.map_err(failed)?;
+    drop(writer);
+    // Two changes may finish in either order. Check the bytes under an exclusive
+    // lock on the old file immediately before publishing the replacement.
+    let lock = std::fs::File::open(path).map_err(failed)?;
+    lock.try_lock().map_err(|_| Outcome::CasConflict)?;
+    if read_backup(path).map_err(|e| e.outcome())?.as_slice() != original {
+        return Err(Outcome::CasConflict);
+    }
+    rtk_env::failpoint!("backup.before_replace").map_err(|_| Outcome::Failed)?;
+    temp.persist(path).map_err(|_| Outcome::TargetUnavailable)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| Outcome::OutcomeUnknown { reason: None })?;
+    Ok(())
+}
+
 fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError> {
     // What opens a backup reaches the daemon as a private transfer, never as an argument.
     let stage = |source| crate::transfer::Upload {
@@ -1644,6 +1738,100 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         Ok(invocation)
     };
     match command {
+        BackupCommand::List {
+            backup,
+            at_authority,
+        } => {
+            let uploads: Vec<_> = backup
+                .into_iter()
+                .map(|path| stage(crate::transfer::Source::File(backup_file(path))))
+                .collect();
+            let request = BackupManageRequest::List {
+                files: uploads.iter().map(|u| u.id).collect(),
+                at_authority,
+            };
+            encode(
+                OperationId::BackupManage,
+                serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
+                uploads,
+                None,
+            )
+        }
+        BackupCommand::Remove {
+            passphrase_file, ..
+        } => {
+            let upload = private(&passphrase_file)?;
+            let request = BackupManageRequest::Remove {
+                passphrase: upload.id,
+            };
+            encode(
+                OperationId::BackupManage,
+                serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
+                vec![upload],
+                None,
+            )
+        }
+        BackupCommand::Change {
+            backup,
+            passphrase_file,
+            passkey,
+            new_passphrase_file,
+            new_passkey,
+            ..
+        } => {
+            let path = backup.map(backup_file);
+            let file = path
+                .as_deref()
+                .map(read_backup)
+                .transpose()?
+                .map(|b| stage(crate::transfer::Source::Bytes(b)));
+            let phrase = passphrase_file.as_deref().map(private).transpose()?;
+            let next = new_passphrase_file.as_deref().map(private).transpose()?;
+            let key = passkey
+                .as_deref()
+                .map(|p| authenticator(p, false))
+                .transpose()?;
+            if new_passkey.is_some() {
+                use std::io::IsTerminal;
+                eprintln!(
+                    "Use the key for the new credential now. Keep both credential files until you verify the replacement."
+                );
+                if io::stdin().is_terminal() {
+                    eprintln!("Plug in only the new key, then press Enter.");
+                    let mut line = String::new();
+                    if io::stdin()
+                        .read_line(&mut line)
+                        .map_err(|_| SurfaceError::TargetUnavailable)?
+                        == 0
+                    {
+                        return Err(SurfaceError::TargetUnavailable);
+                    }
+                }
+            }
+            let new_key = new_passkey
+                .as_deref()
+                .map(|p| authenticator(p, true))
+                .transpose()?;
+            let request = BackupManageRequest::Change {
+                backup: file.as_ref().map(|u| u.id),
+                passphrase: phrase.as_ref().map(|u| u.id),
+                prf: key.as_ref().map(|u| u.id),
+                new_passphrase: next.as_ref().map(|u| u.id),
+                new_prf: new_key.as_ref().map(|u| u.id),
+            };
+            let uploads = [file, phrase, key, next, new_key]
+                .into_iter()
+                .flatten()
+                .collect();
+            let mut invocation = encode(
+                OperationId::BackupManage,
+                serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
+                uploads,
+                None,
+            )?;
+            invocation.replace_backup = path;
+            Ok(invocation)
+        }
         BackupCommand::Create {
             recovery_key,
             space,
@@ -1692,14 +1880,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             passkey,
         } => {
             // `create` writes into a new directory, so that directory names its file too.
-            let backup = backup.map(|path| {
-                let file = if path.is_dir() {
-                    path.join("000001.rtk")
-                } else {
-                    path
-                };
-                stage(crate::transfer::Source::File(file))
-            });
+            let backup = backup.map(|path| stage(crate::transfer::Source::File(backup_file(path))));
             let (key, upload) = match (key_file, passphrase_file) {
                 (Some(path), None) => {
                     let upload = private(&path)?;
@@ -3888,6 +4069,9 @@ fn operation_hint(command: &Command) -> OperationId {
             BackupCommand::Create { .. } => OperationId::BackupCreate,
             BackupCommand::Restore { .. } => OperationId::BackupRestore,
             BackupCommand::Read(_) => OperationId::BackupRead,
+            BackupCommand::List { .. }
+            | BackupCommand::Change { .. }
+            | BackupCommand::Remove { .. } => OperationId::BackupManage,
         },
         Command::Handle { command } => command.request().0,
         Command::Reputation { command } => command.request().0,
@@ -5503,6 +5687,12 @@ where
         stop = crate::Stop::listen().ok();
     }
     let begun = std::time::Instant::now();
+    let authority_change = operation == OperationId::BackupManage
+        && matches!(
+            serde_json::from_slice::<BackupManageRequest>(&invocation.arguments),
+            Ok(BackupManageRequest::Remove { .. }
+                | BackupManageRequest::Change { backup: None, .. })
+        );
     let bodies = loop {
         let call = async {
             if paste {
@@ -5564,6 +5754,9 @@ where
                 continue;
             }
         }
+        if authority_change && rtk_env::failpoint!("backup.after_reply").is_err() {
+            break Err(SurfaceError::OutcomeUnknown);
+        }
         // Only the daemon knows whose link it is. It has sent nothing yet (§18.7).
         if operation == OperationId::Join
             && let Ok(body) = &result
@@ -5615,7 +5808,18 @@ where
                 ),
                 _ => error.to_string(),
             };
-            let value = reported(operation, error.outcome(), Some(&reason));
+            let value = if authority_change {
+                reported(
+                    operation,
+                    Outcome::OutcomeUnknown { reason: None },
+                    Some(
+                        "the authority may have committed the change. Run rtk backup list --at-authority before trying again",
+                    ),
+                )
+            } else {
+                reported(operation, error.outcome(), Some(&reason))
+            };
+
             emit_line(render(&value, cli.json));
             if let Some(lease) = lease {
                 lease.shutdown().await;
@@ -5718,6 +5922,37 @@ where
                 Err(error) => {
                     value = reported(operation, error.outcome(), Some("custodian ingestion"))
                 }
+            }
+        }
+        if let Some(path) = invocation.replace_backup.as_deref()
+            && value["reply"]["status"] == "completed"
+        {
+            let transfer = serde_json::from_value::<CompletedTransfer>(
+                value["reply"]["result"]["replacement"].take(),
+            );
+            let outcome = match (invocation.uploads.first().map(|u| &u.source), transfer) {
+                (Some(crate::transfer::Source::Bytes(original)), Ok(transfer)) => {
+                    let id = transfer.upload;
+                    let result =
+                        replace_backup(&client, path, original, transfer, call_timeout).await;
+                    crate::transfer::discard(&client, id, call_timeout).await;
+                    result
+                }
+                _ => Err(Outcome::Malformed),
+            };
+            if let Err(error) = outcome {
+                let reason = match error {
+                    Outcome::OutcomeUnknown { .. } => {
+                        "the replacement was published but durability is uncertain. Check the file with rtk backup list --backup before trying again"
+                    }
+                    Outcome::CasConflict => {
+                        "the file is busy or changed. This command did not replace it"
+                    }
+                    _ => {
+                        "the replacement could not be saved. This command did not replace the original"
+                    }
+                };
+                value = reported(operation, error, Some(reason));
             }
         }
         let mut shown = false;

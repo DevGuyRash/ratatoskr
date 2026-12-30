@@ -997,6 +997,7 @@ pub struct Invocation {
     /// The terms of `rtk invite SPACE --link`, told again with the link's URL.
     pub(crate) invited: Option<invite_link::Told>,
     pub(crate) bundle_output: Option<PathBuf>,
+    pub(crate) replace_backup: Option<PathBuf>,
     /// The program of a delegate this command stays with until it has ended.
     pub(crate) delegate_program: Option<Vec<String>>,
 }
@@ -1019,6 +1020,7 @@ impl Invocation {
             passphrase: None,
             invited: None,
             bundle_output: None,
+            replace_backup: None,
             delegate_program: None,
         }
     }

@@ -398,6 +398,23 @@ With a FIDO2 security key that supports hmac-secret, run `rtk backup create --pa
 
 With a supervised organization authority and OPAQUE enabled, `rtk backup create --at-authority --passphrase-file FILE --output-dir DIR` keeps a local file and replaces the authority's copy. The remote copy is limited to 960 KiB including encryption. History requires permission to export to the host in each affected space. After enrolling or recovering the same identity elsewhere, use `rtk backup restore --at-authority --passphrase-file FILE`. Only the local device reads the passphrase. The host holds an OPAQUE record and can test guesses offline, so choose a strong passphrase. This is a host path. It grants no broker access and does not replace identity recovery. System installations still create recovery-code-only backups.
 
+### Find, change or remove a personal backup
+
+Run `rtk backup list --backup DIR --backup OTHER.rtk --at-authority`. Name the files or directories you want to check, up to 64, in the order you want them listed. Omit either kind of location to check just the other. Files can be carried away, so the daemon has no complete directory of your copies. A file's version is its digest. The command shows what the header says opens it, the recovery key identifier where known and the expiry. Opening it verifies the contents. The authority holds one version per identity. Its increasing version number and the need for the OPAQUE passphrase are visible before opening it. Expiry is inside.
+
+| What to change | Command |
+|---|---|
+| Local passphrase | `rtk backup change --backup DIR --passphrase-file OLD --new-passphrase-file NEW` |
+| Local passkey | `rtk backup change --backup DIR --passkey CREDENTIAL --new-passkey NEW-CREDENTIAL` |
+| Authority passphrase | `rtk backup change --at-authority --passphrase-file OLD --new-passphrase-file NEW` |
+| Remove the authority copy | `rtk backup remove --at-authority --passphrase-file CURRENT` |
+
+Use private files for passphrases. With both factors on a file, give both current options so the unchanged factor can be kept. Use a new credential filename and keep both files until you verify the change. A change encrypts the same contents under a fresh key and preserves the expiry and original recovery recipient. It changes only the named copy. To remove a local copy, delete the file. Anyone with an older copy and its original credentials can still open that copy.
+
+If interrupted, run the same list command and compare versions before retrying. A local change publishes a complete file in one rename. An authority change replaces the verifier and backup together. A conflict means another revision won. After an unknown outcome, a new version alone cannot tell you who wrote it. Verify it with the intended credentials. A successful empty authority listing confirms removal. The authority destroys the key that protects that version and its verifier in the journal, finishing interrupted cleanup on restart or the next check. Old server snapshots taken with their keys and copies kept elsewhere are outside that guarantee.
+
+The daemon operation is `backup.manage` with `action` set to `list`, `change` or `remove`. Use caller-owned private transfers for files, passphrases and passkey outputs. For a local change, download `replacement` and publish it only if the original file is unchanged. Managed agent tokens cannot administer backups. A system installation refuses changes and removal through this interface.
+
 This device knows what your code seals to where the code was made here. Otherwise, and after the code was replaced, it asks once: run `rtkd recovery backup-key --principal PRINCIPAL` on a device of your own, type the code, and give the `recovery_key` it prints as `--recovery-key`. `rtkd device finish`, `rtkd recovery use` and `settle` print it too, once you wrote their code down. It is public and opens nothing. A key that is not the word of the code in force is refused, so an agent cannot have your backup sealed to somebody else. While a recovery is contested no code gets a backup.
 
 To restore, carry the backup to a device of your own that hosts no agent and run `rtkd recovery open-backup --backup DIR --key-file KEY`. Type the code that was in force when the backup was made; it works also after it was used up. So when a code is replaced, make a new backup, and then destroy the old code and the old backups together: whoever has both can read them. It writes the key of that one backup. Carry it to the machine that restores, run `rtk backup restore --backup DIR --key-file KEY`, and delete it. With a passphrase, `--passphrase-file FILE` takes the place of both steps.

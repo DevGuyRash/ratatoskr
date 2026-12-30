@@ -5,16 +5,15 @@
 //! into the recovery client ([`crate::recovery`]).
 use super::*;
 use rtk_api::dto::{
-    BackupCreateRequest, BackupHistory, BackupHistoryView, BackupKey, BackupOmission,
-    BackupOmittedView, BackupReadRequest, BackupRestoreRequest, BackupRestoreView, BackupSpaceView,
-    BackupView, CompletedTransfer,
+    BackupCreateRequest, BackupEntry, BackupHistory, BackupHistoryView, BackupKey,
+    BackupManageRequest, BackupManageView, BackupOmission, BackupOmittedView, BackupReadRequest,
+    BackupRestoreRequest, BackupRestoreView, BackupSpaceView, BackupView, CompletedTransfer,
 };
 use rtk_sdk::{BackupEnvelope, BackupPlan, SpaceContents};
 use rtk_types::SpaceId;
 use std::time::Duration;
 
-/// A backup's ciphertext holds at most 16 MiB of content; its plan and key wraps add little.
-const MAX_BACKUP: u64 = 24 * 1024 * 1024;
+use crate::recovery::MAX_BACKUP;
 const MAX_PASSPHRASE: u64 = 4096;
 /// PRD §7.9 and §8.10, stated with every backup.
 const EXPIRY_NOTICE: &str =
@@ -34,10 +33,28 @@ pub(super) async fn dispatch(
         Request::BackupRestore(input) => {
             crate::api::completed(operation, restore(input, &context).await?)
         }
+        Request::BackupManage(input) => {
+            crate::api::completed(operation, manage(input, &context).await?)
+        }
         Request::BackupRead(input) => {
             crate::api::completed(operation, read(input, &context).await?)
         }
         _ => Err(Error::malformed("backup operation mismatch")),
+    }
+}
+
+fn system_install(context: &DispatchContext) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        matches!(
+            context.custodian,
+            Some(crate::custody::CustodianPeer::Service(_))
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = context;
+        false
     }
 }
 
@@ -54,13 +71,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     }
     // Whoever asks names the passphrase or supplies a wrapping key. On a system install that may be an agent of the operator's
     // account, so only the person's recovery code opens a backup of it (§7.9, §17.5).
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let installed = matches!(
-        context.custodian,
-        Some(crate::custody::CustodianPeer::Service(_))
-    );
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let installed = false;
+    let installed = system_install(context);
     if installed && (input.passphrase.is_some() || input.prf.is_some()) {
         return Err(Error::absent(
             "a system install seals a backup to your recovery code alone, because your agents could supply their own passphrase or wrapping key",
@@ -68,6 +79,14 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     }
     let endpoint = context.endpoint()?;
     let sdk = endpoint.endpoint();
+    #[cfg(feature = "opaque")]
+    let previous = if input.at_authority {
+        crate::roles::enrollment::backup::control(&endpoint, None)
+            .await?
+            .generation
+    } else {
+        0
+    };
     let (recovery, opens) = match recipient(&endpoint, input.recovery_key).await? {
         Ok(key) => (
             Some(key),
@@ -168,7 +187,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     let bytes = rtk_codec::to_vec(&envelope).map_err(domain)?;
     #[cfg(feature = "opaque")]
     if let Some(phrase) = remote {
-        crate::roles::enrollment::backup::store(&endpoint, phrase, &bytes).await?;
+        crate::roles::enrollment::backup::store(&endpoint, phrase, &bytes, previous).await?;
         notices.push(format!("{}. The authority can test guesses offline. This replaces your previous authority backup.", rtk_authority::OPAQUE_HOST_PATH));
     }
     let size = bytes.len() as u64;
@@ -254,12 +273,7 @@ async fn restore(
             ));
         }
     };
-    let limits = rtk_codec::Limits {
-        max_size: bytes.len(),
-        ..rtk_codec::Limits::DEFAULT
-    };
-    let envelope: BackupEnvelope = rtk_codec::from_slice_with_limits(&bytes, limits)
-        .map_err(|_| Error::malformed("endpoint backup"))?;
+    let envelope = parse_backup(&bytes)?;
     let opened = match input.key {
         BackupKey::Passkey { upload } => {
             sdk.open_backup_with_prf(envelope, passkey(context, upload).await?)
@@ -391,4 +405,225 @@ pub(super) async fn declare(
         .await
         .map_err(domain)?;
     Ok(())
+}
+
+pub(crate) fn parse_backup(bytes: &[u8]) -> Result<BackupEnvelope> {
+    let limits = rtk_codec::Limits {
+        max_size: bytes.len(),
+        max_seq_len: bytes.len(),
+        ..rtk_codec::Limits::DEFAULT
+    };
+    rtk_codec::from_slice_with_limits(bytes, limits)
+        .map_err(|_| Error::malformed("endpoint backup"))
+}
+
+fn local_entry(envelope: &BackupEnvelope, bytes: &[u8]) -> BackupEntry {
+    let mut opens = Vec::new();
+    if envelope.recovery_wrap.is_some() {
+        opens.push("recovery-code".into());
+    }
+    if envelope.passphrase_wrap.is_some() {
+        opens.push("passphrase".into());
+    }
+    if envelope.prf_wrap.is_some() {
+        opens.push("passkey".into());
+    }
+    BackupEntry {
+        at_authority: false,
+        version: data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(bytes)),
+        opens,
+        recovery_key: envelope
+            .plan
+            .recovery
+            .as_ref()
+            .map(crate::recovery::backup_key_name),
+        expires: Some(envelope.expires()),
+    }
+}
+
+#[cfg(feature = "opaque")]
+fn authority_entry(version: u64) -> BackupEntry {
+    BackupEntry {
+        at_authority: true,
+        version: version.to_string(),
+        opens: vec!["opaque-passphrase".into()],
+        recovery_key: None,
+        expires: None,
+    }
+}
+
+async fn manage(input: BackupManageRequest, context: &DispatchContext) -> Result<BackupManageView> {
+    #[cfg(feature = "opaque")]
+    use crate::roles::enrollment::backup as remote;
+    let endpoint = context.endpoint()?;
+    let mut view = BackupManageView {
+        backups: vec![],
+        notices: vec![],
+        replacement: None,
+    };
+    if system_install(context) && !matches!(input, BackupManageRequest::List { .. }) {
+        return Err(Error::denied(
+            "only recovery-code backups are managed on a system installation",
+        ));
+    }
+    match input {
+        BackupManageRequest::List {
+            files,
+            at_authority,
+        } => {
+            if files.len() > 64 || files.is_empty() && !at_authority {
+                return Err(Error::malformed(
+                    "name up to 64 local backups or use --at-authority",
+                ));
+            }
+            if !files.is_empty() {
+                view.notices.push("Files in the order supplied. These headers are unverified until opened. A passkey needs its credential file.".into());
+            }
+            for file in files {
+                let bytes = super::transfer::read_completed(context, file, MAX_BACKUP).await?;
+                view.backups
+                    .push(local_entry(&parse_backup(&bytes)?, &bytes));
+            }
+            if at_authority {
+                #[cfg(not(feature = "opaque"))]
+                return Err(Error::absent("OPAQUE backup retrieval"));
+                #[cfg(feature = "opaque")]
+                {
+                    let status = remote::control(&endpoint, None).await?;
+                    if status.present {
+                        view.backups.push(authority_entry(status.generation));
+                        view.notices.push("Authority copy (960 KiB maximum including encryption). The host can test guesses offline. The expiry is inside the encrypted file.".into());
+                    } else {
+                        view.notices.push("No backup at the authority.".into());
+                    }
+                }
+            }
+        }
+        BackupManageRequest::Remove { passphrase: upload } => {
+            #[cfg(not(feature = "opaque"))]
+            {
+                let _ = upload;
+                return Err(Error::absent("OPAQUE backup retrieval"));
+            }
+            #[cfg(feature = "opaque")]
+            {
+                let status = remote::control(&endpoint, None).await?;
+                if !status.present {
+                    return Err(Error::refused(
+                        Outcome::NotFound,
+                        "no backup at the authority",
+                    ));
+                }
+                remote::fetch(&endpoint, passphrase(context, upload).await?).await?;
+                remote::control(&endpoint, Some(status.generation)).await?;
+                view.notices.push("Removed the authority backup and retired its journal key. Existing copies, including older server snapshots with their keys, are unaffected.".into());
+            }
+        }
+        BackupManageRequest::Change {
+            backup,
+            passphrase: current,
+            prf,
+            new_passphrase,
+            new_prf,
+        } => {
+            let phrase = match current {
+                Some(id) => Some(passphrase(context, id).await?),
+                None => None,
+            };
+            #[cfg(feature = "opaque")]
+            let mut previous = 0;
+            let (bytes, phrase) = if let Some(file) = backup {
+                (
+                    super::transfer::read_completed(context, file, MAX_BACKUP).await?,
+                    phrase,
+                )
+            } else {
+                #[cfg(not(feature = "opaque"))]
+                return Err(Error::absent("OPAQUE backup retrieval"));
+                #[cfg(feature = "opaque")]
+                {
+                    let old = phrase.ok_or(Error::malformed(
+                        "the authority backup needs its current passphrase",
+                    ))?;
+                    let status = remote::control(&endpoint, None).await?;
+                    if !status.present {
+                        return Err(Error::refused(
+                            Outcome::NotFound,
+                            "no backup at the authority",
+                        ));
+                    }
+                    previous = status.generation;
+                    let (bytes, old) = remote::fetch(&endpoint, old).await?;
+                    (bytes, Some(old))
+                }
+            };
+            let envelope = parse_backup(&bytes)?;
+            if envelope.prf_wrap.is_some() != prf.is_some()
+                || envelope.passphrase_wrap.is_some() != current.is_some()
+            {
+                return Err(Error::malformed(
+                    "supply all current factors: --passphrase-file for a passphrase and --passkey for a passkey",
+                ));
+            }
+            let old_key = match prf {
+                Some(id) => Some(passkey(context, id).await?),
+                None => None,
+            };
+            let new_key = match new_prf {
+                Some(id) => Some(passkey(context, id).await?),
+                None => None,
+            };
+            let next = match new_passphrase {
+                Some(id) => {
+                    let value = passphrase(context, id).await?;
+                    if let Some(warning) = value.weakness_warning() {
+                        view.notices.push(warning.to_owned());
+                    }
+                    Some(value)
+                }
+                None => None,
+            };
+            #[cfg(feature = "opaque")]
+            let remote_phrase = next
+                .as_ref()
+                .or(phrase.as_ref())
+                .filter(|_| backup.is_none())
+                .map(|p| rtk_crypto::Passphrase::new(p.expose_secret().to_owned()));
+            let changed = endpoint
+                .endpoint()
+                .change_backup(envelope, phrase, old_key, next, new_key)
+                .await
+                .map_err(|error| match error.outcome() {
+                    Outcome::Malformed => Error::malformed(
+                        "choose a different value for an existing passphrase or passkey",
+                    ),
+                    Outcome::DecryptFailed => Error::refused(
+                        Outcome::DecryptFailed,
+                        "a current passphrase or passkey did not open this backup",
+                    ),
+                    _ => domain(error),
+                })?;
+            let bytes = rtk_codec::to_vec(&changed).map_err(domain)?;
+            if backup.is_some() {
+                let upload = super::transfer::stage_bytes(context, &bytes).await?;
+                view.replacement = Some(CompletedTransfer {
+                    upload,
+                    size: bytes.len() as u64,
+                    complete: true,
+                });
+                view.backups.push(local_entry(&changed, &bytes));
+            }
+            #[cfg(feature = "opaque")]
+            if let Some(phrase) = remote_phrase {
+                remote::store(&endpoint, phrase, &bytes, previous).await?;
+                view.backups
+                    .push(authority_entry(previous.saturating_add(1)));
+                view.notices.push(
+                    "The authority copy was replaced. The host can test guesses offline.".into(),
+                );
+            }
+            view.notices.push("Other copies still open with their original keys. Keep the new credential file with a changed passkey.".into());
+        }
+    }
+    Ok(view)
 }

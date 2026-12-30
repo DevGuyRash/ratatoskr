@@ -1548,6 +1548,39 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
             .contains("worth keeping too")
     );
 
+    let inventory = new.done(&[
+        "backup",
+        "list",
+        "--backup",
+        "../../carried",
+        "--backup",
+        "../../by-key.rtk",
+    ]);
+    let entries = inventory["backups"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["opens"], json!(["recovery-code", "passphrase"]));
+    assert_eq!(entries[1]["opens"], json!(["recovery-code", "passkey"]));
+    let changed = passkey(
+        &new,
+        &key,
+        &[
+            "change",
+            "--backup",
+            "by-key.rtk",
+            "--new-passkey",
+            "second",
+        ],
+    );
+    assert_eq!(changed["reply"]["status"], "completed", "{changed}");
+    assert_ne!(passkey(&new, &key, &args)["reply"]["status"], "completed");
+    std::fs::rename(
+        new.disk.path().join("second"),
+        new.disk.path().join("credential"),
+    )
+    .unwrap();
+    let by_key = passkey(&new, &key, &args);
+    assert_eq!(by_key["reply"]["result"]["messages"], 2, "{by_key}");
+
     let restored = new.done(&[
         "backup",
         "restore",
@@ -1559,6 +1592,45 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
     assert_eq!(restored["messages"], 2, "{restored}");
     assert_eq!(of(&restored, &kept)["messages"], 2, "{restored}");
     assert_eq!(of(&restored, &burning)["omitted"], burnt, "{restored}");
+    let next_phrase = new.disk.path().join("next");
+    std::fs::copy(new.disk.path().join("passphrase"), &next_phrase).unwrap();
+    std::fs::write(next_phrase, "a new phrase for this copy only").unwrap();
+    let change = [
+        "backup",
+        "change",
+        "--backup",
+        "../../carried",
+        "--passphrase-file",
+        "../../passphrase",
+        "--new-passphrase-file",
+        "../../next",
+    ];
+    let original = new.disk.path().join("carried/000001.rtk");
+    let before = std::fs::read(&original).unwrap();
+    let stopped = new
+        .command(rtk())
+        .current_dir(new.disk.path().join("work/first"))
+        .args(["--json", "--state-dir"])
+        .arg(&new.state)
+        .args(change)
+        .env("RTK_FAILPOINTS", "backup.before_replace=error")
+        .output()
+        .unwrap();
+    assert!(!stopped.status.success());
+    assert_eq!(std::fs::read(&original).unwrap(), before);
+    new.done(&change);
+    assert_ne!(std::fs::read(&original).unwrap(), before);
+    let mut restore = [
+        "backup",
+        "restore",
+        "--backup",
+        "../../carried",
+        "--passphrase-file",
+        "../../passphrase",
+    ];
+    assert_eq!(new.rtk(&restore)["reply"]["outcome"], "decrypt-failed");
+    restore[5] = "../../next";
+    assert_eq!(new.done(&restore)["messages"], 2);
     let read = new
         .done(&["backup", "read", "--args", r#"{"limit":16}"#])
         .to_string();
