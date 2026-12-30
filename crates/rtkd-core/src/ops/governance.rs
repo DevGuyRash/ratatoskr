@@ -423,7 +423,7 @@ pub(super) async fn dispatch(
                         .into_iter()
                         .map(|(role, version)| rtk_api::dto::HeldRoleView { role, version })
                         .collect(),
-                    grants: view.grants.into_iter().map(grant_view).collect(),
+                    grants: view.grants.into_iter().filter_map(grant_view).collect(),
                     stated: stated(view.rules, endpoint.endpoint().now()),
                     decision: view.decision.map(|(operation, outcome)| {
                         rtk_api::dto::AuthorityDecisionView {
@@ -812,21 +812,22 @@ fn role_view(role: rtk_sdk::RoleRecord) -> Result<rtk_api::dto::RoleView> {
     })
 }
 
-fn grant_view(grant: rtk_policy::ScopedGrant) -> rtk_api::dto::ScopedGrantView {
+fn grant_view(grant: rtk_policy::ScopedGrant) -> Option<rtk_api::dto::ScopedGrantView> {
     let (thread, operation) = match grant.target {
+        rtk_policy::GrantTarget::TemplatePublisher { .. } => return None,
         rtk_policy::GrantTarget::Space(_) => (None, None),
         rtk_policy::GrantTarget::Thread(_, thread) => (Some(thread), None),
         rtk_policy::GrantTarget::Operation { op, .. } => (None, Some(op)),
         rtk_policy::GrantTarget::OperationThread { thread, op, .. } => (Some(thread), Some(op)),
     };
-    rtk_api::dto::ScopedGrantView {
+    Some(rtk_api::dto::ScopedGrantView {
         right: grant.right,
         thread,
         operation,
         issued_at: grant.issued_at,
         expiry: grant.expiry,
         authority_generation: grant.authority_generation,
-    }
+    })
 }
 
 async fn role_write(

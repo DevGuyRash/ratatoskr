@@ -376,6 +376,21 @@ pub struct TemplateRequest {
     pub template: CapabilityId,
 }
 
+/// Who vouches for a template (PRD §6.15).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "by", rename_all = "kebab-case")]
+pub enum TemplateSource {
+    /// Built into this program, whose release and its signers' signatures were verified here.
+    Release,
+    /// Built into this program, whose release was not verified here.
+    Program,
+    /// Signed by an organization's root key.
+    Organization {
+        #[schemars(with = "Via<OrgId>")]
+        org: OrgId,
+    },
+}
+
 /// Visible template parameters; additional policy remains signed in its own document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TemplateView {
@@ -387,6 +402,7 @@ pub struct TemplateView {
     #[schemars(with = "Via<CapabilityId>")]
     pub id: CapabilityId,
     pub description: String,
+    pub publisher: TemplateSource,
     #[schemars(with = "Via<Confidentiality>")]
     pub confidentiality: Confidentiality,
     #[schemars(with = "Via<Discoverability>")]

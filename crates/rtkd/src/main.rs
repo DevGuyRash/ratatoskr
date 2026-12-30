@@ -382,6 +382,18 @@ enum OrgRootStep {
         out: PathBuf,
         ids: Vec<String>,
     },
+    /// Sign a JSON list of space templates or publisher grants read from standard input.
+    Templates {
+        /// The present root's directory. Supply the org trust on the first line.
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        /// The stopped daemon that founded the org.
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        /// Install the resulting file as templates.rce in the endpoint state directory.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Sign the whole list of partner organizations, whose people yours may share spaces with, from
     /// the connection files their operators handed out. Without a file the list is empty and
     /// removes every partner.
@@ -1368,6 +1380,15 @@ fn execute(cli: Cli) -> Result<()> {
                     (None, Some(state)) => {
                         rtkd_core::founded_root::destinations(&state, generation, &ids, &out).await
                     }
+                    (None, None) => Err(which("--key-dir or --state-dir")),
+                },
+                OrgRootStep::Templates {
+                    key_dir,
+                    state_dir,
+                    out,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _) => org_root::templates(&keys, &out).await,
+                    (None, Some(state)) => rtkd_core::founded_root::templates(&state, &out).await,
                     (None, None) => Err(which("--key-dir or --state-dir")),
                 },
                 OrgRootStep::Partners {
@@ -2624,6 +2645,11 @@ async fn run(
             .configure_security_bounds(config.security_bounds()?)
             .await
             .map_err(service_error)?;
+        endpoint
+            .endpoint()
+            .configure_release_signers(config.release_signers().to_vec())
+            .await
+            .map_err(service_error)?;
         rtkd_core::consent::apply(&endpoint, &endpoint, config.consent()).await?;
         // As its org's identity authority, the daemon verifies a human's passkey assertions for
         // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
@@ -2660,6 +2686,9 @@ async fn run(
             .await?;
         agents
             .configure_security_bounds(config.security_bounds()?)
+            .await?;
+        agents
+            .configure_release_signers(config.release_signers())
             .await?;
         let delegates = rtkd_core::delegates::Delegates::default();
         delegates.open(&state_dir, &endpoint, &agents).await?;

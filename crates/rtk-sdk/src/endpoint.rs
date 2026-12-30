@@ -58,7 +58,7 @@ pub struct TrustAnchors {
     pub org_roots: Vec<OrgRoot>,
     /// The home broker's key: it signs annotations, broker receipts and session challenges.
     pub broker: VerifyingKey,
-    /// Release signers for built-in space templates.
+    /// Release signers, beside those of [`Endpoint::configure_release_signers`].
     pub release_signers: Vec<VerifyingKey>,
 }
 

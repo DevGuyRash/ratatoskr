@@ -970,6 +970,7 @@ pub struct ConfigStore {
     active: String,
     active_operational: rtk_types::OperationalDefaults,
     active_bounds: rtk_types::SecurityBounds,
+    active_release_signers: Vec<rtk_crypto::VerifyingKey>,
     active_consent: ConsentConfig,
     current: std::sync::Arc<std::sync::Mutex<Current>>,
     pool: std::sync::Arc<rtk_crypto::ComputePool>,
@@ -996,6 +997,7 @@ impl ConfigStore {
             active: active.to_toml()?,
             active_operational: active.operational().clone(),
             active_bounds: active.security_bounds()?,
+            active_release_signers: active.release_signers().to_vec(),
             active_consent: active.consent().clone(),
             current: std::sync::Arc::new(std::sync::Mutex::new(Current { config, file })),
             pool,
@@ -1023,6 +1025,10 @@ impl ConfigStore {
     /// A pending replacement becomes active only after the advertised restart.
     pub fn active_operational(&self) -> &rtk_types::OperationalDefaults {
         &self.active_operational
+    }
+    /// The release signers in force for this running daemon and its agents.
+    pub fn active_release_signers(&self) -> &[rtk_crypto::VerifyingKey] {
+        &self.active_release_signers
     }
     /// The security bounds in force for this running daemon and its agents.
     pub fn active_bounds(&self) -> rtk_types::SecurityBounds {

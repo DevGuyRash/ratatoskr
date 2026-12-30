@@ -713,7 +713,8 @@ impl EndpointRuntime {
             }],
             broker: rtk_sdk::local_broker::key(&broker)
                 .map_err(|error| assembly(error, BROKER_KEYS))?,
-            release_signers: vec![release.verifying_key()],
+            // The deployment names them (`trust.release_signers`). A key made here vouches for nothing.
+            release_signers: Vec::new(),
         };
         let remote = load_remote_provision(state_dir)?;
         let pins = state_dir.join("kt-trust.rce");
@@ -751,15 +752,8 @@ impl EndpointRuntime {
         if let Some(catalog) = &catalog {
             catalog.register_operations(&mut operations)?;
         }
-        let endpoint = open_endpoint(
-            state_dir,
-            &keystore,
-            &release,
-            trust.clone(),
-            operations,
-            clock,
-        )
-        .await?;
+        let endpoint =
+            open_endpoint(state_dir, &keystore, trust.clone(), operations, clock).await?;
         let who = match endpoint.identity().await {
             Ok(identity) => EnrollAs::standing(asked, &identity)?,
             // Nobody yet. Any other fault leaves open whose state this is.
@@ -1604,11 +1598,6 @@ impl EndpointRuntime {
         }
         Ok(())
     }
-    pub fn release_template(&self, template: SpaceTemplate) -> Result<TemplateDocument> {
-        TemplateDocument::builtin(template)
-            .sign(&self.release)
-            .map_err(domain)
-    }
 
     /// Reconnect a CLI-owned session to the local installation selected by an earlier up.
     pub async fn resume_embedded_broker(&self) -> Result<bool> {
@@ -1856,7 +1845,7 @@ impl EndpointRuntime {
             (false, _) => rtk_net::tls::TrustRoots::Private(roots),
         };
         // A private line uses the log key and independent witnesses pinned at
-        // attachment. The local template signer grants no update authority here.
+        // attachment. The key made here only fills the place of the release signers: it signs nothing.
         let release = if connection.kt.witnesses.is_member_operated() {
             None
         } else {
@@ -1968,7 +1957,6 @@ impl EndpointRuntime {
         open_endpoint(
             state_dir,
             keystore,
-            &self.release,
             trust,
             builtin_operations()?,
             self.endpoint.clock(),
@@ -2355,7 +2343,7 @@ impl EndpointRuntime {
                 let space = self
                     .endpoint
                     .create_space(
-                        self.release_template(SpaceTemplate::Team)?,
+                        rtk_policy::TemplateDocument::builtin(SpaceTemplate::Team),
                         SpaceKind::Group,
                     )
                     .await
@@ -2475,7 +2463,10 @@ impl EndpointRuntime {
         }
         let space = self
             .endpoint
-            .create_space(self.release_template(SpaceTemplate::Solo)?, SpaceKind::Solo)
+            .create_space(
+                rtk_policy::TemplateDocument::builtin(SpaceTemplate::Solo),
+                SpaceKind::Solo,
+            )
             .await
             .map_err(|error| assembly(error, "solo space creation"))?;
         let info = self
@@ -2796,7 +2787,6 @@ pub(crate) fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
 async fn open_endpoint(
     state_dir: &Path,
     keystore: &Arc<FileKeyStore>,
-    release: &SigningKey,
     trust: TrustAnchors,
     operations: OperationRegistry,
     clock: Arc<dyn Clock>,

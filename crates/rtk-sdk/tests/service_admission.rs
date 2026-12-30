@@ -434,7 +434,7 @@ async fn both_the_floor_and_a_later_earned_label_keep_host_served_devices_out() 
     );
     // The signed minimum is only Sealed. Earn the stronger label after
     // the invitation, then check the live decision before the Add.
-    let template = pki.template(SpaceTemplate::Paste);
+    let template = pki.unlisted();
     assert_eq!(
         template.policy.min_label,
         rtk_types::ConfidentialityLabel::Sealed

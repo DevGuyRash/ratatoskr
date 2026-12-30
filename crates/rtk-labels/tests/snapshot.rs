@@ -256,7 +256,7 @@ fn a_change_of_the_profile_starts_a_range_that_names_it() {
     };
     let mut input = sealed_input();
     let mut history = LabelHistory::new();
-    let mut advance = |history: &mut LabelHistory, input: &_, epoch, seq| {
+    let advance = |history: &mut LabelHistory, input: &_, epoch, seq| {
         history
             .advance(
                 position(epoch, seq),

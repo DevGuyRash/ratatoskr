@@ -10621,6 +10621,9 @@
         "description": "Team",
         "discoverability": "private",
         "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
+        "publisher": {
+          "by": "program"
+        },
         "id": "template.team",
         "required_capabilities": []
       },
@@ -10638,6 +10641,9 @@
             "description": "Team",
             "discoverability": "private",
             "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
+            "publisher": {
+              "by": "program"
+            },
             "id": "template.team",
             "required_capabilities": []
           }

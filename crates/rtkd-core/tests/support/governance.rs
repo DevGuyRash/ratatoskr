@@ -527,7 +527,7 @@ impl Fixture {
         let space = members[0]
             .endpoint()
             .create_space(
-                members[0].release_template(template).unwrap(),
+                rtk_policy::TemplateDocument::builtin(template),
                 rtk_sdk::SpaceKind::Group,
             )
             .await

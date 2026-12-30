@@ -316,9 +316,7 @@ impl Running {
             runtime
                 .endpoint()
                 .create_named_space(
-                    runtime
-                        .release_template(rtk_policy::SpaceTemplate::Solo)
-                        .unwrap(),
+                    rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo),
                     rtk_sdk::SpaceKind::Solo,
                     rtk_sdk::space_management::CreationOptions {
                         name: "private notes".into(),
@@ -2566,9 +2564,7 @@ async fn changed_solo() {
     let preferred = runtime
         .endpoint()
         .create_space(
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Solo)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo),
             rtk_sdk::SpaceKind::Solo,
         )
         .await

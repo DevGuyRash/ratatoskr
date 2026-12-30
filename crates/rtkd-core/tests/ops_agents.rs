@@ -1664,9 +1664,7 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
     // The second agent shares a space of its own with the sender.
     let other_space = endpoint
         .create_space(
-            sender
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await

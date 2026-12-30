@@ -43,9 +43,7 @@ impl Group {
             } else {
                 let space = endpoint
                     .create_space(
-                        sender
-                            .release_template(rtk_policy::SpaceTemplate::Team)
-                            .unwrap(),
+                        rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
                         rtk_sdk::SpaceKind::Group,
                     )
                     .await

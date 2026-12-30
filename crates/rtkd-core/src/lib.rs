@@ -118,6 +118,8 @@ pub mod server;
 pub mod service;
 pub mod supervisor;
 #[cfg(any(unix, windows))]
+mod templates;
+#[cfg(any(unix, windows))]
 pub mod user_service;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod webhooks;

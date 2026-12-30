@@ -1032,9 +1032,7 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     let space = f.members[2]
         .endpoint()
         .create_space(
-            f.members[2]
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await
@@ -3609,9 +3607,7 @@ async fn the_policy_issuer_states_what_a_member_may_not_do_and_may_disclose() {
     let elsewhere = f.members[0]
         .endpoint()
         .create_space(
-            f.members[0]
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await

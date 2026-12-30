@@ -41,7 +41,7 @@ impl Space {
         sender.connected(WAIT).await.unwrap();
         let id = alice
             .endpoint
-            .create_space(pki.template(SpaceTemplate::Paste), SpaceKind::Group)
+            .create_space(pki.unlisted(), SpaceKind::Group)
             .await
             .unwrap();
         common::join(&pki, &alice, &a, &bob, id).await;

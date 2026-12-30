@@ -396,10 +396,7 @@ async fn an_installation_founded_by_a_clock_that_ran_ahead_works_once_it_is_righ
     home.clock.set(now);
     let home = home.off(DurationMs::from_mins(1)).await;
     home.corrected().await;
-    let template = home
-        .agent
-        .release_template(rtk_policy::SpaceTemplate::Solo)
-        .unwrap();
+    let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo);
     let space = home
         .agent
         .endpoint()

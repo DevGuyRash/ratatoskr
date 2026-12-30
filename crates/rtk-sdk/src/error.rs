@@ -104,9 +104,9 @@ pub enum SdkError {
     /// without hearing of it (§4.3, §7.7): `policy-input-stale`.
     #[error("policy-input-stale: {}", MAY_BE_BEHIND)]
     MayBeBehind,
-    /// No publisher-to-controller binding is available for §6.15.
-    #[error("This build cannot check an organization's template yet.")]
-    OrganizationTemplateUnavailable,
+    /// The publisher is known but the principal lacks a matching home-org grant.
+    #[error("Your organization must grant you template:apply for publisher {0}.")]
+    TemplateGrantRequired(rtk_types::OrgId),
     /// A re-issue already led to an enrollment, possibly since the last backup.
     #[error(
         "The replacement {0} already enrolled. If the member is still active and lost everything, re-identify them and request a re-issue for {0}."
@@ -310,7 +310,7 @@ impl HasOutcome for SdkError {
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
             SdkError::SpaceIsPublic
             | SdkError::ReplacementEnrolled(_)
-            | SdkError::OrganizationTemplateUnavailable => Outcome::PolicyDenied,
+            | SdkError::TemplateGrantRequired(_) => Outcome::PolicyDenied,
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
@@ -335,7 +335,7 @@ impl HasOutcome for SdkError {
                 Some("This space excludes devices running code served by the host. Join from a native client.".into()),
             Self::Kt(rtk_kt::KtError::NoQuorum | rtk_kt::KtError::Stale) =>
                 Some("Check the configured independent witnesses and refresh the key log. Retry with a fresh checkpoint signed by the required witnesses.".into()),
-            SdkError::AudienceChanged(..) | SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::AudienceChanged(..) | SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::TemplateGrantRequired(_) => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),
             SdkError::Withheld(why) => Some(why.to_string()),

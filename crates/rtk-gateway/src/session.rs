@@ -16,7 +16,6 @@ use rtk_sdk::{
 };
 use std::{path::Path, sync::Arc, time::Duration};
 
-const RELEASE_KEY: &str = "gateway-release-signer";
 /// How long the first session may take to come up.
 const CONNECT: Duration = Duration::from_secs(30);
 
@@ -67,7 +66,6 @@ impl Trust {
         pool: Arc<ComputePool>,
         clock: Arc<dyn Clock>,
     ) -> Result<Endpoint> {
-        let release = signing_key(keys.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
         // With its generation and signers, so that this gateway can follow a rotation (§18.6), and
         // with the authority keys the organization certified again after one.
         let root = self.0.broker.anchor.org_root().map_err(|e| {
@@ -90,7 +88,7 @@ impl Trust {
                     kt: self.0.kt.clone(),
                     org_roots: vec![root],
                     broker: self.0.broker.broker,
-                    release_signers: vec![release.verifying_key()],
+                    release_signers: Vec::new(),
                 },
                 operations: policy::OperationRegistry::core(),
                 wake: Default::default(),

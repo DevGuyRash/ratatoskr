@@ -356,9 +356,7 @@ async fn fork_attachments(backend: Backend) {
     let source = runtime
         .endpoint()
         .create_space(
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await
@@ -455,9 +453,7 @@ async fn fork_attachments(backend: Backend) {
         .endpoint()
         .fork_space(
             vec![original],
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::space_management::CreationOptions {
                 name: "interrupted fork".into(),
                 policy: None,
@@ -641,9 +637,7 @@ async fn fork_attachments(backend: Backend) {
         .endpoint()
         .fork_space(
             vec![original],
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::space_management::CreationOptions {
                 name: "consent withdrawn before upload".into(),
                 policy: None,
