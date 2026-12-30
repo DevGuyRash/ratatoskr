@@ -13,13 +13,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatusSource {
     OpenPgp { url: String },
-    SshForge { url: String },
+    SshForge { url: String, account: String },
     PublishedDocument { url: String },
 }
 impl StatusSource {
     fn url(&self) -> &str {
         match self {
-            Self::OpenPgp { url } | Self::SshForge { url } | Self::PublishedDocument { url } => url,
+            Self::OpenPgp { url }
+            | Self::SshForge { url, .. }
+            | Self::PublishedDocument { url } => url,
         }
     }
     /// Status documents travel over HTTPS only; `Destination::parse` also accepts mail and
@@ -71,7 +73,39 @@ impl Statement for RecoveryRoleBindingAuthorization {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeObservation {
+    pub url: String,
+    pub account: String,
+    pub listed: bool,
+    pub checked_at: Timestamp,
+    /// First observed absence after a confirmed listing, until listed again.
+    pub removed_at: Option<Timestamp>,
+}
+
+impl ForgeObservation {
+    pub fn advisory(&self) -> String {
+        let state = if self.listed {
+            "listed".to_owned()
+        } else if let Some(at) = self.removed_at {
+            format!(
+                "removed (first observed at {} ms since epoch)",
+                at.as_millis()
+            )
+        } else {
+            "not listed (no earlier listing observed)".to_owned()
+        };
+        format!(
+            "Advisory SSH forge statement from {} for account {} at {} ms since epoch: {state}. This does not change the key’s role.",
+            self.url,
+            self.account,
+            self.checked_at.as_millis()
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusHighWater {
+    pub forges: Vec<ForgeObservation>,
     pub principal: PrincipalId,
     pub key: ControllerKeyId,
     pub polled_at: Timestamp,
@@ -83,6 +117,7 @@ pub struct StatusHighWater {
 /// PRD §4.11's advisory overlay. Stale external status does not revoke a live binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitoredBinding {
+    pub forges: Vec<ForgeObservation>,
     pub binding: rtk_proto::RoleBinding,
     pub revoked: bool,
     pub checked_at: Option<Timestamp>,
@@ -204,6 +239,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         for source in &registration.sources {
             source.destination()?;
+            if let StatusSource::SshForge { account, .. } = source
+                && (!matches!(registration.key, KeyMaterial::Ssh(_))
+                    || account.trim().is_empty()
+                    || account.len() > 256
+                    || account.chars().any(char::is_control))
+            {
+                return Err(denied());
+            }
         }
         let id = registration.key.id()?;
         if let Some(armored) = certificate {
@@ -320,10 +363,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked || entry.attributes.iter().any(|a|matches!(a,rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint==id.0 && b.revoked_at.is_some())) { return Err(denied()); }
         entry.attributes.retain(|a| match a {
             rtk_kt::KtAttribute::ExternalKeyRole(b) => b.key_fingerprint != id.0,
-            rtk_kt::KtAttribute::AttestedKey {key, ..} => key != binding.key(),
+            rtk_kt::KtAttribute::AttestedKey { key, .. } => key != binding.key(),
             _ => true,
         });
-        entry.attributes.extend(rtk_kt::KtAttribute::attested_key(binding.key(), binding.role(), true));
+        entry.attributes.extend(rtk_kt::KtAttribute::attested_key(
+            binding.key(),
+            binding.role(),
+            true,
+        ));
         let position: u64 = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
         entry.attributes.push(rtk_kt::KtAttribute::ExternalKeyRole(
             rtk_kt::ExternalKeyRoleBinding {
@@ -479,6 +526,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         .collect(),
                 },
                 revoked: binding.revoked_at.is_some(),
+                forges: watch
+                    .high_water
+                    .as_ref()
+                    .map(|water| water.statement.forges.clone())
+                    .unwrap_or_default(),
                 passkey: watch.passkey,
                 checked_at: watch.high_water.map(|value| value.statement.polled_at),
                 polling: watch.registration.polling,
@@ -518,6 +570,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .ok_or(Error::Refused(Outcome::PolicyInputStale));
         }
         let mut observed = vec![];
+        let mut forges = Vec::new();
         #[cfg(feature = "openpgp")]
         let mut external_revocation = None;
         for source in &initial.registration.sources {
@@ -542,6 +595,32 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 Err(e) => return Err(e.into()),
             };
             observed.push(rtk_crypto::sha256(&body));
+            if let StatusSource::SshForge { url, account } = source {
+                let KeyMaterial::Ssh(line) = &initial.registration.key else {
+                    return Err(denied());
+                };
+                let listed =
+                    rtk_crypto::SshPublicKey::from_openssh(line)?.listed_by_forge(&body)?;
+                let previous = initial.high_water.as_ref().and_then(|water| {
+                    water
+                        .statement
+                        .forges
+                        .iter()
+                        .find(|f| f.url == *url && f.account == *account)
+                });
+                let removed_at = match previous {
+                    Some(prior) if !listed && prior.listed => Some(fetch_now),
+                    Some(prior) if !listed => prior.removed_at,
+                    _ => None,
+                };
+                forges.push(ForgeObservation {
+                    url: url.clone(),
+                    account: account.clone(),
+                    checked_at: fetch_now,
+                    listed,
+                    removed_at,
+                });
+            }
             if matches!(source, StatusSource::OpenPgp { .. }) {
                 #[cfg(feature = "openpgp")]
                 {
@@ -632,6 +711,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 key: id,
                 polled_at: fetch_now,
                 sources: observed,
+                forges,
                 advisory_only: watch.registration.sources.iter().any(|s| {
                     matches!(
                         s,

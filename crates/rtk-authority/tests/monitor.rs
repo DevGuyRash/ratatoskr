@@ -92,60 +92,14 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         &[&controller, &recovery_controller],
     )
     .unwrap();
-    let ca = rtk_testkit::TestCa::new();
-    let cert = ca.issue_localhost();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let destination = rtk_net::Destination::parse(&format!(
-        "https://127.0.0.1:{}/status",
-        listener.local_addr().unwrap().port()
-    ))
-    .unwrap();
-    let mut policy = rtk_net::NetworkPolicy::default();
-    policy
-        .allowed_ports
-        .insert((destination.protocol(), destination.port()));
-    policy
-        .internal_destinations
-        .push(rtk_net::InternalDestination {
-            origin: destination.origin().clone(),
-            addresses: ["127.0.0.1".parse().unwrap()].into(),
-        });
-    let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
-        None,
-        None,
-        Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
-            1_791_000_000_000,
-        ))),
-    )
-    .unwrap();
-    let network = rtk_net::Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls);
+    let (network, destination, listener, tls) = source().await;
     let body = b"published key status document";
     let fetch_clock = f.clock.clone();
     let sink = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()))
-            .accept(socket)
-            .await
-            .unwrap();
-        let mut header = Vec::new();
-        while !header.ends_with(b"\r\n\r\n") {
-            header.push(stream.read_u8().await.unwrap());
-            assert!(header.len() < 8192);
-        }
-        fetch_clock.advance(DurationMs::from_millis(160_000));
-        stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        stream.write_all(body).await.unwrap();
-        stream.shutdown().await.unwrap();
+        respond(&listener, &tls, body, || {
+            fetch_clock.advance(DurationMs::from_millis(160_000));
+        })
+        .await;
     });
     let registration = MonitorRegistration::new(
         principal,
@@ -502,4 +456,183 @@ fn polling_bound_and_clock_regression() {
         )
         .is_err()
     );
+}
+
+async fn source() -> (
+    rtk_net::Network,
+    rtk_net::Destination,
+    tokio::net::TcpListener,
+    tokio_rustls::TlsAcceptor,
+) {
+    let ca = rtk_testkit::TestCa::new();
+    let cert = ca.issue_localhost();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = rtk_net::Destination::parse(&format!(
+        "https://127.0.0.1:{}/status",
+        listener.local_addr().unwrap().port()
+    ))
+    .unwrap();
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy
+        .allowed_ports
+        .insert((destination.protocol(), destination.port()));
+    policy
+        .internal_destinations
+        .push(rtk_net::InternalDestination {
+            origin: destination.origin().clone(),
+            addresses: ["127.0.0.1".parse().unwrap()].into(),
+        });
+    let tls = rtk_net::tls::ClientTls::new(
+        rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
+        None,
+        None,
+        Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+            1_791_000_000_000,
+        ))),
+    )
+    .unwrap();
+    let network = rtk_net::Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls);
+    (
+        network,
+        destination,
+        listener,
+        tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config())),
+    )
+}
+
+async fn respond(
+    listener: &tokio::net::TcpListener,
+    tls: &tokio_rustls::TlsAcceptor,
+    body: &[u8],
+    on_request: impl FnOnce(),
+) {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut stream = tls.accept(socket).await.unwrap();
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        header.push(stream.read_u8().await.unwrap());
+        assert!(header.len() < 8192);
+    }
+    on_request();
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.write_all(body).await.unwrap();
+    stream.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_ssh_forge_removal_is_reported_without_revoking_the_binding() {
+    // The existing reference SSH signature covers precisely this principal, interval and key.
+    #[derive(serde::Serialize)]
+    struct Claim {
+        principal: PrincipalId,
+        key: KeyMaterial,
+        validity_start: Timestamp,
+        expiry: Timestamp,
+        direction: &'static str,
+    }
+    let start = Timestamp::from_millis(1);
+    let expiry = Timestamp::from_millis(1000);
+    let mut f = Fixture::at(start);
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    f.enroll(&a, 50, PrincipalKind::Human).await;
+    let principal = PrincipalId::from_bytes([50; 16]);
+    let line = include_str!("../../rtk-identity/tests/fixtures/ssh.pub").trim();
+    let key = KeyMaterial::Ssh(line.into());
+    let id = key.id().unwrap();
+    let (network, destination, listener, tls) = source().await;
+    let url = format!("{}/account.keys", destination.origin().as_str());
+    let mut registration = MonitorRegistration::new(
+        principal,
+        key.clone(),
+        vec![
+            serde_json::from_value(serde_json::json!({"SshForge":{"url":url,"account":"account"}}))
+                .unwrap(),
+        ],
+    );
+    registration.polling = DurationMs::from_millis(10);
+    let controllers = &f.controllers[&principal];
+    let signed = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            signed_at: start,
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                role: BindingRole::Controller,
+                key: key.clone(),
+                validity_start: start,
+                expiry,
+                status_sources: vec![url.clone()],
+            }),
+        },
+        &[&controllers[0], &controllers[1]],
+    )
+    .unwrap();
+    let controller_signature = controllers[0]
+        .sign(
+            StatementClass::new(
+                "ratatoskr.identity.identity-attestation",
+                KeyClass::Controller,
+            ),
+            &Claim {
+                principal,
+                key,
+                validity_start: start,
+                expiry,
+                direction: "controller-to-external",
+            },
+        )
+        .unwrap();
+    a.register_monitor(
+        f.command(registration),
+        ExternalBindingEvidence {
+            controller_signature: BindingSignature::Ed25519(controller_signature),
+            external_signature: BindingSignature::Sshsig(
+                include_str!("../../rtk-identity/tests/fixtures/ssh-attestation.sig").into(),
+            ),
+            authorization: BindingAuthorization::Controllers(signed),
+            openpgp_certificate: None,
+        },
+    )
+    .await
+    .unwrap();
+    let poll = async |body: &[u8]| {
+        let (result, ()) = tokio::join!(
+            a.poll_external_key(principal, id, &network),
+            respond(&listener, &tls, body, || {})
+        );
+        result
+    };
+    let listing = format!("{} another-comment\n", line.rsplit_once(' ').unwrap().0);
+    let first = poll(listing.as_bytes()).await.unwrap();
+    f.clock.advance(DurationMs::from_millis(11));
+    assert!(poll(b"<html>not a list</html>").await.is_err());
+    assert_eq!(
+        a.external_status(principal, id).await.unwrap().high_water,
+        Some(first)
+    );
+    let removed = poll(b"").await.unwrap();
+    removed.verify(&f.config.statement.authority.key).unwrap();
+    let json = serde_json::to_value(&removed.statement).unwrap();
+    let observation = &json["forges"][0];
+    assert_eq!(observation["url"], url);
+    assert_eq!(observation["account"], "account");
+    assert_eq!(observation["listed"], false);
+    assert_eq!(
+        observation["removed_at"],
+        serde_json::to_value(f.clock.now()).unwrap()
+    );
+    assert!(a.external_status(principal, id).await.is_ok());
 }

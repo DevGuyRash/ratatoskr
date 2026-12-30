@@ -593,6 +593,7 @@ pub struct KeyAttestation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyMaterialView {
+    pub forge_advisories: Vec<String>,
     /// The key's identifier, in hex.
     pub key: String,
     pub material: String,
@@ -1108,9 +1109,22 @@ impl SecurityAnswer {
                         key.external_status_warning
                             .as_ref()
                             .map(|warning| format!(" ({warning})")),
-                        (!key.attestations.is_empty()).then(|| key.attestations.iter().map(|pair| {
-                            format!("\n  {} ({} to {}): {}. {}. Control at signing time only.", pair.purpose, when(pair.valid_from), when(pair.expiry), pair.controller_to_key, pair.key_to_principal)
-                        }).collect::<String>()),
+                        (!key.forge_advisories.is_empty())
+                            .then(|| format!("\n  {}", key.forge_advisories.join("\n  "))),
+                        (!key.attestations.is_empty()).then(|| key
+                            .attestations
+                            .iter()
+                            .map(|pair| {
+                                format!(
+                                    "\n  {} ({} to {}): {}. {}. Control at signing time only.",
+                                    pair.purpose,
+                                    when(pair.valid_from),
+                                    when(pair.expiry),
+                                    pair.controller_to_key,
+                                    pair.key_to_principal
+                                )
+                            })
+                            .collect::<String>()),
                         (key.two_way_attested == Some(false))
                             .then(|| " (not attested in both directions)".to_owned()),
                     ]

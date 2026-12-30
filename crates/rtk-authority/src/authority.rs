@@ -1035,7 +1035,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             Some(value.recovery_key),
         )?;
         let result = self
-            .record_enrollment(&plan, value.certificate.clone(), record.ticket.id, None, &mut tx)
+            .record_enrollment(
+                &plan,
+                value.certificate.clone(),
+                record.ticket.id,
+                None,
+                &mut tx,
+            )
             .await?;
         tx.changes.push(
             self.db
@@ -1129,7 +1135,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             now,
         )?;
         let result = self
-            .record_enrollment(&plan, presentation.certificate, id, presentation.authentication.as_ref().and_then(|auth| rtk_proto::PasskeyKind::from_assertion(&auth.assertion)), &mut tx)
+            .record_enrollment(
+                &plan,
+                presentation.certificate,
+                id,
+                presentation
+                    .authentication
+                    .as_ref()
+                    .and_then(|auth| rtk_proto::PasskeyKind::from_assertion(&auth.assertion)),
+                &mut tx,
+            )
             .await?;
         tx.changes.push(self.db.change(tk, &record).await?);
         tx.changes

@@ -66,9 +66,20 @@ pub struct KtEntry {
 
 impl KtAttribute {
     /// Neither authenticator credentials nor monitor URLs belong in the public attribute.
-    pub fn attested_key(key: &rtk_proto::KeyMaterial, purpose: rtk_proto::BindingRole, monitored: bool) -> Option<Self> {
-        matches!(key, rtk_proto::KeyMaterial::Ssh(_) | rtk_proto::KeyMaterial::OpenPgp { .. })
-            .then(|| Self::AttestedKey { key: key.clone(), purpose, monitored })
+    pub fn attested_key(
+        key: &rtk_proto::KeyMaterial,
+        purpose: rtk_proto::BindingRole,
+        monitored: bool,
+    ) -> Option<Self> {
+        matches!(
+            key,
+            rtk_proto::KeyMaterial::Ssh(_) | rtk_proto::KeyMaterial::OpenPgp { .. }
+        )
+        .then(|| Self::AttestedKey {
+            key: key.clone(),
+            purpose,
+            monitored,
+        })
     }
 }
 
@@ -125,7 +136,11 @@ pub enum KtAttribute {
     ExternalKeyRole(ExternalKeyRoleBinding),
     /// Public material for a verified two-way statement (§4.11). Only meaningful
     /// alongside the corresponding external binding, whose lifetime it shares.
-    AttestedKey { key: rtk_proto::KeyMaterial, purpose: rtk_proto::BindingRole, monitored: bool },
+    AttestedKey {
+        key: rtk_proto::KeyMaterial,
+        purpose: rtk_proto::BindingRole,
+        monitored: bool,
+    },
     /// A two-way identity attestation digest.
     IdentityAttestation { peer: PrincipalId, digest: [u8; 32] },
     /// The digest of the conformance statement a custodian key of this entry earns its class

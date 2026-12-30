@@ -567,9 +567,16 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
         Some(recovery_key)
     );
 
-    let listing = d_runtime.sequencer().await.unwrap().list_principal(rtk_sdk::CardEdit {
-        name: Some("enrolled".into()), ..Default::default()
-    }).await.unwrap();
+    let listing = d_runtime
+        .sequencer()
+        .await
+        .unwrap()
+        .list_principal(rtk_sdk::CardEdit {
+            name: Some("enrolled".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert!(listing.card.unwrap().description.contains("synced passkey"));
 
     // The enrollment's own confirmation releases the recovery code, once, to the client it

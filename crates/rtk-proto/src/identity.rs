@@ -186,13 +186,15 @@ impl KeyMaterial {
     /// The key's identifier within a controller set.
     pub fn id(&self) -> Result<ControllerKeyId, ProtoError> {
         // The same physical key cannot count twice under different custody declarations.
-        if let Self::CloudKms {operator, ..} = self
-            && (operator.trim().is_empty() || operator.len() > 128 || operator.chars().any(char::is_control))
+        if let Self::CloudKms { operator, .. } = self
+            && (operator.trim().is_empty()
+                || operator.len() > 128
+                || operator.chars().any(char::is_control))
         {
             return Err(ProtoError::Invalid("KMS operator"));
         }
         let native;
-        let material = if let Self::ExternalEd25519(key) | Self::CloudKms {key, ..} = self {
+        let material = if let Self::ExternalEd25519(key) | Self::CloudKms { key, .. } = self {
             native = Self::Ed25519(*key);
             &native
         } else {
@@ -298,7 +300,12 @@ pub enum PasskeyKind {
 impl PasskeyKind {
     /// Read only after the assertion has been verified. Never infer hardware provenance.
     pub fn from_assertion(assertion: &crate::ControllerSignature) -> Option<Self> {
-        let crate::ControllerSignature::WebAuthn { authenticator_data, .. } = assertion else {return None};
+        let crate::ControllerSignature::WebAuthn {
+            authenticator_data, ..
+        } = assertion
+        else {
+            return None;
+        };
         match authenticator_data.get(32)? & 0x18 {
             0 => Some(Self::DeviceBound),
             0x08 => Some(Self::BackupEligible),
@@ -311,8 +318,12 @@ impl PasskeyKind {
     pub fn disclosure(self) -> &'static str {
         match self {
             Self::DeviceBound => "device-bound passkey",
-            Self::BackupEligible => "sync-capable passkey (no backup reported). Sync provider account recovery can affect its security",
-            Self::BackedUp => "synced passkey (backup reported). Its security depends on the sync provider’s account recovery",
+            Self::BackupEligible => {
+                "sync-capable passkey (no backup reported). Sync provider account recovery can affect its security"
+            }
+            Self::BackedUp => {
+                "synced passkey (backup reported). Its security depends on the sync provider’s account recovery"
+            }
         }
     }
 }

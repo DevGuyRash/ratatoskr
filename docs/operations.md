@@ -180,6 +180,8 @@ To associate an SSH or OpenPGP key without granting authority, use `rtk key bind
 
 The first-device entry describes the passkey at enrollment. A device-bound credential cannot be backed up by its authenticator. A sync-capable credential may have no reported backup yet. A synced credential depends on account recovery at the sync provider. For a cloud signer, use the `cloud-kms` material with the Ed25519 public `key` and declared `operator`. The KMS operator can sign whenever its policy allows. Ratatoskr cannot see changes to that policy. A generic external signer leaves its custody unspecified.
 
+An authority can register an `SshForge` source with the account and HTTPS URL of its OpenSSH public-key list. A key first missing after a listing is marked removed at the first successful observation of its absence. An empty list is valid. A failed fetch or malformed list leaves the last observation in place. These statements are advisory and cannot revoke a role.
+
 ### A second computer for the same person
 
 A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.

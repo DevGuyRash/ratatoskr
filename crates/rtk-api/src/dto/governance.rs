@@ -1207,6 +1207,7 @@ pub struct IdentityVetoRequest {
 /// Public key material and its declared roles, never private material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyView {
+    pub forge_advisories: Vec<String>,
     pub signer_disclosure: Option<String>,
     pub fingerprint: Option<String>,
     pub key: ControllerKeyId,

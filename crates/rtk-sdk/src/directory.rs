@@ -125,18 +125,31 @@ fn disclosures(ctx: &Ctx<'_>) -> Result<Vec<String>> {
         lines.push(rtk_labels::labels::enrollment_disclosure(by));
     }
     if let Some(kind) = facts.credential.statement.enrollment_passkey {
-        lines.push(format!("First-device authentication: {}.", kind.disclosure()));
+        lines.push(format!(
+            "First-device authentication: {}.",
+            kind.disclosure()
+        ));
     }
     let set = crate::identity_journal::settle(ctx)?
         .controller_set
         .or(facts.credential.statement.controller_set);
-    if let Some(marking) = set.as_ref().and_then(|set| rtk_identity::ControllerCard::from_set(set).marking)
+    if let Some(marking) = set
+        .as_ref()
+        .and_then(|set| rtk_identity::ControllerCard::from_set(set).marking)
     {
         lines.push(marking.text().into());
     }
     let bindings = crate::identity_bindings::live(ctx, principal)?;
-    for key in set.iter().flat_map(|set| set.keys()).chain(bindings.iter().filter(|b| b.revoked_at().is_none() && b.expiry() > ctx.now).map(|b| b.key())) {
-        let passkey = bindings.iter().find(|b| b.key() == key).and_then(|b| b.attestation().passkey_kind());
+    for key in set.iter().flat_map(|set| set.keys()).chain(
+        bindings
+            .iter()
+            .filter(|b| b.revoked_at().is_none() && b.expiry() > ctx.now)
+            .map(|b| b.key()),
+    ) {
+        let passkey = bindings
+            .iter()
+            .find(|b| b.key() == key)
+            .and_then(|b| b.attestation().passkey_kind());
         if let Some(disclosure) = key.signer_disclosure(passkey) {
             let line = format!("Signing access: {disclosure}");
             if !lines.contains(&line) {
@@ -144,22 +157,22 @@ fn disclosures(ctx: &Ctx<'_>) -> Result<Vec<String>> {
             }
         }
     }
-    if bindings.iter()
-        .any(|binding| {
-            !binding.status_sources().is_empty()
-                && binding.revoked_at().is_none()
-                && binding.status_high_water().is_none_or(|at| {
-                    !at.is_fresh(ctx.now, rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING)
-                })
-        })
-    {
+    if bindings.iter().any(|binding| {
+        !binding.status_sources().is_empty()
+            && binding.revoked_at().is_none()
+            && binding.status_high_water().is_none_or(|at| {
+                !at.is_fresh(ctx.now, rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING)
+            })
+    }) {
         lines.push(rtk_labels::ux::STALE_KEY_WARNING.into());
     }
     Ok(lines)
 }
 
 fn is_disclosure(line: &str) -> bool {
-    line.starts_with("First-device authentication: ") || line.starts_with("Signing access: ") || line == rtk_labels::ux::STALE_KEY_WARNING
+    line.starts_with("First-device authentication: ")
+        || line.starts_with("Signing access: ")
+        || line == rtk_labels::ux::STALE_KEY_WARNING
         || line == rtk_identity::IdentityMarking::OneKeyControllerTakeover.text()
         || (line.starts_with("admitted by ") && line.ends_with(" enrollment"))
 }

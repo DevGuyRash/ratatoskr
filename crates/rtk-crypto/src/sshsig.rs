@@ -57,6 +57,21 @@ impl SshPublicKey {
         Ok(SshPublicKey(key))
     }
 
+    /// Check a forge account's OpenSSH public-key list. A malformed document
+    /// cannot establish absence. Ignore comments and allow other key algorithms.
+    pub fn listed_by_forge(&self, document: &[u8]) -> Result<bool, CryptoError> {
+        let mut listed = false;
+        let text = std::str::from_utf8(document).map_err(|_| CryptoError::Malformed)?;
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if line.len() > MAX_TEXT {
+                return Err(CryptoError::Malformed);
+            }
+            let key = PublicKey::from_openssh(line).map_err(|_| CryptoError::Malformed)?;
+            listed |= key.key_data() == self.0.key_data();
+        }
+        Ok(listed)
+    }
+
     /// Whether a FIDO authenticator holds the key. [`verify_sshsig`] accepts none of its
     /// signatures without the authenticator's user-presence flag.
     pub fn needs_presence(&self) -> bool {

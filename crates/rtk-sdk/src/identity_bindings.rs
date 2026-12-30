@@ -359,21 +359,23 @@ fn grant(
     let (binding, attestation) = binding_attestation(principal, &record.authorization, evidence)?;
     let staleness = rtk_types::defaults::KT_MAX_STALENESS;
     let mut built = match &binding.key {
-        KeyMaterial::ExternalEd25519(key) | KeyMaterial::CloudKms {key, ..} => ExternalRoleBinding::new_verified_ed25519(
-            principal,
-            binding.role,
-            attestation,
-            &record.set,
-            earlier,
-            &record.authorization,
-            key,
-            record.installed_at,
-            Some(at),
-            record.kt_head_at,
-            staleness,
-            evidence.external_key_expiry,
-            verifier,
-        )?,
+        KeyMaterial::ExternalEd25519(key) | KeyMaterial::CloudKms { key, .. } => {
+            ExternalRoleBinding::new_verified_ed25519(
+                principal,
+                binding.role,
+                attestation,
+                &record.set,
+                earlier,
+                &record.authorization,
+                key,
+                record.installed_at,
+                Some(at),
+                record.kt_head_at,
+                staleness,
+                evidence.external_key_expiry,
+                verifier,
+            )?
+        }
         KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } | KeyMaterial::X509 { .. } => {
             let certificate = openpgp_certificate(evidence)?;
             let openpgp = match (&certificate, &binding.key) {
