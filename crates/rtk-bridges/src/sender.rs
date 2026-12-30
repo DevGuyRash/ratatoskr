@@ -265,10 +265,11 @@ impl<T: PlatformTransport> Sender<T> {
                     .await?
                     .then_some((Event::DecisionPending, Some(row.author), false))
             } else {
-                let (mentioned, replied) = match self.endpoint.inbox_entry(message).await {
-                    Ok(Some(entry)) => (entry.mentioned, entry.replied_to),
-                    _ => (false, false),
-                };
+                let (mentioned, replied) =
+                    match self.endpoint.inbox_entry(message).await.map_err(mapped)? {
+                        Some(entry) => (entry.mentioned, entry.replied_to),
+                        None => (false, false),
+                    };
                 Self::event_for(&row.kind, mentioned, replied, opt_ins).map(|event| {
                     if row.view_limited {
                         (Event::NewMessage, None, true)
@@ -341,7 +342,7 @@ impl<T: PlatformTransport> Sender<T> {
         opt_ins: crate::notice::OptIns,
         now: Timestamp,
     ) -> Result<Accumulation> {
-        let Some(locator) = self.locator_for(registration, message, event).await else {
+        let Some(locator) = self.locator_for(registration, message, event).await? else {
             // Burned or hidden before it could be reported: nothing is sent about it.
             return Ok(Accumulation::Unchanged);
         };
@@ -361,9 +362,13 @@ impl<T: PlatformTransport> Sender<T> {
         {
             // Space policy forbids notify, the event is not opted in, or the recipient's
             // digest choice excludes it: no notice, not a fault.
-            Err(Error(Outcome::PolicyDenied | Outcome::DeclinedByRecipientPolicy)) => {
-                Ok(Accumulation::Unchanged)
-            }
+            Err(Error(
+                Outcome::PolicyDenied
+                | Outcome::DeclinedByRecipientPolicy
+                | Outcome::TargetBurned
+                | Outcome::BurnedBeforeDelivery
+                | Outcome::NotVisible,
+            )) => Ok(Accumulation::Unchanged),
             result => result,
         }
     }
@@ -373,16 +378,37 @@ impl<T: PlatformTransport> Sender<T> {
         registration: &Registration,
         message: MessageRef,
         event: Event,
-    ) -> Option<Locator> {
+    ) -> Result<Option<Locator>> {
         let text = if event == Event::NewMember {
             self.endpoint
                 .create_space_locator(registration.config().space)
                 .await
         } else {
             self.endpoint.create_locator(message).await
+        };
+        match text.map_err(mapped) {
+            Ok(text) => Locator::parse(text).map(Some).map_err(mapped),
+            Err(Error(Outcome::NotVisible)) => {
+                // A burn ahead of the log can hide the locator temporarily. The
+                // outbound gate distinguishes that case from a final refusal.
+                if self.eligible(message).await? {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                Ok(None)
+            }
+            Err(Error(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery)) => Ok(None),
+            Err(error) => Err(error),
         }
-        .ok()?;
-        Locator::parse(text).ok()
+    }
+
+    async fn eligible(&self, message: MessageRef) -> Result<bool> {
+        match self.endpoint.message_facts(message).await.map_err(mapped) {
+            Ok(_) => Ok(true),
+            Err(Error(
+                Outcome::TargetBurned | Outcome::BurnedBeforeDelivery | Outcome::NotVisible,
+            )) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn flush(
@@ -394,7 +420,7 @@ impl<T: PlatformTransport> Sender<T> {
     ) -> Result<Pass> {
         let mut eligible = BTreeSet::new();
         for message in registration.pending().await? {
-            if self.endpoint.message_facts(message).await.is_ok() {
+            if self.eligible(message).await? {
                 eligible.insert(message);
             }
         }

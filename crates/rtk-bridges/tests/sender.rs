@@ -739,6 +739,12 @@ async fn lookup_failures_preserve_the_cursor_and_the_already_queued_notice() {
         }
         assert_eq!(s.fake.count(), 0);
     }
-    assert!(sender.pass(&s.registration, &s.aliases).await.unwrap().delivered);
+    assert!(
+        sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
     assert_eq!(s.fake.count(), 1);
 }
