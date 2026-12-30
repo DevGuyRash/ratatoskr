@@ -2654,7 +2654,7 @@ async fn publish_replayed(
         notice,
         burn_proof,
     };
-    let key = crate::space::notice_dedup_key(entry.position()).map_err(store_invalid)?;
+    let key = crate::wire::notice_dedup_key(entry.position()).map_err(store_invalid)?;
     crate::space::replay_notice(tx, entry.generation(), key, state.next_seq, record).await?;
     state.stamp(slot.at);
     Ok(())

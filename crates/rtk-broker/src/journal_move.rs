@@ -106,7 +106,7 @@ fn foreign() -> BrokerError {
 async fn entry_head(
     journal: &impl JournalStore,
     there: JournalHead,
-) -> BrokerResult<Option<rtk_crypto::Sha256Digest>> {
+) -> BrokerResult<Option<rtk_proto::EntryHash>> {
     let page = journal
         .read_page(there.scope, there.position, 1, PAGE.1)
         .await?;
