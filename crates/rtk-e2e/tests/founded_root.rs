@@ -927,3 +927,50 @@ async fn a_reissue_kept_through_a_replacement_can_still_be_handed_out() {
     let (_, left_out_after) = reissue(&operator, &left_out).await;
     assert_ne!(left_out_after.principal, left_out_before.principal);
 }
+
+/// The stopped founder publishes a list (§7.5). The real daemon takes it on
+/// startup and the admission floor survives even after the file is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_destination_list_is_installed_on_start_and_cannot_roll_back() {
+    use rtk_types::{HasOutcome, Outcome};
+    let mut operator = Daemon::start_person().await;
+    attach_own(&operator).await;
+    let rtkd = operator.executable().to_owned();
+    let state = operator.state.path();
+    let list = state.join("approved-destinations.rce");
+    drop(operator.process.take());
+    let publish = |generation: &str| {
+        step(
+            &rtkd,
+            &[
+                "destinations",
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--generation",
+                generation,
+                "--out",
+                list.to_str().unwrap(),
+            ],
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+    };
+    publish("1");
+    let earlier = rtk_codec::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+    publish("2");
+    operator.restart().await;
+    attach_own(&operator).await;
+    drop(operator.process.take());
+    std::fs::remove_file(list).unwrap();
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(operator.state.path())
+        .await
+        .unwrap();
+    let error = runtime
+        .endpoint()
+        .install_org_destinations(earlier)
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::PolicyInputStale);
+}

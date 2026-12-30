@@ -1292,6 +1292,7 @@ pub(crate) fn apply_announced(
         Judgment::Record,
     )?;
     crate::let_in::announced(ctx.tx, space, roster, declaration.registration, bridge)?;
+    crate::egress::attached(ctx, space, &row)?;
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
 

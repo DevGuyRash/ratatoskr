@@ -41,11 +41,7 @@ pub enum TypedDecision {
     /// CER-6b for newly declared plaintext recipients, bound to the sequenced change.
     EgressExpansion {
         space: SpaceId,
-        sequence: rtk_types::Seq,
-        destinations: std::collections::BTreeMap<
-            rtk_labels::inventory::DestinationId,
-            rtk_labels::inventory::Destination,
-        >,
+        changes: Vec<crate::EgressGrowth>,
     },
     /// An outgoing invitation is a proposal; it carries no Welcome or group key.
     OutgoingInvitation {
@@ -399,18 +395,20 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::CallRecording(value) => {
             text.push_str(&format!("Record the call announced at sequence {} in space {}. Recorder: {}. Plaintext destination: {} (this endpoint's disk). Every participant is notified before recording starts. Call media is unproven in this build.\n", value.announcement.seq.0, value.announcement.space, value.recorder, value.destination.name));
         }
-        TypedDecision::EgressExpansion {
-            space,
-            sequence,
-            destinations,
-        } => {
-            text.push_str(&format!("Resume sending to space {space} after its new destinations were declared at sequence {}:\n", sequence.0));
-            for destination in destinations.values() {
-                text.push_str(&format!(
-                    "+ {} ({:?})\n",
-                    destination.display_name(),
-                    destination.placement
-                ));
+        TypedDecision::EgressExpansion { space, changes } => {
+            text.push_str(&format!(
+                "Resume sending to space {space} after these changes:\n"
+            ));
+            for change in changes {
+                text.push_str(&change.describe());
+                if change.added.values().any(|d| {
+                    matches!(
+                        d.kind,
+                        rtk_labels::inventory::DestinationKind::Bridge { .. }
+                    )
+                }) {
+                    text.push_str("To opt in separately, use rtk consent bridge-opt-in. This confirmation does not opt you in.\n");
+                }
             }
             text.push_str("Declarations are statements by members, not verified facts.\n");
         }

@@ -831,6 +831,7 @@ impl Endpoint {
     {
         let inner = self.inner.clone();
         let delegate = self.delegate.clone();
+        let own = delegate.is_none();
         let v_quorum = self.v_quorum;
         let preview = PREVIEW.try_with(|head| *head).ok();
         self.pool
@@ -840,6 +841,12 @@ impl Endpoint {
                     ctx.v_quorum = v_quorum;
                     apply(ctx)
                 });
+                if preview.is_none()
+                    && own
+                    && let Err(crate::SdkError::AudienceChanged(space, text)) = &result
+                {
+                    inner.transaction(None, |ctx| crate::egress::reported(ctx, *space, text))?;
+                }
                 // Save only the question after the refused send has rolled back (§6.7).
                 if preview.is_none()
                     && let Err(crate::SdkError::ReplyStopped(target)) = &result

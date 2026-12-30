@@ -294,7 +294,10 @@ fn send_in(
         .collect();
     let membership_grew = record.membership_generation > record.acknowledged_generation;
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-    if membership_grew && !human && !crate::space::agent_policy_validates(ctx, &record)? {
+    if !human
+        && (!crate::egress::agent_allows(ctx, &record)?
+            || membership_grew && !crate::space::agent_policy_validates(ctx, &record)?)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     let ceremony_required = (membership_grew && human && record.policy.policy.expansion_hold)

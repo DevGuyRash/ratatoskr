@@ -2521,11 +2521,8 @@ impl Endpoint {
             {
                 return crate::calls::confirm_recording(ctx, pending, confirmation, decision);
             }
-            if let crate::TypedDecision::EgressExpansion {
-                space,
-                sequence,
-                destinations,
-            } = crate::ceremony::decision(&pending)?
+            if let crate::TypedDecision::EgressExpansion { space, changes } =
+                crate::ceremony::decision(&pending)?
             {
                 crate::ceremony::complete_own(
                     ctx,
@@ -2533,7 +2530,7 @@ impl Endpoint {
                     &confirmation,
                     crate::ceremony::Separation::Required,
                 )?;
-                crate::egress::acknowledge(ctx, space, sequence, &destinations)?;
+                crate::egress::acknowledge(ctx, space, &changes)?;
                 ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
                 let record = space::load(ctx.tx, space)?;
                 return outbox::queue(

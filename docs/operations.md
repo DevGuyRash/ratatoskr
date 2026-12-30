@@ -145,7 +145,25 @@ The machine makes its own keys, and the claim travels through the broker to your
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
-Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
+### Before sending to a wider audience
+
+Use `rtk security growth SPACE` to inspect new members, devices and declared destinations. In a space set to notify, the first send reports the changes with `policy-denied`. Read the warning before retrying the same request. A team starts with a hold for both membership and destinations. With a hold you get `ceremony-required` and a proposal to confirm on a separate device. A later change requires a new confirmation. Queued content waits too.
+
+A bridge can read messages only under the author's separate opt-in rules. To opt in, review the platform, operator and attachment in the warning and use `rtk consent bridge-opt-in --args` with the corresponding signed controller decision. Confirming audience growth alone gives no permission to mirror a message.
+
+An agent checks peer destinations against `approved_destinations` in the operator's `[consent]` section of `daemon.toml`. Use the platform for notify and bridge destinations and the declared name for a provider. The backup entries are `user backup` and `backup includes custodian keys`. Restart the daemon after updating the list. An unlisted destination pauses sending even when people receive only a notification.
+
+### Limit admission across your organization
+
+Use the encoded destination IDs from the inventory's `egress_changes[].added`. On the stopped founding installation run `rtkd org-root destinations --state-dir STATE --generation 1 --out LIST ID...`. For an offline root use `--key-dir KEYS` instead and supply the org trust as for certification. Review and confirm the list. Distribute the signed file as `approved-destinations.rce` in each installation's state directory and restart its daemon. Each endpoint checks its own organization's list when joining or admitting a member, in addition to the space list. An empty list requires a declaration with no destination IDs. A declaration describes what the member says it does. It cannot prove that no other destination exists.
+
+Publish a higher generation to replace a list. Removing the file does not clear a restriction an endpoint has installed. Re-sign with the current root after a rotation.
+
+### Review agent consent
+
+On an organization-managed agent the approval service must have a matching manifest reviewed by the organization's security owner within 90 days. The daemon asks the service to renew expiring allowances. Without a matching signed reissue the allowances lapse. A local controller review cannot substitute for this approval. Bridge opt-ins keep their own expiry.
+
+On a founding installation, nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
 
 ```sh
 rtk consent review

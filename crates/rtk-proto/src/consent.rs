@@ -820,3 +820,40 @@ impl core::fmt::Debug for BrokerConsentFilter {
             .finish_non_exhaustive()
     }
 }
+
+/// A device requests reissue of its current version (§25 F3). No manifest crosses the broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentRenewal {
+    /// Subject and requesting device.
+    pub principal: PrincipalId,
+    /// Active device of the agent.
+    pub device: DeviceId,
+    /// The local version the service signature must replace.
+    pub base_version: u64,
+    /// Date of the requested controller signature.
+    pub at: Timestamp,
+}
+
+impl Statement for ConsentRenewal {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.consent-renewal", KeyClass::Device)
+    }
+}
+
+/// Authority receipt for a routine approval (§25 F3). Both ends reconstruct the signed
+/// statement independently, from the reviewed rules and the rules still in force respectively.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentReissue {
+    /// Exact requested version, device and signing time.
+    pub request: ConsentRenewal,
+    /// Security owner's original review time, unchanged by reissue.
+    pub reviewed_at: Timestamp,
+    /// Approval service signature over the reconstructed replacement.
+    pub signatures: Vec<(ControllerKeyId, ControllerSignature)>,
+}
+
+impl Statement for ConsentReissue {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.consent-reissue", KeyClass::IdentityAuthority)
+    }
+}

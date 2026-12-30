@@ -119,6 +119,7 @@ enum Step {
     /// The credential of a principal as it stands (§4.1). Anybody may ask, because a member whose
     /// credential lapsed has nothing left to prove itself with, and the answer says what KT says.
     Credential(PrincipalId),
+    RenewConsent(Box<Signed<rtk_proto::ConsentRenewal>>),
     /// A device redeems the org's ticket for an agent the org manages, and the org admits it by
     /// itself (§4.2). The bearer secret is the private part.
     Redeem(PrincipalId, Box<EnrollmentProof>),
@@ -159,6 +160,7 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
     let rests_on = match &step {
         Step::Recover(admission) => Some(admission.certificate.statement.principal),
         Step::Declare(standing, _) => Some(standing.statement.principal),
+        Step::RenewConsent(request) => Some(request.statement.principal),
         _ => None,
     };
     if let Some(principal) = rests_on
@@ -213,6 +215,21 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             )
             .await
             .map(|response| (response, None));
+        }
+        Step::RenewConsent(request) => {
+            let principal = request.statement.principal;
+            let denied = || AuthorityFailure::of(Outcome::NotAdmitted);
+            let entries = journals.read(principal).ok_or_else(denied)?;
+            if let Some(state) = journal::standing(service, principal, entries).await? {
+                let managed = service.org_managed_controllers(principal).await?;
+                if !state.active.contains(&request.statement.device)
+                    || state.controllers.is_some_and(|set| set != managed)
+                {
+                    return Err(denied());
+                }
+            }
+            let receipt = service.renew_consent(*request).await?;
+            return Ok((AuthorityResponse::Reissued(Box::new(receipt)), None));
         }
         Step::Credential(principal) => {
             return certified(service, principal)
@@ -1176,4 +1193,35 @@ pub(crate) fn reported(failure: AuthorityFailure) -> DaemonResult<serde_json::Va
 
 fn valid_code(code: &str) -> bool {
     code.len() == 10 && code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+}
+
+/// Only the authority and the device see the manifest. The relay carries a signed
+/// version request and signatures over the service's exact reviewed replacement (§25 F3).
+pub(crate) async fn renew_consent(runtime: &EndpointRuntime) -> DaemonResult<()> {
+    let endpoint = runtime.endpoint();
+    let Some(request) = endpoint.org_renewal_due().await.map_err(super::domain)? else {
+        return Ok(());
+    };
+    match Client::new(runtime.enrollment()?)?
+        .call(Step::RenewConsent(Box::new(request)), None)
+        .await
+    {
+        Ok((AuthorityResponse::Reissued(receipt), None)) => endpoint
+            .accept_org_reissue(*receipt)
+            .await
+            .map_err(super::domain),
+        Ok(_) => Err(Error::malformed("the organization's approval receipt")),
+        Err(failure)
+            if matches!(
+                failure.outcome,
+                Outcome::NotFound | Outcome::PolicyInputStale
+            ) =>
+        {
+            Ok(())
+        }
+        Err(failure) => Err(Error::refused(
+            failure.outcome,
+            "the organization's manifest review",
+        )),
+    }
 }

@@ -128,6 +128,7 @@ crates/rtkd-core/src/bridge_callback.rs 4
 crates/rtkd-core/src/bridge_worker.rs 7
 crates/rtkd-core/src/calls.rs 7
 crates/rtkd-core/src/config.rs 2
+crates/rtkd-core/src/consent.rs 1
 crates/rtkd-core/src/custody.rs 7
 crates/rtkd-core/src/custody/remote_host.rs 2
 crates/rtkd-core/src/custody/service.rs 5

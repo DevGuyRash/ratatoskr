@@ -245,6 +245,7 @@ pub enum AuthorityResponse {
     },
     ReissueNotice(Option<rtk_authority::ReissueNotice>),
     ManifestReview(Box<Signed<rtk_authority::ManifestReview>>),
+    Reissued(Box<Signed<rtk_proto::ConsentReissue>>),
     Cosigned(Box<rtk_proto::SignedControllerStatement>),
     Verifier(Box<super::VerifierResponse>),
 }

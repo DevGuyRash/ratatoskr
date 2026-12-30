@@ -442,6 +442,38 @@ impl Running {
             .contains("via mirror bridge")
         })
         .await;
+        // Publishing a standing opt-in waits for the same audience review as a message.
+        for member in [&base.alice, &base.bob, &base.carol] {
+            world::catch_up(member, base.space, &base.alice).await;
+            #[cfg(target_os = "linux")]
+            if member.device == base.bob.device
+                && let Some(person) = &person
+            {
+                let thread = member
+                    .endpoint
+                    .space_info(base.space)
+                    .await
+                    .unwrap()
+                    .main_thread;
+                let error = member
+                    .endpoint
+                    .send_text(base.space, thread, "not sent before review".into())
+                    .await
+                    .unwrap_err();
+                let rtk_sdk::SdkError::CeremonyRequired(proposal) = error else {
+                    panic!("{error}")
+                };
+                let shown = member.endpoint.proposal(proposal).await.unwrap().text;
+                assert!(
+                    shown.contains("bridge-opt-in")
+                        && shown.contains(&view.registration.to_string()),
+                    "{shown}"
+                );
+                person.confirms(&bob, proposal).await;
+                continue;
+            }
+            world::review_destinations(member, base.space).await;
+        }
         awaited("Bob's opt-in at the bridge", || async {
             base.member
                 .endpoint
@@ -2935,6 +2967,8 @@ fn another_registration_posts_while_one_notice_waits_at_the_gate() {
             add.target = target.into();
             completed(bob.call::<ops::NotifyAdd>(&add).await.reply);
         }
+        world::catch_up(&base.alice, base.space, &base.bob).await;
+        world::review_destinations(&base.alice, base.space).await;
         let message = base.says(&base.alice, &base.a, "both channels").await;
         sdk::eventually(&base.bob.endpoint, || async {
             base.bob.endpoint.message_facts(message).await.is_ok()
@@ -3049,6 +3083,8 @@ async fn notices(terms: &'static Terms) {
     world::acknowledge_pending(&base.bob, base.space).await;
     // Not opted in: a notice says that something happened, and not who did it.
     let plain = completed(bob.call::<ops::NotifyAdd>(&add(false)).await.reply);
+    world::catch_up(&base.alice, base.space, &base.bob).await;
+    world::review_destinations(&base.alice, base.space).await;
     tells(&base.alice, &base.a, "the words themselves").await;
     let notices = || -> Vec<serde_json::Value> {
         fake.posts()
@@ -3091,6 +3127,10 @@ async fn notices(terms: &'static Terms) {
     );
     // Opted in: Bob's own name for Alice, and none for Carol, whom he has not named.
     let _ = completed(bob.call::<ops::NotifyAdd>(&add(true)).await.reply);
+    for human in [&base.alice, &base.carol] {
+        world::catch_up(human, base.space, &base.bob).await;
+        world::review_destinations(human, base.space).await;
+    }
     let before = notices().len();
     // The provider limits the first try; the notice is sent later, once.
     fake.fail_next(Fault::RateLimited);
@@ -3158,6 +3198,8 @@ async fn notices(terms: &'static Terms) {
     .await;
     let before = pending();
     world::acknowledge_pending(&base.alice, base.space).await;
+    world::catch_up(&base.alice, base.space, &base.bob).await;
+    world::review_destinations(&base.alice, base.space).await;
     asks(&base.alice, &base.a).await;
     let seen = notices().len();
     tells(&base.alice, &base.a, "after the words of no bridge").await;

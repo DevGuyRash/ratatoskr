@@ -291,6 +291,30 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         )
         .unwrap(),
     ];
+    let renewal = || {
+        Signed::sign(
+            ConsentRenewal {
+                principal: subject,
+                device: DeviceId::from_bytes([4; 16]),
+                base_version: 1,
+                at: f.clock.now(),
+            },
+            &dk,
+        )
+        .unwrap()
+    };
+    let receipt = a.renew_consent(renewal()).await.unwrap();
+    let response = receipt.verify(&f.config.statement.authority.key).unwrap();
+    assert_eq!(response.reviewed_at, manifest.issued_at);
+    let automatic = SignedControllerStatement {
+        statement: ControllerStatement {
+            principal: subject,
+            body: ControllerStatementBody::ConsentReplace(renewed.clone()),
+            signed_at: f.clock.now(),
+        },
+        signatures: response.signatures.clone(),
+    };
+    assert!(automatic.verify_ed25519(&service).unwrap());
     let routine = ControllerStatement {
         principal: subject,
         body: ControllerStatementBody::ConsentReplace(renewed)
@@ -312,6 +336,10 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     );
     // Review currency also limits unchanged automatic renewal.
     f.clock.advance(DurationMs::from_days(31));
+    assert_eq!(
+        a.renew_consent(renewal()).await.unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
     let routine = ControllerStatement {
         principal: subject,
         body: ControllerStatementBody::ConsentReplace(manifest),

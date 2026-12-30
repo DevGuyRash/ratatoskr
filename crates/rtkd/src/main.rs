@@ -342,6 +342,18 @@ enum OrgRootStep {
         #[arg(long)]
         anchor: Option<PathBuf>,
     },
+    /// Sign this organization's admission list. Give destination IDs from the space inventory.
+    Destinations {
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        out: PathBuf,
+        ids: Vec<String>,
+    },
     /// Sign the whole list of partner organizations, whose people yours may share spaces with, from
     /// the connection files their operators handed out. Without a file the list is empty and
     /// removes every partner.
@@ -1285,6 +1297,19 @@ fn execute(cli: Cli) -> Result<()> {
                 OrgRootStep::Install { state_dir, anchor } => {
                     org_root::install(state_dir.as_deref(), anchor.as_deref()).await
                 }
+                OrgRootStep::Destinations {
+                    key_dir,
+                    state_dir,
+                    generation,
+                    ids,
+                    out,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _) => org_root::destinations(&keys, generation, &ids, &out).await,
+                    (None, Some(state)) => {
+                        rtkd_core::founded_root::destinations(&state, generation, &ids, &out).await
+                    }
+                    (None, None) => Err(which("--key-dir or --state-dir")),
+                },
                 OrgRootStep::Partners {
                     key_dir,
                     state_dir,

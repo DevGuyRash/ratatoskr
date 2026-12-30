@@ -2749,7 +2749,14 @@ fn initial_policy(
         template.policy.incident_retention_floor_days.unwrap_or(0),
     ));
     let mut policy = SpacePolicy {
-        labels: Default::default(),
+        labels: rtk_labels::labels::SpaceLabelPolicy {
+            egress_expansion: if template.policy.expansion_hold {
+                rtk_labels::inventory::ExpansionPolicy::Hold
+            } else {
+                rtk_labels::inventory::ExpansionPolicy::Notify
+            },
+            ..Default::default()
+        },
         name: template.template.id().to_owned(),
         retention_options: None,
         template: template.template,
@@ -4121,7 +4128,7 @@ pub(crate) fn join_offer(
         &invitation.statement.policy,
         ctx.now,
     )?;
-    crate::egress::check_host_operated(
+    crate::egress::check_local_admission(
         ctx,
         egress.as_ref(),
         invitation.statement.space,
@@ -4918,7 +4925,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         &record.policy,
         ctx.now,
     )?;
-    crate::egress::check_host_operated(ctx, offer.egress.as_ref(), space, &record.policy)?;
+    crate::egress::check_local_admission(ctx, offer.egress.as_ref(), space, &record.policy)?;
     if let Some(d) = &offer.egress {
         ctx.tx.put(
             "admission-egress",
@@ -6267,6 +6274,7 @@ pub(crate) fn record_admission_data(
         ]
         .concat();
         ctx.tx.put("admission-egress", &key, d)?;
+        crate::egress::applied(ctx, space, seq, d)?;
         ctx.tx.put("egress-sequenced", &key, &(seq, d))?;
     }
     if let Some(intent) = &data.join_intent {
