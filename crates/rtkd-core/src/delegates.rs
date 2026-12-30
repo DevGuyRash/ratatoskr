@@ -512,20 +512,9 @@ impl Delegates {
                     .await
                     .map_err(crate::ops::domain)?;
             }
-            // A parent can list and revoke the new record while publication is pending.
-            if !endpoint
-                .endpoint()
-                .local_delegates()
-                .await
-                .map_err(crate::ops::domain)?
-                .iter()
-                .any(|d| d.principal == delegate.principal && d.ended.is_none())
-            {
-                return Err(Error::denied("the delegate has ended"));
-            }
             endpoint
                 .endpoint()
-                .check_delegate_scope(delegate.scope.clone())
+                .check_local_delegate(delegate.principal)
                 .await
                 .map_err(crate::ops::domain)?;
             self.0

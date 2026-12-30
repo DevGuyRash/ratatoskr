@@ -98,6 +98,37 @@ pub fn delegate_principal(holder: &VerifyingKey) -> Result<PrincipalId> {
     Ok(PrincipalId::from_bytes(id))
 }
 
+/// Keep whole-list replacements and refreshes consistent with the parent's records.
+pub(crate) fn reconcile(
+    ctx: &Ctx<'_>,
+    declaration: &mut rtk_labels::EgressDeclaration,
+    attested: bool,
+) -> Result<()> {
+    let destinations = &mut declaration.destinations;
+    for (_, delegate) in ctx.tx.scan::<LocalDelegate>(RECORD, &[])? {
+        if delegate.scope.space != declaration.space {
+            continue;
+        }
+        let destination =
+            crate::gateway_inventory::delegate_destination(delegate.principal, delegate.class)?;
+        let live = delegate.ended.is_none() && ctx.now < delegate.scope.expires;
+        let found = destinations.iter().position(|d| d.id == destination.id);
+        if found.is_some() == live {
+            continue;
+        }
+        // A third party's signature covers the exact list.
+        if attested {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if let Some(index) = found {
+            destinations.remove(index);
+        } else {
+            destinations.push(destination);
+        }
+    }
+    Ok(())
+}
+
 fn load(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<LocalDelegate> {
     ctx.tx
         .get(RECORD, principal.as_bytes())?
@@ -295,6 +326,18 @@ impl Endpoint {
     /// Whether this endpoint could hand out `scope` now.
     pub async fn check_delegate_scope(&self, scope: DelegateScope) -> Result<()> {
         self.run(move |ctx| check_scope(ctx, &scope)).await
+    }
+
+    /// Recheck the record and authority after waiting for its announcement.
+    pub async fn check_local_delegate(&self, principal: PrincipalId) -> Result<()> {
+        self.run(move |ctx| {
+            let delegate = load(ctx, principal)?;
+            if delegate.ended.is_some() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            check_scope(ctx, &delegate.scope)
+        })
+        .await
     }
 
     /// Every delegate still remembered, the newest first.

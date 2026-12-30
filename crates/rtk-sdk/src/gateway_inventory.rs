@@ -219,12 +219,13 @@ impl Draft {
 
 pub(crate) fn queue(
     ctx: &mut Ctx<'_>,
-    declaration: EgressDeclaration,
+    mut declaration: EgressDeclaration,
     host_parties: BTreeSet<OperatingParty>,
     org_attestation: Option<Signed<rtk_labels::inventory::OrgEgressAttestation>>,
 ) -> Result<OutboxId> {
     let space = declaration.space;
     let record = crate::space::load(ctx.tx, space)?;
+    crate::local_delegate::reconcile(ctx, &mut declaration, org_attestation.is_some())?;
     let declaration = Signed::sign(declaration, ctx.inner.keys().signing())?;
     crate::egress::check_publication(ctx, space, &declaration)?;
     let inventory = Signed::sign(
@@ -248,13 +249,10 @@ pub(crate) fn queue(
     )
 }
 
-pub(crate) fn edit_delegate(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
+pub(crate) fn delegate_destination(
     principal: PrincipalId,
     class: rtk_types::DelegateClass,
-    present: bool,
-) -> Result<Option<OutboxId>> {
+) -> Result<Destination> {
     let mut destination = Destination {
         id: DestinationId([0; 16]),
         name: format!("delegate {principal}"),
@@ -264,6 +262,17 @@ pub(crate) fn edit_delegate(
     destination.id = destination
         .expected_id()
         .map_err(|error| SdkError::from(error.outcome()))?;
+    Ok(destination)
+}
+
+pub(crate) fn edit_delegate(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    class: rtk_types::DelegateClass,
+    present: bool,
+) -> Result<Option<OutboxId>> {
+    let destination = delegate_destination(principal, class)?;
     let mut draft = Draft::for_edit(ctx, space)?;
     if draft
         .declaration
