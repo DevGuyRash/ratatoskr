@@ -17393,6 +17393,20 @@
           "oneOf": [
             {
               "additionalProperties": false,
+              "description": "Keep the previous partitioned allocation and debit all prior spending.",
+              "properties": {
+                "mode": {
+                  "const": "carry",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "mode": {
                   "const": "none",
@@ -17934,7 +17948,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh unless the policy carries a partitioned budget. An imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
             },
             "source": {
               "$ref": "#/$defs/SecretInputSource"
@@ -22713,6 +22727,20 @@
           "oneOf": [
             {
               "additionalProperties": false,
+              "description": "Keep the previous partitioned allocation and debit all prior spending.",
+              "properties": {
+                "mode": {
+                  "const": "carry",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "mode": {
                   "const": "none",
@@ -25141,6 +25169,20 @@
           "oneOf": [
             {
               "additionalProperties": false,
+              "description": "Keep the previous partitioned allocation and debit all prior spending.",
+              "properties": {
+                "mode": {
+                  "const": "carry",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "mode": {
                   "const": "none",
@@ -25682,7 +25724,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh unless the policy carries a partitioned budget. An imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
             },
             "source": {
               "$ref": "#/$defs/SecretInputSource"
@@ -25854,7 +25896,7 @@
               "type": "null"
             }
           ],
-          "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+          "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh unless the policy carries a partitioned budget. An imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
         },
         "source": {
           "$ref": "#/$defs/SecretInputSource"
@@ -26375,6 +26417,20 @@
         },
         "SecretBudgetInput": {
           "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Keep the previous partitioned allocation and debit all prior spending.",
+              "properties": {
+                "mode": {
+                  "const": "carry",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
             {
               "additionalProperties": false,
               "properties": {
@@ -27104,6 +27160,73 @@
       "required": [
         "handle",
         "statement"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "secret_retire",
+    "description": "Record a claim about a replaced generation, or supply its public client ID to revoke it at the issuer.",
+    "inputSchema": {
+      "$defs": {
+        "Generation": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ReplacementRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "client_id": {
+              "description": "Omit to record only a claim. Supply the original public OAuth client\nidentifier to ask the issuing service to revoke this generation.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "handle": {
+              "$ref": "#/$defs/SecretHandleId"
+            }
+          },
+          "required": [
+            "handle",
+            "generation"
+          ],
+          "type": "object"
+        },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.secret.retire/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "client_id": {
+          "description": "Omit to record only a claim. Supply the original public OAuth client\nidentifier to ask the issuing service to revoke this generation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "handle": {
+          "$ref": "#/$defs/SecretHandleId"
+        }
+      },
+      "required": [
+        "handle",
+        "generation"
       ],
       "type": "object"
     },

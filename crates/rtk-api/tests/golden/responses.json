@@ -9967,7 +9967,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.put/11"
+    "schema": "cli.json.secret.put/10"
   },
   "secret.relay": {
     "operation": "secret.relay",
@@ -9977,7 +9977,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.relay/10"
+    "schema": "cli.json.secret.relay/9"
   },
   "secret.reserve": {
     "operation": "secret.reserve",
@@ -10022,7 +10022,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.revoke/4"
+    "schema": "cli.json.secret.revoke/3"
   },
   "secret.use": {
     "operation": "secret.use",
