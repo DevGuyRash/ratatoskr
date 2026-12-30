@@ -207,7 +207,11 @@ impl Registration {
             .items
             .iter()
             .filter(|item| item.ready && item.started == started && category(item) == event)
-            .take(if summary { p.items.len() } else { 1 })
+            .take(if summary && event != Event::Secret {
+                p.items.len()
+            } else {
+                1
+            })
             .collect();
         let Some(last) = items.last() else {
             return Ok(None);

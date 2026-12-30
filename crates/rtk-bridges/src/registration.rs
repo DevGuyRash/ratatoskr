@@ -606,6 +606,7 @@ impl Registration {
                     "new-member",
                     "request",
                     "decision-pending",
+                    "secret",
                     "digest",
                 ]
                 .into_iter()

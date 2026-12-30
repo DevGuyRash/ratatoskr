@@ -954,3 +954,75 @@ async fn hourly_summary_separates_messages_from_requests_still_open_when_due() {
     assert!(notices.iter().all(|n| n["count"] == "1"));
     assert!(s.registration.pending().await.unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_notice_has_only_the_fixed_words_and_a_resolvable_locator() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(immediate(), true).await;
+    let thread = s
+        .alice
+        .endpoint
+        .space_info(s.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let handle = rtk_types::SecretHandle::new(
+        SecretHandleId::from_bytes([19; 16]),
+        "production deploy token".into(),
+        rtk_types::SecretKind::Token,
+        Vec::new(),
+        None,
+        s.world.pki.now().saturating_add(DurationMs::from_days(1)),
+        Vec::new(),
+    );
+    let compose = rtk_sdk::Compose::new(
+        s.space,
+        thread,
+        rtk_proto::Payload::Secret(rtk_proto::SecretPayload {
+            handle,
+            envelopes: vec![rtk_proto::SecretEnvelope {
+                device: s.bob.endpoint.device(),
+                custodian_key: rtk_crypto::X25519Secret::generate(
+                    &mut rtk_crypto::SeededRng::from_u64(9),
+                )
+                .public_key(),
+                envelope: rtk_crypto::HpkeEnvelope {
+                    enc: [5; 32],
+                    ciphertext: vec![6; 48],
+                },
+            }],
+            policy: vec![1, 2, 3],
+            authority: None,
+        }),
+    );
+    let id = s.alice.endpoint.send(compose).await.unwrap();
+    let seq = s.a.wait_accepted(id, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.bob.endpoint, || async {
+        s.bob.endpoint.space_info(s.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(
+        s.sender(clock())
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    let mut notices = s.notices();
+    assert_eq!(notices.len(), 1);
+    let notice = &mut notices[0];
+    let locator = notice["locator"].as_str().unwrap().to_owned();
+    assert_eq!(
+        *notice,
+        serde_json::json!({
+            "placeholder":"A sealed secret was shared here. Open it in a native client,",
+            "locator":locator
+        })
+    );
+    assert!(
+        matches!(s.bob.endpoint.resolve_locator(locator).await.unwrap(),
+        rtk_sdk::LocatorResolution::Resolved(m) if m.seq == seq && m.space == s.space)
+    );
+    notice["placeholder"] = "untrusted text".into();
+    assert!(rtk_bridges::notice::validate(&serde_json::to_vec(notice).unwrap()).is_err());
+}

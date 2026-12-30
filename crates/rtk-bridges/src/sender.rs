@@ -195,6 +195,7 @@ impl<T: PlatformTransport> Sender<T> {
             } else {
                 Event::NewMessage
             }),
+            Kind::Secret => Some(Event::Secret),
             Kind::Request => Some(Event::Request),
             Kind::ApprovalRequest => Some(Event::DecisionPending),
             _ => None,
