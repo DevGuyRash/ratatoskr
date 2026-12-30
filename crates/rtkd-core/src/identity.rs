@@ -2293,12 +2293,17 @@ pub(crate) async fn enroll_link(
                 .change_recovery_code(&client, rotation.clone())
                 .await
                 .map_err(domain)?;
+            let without_backup = rotation.statement.backup_key.is_none();
             let note = if endpoint
                 .recovery_rotation_current(runtime.principal(), rotation)
                 .await
                 .map_err(domain)?
             {
-                "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups."
+                if without_backup {
+                    "The new recovery signer is in force. It supplied no backup key. Make a new backup under a passphrase before retiring your old code."
+                } else {
+                    "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups."
+                }
             } else {
                 EARLIER_CODE
             };

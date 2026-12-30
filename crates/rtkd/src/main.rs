@@ -178,6 +178,9 @@ enum RecoveryStep {
     Change {
         #[command(flatten)]
         sealed: SealedCode,
+        /// Rotate to a fresh PKCS#11 recovery signer instead of a printed code.
+        #[arg(long)]
+        next_signer: Option<PathBuf>,
     },
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
@@ -227,6 +230,9 @@ enum RecoveryStep {
 #[cfg(any(unix, windows))]
 #[derive(clap::Args)]
 struct SealedCode {
+    /// Local selection for the Ed25519 recovery key in force on a PKCS#11 provider.
+    #[arg(long, conflicts_with = "sealed")]
+    signer: Option<PathBuf>,
     /// A file that `rtkd recovery seal` wrote. Your security key opens it.
     #[arg(long, value_name = "FILE")]
     sealed: Option<PathBuf>,
@@ -1222,10 +1228,20 @@ fn execute(cli: Cli) -> Result<()> {
             match step {
                 RecoveryStep::Save { state_dir } => rtkd_core::recovery::save(&state_dir).await,
                 RecoveryStep::Use { state_dir, sealed } => {
+                    let provider = sealed.signer.clone();
                     let sealed = sealed.kept();
                     match state_dir {
-                        None => rtkd_core::recovery::spend(sealed.as_ref()).await,
-                        Some(state) => rtkd_core::recovery::replace(&state, sealed.as_ref()).await,
+                        None => {
+                            rtkd_core::recovery::spend(sealed.as_ref(), provider.as_deref()).await
+                        }
+                        Some(state) => {
+                            rtkd_core::recovery::replace(
+                                &state,
+                                sealed.as_ref(),
+                                provider.as_deref(),
+                            )
+                            .await
+                        }
                     }
                 }
                 RecoveryStep::Seal {
@@ -1242,11 +1258,21 @@ fn execute(cli: Cli) -> Result<()> {
                 RecoveryStep::Object { state_dir, remove } => {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
-                RecoveryStep::Change { sealed } => {
-                    rtkd_core::recovery::change(sealed.kept().as_ref()).await
+                RecoveryStep::Change {
+                    sealed,
+                    next_signer,
+                } => {
+                    let provider = sealed.signer.clone();
+                    rtkd_core::recovery::change(
+                        sealed.kept().as_ref(),
+                        provider.as_deref(),
+                        next_signer.as_deref(),
+                    )
+                    .await
                 }
                 RecoveryStep::Settle { sealed } => {
-                    rtkd_core::recovery::settle(sealed.kept().as_ref()).await
+                    let provider = sealed.signer.clone();
+                    rtkd_core::recovery::settle(sealed.kept().as_ref(), provider.as_deref()).await
                 }
                 RecoveryStep::BackupKey { principal } => {
                     rtkd_core::recovery::backup_key(principal).await

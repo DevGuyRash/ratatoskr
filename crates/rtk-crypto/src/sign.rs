@@ -105,7 +105,10 @@ impl SigningKey {
         key: VerifyingKey,
         sign: impl Fn(&[u8]) -> Result<Signature, CryptoError> + Send + Sync + 'static,
     ) -> Result<Self, CryptoError> {
-        if !matches!(class, KeyClass::OrgRoot | KeyClass::ReleaseSigner) {
+        if !matches!(
+            class,
+            KeyClass::OrgRoot | KeyClass::ReleaseSigner | KeyClass::RecoverySigner
+        ) {
             return Err(CryptoError::UnsupportedAlgorithm);
         }
         Ok(Self {

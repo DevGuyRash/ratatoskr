@@ -168,7 +168,11 @@ proptest! {
 #[test]
 fn offline_signers_are_pinned_and_cannot_become_device_keys() {
     let mut rng = SeededRng::from_u64(879);
-    for class in [KeyClass::OrgRoot, KeyClass::ReleaseSigner] {
+    for class in [
+        KeyClass::OrgRoot,
+        KeyClass::ReleaseSigner,
+        KeyClass::RecoverySigner,
+    ] {
         let local = SigningKey::generate(&mut rng, class);
         let public = local.verifying_key();
         let statement = StatementClass::new("ratatoskr.offline.test", class);

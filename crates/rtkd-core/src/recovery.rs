@@ -426,8 +426,8 @@ fn fingerprint(key: &VerifyingKey) -> String {
 }
 
 /// Recover onto the device whose request comes first on the input, with the code typed after it.
-pub async fn spend(sealed: Option<&Sealed>) -> Result<()> {
-    let held = Held::of(sealed)?;
+pub async fn spend(sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<()> {
+    let held = Held::of(sealed, provider)?;
     let mut input = DeviceInput::stdin();
     let request: RecoveryRequest = carried(&mut input, "handover", "recovery request").await?;
     let Authorized {
@@ -610,14 +610,45 @@ pub(crate) async fn typed_code(input: &mut DeviceInput) -> Result<Zeroizing<[u8;
 
 /// Where the code in force comes from: the person types it, or their security key opened it
 /// ([`crate::recovery_key`]).
+enum CurrentSigner {
+    Code(RecoveryCode),
+    Hardware(rtk_crypto::SigningKey),
+}
+impl CurrentSigner {
+    fn verifying_key(&self) -> VerifyingKey {
+        match self {
+            Self::Code(code) => code.verifying_key(),
+            Self::Hardware(key) => key.verifying_key(),
+        }
+    }
+    fn sign<T: rtk_proto::Statement>(&self, value: &T) -> Result<rtk_crypto::Signature> {
+        match self {
+            Self::Code(code) => code.sign(value).map_err(domain),
+            Self::Hardware(key) => key.sign(value.statement_class(), value).map_err(domain),
+        }
+    }
+}
+
 enum Held {
+    Hardware(rtk_crypto::SigningKey),
     Typed,
     Opened(PrincipalId, RecoveryCode),
 }
 
 impl Held {
     /// Before anything else reads the terminal, on which the security key's PIN is typed.
-    fn of(sealed: Option<&Sealed>) -> Result<Self> {
+    fn of(sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<Self> {
+        if let Some(path) = provider {
+            if sealed.is_some() {
+                return Err(Error::malformed(
+                    "choose a sealed code or a recovery signer",
+                ));
+            }
+            return Ok(Self::Hardware(crate::provider::selected(
+                path,
+                rtk_crypto::KeyClass::RecoverySigner,
+            )?));
+        }
         Ok(match sealed {
             None => Self::Typed,
             Some(sealed) => {
@@ -633,18 +664,32 @@ impl Held {
         input: &mut DeviceInput,
         principal: PrincipalId,
         rendered: String,
-    ) -> Result<RecoveryCode> {
-        let how = match &self {
-            Self::Typed => "Type the recovery code.",
-            Self::Opened(..) => "Your security key opened the recovery code.",
-        };
-        print(&serde_json::json!({ "rendered": format!("{rendered} {how}") }))?;
+    ) -> Result<CurrentSigner> {
         match self {
-            Self::Typed => {
-                let code = typed_code(input).await?;
-                signer(&code)
+            Self::Hardware(key) => {
+                crate::org_root::confirmed(
+                    input,
+                    format!(
+                        "{rendered} Authorize this change with recovery signer {}.",
+                        fingerprint(&key.verifying_key())
+                    ),
+                )
+                .await?;
+                Ok(CurrentSigner::Hardware(key))
             }
-            Self::Opened(of, code) if of == principal => Ok(code),
+            Self::Typed => {
+                print(
+                    &serde_json::json!({ "rendered": format!("{rendered} Type the recovery code.") }),
+                )?;
+                let code = typed_code(input).await?;
+                signer(&code).map(CurrentSigner::Code)
+            }
+            Self::Opened(of, code) if of == principal => {
+                print(
+                    &serde_json::json!({ "rendered": format!("{rendered} Your security key opened the recovery code.") }),
+                )?;
+                Ok(CurrentSigner::Code(code))
+            }
             Self::Opened(..) => Err(Error::refused(
                 Outcome::PolicyDenied,
                 "the file holds the code of another principal",
@@ -655,7 +700,7 @@ impl Held {
 
 /// The change of `principal`'s code from `old` to `next`, signed with the old one.
 fn handed_over(
-    old: &RecoveryCode,
+    old: &CurrentSigner,
     principal: PrincipalId,
     next: &[u8; CODE_BYTES],
     at: Timestamp,
@@ -670,15 +715,19 @@ fn handed_over(
         rotated_at: at,
     };
     Ok(Signed {
-        signature: old.sign(&rotation).map_err(domain)?,
+        signature: old.sign(&rotation)?,
         statement: rotation,
     })
 }
 
 /// Replace the code while the person still has it and their devices (§4.6, §4.11). The daemon's
 /// request comes first on the input, with the code typed after it.
-pub async fn change(sealed: Option<&Sealed>) -> Result<()> {
-    let held = Held::of(sealed)?;
+pub async fn change(
+    sealed: Option<&Sealed>,
+    provider: Option<&Path>,
+    next_signer: Option<&Path>,
+) -> Result<()> {
+    let held = Held::of(sealed, provider)?;
     let mut input = DeviceInput::stdin();
     let request: CodeChangeRequest =
         carried(&mut input, "handover", "request for a new recovery code").await?;
@@ -693,6 +742,41 @@ pub async fn change(sealed: Option<&Sealed>) -> Result<()> {
             Outcome::PolicyDenied,
             "this is not the code that counts now, so nothing was changed: look for the one you wrote down last",
         ));
+    }
+    if let Some(path) = next_signer {
+        let next = crate::provider::selected(path, rtk_crypto::KeyClass::RecoverySigner)?;
+        let new_key = next.verifying_key();
+        if new_key == request.signer {
+            return Err(Error::denied("select a fresh recovery key"));
+        }
+        crate::org_root::confirmed(&mut input,format!("Replace the only recovery signer of {} with {}. Losing access to the provider loses recovery. This key cannot open your backups. Keep the previous code until you have a new backup protected by a passphrase.",request.principal,fingerprint(&new_key))).await?;
+        let rotation = RecoveryKeyRotation {
+            principal: request.principal,
+            new_key,
+            backup_key: None,
+            old_key: Some(request.signer),
+            rotated_at: dated(request.not_before)?,
+        };
+        // Exercise the exact selected private key before consuming the current code.
+        next.sign(
+            rtk_crypto::StatementClass::new(
+                "ratatoskr.recovery.accept-hardware/1",
+                rtk_crypto::KeyClass::RecoverySigner,
+            ),
+            &rotation,
+        )
+        .map_err(domain)?;
+        let signed = Signed {
+            signature: old.sign(&rotation)?,
+            statement: rotation,
+        };
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "verified the selected recovery key and prepared its rotation for the existing device",
+            principal = request.principal
+        );
+        return print(&serde_json::json!({"handover":text(&signed)?}));
     }
     let next = fresh();
     let backup_key = signer(&next)?
@@ -742,8 +826,8 @@ pub(crate) async fn written_down(
 
 /// Agree with the code to the removal of a device (§4.6, §4.11). The daemon's request comes first on
 /// the input, with the code typed after it.
-pub async fn settle(sealed: Option<&Sealed>) -> Result<()> {
-    let held = Held::of(sealed)?;
+pub async fn settle(sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<()> {
+    let held = Held::of(sealed, provider)?;
     let mut input = DeviceInput::stdin();
     let request: SettlementRequest = carried(&mut input, "handover", "removal request").await?;
     dated(request.not_before)?;
@@ -765,7 +849,7 @@ pub async fn settle(sealed: Option<&Sealed>) -> Result<()> {
     };
     let proof = SettlementProof {
         consent: Signed {
-            signature: old.sign(&consent).map_err(domain)?,
+            signature: old.sign(&consent)?,
             statement: consent,
         },
         rotation: handed_over(&old, request.principal, &next, at)?,
@@ -825,14 +909,14 @@ async fn authorize(
                 at,
             };
             Ok::<_, Error>(Signed {
-                signature: old.sign(&named).map_err(domain)?,
+                signature: old.sign(&named)?,
                 statement: named,
             })
         })
         .transpose()?;
     let proof = RecoveryProof {
         certificate: Signed {
-            signature: old.sign(&certificate).map_err(domain)?,
+            signature: old.sign(&certificate)?,
             statement: certificate,
         },
         rotation: handed_over(&old, request.principal, &next, at)?,
@@ -920,9 +1004,9 @@ pub(crate) async fn admitted(
 /// On the device that takes the place of the person's lost one: make its keys, take the code that
 /// names them, and print the admission to carry to the daemon. Once printed it is printed again,
 /// because the code signs no second one after it was used.
-pub async fn replace(state: &Path, sealed: Option<&Sealed>) -> Result<()> {
+pub async fn replace(state: &Path, sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<()> {
     offered()?;
-    let held = Held::of(sealed)?;
+    let held = Held::of(sealed, provider)?;
     let mut input = DeviceInput::stdin();
     let shown: Replacement = carried(&mut input, "handover", "replacement request").await?;
     let runtime = second_device::begin(state, &shown.broker, &shown.log).await?;

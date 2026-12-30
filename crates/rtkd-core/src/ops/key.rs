@@ -28,7 +28,7 @@ pub(super) async fn dispatch(
             ) {
                 return Err(Error::refused(
                     Outcome::CapabilityAbsent,
-                    "no key recovers you by itself: a FIDO2 key keeps your recovery code, with `rtkd recovery seal` on a device of your own",
+                    "An independent recovery role is unavailable. Use rtkd recovery change --next-signer for an Ed25519 PKCS#11 signer or rtkd recovery seal for a FIDO2 key.",
                 ));
             }
             let evidence = input
