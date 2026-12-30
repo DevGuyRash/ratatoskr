@@ -337,7 +337,7 @@ pub fn preflight(answer: rtk_custodian::protocol::GateAnswer) -> Result<Prefligh
 pub async fn record_denial(
     endpoint: &Endpoint,
     gate: &impl super::Gate,
-    gift: crate::SecretGift,
+    (space, handle): (SpaceId, rtk_types::SecretHandleId),
     name: &str,
     request_id: RequestId,
     on_behalf_of: Option<PrincipalId>,
@@ -365,10 +365,10 @@ pub async fn record_denial(
         .into());
     };
     let request = UseRequest {
-        handle: gift.handle,
+        handle,
         use_name: name.to_owned(),
         parameters: Vec::new(),
-        space: gift.space,
+        space,
         request_id,
         effect: rtk_proto::UseEffect::Internal,
         clause: name.to_owned(),
@@ -391,7 +391,7 @@ pub async fn record_denial(
     let [entry] = entries.as_slice() else {
         return Err(Outcome::Malformed.into());
     };
-    super::queue_ledger(endpoint, gift.space, entry)
+    super::queue_ledger(endpoint, space, entry)
         .await
         .map(drop)
 }

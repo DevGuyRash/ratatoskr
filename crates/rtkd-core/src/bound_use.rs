@@ -228,7 +228,7 @@ impl BoundUses {
         rtk_sdk::secret_driver::bound::record_denial(
             runtime.endpoint(),
             &crate::secret_register::Transport(gate),
-            record.gift,
+            (record.space, handle),
             name,
             request_id,
             behalf,

@@ -89,7 +89,7 @@ impl Endpoint {
             if let Err(failure) = bound::record_denial(
                 self,
                 gate,
-                gift,
+                (delivery.space(), handle),
                 &input.use_name,
                 input.request,
                 Some(delegate),
