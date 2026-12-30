@@ -1788,7 +1788,7 @@ impl EndpointRuntime {
     /// its identity are gone it is `not-found`, and never enrolled as somebody new.
     pub async fn reopen_agent(state_dir: &Path, owner: &Self) -> Result<Self> {
         let gone = || Error::refused(Outcome::NotFound, "agent identity is missing");
-        for file in ["endpoint/machine.key", "endpoint/keys.rce", "endpoint.db"] {
+        for file in ["endpoint/keys.rce", "endpoint.db"] {
             if !state_dir.join(file).try_exists()? {
                 return Err(gone());
             }
@@ -2623,15 +2623,52 @@ const KEY_STORE: &str = "this installation's key store";
 const BROKER_KEYS: &str = "the keys of this installation's own broker";
 const RECORDS: &str = "this installation's records";
 
-fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
+pub(crate) fn device_passphrase() -> Result<Option<rtk_crypto::Passphrase>> {
+    use std::io::Read;
+    let Some(path) = std::env::var_os("RTK_DEVICE_PASSPHRASE_FILE") else {
+        return Ok(None);
+    };
+    let invalid = || Error::denied("expected one nonempty device passphrase in a private file");
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(4097));
+    rtk_crypto::private_fs::open(path)?
+        .take(4097)
+        .read_to_end(&mut bytes)?;
+    let line = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let line = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    if bytes.len() > 4096 || line.trim().is_empty() || line.contains(['\n', '\r', '\0']) {
+        return Err(invalid());
+    }
+    Ok(Some(rtk_crypto::Passphrase::new(line.to_owned())))
+}
+
+pub(crate) fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
     let key_dir = state_dir.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&key_dir)?;
     let machine = MachineId::detect().map_err(opening("this machine's identity"))?;
-    let machine_key = MachineKey::load_or_create(&key_dir.join("machine.key"))
-        .map_err(opening("this machine's key"))?;
     let key_file = key_dir.join("keys.rce");
-    let unlock = Unlock::MachineKey(&machine_key);
-    let keystore = if key_file.exists() {
+    let exists = key_file.try_exists()?;
+    let passphrase = device_passphrase()?;
+    let machine_key;
+    let unlock = if let Some(phrase) = &passphrase {
+        if !exists {
+            eprintln!("{}", rtk_crypto::WEAK_PASSPHRASE_WARNING);
+        }
+        Unlock::Passphrase(phrase)
+    } else {
+        let path = key_dir.join("machine.key");
+        if exists && !path.try_exists()? {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "device unlock missing: supply RTK_DEVICE_PASSPHRASE_FILE or restore this machine's key",
+            ));
+        }
+        machine_key = MachineKey::load_or_create(&path).map_err(opening("this machine's key"))?;
+        Unlock::MachineKey(&machine_key)
+    };
+    let keystore = if exists {
         FileKeyStore::open(&key_file, unlock, &machine)
     } else {
         FileKeyStore::create(&key_file, unlock, Default::default(), &machine)

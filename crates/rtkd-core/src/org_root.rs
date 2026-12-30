@@ -938,7 +938,7 @@ pub async fn repin(place: Pinned<'_>, told: &str) -> Result<()> {
             }
             // The key store admits one process: a daemon that still runs here keeps this from
             // opening it.
-            let _stopped = key_store(&state.join("endpoint"))?;
+            let _stopped = crate::endpoint::open_keystore(state)?;
             // The credentials wait for the next start, which takes them on once the anchor is in
             // place.
             write(

@@ -6,6 +6,12 @@ This guide takes one server and some other machines to people and agents who wri
 
 Three roles take part. The **operator** runs the server and decides who belongs to the organization. **People** use computers of their own. **Agents** run on any joined machine. The server orders and stores messages. In a sealed space it cannot read them, but it sees who writes to whom and when.
 
+## Unlock a device with a passphrase
+
+Before the first start or enrollment, set `RTK_DEVICE_PASSPHRASE_FILE` to the absolute path of an owner-only file (0600 on Unix) supplied by a password manager or mounted separately from the state directory and its backups. Use one nonempty UTF-8 line, at most 4096 bytes including an optional newline. Anyone who obtains the wrapped object can guess it offline. Use a randomly generated passphrase with at least 96 bits of entropy and keep an independent recovery copy.
+
+Supply the same path setting whenever you open that device, including `rtkd run`, stopped-device commands and server restore. The setting applies to every endpoint the process opens, including its agents. Each encrypted file has its own Argon2id salt and recorded parameters. No endpoint machine key is written in this mode. A missing or incorrect passphrase stops startup. Changing the setting does not convert existing files. This protects endpoint keys only. Broker and custodian storage have separate protection.
+
 ## Set up the server
 
 Give the server an account and a directory of its own. As an administrator on Linux, with `rtk` and `rtkd` built with `--release`:
