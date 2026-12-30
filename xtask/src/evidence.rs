@@ -278,6 +278,65 @@ const CASES: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+// §21.4. Keep these separate from implementation cases, including when a
+// topology test also covers a named group. Never transfer a drill to another build.
+const DRILLS: &[(&str, &str, &str, &str)] = &[
+    (
+        "rtk-e2e",
+        "object_journal",
+        "a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_store_recorded",
+        "store.restore",
+    ),
+    (
+        "rtk-e2e",
+        "object_journal",
+        "an_operator_is_told_every_effect_a_short_journal_leaves_open",
+        "store.restore",
+    ),
+    (
+        "rtk-store-pg",
+        "topology",
+        "promotion_preserves_synchronous_messages_and_register_effects",
+        "store.postgres.fenced",
+    ),
+    (
+        "rtk-store-pg",
+        "topology",
+        "promotion_fences_predecessor_and_serializes_duplicate_evidence_writers",
+        "store.postgres.fenced",
+    ),
+    (
+        "rtk-broker",
+        "raft",
+        "a_minority_holder_stops_and_a_majority_takes_over::sqlite",
+        "store.succession",
+    ),
+    (
+        "rtk-broker",
+        "raft",
+        "a_minority_holder_stops_and_a_majority_takes_over::postgres",
+        "store.succession",
+    ),
+    (
+        "rtk-e2e",
+        "recovery",
+        "a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down",
+        "identity.recovery",
+    ),
+    (
+        "rtkd-core",
+        "ops_identity_controller",
+        "a_re_established_controller_set_takes_effect_after_its_window_and_reaches_kt",
+        "controller.set",
+    ),
+    (
+        "rtk-e2e",
+        "network_lifecycle",
+        "shipped_servers_keep_valid_tls_after_a_renewal_alert_then_swap_and_restore",
+        "tls.renewal",
+    ),
+];
+
 /// Run real Cargo tests and collect their individual completion lines. Cargo's JSON artifact
 /// records bind each test to its exact executable bytes and enabled features. These are ordinary
 /// implementation results, never rehearsal, runtime-fault, review or interoperability evidence.
@@ -326,7 +385,7 @@ pub fn run_tests_observed(
                     value["target"]["name"].as_str(),
                     value["executable"].as_str(),
                 ) {
-                    for (expected, suite, _, _) in CASES {
+                    for (expected, suite, _, _) in CASES.iter().chain(DRILLS) {
                         if target == *suite
                             && value["target"]["src_path"].as_str().is_some_and(|path| {
                                 std::path::Path::new(path)
@@ -343,6 +402,9 @@ pub fn run_tests_observed(
                                 || package.split('#').next().and_then(|p| p.rsplit('/').next())
                                     == Some(*expected))
                         {
+                            if artifacts.contains_key(&((*expected).into(), target.into())) {
+                                continue;
+                            }
                             match std::fs::read(executable) {
                                 Ok(bytes) => {
                                     let features = value["features"].to_string();
@@ -371,7 +433,7 @@ pub fn run_tests_observed(
                 s if s.starts_with("ignored") => RunOutcome::Skipped,
                 _ => continue,
             };
-            for (package, suite, expected, target) in CASES {
+            for (package, suite, expected, target) in CASES.iter().chain(DRILLS) {
                 if case != *expected {
                     continue;
                 }
@@ -389,7 +451,7 @@ pub fn run_tests_observed(
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
-    for (package, suite, case, target) in CASES {
+    for (package, suite, case, target) in CASES.iter().chain(DRILLS) {
         if !completed.contains(&((*package).into(), (*suite).into(), (*case).into()))
             && let Some((hash, configuration)) =
                 artifacts.get(&((*package).into(), (*suite).into()))
@@ -463,7 +525,14 @@ fn test_result(
                     .map_err(|e: rtk_types::ParseError| e.to_string())?,
             )
         },
-        kind: EvidenceKind::Implementation,
+        kind: if DRILLS
+            .iter()
+            .any(|(_, _, name, id)| *name == case && *id == target)
+        {
+            EvidenceKind::OperationalDrill
+        } else {
+            EvidenceKind::Implementation
+        },
         outcome,
     };
     rtk_codec::to_vec(&run).map_err(|e| e.to_string())

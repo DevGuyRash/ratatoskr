@@ -70,3 +70,5 @@ To run the Linux check on a machine of your own, install PostgreSQL 18, QEMU, bu
 The release workflow needs six machines of its own, one per platform, prepared the same way and labeled `ratatoskr-release-<platform>`.
 
 [Make a release](../docs/RELEASING.md#what-the-owner-has-to-supply) lists what a first release still needs.
+
+The operational drills in `src/evidence.rs` cover restore and journal loss, PostgreSQL promotion, sequencer succession on both backends, device loss, controller recovery and certificate renewal failure. Inspect the scoped manifests for the executed programs. Filtering out a required companion case leaves a skipped record and prevents operational credit. Passing a drill does not transfer its result to a different executable.

@@ -338,6 +338,10 @@ pub fn require_capability(id: &str, manifest: Option<&VerifiedManifest>) -> Resu
 }
 
 const OPTIONAL_SECURITY_RELEVANT: &[&str] = &[
+    "store.restore",
+    "store.succession",
+    "identity.recovery",
+    "tls.renewal",
     "reporting.franking",
     "secret.s1",
     "secret.s2.bound",

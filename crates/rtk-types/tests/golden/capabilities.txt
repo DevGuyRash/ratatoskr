@@ -68,3 +68,7 @@ secret.adapter.webhook-v1 | optional | active | bounds: [] | Bound use through t
 secret.adapter.webhook-v1a | optional | active | bounds: [] | Bound use through the webhook-v1a adapter under its operation grammar and reflection declaration (§7.11, §22.3).
 secret.adapter.webhook-verify | optional | active | bounds: [] | Bound use through the webhook-verify adapter under its operation grammar and reflection declaration (§7.11, §22.3).
 reporting.franking | optional | active | bounds: [] | Authenticated reporting by message franking when reporting is enabled (§9.4).
+store.restore | optional | active | bounds: [] | Restoration from backup including loss of the independent journal (§19).
+store.succession | optional | active | bounds: [] | Sequencer succession with minority fencing and majority takeover (§18.3).
+identity.recovery | optional | active | bounds: [] | Recovery after loss of every device (§4.6).
+tls.renewal | optional | active | bounds: [] | Certificate renewal failure, replacement and restart (§4.9).

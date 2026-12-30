@@ -562,3 +562,43 @@ fn release_vetting_checks_the_resolved_features_and_version() {
     assert!(!check("1.0.1", "tls"));
     assert!(!check("1.0.0", "extra"));
 }
+
+#[test]
+fn a_promotion_drill_does_not_credit_a_filtered_out_fencing_case() {
+    let room = tempfile::tempdir().unwrap();
+    evidence::run_tests(
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "rtk-store-pg",
+            "--test",
+            "topology",
+            "promotion_preserves_synchronous_messages_and_register_effects",
+        ],
+        room.path(),
+        "promotion",
+    )
+    .unwrap();
+    evidence::publish_builds(&[], "release", room.path(), Ok(())).unwrap();
+    let file = std::fs::read_dir(room.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with("-evidence.json"))
+        .unwrap();
+    let published: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let manifest: rtk_labels::EvidenceManifest =
+        serde_json::from_value(published["manifest"].clone()).unwrap();
+    let id: rtk_types::CapabilityId = "store.postgres.fenced".parse().unwrap();
+    assert!(!manifest.capabilities[&id].records(EvidenceStatus::OperationallyTested));
+    for outcome in [RunOutcome::Passed, RunOutcome::Skipped] {
+        assert!(
+            manifest
+                .results
+                .iter()
+                .any(|r| r.run().kind == EvidenceKind::OperationalDrill
+                    && r.run().outcome == outcome)
+        );
+    }
+}
