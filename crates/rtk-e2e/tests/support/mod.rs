@@ -16,6 +16,34 @@ use std::{
 
 pub const WAIT: Duration = Duration::from_secs(60);
 
+pub async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
+    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap();
+    until("signed audit prefix", async || {
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("audit.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
+            [&scope],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    })
+    .await;
+}
+
+pub async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
 /// W5 and W7 require durable acknowledgments. The default disposable cluster
 /// tests process crashes with disk flushes disabled.
 /// The node must be stopped and already configured for TLS.

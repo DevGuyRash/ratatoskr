@@ -40,6 +40,9 @@ fn postgres_linked_and_unlinked_pairs() {
 
 async fn journeys(backend: Backend) {
     let _serial = world::SERIAL.lock().await;
+    // Build the child programs before the freshness window of the fixture starts.
+    support::binary("rtk-broker", "rtk-broker").await;
+    support::binary("rtk-cli", "rtk").await;
     for linked in [false, true] {
         let Some(env) = Env::new(backend).await else {
             assert!(matches!(backend, Backend::Postgres));
@@ -60,11 +63,16 @@ async fn operator(config: &Path, extra: &[&str]) -> Value {
         .args(extra)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if !output.status.success() {
+        let reply = serde_json::from_slice::<Value>(&output.stdout).unwrap_or_default();
+        panic!(
+            "operator succession {} failed ({}): {:.512} {:.512}",
+            extra.first().copied().unwrap_or("key"),
+            output.status,
+            reply["reply"]["reason"].as_str().unwrap_or("no reason"),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
@@ -492,6 +500,7 @@ async fn journey(env: Env, linked: bool) {
     rtk_env::failpoints::remove("executor.pb2");
     assert!(interrupted.unwrap().deferred.is_some());
     assert!(!s.texts().iter().any(|t| t == "finish once"));
+    support::wait_for_audit(&dir, space).await;
     drop(old);
     bc.stop().await.unwrap();
     qc.stop().await.unwrap();

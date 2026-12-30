@@ -10,7 +10,7 @@ use rtk_api::{
 };
 use rtk_types::{Confidentiality, Discoverability};
 use serde_json::{Value, json};
-use std::{fs, time::Duration};
+use std::fs;
 
 pub async fn up(person: &Daemon, remote: &str) -> UpResult {
     completed(
@@ -148,33 +148,7 @@ pub async fn group(a: &Daemon) -> rtk_types::SpaceId {
     .space
 }
 
-pub async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
-    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap();
-    until("signed audit prefix", async || {
-        let db = rusqlite::Connection::open_with_flags(
-            state.join("audit.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
-            [&scope],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-    })
-    .await;
-}
-
-pub async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(120), async {
-        while !check().await {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what}"));
-}
+pub use crate::support::{until, wait_for_audit};
 
 pub async fn join_group(owner: &Daemon, who: &Daemon, space: rtk_types::SpaceId) {
     use rtk_api::dto::{JoinDecisionRequest, JoinRequest, Reply, RequestRef};
