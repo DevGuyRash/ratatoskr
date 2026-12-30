@@ -15,6 +15,8 @@ pub struct FeedCursor {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedQuery {
+    /// Custody's private replay cursor. A normal endpoint asks for no custody evidence.
+    pub control_after: Option<Seq>,
     pub nonce: [u8; 32],
     pub device: DeviceId,
     pub spaces: Vec<SpaceId>,
@@ -56,6 +58,8 @@ pub struct RevokedSecret {
 }
 #[derive(Serialize, Deserialize)]
 pub struct FeedSnapshot {
+    /// Present for a single-space custody observation with published grants.
+    pub custody: Option<crate::custody::CustodyHead>,
     pub nonce: [u8; 32],
     pub device: DeviceId,
     pub spaces: Vec<SpaceId>,

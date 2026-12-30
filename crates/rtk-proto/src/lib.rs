@@ -108,6 +108,7 @@ pub mod compat {
 }
 
 pub mod admission;
+pub mod custody;
 mod annotation;
 mod approval;
 mod authority;
