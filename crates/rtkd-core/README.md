@@ -101,6 +101,16 @@ What differs from Linux:
 - `--root` and veiled cells answer `capability-absent`.
 - The keys are in files. This version uses neither the keychain nor the Secure Enclave, and its programs are not [signed for Apple](../../docs/RELEASING.md#before-the-first-signed-release).
 
+## FreeBSD system install
+
+`rtk install --system`, run as root, is to make the same installation under rc.d, with the same options, records, paths, upgrade and removal as [on Linux](#linux-system-install). It has never been built or run on FreeBSD. Each service and every custodian has an account of its own that nobody can log in as. The custodian runs in capability mode: the kernel refuses it every path and address, and a second process beside it opens the few that it needs. The installation always includes the launcher that makes the jails for confined agents, so `--agent-image` is refused.
+
+- The scripts are in `/usr/local/etc/rc.d` and start with the machine. `sysrc rtkd_run_enable=NO` turns one off, and `service rtkd_run status` asks about it.
+- Logs are in `/var/log/ratatoskr`.
+- Keep the operator's account out of the group `operator`, whose members can read the disks, and give it no `sudo` or `doas` without a password.
+
+The conformance record names `freebsd-system-service-identity`. Without one for exactly this build the installation reports SC-3 and says not to count your keys as separated.
+
 ## Windows system install
 
 The Windows installer supports the endpoint, bridges and an optional [gateway](../rtk-gateway/README.md#same-machine-custody). The gateway and its custodian have separate virtual accounts. Only an elevated administrator can provision the gateway or collect its one-time delegate handoffs.
