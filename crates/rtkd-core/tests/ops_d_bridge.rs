@@ -2014,7 +2014,7 @@ async fn agent_approver() {
         told(
             other.call::<ops::ApprovalPropose>(&ask).await,
             refusal,
-            "did not ask for it",
+            "the original requester cannot approve",
         );
     }
     // A stopped chain must not displace a pending human decision on a one-item page.
