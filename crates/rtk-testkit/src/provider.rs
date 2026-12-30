@@ -142,6 +142,8 @@ struct Inner {
     faults: VecDeque<Fault>,
     /// Calls that go well before the next fault.
     spared: usize,
+    /// Whether everybody can read the repository.
+    public: bool,
     next: u64,
     /// Messages people sent the bridge's number, which Twilio's API reports.
     received: BTreeMap<String, Value>,
@@ -245,6 +247,7 @@ impl ProviderFake {
             tree: BTreeMap::new(),
             faults: VecDeque::new(),
             spared: 0,
+            public: false,
             next: 1,
             received: BTreeMap::new(),
             media: BTreeMap::new(),
@@ -359,6 +362,10 @@ impl ProviderFake {
         let mut state = lock(&self.state);
         state.spared = spared;
         state.faults.push_back(fault);
+    }
+    /// The repository's owner opens it to everybody, or closes it again.
+    pub fn make_public(&self, public: bool) {
+        lock(&self.state).public = public;
     }
     /// Faults not yet met.
     pub fn faults_left(&self) -> usize {
@@ -1023,6 +1030,12 @@ impl Inner {
             {
                 return json_reply(200, message.clone());
             }
+        }
+        if self.provider == Provider::GitHub && path == format!("/repos/{}", known::REPOSITORY) {
+            return json_reply(
+                200,
+                json!({"full_name": known::REPOSITORY, "private": !self.public}),
+            );
         }
         if let Some(sha) = self.tree.get(path) {
             return json_reply(200, blob(path, sha));

@@ -123,6 +123,12 @@ pub trait PlatformTransport: Send + Sync {
         request: PlatformRequest,
         permit: &EffectPermit,
     ) -> impl Future<Output = CallResult> + Send;
+    /// Whether the platform itself says now that only people let into the conversation read it.
+    /// Asked of GitHub alone, whose repositories change it (PRD §25 E3).
+    fn private(&self, credential: SecretHandleId) -> impl Future<Output = Result<bool>> + Send {
+        let _ = credential;
+        async { Ok(true) }
+    }
 }
 /// A transport shared by the outbound posts and the inbound reads of one platform account.
 impl<T: PlatformTransport + ?Sized> PlatformTransport for Arc<T> {
@@ -139,6 +145,9 @@ impl<T: PlatformTransport + ?Sized> PlatformTransport for Arc<T> {
         permit: &EffectPermit,
     ) -> impl Future<Output = CallResult> + Send {
         (**self).send(credential, request, permit)
+    }
+    fn private(&self, credential: SecretHandleId) -> impl Future<Output = Result<bool>> + Send {
+        (**self).private(credential)
     }
 }
 /// Real-time domain decisions. Called again before each network call, including retries;

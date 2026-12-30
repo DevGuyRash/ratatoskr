@@ -2543,3 +2543,93 @@ async fn a_twin_without_signed_release_acceptance_is_absent() {
     );
     daemon.stop().await;
 }
+
+/// Mail has no HTTPS form (PRD §17.6 "Email"): its credential names the submission server for what it
+/// sends and the mailbox server for what it reads, and nothing else.
+#[cfg(feature = "notify")]
+#[tokio::test]
+async fn a_mail_credential_names_its_smtp_and_imap_servers() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let Reply::Completed { result: up } = daemon
+        .client
+        .call::<ops::Up>(
+            &UpRequest {
+                broker: None,
+                display_name: None,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap()
+        .reply
+    else {
+        panic!("up");
+    };
+    let put = async |send: &str, receive: &str| {
+        let using = |operation: &str, origin: &str| {
+            let one = |value: &str| serde_json::json!({"kind": "enumeration", "values": [value]});
+            serde_json::json!({
+                "adapter": "bridge-platform",
+                "operation": operation,
+                "parameters": {
+                    "platform": one("email"),
+                    "account": one("bridge@example.org"),
+                    "gateway": one("none"),
+                    "gateway_pin": one("public"),
+                },
+                "charged": false,
+                "twin": null,
+                "destination": {"kind": "origin", "origin": origin, "method": null, "path_prefix": null},
+                "rate": {"uses": 60, "per": 60_000},
+            })
+        };
+        let mut metadata = serde_json::to_value(import_metadata(&up)).unwrap();
+        metadata["policy"]["contained_uses"] = serde_json::json!([]);
+        metadata["policy"]["bound_uses"] =
+            serde_json::json!([using("send", send), using("receive", receive)]);
+        daemon
+            .client
+            .call::<ops::SecretPut>(
+                &SecretPutRequest {
+                    source: Default::default(),
+                    metadata: serde_json::from_value(metadata).unwrap(),
+                    generate: None,
+                    exchange: None,
+                    rotates: None,
+                },
+                DEADLINE,
+            )
+            .await
+    };
+    for (send, receive) in [
+        ("smtps://mail.example.org", "imaps://mail.example.org"),
+        ("smtp://mail.example.org:587", "imap://mail.example.org"),
+    ] {
+        let answer = put(send, receive).await.unwrap().reply;
+        assert!(
+            matches!(
+                answer,
+                Reply::Completed {
+                    result: SecretPutResult::Handoff(_)
+                }
+            ),
+            "{send} {receive}: {answer:?}"
+        );
+    }
+    for (send, receive) in [
+        ("https://mail.example.org", "imaps://mail.example.org"),
+        ("smtps://mail.example.org", "smtps://mail.example.org"),
+        ("smtps://mail.example.org:465", "imaps://mail.example.org"),
+    ] {
+        let answer = put(send, receive).await;
+        assert!(
+            !matches!(
+                &answer,
+                Ok(response) if matches!(response.reply, Reply::Completed { .. })
+            ),
+            "{send} {receive}: {answer:?}"
+        );
+    }
+    daemon.stop().await;
+}

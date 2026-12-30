@@ -697,6 +697,31 @@ impl Custodian {
                 )
                 .await
             }
+            // https://docs.github.com/en/rest/repos/repos#get-a-repository (read 30 Dec 2026). An
+            // installation's token can always read a repository's metadata.
+            Request::Repository => {
+                let path = format!("/repos/{}", repo(&plan.account)?);
+                let (status, body) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        received,
+                        "GET",
+                        &path,
+                        "application/json",
+                        vec![],
+                    )
+                    .await?;
+                let private = object(status, &body)?
+                    .get("private")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(fixed_error)?;
+                Ok((
+                    status,
+                    Zeroizing::new(json_bytes(&json!({"private": private}))?),
+                ))
+            }
             Request::Download { url } => {
                 let Destination::Origin { origin, .. } = dest else {
                     return Err(outside());

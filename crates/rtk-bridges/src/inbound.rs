@@ -14,6 +14,7 @@ use crate::ingest::{AttachmentSource, VerifiedEvent};
 use crate::registration::Registration;
 use crate::routing::{CHOOSE, Route};
 use crate::{Error, Result};
+use rtk_env::log::{Step, note};
 use rtk_sdk::BlobTransport;
 use rtk_types::Outcome;
 use std::{collections::BTreeSet, future::Future};
@@ -131,14 +132,27 @@ impl<T> Bridge<T> {
         registration: &Registration,
         event: &VerifiedEvent,
     ) -> Result<()> {
-        let Some(said) = event.said_by() else {
-            return Ok(());
-        };
+        match event.said_by() {
+            Some(said) => self.after_adoption(registration, said).await,
+            None => Ok(()),
+        }
+    }
+    async fn after_adoption(
+        &self,
+        registration: &Registration,
+        said: rtk_types::Timestamp,
+    ) -> Result<()> {
         let adopted: Option<rtk_types::Timestamp> = self
             .store
             .get(crate::store::key("adopted-at", &registration.config().id)?)
             .await?;
         if adopted.is_some_and(|adopted| said < adopted) {
+            note!(
+                Refused,
+                Step::Bridge,
+                "said on the platform before the attachment was adopted",
+                registration = registration.config().id
+            );
             return Err(Outcome::PolicyDenied.into());
         }
         Ok(())
@@ -240,6 +254,12 @@ impl<T> Bridge<T> {
             #[cfg(feature = "email")]
             Inbound::Mail(mail) => {
                 let parsed = self.attributed(registration, &mail, now).await?;
+                // The mailbox is older than the attachment, and what lay in it was not sent here.
+                // The clocks of two mail servers may be some minutes apart.
+                if let Some(arrived) = crate::email::arrived(&mail.mime) {
+                    let arrived = arrived.saturating_add(rtk_types::DurationMs::from_mins(5));
+                    self.after_adoption(registration, arrived).await?;
+                }
                 let taken = ingest
                     .accept_mail_inner(&self.endpoint, mail, config.space, now, blobs, parsed)
                     .await?;

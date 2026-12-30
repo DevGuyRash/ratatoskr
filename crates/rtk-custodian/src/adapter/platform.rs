@@ -195,6 +195,8 @@ pub enum Request {
     TwilioMessage {
         sid: String,
     },
+    /// Whether the GitHub repository the creator fixed is private now (PRD §25 E3).
+    Repository,
     Phone(PhoneCommand),
 }
 /// What a voice bridge does with a telephone call (PRD §17.6 "Phone: voice"), in Telnyx's Call
@@ -375,9 +377,10 @@ impl Request {
             | Self::Poll { .. }
             | Self::Messages { .. } => "receive",
             Self::Upload { .. } => "upload",
-            Self::Download { .. } | Self::TelegramFile { .. } | Self::TwilioMessage { .. } => {
-                "download"
-            }
+            Self::Download { .. }
+            | Self::TelegramFile { .. }
+            | Self::TwilioMessage { .. }
+            | Self::Repository => "download",
             Self::VerifyTwilio { .. } | Self::VerifyGithub { .. } => "verify",
         }
     }
@@ -467,7 +470,7 @@ impl BoundAdapter for Adapter {
             Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
             Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
             Request::TelegramFile { .. } => platform == "telegram",
-            Request::VerifyGithub { .. } => platform == "github",
+            Request::VerifyGithub { .. } | Request::Repository => platform == "github",
             Request::Phone(_) => platform == "voice",
             _ => !matches!(platform.as_str(), "email" | "voice"),
         };

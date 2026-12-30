@@ -311,7 +311,7 @@ impl Lack {
             Some(Missing::Unusable(outcome)) => note!(
                 Warn,
                 Step::Bridge,
-                "the bridge posts but cannot receive because `slack-socket` cannot be used",
+                "the bridge posts but cannot receive because the credential it reads with cannot be used",
                 outcome
             ),
             None => note!(Info, Step::Bridge, "bridge credentials available again"),
@@ -828,6 +828,15 @@ async fn round<G: Gate + 'static>(
                     None
                 }
             },
+        }
+    } else if role.platform == BridgePlatform::Email {
+        // Mail leaves over SMTP and arrives over IMAP: two servers, each with a use of its own.
+        match through(context, uses, handle, "receive").await {
+            Ok(reader) => Some((Arc::new(reader), handle)),
+            Err(error) => {
+                lacks = Some(Missing::Unusable(error.outcome()));
+                None
+            }
         }
     } else {
         Some((transport.clone(), handle))

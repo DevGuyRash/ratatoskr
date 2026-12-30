@@ -1446,6 +1446,22 @@ async fn github() {
     .await;
     r.bob_says("still here").await;
     r.shows("still here").await;
+    // The repository is opened to everybody (PRD §25 E3): nothing more goes there, whatever the
+    // operator attested, and what was said meanwhile follows once it is private again.
+    r.fake.make_public(true);
+    r.bob_says("for the team only").await;
+    let passes = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < passes {
+        assert!(
+            !r.posted()
+                .iter()
+                .any(|text| text.contains("for the team only")),
+            "posted to a public repository"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    r.fake.make_public(false);
+    r.shows("for the team only").await;
     vouched(&r).await;
     // Someone who joins now never saw the attachment announced, and is handed it with the space.
     let (late, late_client) = r.base.late_member(r.base.space).await;

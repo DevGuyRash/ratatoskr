@@ -87,6 +87,26 @@ pub fn built(id: &str) -> Option<&'static AdapterManifest> {
         .map(|adapter| adapter.manifest())
 }
 
+/// The protocols a destination of `adapter`'s `operation` may name (§7.11, §17.6). Mail, SSH and
+/// PostgreSQL have no HTTPS form; each names its own, and all of them authenticate the server.
+/// `platform` is the platform a bridge credential's creator fixed.
+pub fn protocols(
+    adapter: &str,
+    operation: &str,
+    platform: Option<&str>,
+) -> &'static [rtk_net::Protocol] {
+    use rtk_net::Protocol;
+    match (adapter, operation, platform) {
+        ("ssh", ..) => &[Protocol::Ssh],
+        ("postgres", ..) => &[Protocol::Postgres],
+        ("bridge-platform", "send" | "notify", Some("email")) => {
+            &[Protocol::Smtps, Protocol::Smtp]
+        }
+        ("bridge-platform", "receive", Some("email")) => &[Protocol::Imaps, Protocol::Imap],
+        _ => &[Protocol::Https],
+    }
+}
+
 /// What a policy's own adapter operations show a secret can do, beside what its creator declared:
 /// the floor its custodian must meet follows it (§25 F2), at sealing as at every use.
 pub fn observed_capabilities(

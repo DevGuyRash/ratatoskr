@@ -1426,7 +1426,23 @@ impl Ingest {
         // mail by its signed entity; the UID remains only a mailbox progress cursor.
         let (event_id, digest) = match mail.signed_digest {
             Some(digest) => (data_encoding::HEXLOWER.encode(&digest), digest),
-            None => (event.id, rtk_crypto::sha256(&event.mime)),
+            None => {
+                let digest = rtk_crypto::sha256(&event.mime);
+                // A mailbox that its server numbered anew yields the same mail under another UID.
+                let first = key("mail-taken", &(&event.source, digest))?;
+                let id = event.id;
+                let id = self
+                    .store
+                    .transaction(move |tx| {
+                        if let Some(first) = crate::store::get::<String>(tx, &first)? {
+                            return Ok(first);
+                        }
+                        crate::store::put(tx, &first, &id)?;
+                        Ok(id)
+                    })
+                    .await?;
+                (id, digest)
+            }
         };
         let at = self
             .store

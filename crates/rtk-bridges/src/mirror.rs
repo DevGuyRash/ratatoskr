@@ -18,6 +18,7 @@ use crate::registration::{Mode, Registration};
 use crate::store::{key, put, scan_after};
 use crate::{Error, Result};
 use rtk_delivery::{BridgeAuthorization, OutboundKind};
+use rtk_env::log::{Step, note};
 use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, Endpoint, MessageFacts};
 use rtk_types::{
@@ -286,6 +287,12 @@ impl<T: PlatformTransport> Bridge<T> {
                 return Ok(report);
             }
         };
+        if pending.is_some()
+            && let Err(error) = self.still_private(registration).await
+        {
+            report.deferred = Some(error.0);
+            return Ok(report);
+        }
         if let Some(flight) = pending {
             match self.resume(registration, flight, &mut report).await {
                 Ok(true) => {}
@@ -322,6 +329,15 @@ impl<T: PlatformTransport> Bridge<T> {
             .deliverable_after(space, cursor, SCAN_LIMIT)
             .await
             .map_err(mapped)?;
+        // What waits here is posted once the repository is private again.
+        if rows
+            .iter()
+            .any(|row| self.bridged(row, me, info.main_thread))
+            && let Err(error) = self.still_private(registration).await
+        {
+            report.deferred = Some(error.0);
+            return Ok(report);
+        }
         for row in rows {
             if !self.bridged(&row, me, info.main_thread) {
                 self.set_cursor(id, row.message.seq).await?;
@@ -341,6 +357,26 @@ impl<T: PlatformTransport> Bridge<T> {
             }
         }
         Ok(report)
+    }
+
+    /// GitHub mirrors only into private repositories (PRD §25 E3). The operator attested it when
+    /// they set the bridge up, and anybody who runs the repository can change it since.
+    async fn still_private(&self, registration: &Registration) -> Result<()> {
+        let config = registration.config();
+        if config.platform != crate::Platform::Github {
+            return Ok(());
+        }
+        let credential = config.credential.ok_or(Error(Outcome::PolicyDenied))?;
+        if self.transport.private(credential).await? {
+            return Ok(());
+        }
+        note!(
+            Refused,
+            Step::Bridge,
+            "nothing is posted to a repository that is public",
+            registration = config.id
+        );
+        Err(Outcome::PolicyDenied.into())
     }
 
     /// Only the bridged thread's content from other members crosses: never what this bridge

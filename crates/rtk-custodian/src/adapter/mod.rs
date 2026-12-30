@@ -46,7 +46,7 @@ use rtk_secrets::policy::UseClause;
 use rtk_types::{PrincipalId, Timestamp};
 
 pub use registry::{
-    AdapterEvidence, AdapterStatus, QUEUE, built, observed_capabilities, review_identity,
+    AdapterEvidence, AdapterStatus, QUEUE, built, observed_capabilities, protocols, review_identity,
 };
 pub use schema::{
     AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,

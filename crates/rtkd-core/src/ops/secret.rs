@@ -1830,8 +1830,10 @@ fn bound_clause(
         && matches!(input.parameters.get("hosting"),
         Some(rtk_api::dto::SecretParameterRule::Enumeration {values})
         if values.len() == 1 && values.iter().any(|mode| mode == "shared-operator"));
+    // The host key of an SSH server, whose operator may pin it instead (§7.11).
+    let pinned = shared || (manifest.id == "ssh" && input.parameters.contains_key("identity_pin"));
     let mut identity_pin = [0; 32];
-    if shared {
+    if pinned {
         let Some(rtk_api::dto::SecretParameterRule::Enumeration { values }) =
             input.parameters.get("identity_pin")
         else {
@@ -1851,7 +1853,7 @@ fn bound_clause(
         }
     }
     if input.parameters.keys().any(|name| {
-        !(shared && name == "identity_pin" || operation.params.iter().any(|spec| spec.name == name))
+        !(pinned && name == "identity_pin" || operation.params.iter().any(|spec| spec.name == name))
     }) {
         return Err(outside());
     }
@@ -1925,16 +1927,36 @@ fn bound_clause(
             }),
             kind,
         ) if matches!(kind, AdapterKind::Http | AdapterKind::Protocol)
+            // An SSH key signs one session with the server it names.
+            || manifest.id == "ssh"
             // A MAC goes nowhere but the sink its gate sends to, or the verdict it gives (§7.11
             // "Where the output goes").
             || operation.output == Some(rtk_secrets::custody::CryptoOutput::Mac) =>
         {
-            let normalized = rtk_net::Origin::parse(origin).map_err(domain)?;
-            if !origin.starts_with("https://") || normalized.as_str() != origin {
-                return Err(Error::malformed("exact HTTPS secret origin"));
+            let target = rtk_net::Destination::parse(origin).map_err(domain)?;
+            let platform = match parameters.get("platform") {
+                Some(ParameterRule::Enumeration(values)) if values.len() == 1 => {
+                    values.first().map(String::as_str)
+                }
+                _ => None,
+            };
+            let protocols =
+                rtk_custodian::adapter::protocols(manifest.id, operation.name, platform);
+            if !protocols.contains(&target.protocol()) {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Custodian,
+                    "the secret's destination names another protocol than its use speaks"
+                );
+                return Err(Error::malformed(
+                    "a secret origin of its use's protocol: smtps or imaps for mail, ssh, postgresql, https otherwise",
+                ));
+            }
+            if target.origin().as_str() != origin {
+                return Err(Error::malformed("exact secret origin"));
             }
             Destination::Origin {
-                origin: normalized.as_str().to_owned(),
+                origin: origin.clone(),
                 identity_pin,
             }
         }

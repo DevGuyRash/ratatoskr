@@ -939,6 +939,19 @@ fn collect_mail(
     Ok(())
 }
 
+/// When the mailbox's own server took `mime`: the date of the topmost `Received` field, which that
+/// server wrote (RFC 5321 §4.4). `None` where it says none.
+pub(crate) fn arrived(mime: &[u8]) -> Option<rtk_types::Timestamp> {
+    use mailparse::MailHeaderMap;
+    let (headers, _) = mailparse::parse_headers(mime).ok()?;
+    let received = headers.get_first_value("Received")?;
+    let (_, date) = received.rsplit_once(';')?;
+    let seconds = mailparse::dateparse(date.trim()).ok()?;
+    Some(rtk_types::Timestamp::from_millis(
+        u64::try_from(seconds).ok()?.checked_mul(1000)?,
+    ))
+}
+
 /// `now` as an RFC 5322 date in UTC, as a mail's `Date` header carries it.
 #[cfg(feature = "openpgp")]
 pub(crate) fn date(now: rtk_types::Timestamp) -> String {

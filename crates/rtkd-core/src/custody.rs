@@ -562,6 +562,24 @@ pub struct PinnedDestination {
 }
 pub(crate) const NETWORK_FILE: &str = "custodian-network.rce";
 
+/// What a custodian without a [`NETWORK_FILE`] may reach: public addresses, on 443 for HTTPS and on
+/// the assigned port of each protocol that has no HTTPS form (PRD §17.3 lets the operator add ports,
+/// §17.6). A port is open to its own protocol only, and a use reaches one only where the secret's
+/// creator fixed that exact origin.
+fn protocol_ports() -> rtk_net::NetworkPolicy {
+    use rtk_net::Protocol;
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy.allowed_ports.extend([
+        (Protocol::Smtps, 465),
+        (Protocol::Smtp, 587),
+        (Protocol::Imaps, 993),
+        (Protocol::Imap, 143),
+        (Protocol::Ssh, 22),
+        (Protocol::Postgres, 5432),
+    ]);
+    policy
+}
+
 impl NetworkProvision {
     /// The destinations the custodian may reach and the only CA it trusts for them.
     fn policy(&self) -> Result<(rtk_net::NetworkPolicy, rtk_net::tls::TrustRoots)> {
@@ -1860,10 +1878,7 @@ async fn open_role(
     let clock = Arc::new(SystemClock);
     let (network_policy, roots) = match &provision {
         Some(provision) => provision.policy()?,
-        None => (
-            rtk_net::NetworkPolicy::default(),
-            rtk_net::tls::TrustRoots::Public,
-        ),
+        None => (protocol_ports(), rtk_net::tls::TrustRoots::Public),
     };
     let store = provision
         .as_ref()

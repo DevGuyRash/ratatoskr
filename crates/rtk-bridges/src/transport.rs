@@ -3,6 +3,8 @@
 use crate::outbound::{PlatformRequest, PlatformTransport};
 use crate::{Platform, Result};
 use rtk_custodian::protocol::{GateAnswer, GateCall, UseCall};
+#[cfg(feature = "email")]
+use rtk_env::log::{Step, note};
 use rtk_sdk::{CallResult, EffectPermit, ExternalResponse};
 use rtk_types::{Outcome, SecretHandleId};
 use std::{future::Future, path::PathBuf, sync::Arc};
@@ -206,6 +208,20 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
 impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, G> {
     fn origin(&self) -> &str {
         self.origin.as_str()
+    }
+    async fn private(&self, credential: SecretHandleId) -> Result<bool> {
+        if self.profile.platform != "github" {
+            return Ok(true);
+        }
+        let (status, bytes) = self
+            .use_bound(credential, Request::Repository, None)
+            .await?;
+        if status != 200 {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        let answer: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
+        Ok(answer.get("private").and_then(serde_json::Value::as_bool) == Some(true))
     }
     fn request(
         &self,
@@ -719,10 +735,11 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
             }
             #[cfg(feature = "email")]
             "email" => {
-                let (after, validity) = position.mail.map_or((0, None), |(uid, v)| (uid, Some(v)));
+                let (after, validity) = position
+                    .mail
+                    .map_or((0, None), |(uid, v)| (uid, (v != 0).then_some(v)));
                 Ok(self
-                    .transport
-                    .receive_mail(self.credential, "INBOX".into(), after, validity, false)
+                    .mail_after(registration, after, validity)
                     .await?
                     .into_iter()
                     .map(|mail| {
@@ -740,6 +757,35 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
         acks: Vec<Progress>,
     ) -> Result<()> {
         self.commit_position(registration, acks).await
+    }
+}
+#[cfg(feature = "email")]
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
+    /// The next mail after `after`. The server says when one arrives (IMAP IDLE, PRD §25 E3).
+    async fn mail_after(
+        &self,
+        registration: &crate::registration::Registration,
+        after: u32,
+        validity: Option<u32>,
+    ) -> Result<Option<MailboxEvent>> {
+        let read = self
+            .transport
+            .receive_mail(self.credential, "INBOX".into(), after, validity, true)
+            .await;
+        // RFC 9051 §2.3.1.1: the server numbered the mailbox anew, so the position names nothing.
+        // It is read from its start; what was taken before is known by its Message-ID.
+        if validity.is_some()
+            && matches!(&read, Err(crate::Error(Outcome::PolicyInputStale)))
+        {
+            note!(
+                Change,
+                Step::Bridge,
+                "the mailbox was numbered anew and is read from its start"
+            );
+            self.commit_position(registration, vec![Progress::Mail(0, 0)])
+                .await?;
+        }
+        read
     }
 }
 impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
