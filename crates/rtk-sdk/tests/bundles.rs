@@ -313,6 +313,8 @@ async fn the_requester_sees_timeout_even_at_the_instant_an_overdue_file_is_seque
         .unwrap();
     assert_eq!(snapshot.outcome, Some(Outcome::TimedOut));
     assert!(!snapshot.accepted);
+    let message = accepted.annotation.statement.message_ref();
+    assert_eq!(snapshot.message, Some(message));
     let file = alice
         .endpoint
         .export_bundle(space, before, rtk_proto::MAX_BUNDLE_LEN, 100)
@@ -327,13 +329,7 @@ async fn the_requester_sees_timeout_even_at_the_instant_an_overdue_file_is_seque
             .any(|item| item.outcome == Some(Outcome::TimedOut)),
         "{report:?}"
     );
-    assert!(
-        bob.endpoint
-            .inbox_entry(snapshot.message)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(bob.endpoint.inbox_entry(message).await.unwrap().is_none());
     a.close().await;
 }
 

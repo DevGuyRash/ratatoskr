@@ -3179,13 +3179,14 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
         .await
         .unwrap()
         .unwrap()
-        .message;
+        .message
+        .expect("a granted wake has a sequenced request");
     until(async || {
         receiver
             .request_snapshot(f.space, request.request)
             .await
             .unwrap()
-            .is_some()
+            .is_some_and(|snapshot| snapshot.message == Some(message))
     })
     .await;
     assert_eq!(
