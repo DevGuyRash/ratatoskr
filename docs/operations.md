@@ -263,6 +263,8 @@ From then on the server takes nothing from this member any more and gives them n
 
 Run `rtk paste < original.bin` and share the full URL privately. The part after `#` contains the key. With the broker’s trust information installed, run `rtk open "$URL" > received.bin` or `rtk link open "$URL" > received.bin`. Both write the exact paste bytes without adding a newline. Check the exit status before using the file. For a paste created with `--once`, add `--redeem` when opening and make sure the destination is writable first. Redemption can succeed even if saving the file fails.
 
+On a repeatable read, the `Ratatoskr-Link` response header names the level, verb and retrieval mode and explains how to read the object. To see it, use `curl -D - -o box "$PUBLIC_URL"` with the public URL without its fragment. The body stays suitable for local decryption. An L3 view requires the bearer header and returns plaintext visible to the gateway.
+
 ## Keep the server
 
 ### Restart and upgrade

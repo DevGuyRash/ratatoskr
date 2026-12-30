@@ -292,16 +292,18 @@ fn ohttp_round_trip_tampering_wrong_key_and_only_unauthenticated_gets() {
     );
     let (received, response) = gateway.decapsulate(&request.body, NOW).unwrap();
     assert_eq!(received.url(), target.url());
+    let guide = http::HeaderValue::from_static("L1 view repeatable");
     let encrypted = response
-        .encapsulate(http::StatusCode::OK, b"link box")
+        .encapsulate_with_link_guide(http::StatusCode::OK, b"link box", Some(&guide))
         .unwrap();
-    assert_eq!(
-        &*request
-            .decapsulate(&encrypted, Limits::default())
-            .unwrap()
-            .body,
-        b"link box"
+    assert!(
+        !encrypted
+            .windows(guide.as_bytes().len())
+            .any(|part| part == guide.as_bytes())
     );
+    let reply = request.decapsulate(&encrypted, Limits::default()).unwrap();
+    assert_eq!(reply.headers["ratatoskr-link"], guide);
+    assert_eq!(&*reply.body, b"link box");
     let target = Destination::parse("https://sink.test/kt").unwrap();
     let mut request = EncapsulatedRequest::create(&config, &target, NOW).unwrap();
     let last = request.body.len() - 1;

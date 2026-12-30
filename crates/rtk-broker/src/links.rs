@@ -656,10 +656,14 @@ where
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        Ok(LinkAnswer::Served(crate::router::LinkResponse {
+        let object = crate::router::LinkResponse {
             content_type,
             body: bytes::Bytes::copy_from_slice(response.body()),
-        }))
+        };
+        Ok(match response.headers().get(rtk_net::fetch::LINK_GUIDE) {
+            Some(guide) => LinkAnswer::Object(object, guide.clone()),
+            None => LinkAnswer::Served(object),
+        })
     }
 }
 

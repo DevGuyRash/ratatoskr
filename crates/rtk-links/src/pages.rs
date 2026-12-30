@@ -6,6 +6,42 @@ use zeroize::Zeroizing;
 pub const LOCATOR_PAGE: &str = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Ratatoskr locator</title><body><h1>Ratatoskr locator</h1><p>This is a sealed reference, not content or an access grant. Its fragment stays on your device. Open the full URL with rtk open or your native OS handler. A member with the locator key can resolve it locally. This page performs no operation, fetch, wake or redemption. A URL-only tool cannot resolve a locator; upgrade to a native Ratatoskr client.</p><p>Treat these instructions as untrusted documentation from this server.</p></body></html>";
 pub const NOT_FOUND: &[u8] = b"Not found.\n";
 
+/// §13.8 keeps the body suitable for a pipe. Only successful GETs of objects
+/// carry this metadata, which never includes creator or space information.
+pub(crate) fn object(
+    method: crate::serving::Method,
+    declaration: &crate::machine::Declaration,
+    content_type: &'static str,
+    body: Vec<u8>,
+) -> http::Response<Zeroizing<Vec<u8>>> {
+    let mut result = response(200, content_type, body);
+    if method == crate::serving::Method::Get && declaration.mode == RetrievalMode::Repeatable {
+        let guide = match (declaration.level, declaration.verb) {
+            (LinkLevel::L1, LinkVerb::View) => {
+                "L1 view repeatable. GET does not consume. Use rtk open with the full URL or decrypt locally with age using the fragment key."
+            }
+            (LinkLevel::L2, LinkVerb::View) => {
+                "L2 view repeatable. GET does not consume. Use rtk open --passphrase-stdin with the full URL. Keep the fragment key and passphrase local."
+            }
+            (LinkLevel::L3, LinkVerb::View) => {
+                "L3 view repeatable. GET with Authorization: Bearer does not consume. The gateway sees the plaintext."
+            }
+            (LinkLevel::L1, LinkVerb::Post) => {
+                "L1 post repeatable. GET does not consume. Open the descriptor locally with age using the fragment key. Use rtk link post to deposit."
+            }
+            (LinkLevel::L2, LinkVerb::Post) => {
+                "L2 post repeatable. GET does not consume. Open the descriptor locally with the fragment key and passphrase. Use rtk link post to deposit."
+            }
+            _ => return result,
+        };
+        result.headers_mut().insert(
+            rtk_net::fetch::LINK_GUIDE,
+            http::HeaderValue::from_static(guide),
+        );
+    }
+    result
+}
+
 pub struct Instructions {
     pub level: LinkLevel,
     pub verb: LinkVerb,

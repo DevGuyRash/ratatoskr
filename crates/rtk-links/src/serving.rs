@@ -452,8 +452,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         begin_effect();
         tx.commit().await?;
-        Ok(pages::response(
-            200,
+        Ok(pages::object(
+            request.method,
+            &row.declaration,
             "application/octet-stream",
             body.to_vec(),
         ))

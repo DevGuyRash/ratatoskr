@@ -165,11 +165,16 @@ impl Gateway {
                     )
                     .await
                     .map_err(|e| Error::from(e.outcome()))?;
-                Ok(crate::server::response(
+                let mut response = crate::server::response(
                     answer.status().as_u16(),
                     "text/plain; charset=utf-8",
                     answer.body().to_vec(),
-                ))
+                );
+                let name = rtk_sdk::services::net::fetch::LINK_GUIDE;
+                if let Some(guide) = answer.headers().get(name) {
+                    response.headers_mut().insert(name, guide.clone());
+                }
+                Ok(response)
             })
             .await
             .unwrap_or_else(|| Err(Outcome::NotFound.into()));
