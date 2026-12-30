@@ -3088,7 +3088,7 @@ where
                         .message
                         .verify(&relayed.certificate.statement.device_key)
                         .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
-                    Ok(relayed)
+                    Ok(relayed.clone())
                 })
                 .await?;
                 let sender = relayed_sender(shared, session, &relayed).await?;

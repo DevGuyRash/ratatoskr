@@ -2876,6 +2876,7 @@ where
         caller: Caller,
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
+        bundled: bool,
         decision: Option<crate::metadata::Decision>,
     ) -> BrokerResult<Option<SendAccepted>> {
         let context = rtk_env::log::Context::for_request(message.header.statement.request_id);
@@ -2883,7 +2884,7 @@ where
             .scope(rtk_env::log::observe(
                 rtk_env::log::Step::Message,
                 None,
-                self.send_inner(caller, message, proven_parent, decision),
+                self.send_inner(caller, message, proven_parent, bundled, decision),
             ))
             .await
     }
