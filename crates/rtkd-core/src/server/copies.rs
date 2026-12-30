@@ -755,7 +755,11 @@ pub(super) fn take_along(directory: &Path, becomes: &Path) -> Result<()> {
 /// Bind every key file below `directory` to `machine`. Passphrases travel separately.
 pub(super) fn bind_keys(directory: &Path, machine: &rtk_crypto::MachineId) -> Result<()> {
     let unlock = directory.join("machine.key");
-    if unlock.try_exists()? {
+    if directory.file_name().is_some_and(|name| name == "endpoint")
+        && directory.join("keys.rce").try_exists()?
+    {
+        crate::endpoint::rebind_device(directory, machine)?;
+    } else if unlock.try_exists()? {
         let unlock = rtk_crypto::MachineKey::load_or_create(&unlock).map_err(domain)?;
         // A daemon and its custodian name theirs `keys.rce`, a gateway's custodian `keys`.
         for name in ["keys.rce", "keys"] {
@@ -765,17 +769,6 @@ pub(super) fn bind_keys(directory: &Path, machine: &rtk_crypto::MachineId) -> Re
                 rtk_crypto::FileKeyStore::rebind(&file, unlock, machine).map_err(domain)?;
             }
         }
-    } else if directory.file_name().is_some_and(|name| name == "endpoint")
-        && directory.join("keys.rce").try_exists()?
-    {
-        let phrase = crate::endpoint::device_passphrase()?
-            .ok_or_else(|| Error::denied("server restore needs RTK_DEVICE_PASSPHRASE_FILE"))?;
-        rtk_crypto::FileKeyStore::rebind(
-            &directory.join("keys.rce"),
-            rtk_crypto::Unlock::Passphrase(&phrase),
-            machine,
-        )
-        .map_err(domain)?;
     }
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;

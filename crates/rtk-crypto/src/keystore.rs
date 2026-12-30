@@ -66,6 +66,9 @@ pub enum KeyStoreError {
     /// survive a crash, so it is neither a success nor a definite failure (P8).
     #[error("key file change is in place but not confirmed durable: {0}")]
     Unconfirmed(#[source] std::io::Error),
+    /// The independent counter may already have advanced. Recheck before retrying.
+    #[error("independent counter advance not confirmed: {0}")]
+    CounterUnconfirmed(#[source] std::io::Error),
 }
 
 impl HasOutcome for KeyStoreError {
@@ -101,7 +104,9 @@ impl HasOutcome for KeyStoreError {
             | KeyStoreError::InUse
             | KeyStoreError::TooLarge
             | KeyStoreError::Io(_) => Outcome::Failed,
-            KeyStoreError::Unconfirmed(_) => Outcome::Unknown,
+            KeyStoreError::Unconfirmed(_) | KeyStoreError::CounterUnconfirmed(_) => {
+                Outcome::Unknown
+            }
             KeyStoreError::Crypto(error) => error.outcome(),
         }
     }

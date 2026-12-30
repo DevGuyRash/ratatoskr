@@ -6,6 +6,16 @@ This guide takes one server and some other machines to people and agents who wri
 
 Three roles take part. The **operator** runs the server and decides who belongs to the organization. **People** use computers of their own. **Agents** run on any joined machine. The server orders and stores messages. In a sealed space it cannot read them, but it sees who writes to whom and when.
 
+## Protect device keys on disk
+
+On Linux with `/dev/tpmrm0`, a new endpoint by default uses `/usr/bin/systemd-creds` to seal a random wrapping secret to TPM 2.0. It keeps only the encrypted credential in `endpoint/device.cred`. Check the service account can use the TPM before enrollment. Losing access to the original TPM or its policy can prevent unlocking, including after moving a server backup. Keep recovery material separately.
+
+For independent rollback detection, have the administrator allocate and initialize a dedicated TPM NV counter for each endpoint before enrollment. Give the service account access through the resource manager and use index authorization with empty auth for read and increment. Protect owner authorization and restrict device access. Put the hexadecimal index handle on one line in the owner-only file `endpoint/tpm-counter` inside the private endpoint directory. Install `tpm2_nvread` and `tpm2_nvincrement` under `/usr/bin`. Never share or reset an index. The encrypted credential binds its name to the index. Startup checks it even if the whole state directory came from an older snapshot. Without this index the local generation check uses the encrypted file counter and broker and peer evidence.
+
+On Windows a new endpoint protects its machine key under the current account with DPAPI. On macOS or Linux you can set `RTK_DEVICE_KEYRING` to a previously provisioned item name. Store 32 random bytes encoded as 64 hexadecimal characters in a macOS Keychain generic password with service `ratatoskr-device` and that account name, or a Linux Secret Service item with attribute `ratatoskr-device` set to that name. Linux needs `/usr/bin/secret-tool` and the user's unlocked collection. Keep the same setting for every start. Provider failure stops opening the device. These methods protect the wrapping key at rest. Signing still runs in process memory.
+
+On Unix without a selected provider or usable TPM device node, the default machine key is a private file beside the encrypted file. To keep the unlock secret separate, choose a passphrase before creation.
+
 ## Unlock a device with a passphrase
 
 Before the first start or enrollment, set `RTK_DEVICE_PASSPHRASE_FILE` to the absolute path of an owner-only file (0600 on Unix) supplied by a password manager or mounted separately from the state directory and its backups. Use one nonempty UTF-8 line, at most 4096 bytes including an optional newline. Anyone who obtains the wrapped object can guess it offline. Use a randomly generated passphrase with at least 96 bits of entropy and keep an independent recovery copy.

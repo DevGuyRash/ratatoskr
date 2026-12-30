@@ -83,3 +83,42 @@ async fn device_unlock_requires_the_external_passphrase_across_restarts() {
         assert_eq!(*device.get_or_insert(current), current);
     }
 }
+
+#[tokio::test]
+async fn a_configured_counter_cannot_fall_back_to_a_local_key() {
+    let executable = support::binary("rtkd", "rtkd").await;
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let directory = state.path();
+    let endpoint = directory.join("endpoint");
+    rtk_ipc::ensure_secure_socket_dir(&endpoint).unwrap();
+    support::private(&endpoint.join("tpm-counter"), b"invalid\n");
+    let mut command = Command::new(executable);
+    command
+        .env_clear()
+        .args(["run", "--state-dir"])
+        .arg(directory)
+        .arg("--token-stdin");
+    let mut daemon = Process::spawn(command, &directory.join("captures"), "counter");
+    let mut seed = zeroize::Zeroizing::new([0; 32]);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
+    daemon
+        .child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&*seed)
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            assert!(!endpoint.join("machine.key").exists());
+            if let Some(status) = daemon.child.try_wait().unwrap() {
+                assert!(!status.success());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!endpoint.join("keys.rce").exists());
+}
