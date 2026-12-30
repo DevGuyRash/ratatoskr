@@ -441,6 +441,7 @@ async fn an_unsolicited_share_is_a_peer_verdict_but_a_lost_published_receiver_is
     assert_eq!(
         report.denial,
         Some(rtk_proto::Denial {
+            sealed_rule: None,
             message,
             outcome: Outcome::PolicyInputStale,
         }),

@@ -4520,6 +4520,13 @@
             "join_mode": {
               "$ref": "#/$defs/JoinMode"
             },
+            "leave_window_minutes": {
+              "default": 60,
+              "format": "uint16",
+              "maximum": 1440,
+              "minimum": 1,
+              "type": "integer"
+            },
             "min_label": {
               "$ref": "#/$defs/ConfidentialityLabel"
             },
@@ -5295,6 +5302,13 @@
             },
             "join_mode": {
               "$ref": "#/$defs/JoinMode"
+            },
+            "leave_window_minutes": {
+              "default": 60,
+              "format": "uint16",
+              "maximum": 1440,
+              "minimum": 1,
+              "type": "integer"
             },
             "min_label": {
               "$ref": "#/$defs/ConfidentialityLabel"
@@ -6394,6 +6408,13 @@
             },
             "join_mode": {
               "$ref": "#/$defs/JoinMode"
+            },
+            "leave_window_minutes": {
+              "default": 60,
+              "format": "uint16",
+              "maximum": 1440,
+              "minimum": 1,
+              "type": "integer"
             },
             "min_label": {
               "$ref": "#/$defs/ConfidentialityLabel"
@@ -7638,6 +7659,13 @@
             },
             "join_mode": {
               "$ref": "#/$defs/JoinMode"
+            },
+            "leave_window_minutes": {
+              "default": 60,
+              "format": "uint16",
+              "maximum": 1440,
+              "minimum": 1,
+              "type": "integer"
             },
             "min_label": {
               "$ref": "#/$defs/ConfidentialityLabel"
@@ -19135,6 +19163,13 @@
             "join_mode": {
               "$ref": "#/$defs/JoinMode"
             },
+            "leave_window_minutes": {
+              "default": 60,
+              "format": "uint16",
+              "maximum": 1440,
+              "minimum": 1,
+              "type": "integer"
+            },
             "min_label": {
               "$ref": "#/$defs/ConfidentialityLabel"
             },
@@ -21769,6 +21804,15 @@
             }
           ]
         },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
         "ConsentAction": {
           "enum": [
             "contact",
@@ -22029,7 +22073,9 @@
               "enum": [
                 "anyone",
                 "via-bridge",
-                "unknown"
+                "unknown",
+                "notify-allowed",
+                "peer-notify"
               ],
               "type": "string"
             },
@@ -22080,8 +22126,168 @@
                 "org"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "direct-introduction": {
+                  "properties": {
+                    "org": {
+                      "$ref": "#/$defs/OrgId"
+                    },
+                    "principal": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/PrincipalId"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "org"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "direct-introduction"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "destination-outside": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "destination-outside"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "peer-below": {
+                  "$ref": "#/$defs/EnforcementClass"
+                }
+              },
+              "required": [
+                "peer-below"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "label-below": {
+                  "$ref": "#/$defs/ConfidentialityLabel"
+                }
+              },
+              "required": [
+                "label-below"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "secret": {
+                  "properties": {
+                    "class": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/UseClass"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "name": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "principal": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/PrincipalId"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "relay": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "sealed": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "required": [
+                "secret"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "operation": {
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "principal": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/PrincipalId"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "operation"
+              ],
+              "type": "object"
             }
           ]
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
         },
         "NarrowDecision": {
           "enum": [
@@ -22115,6 +22321,17 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "UseClass": {
+          "enum": [
+            "MRA-1",
+            "MRA-2",
+            "MRA-3",
+            "MRA-4",
+            "MRA-5",
+            "veiled"
+          ],
+          "type": "string"
         },
         "WakeLevel": {
           "enum": [
@@ -22432,6 +22649,15 @@
             }
           ]
         },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
         "ConsentAction": {
           "enum": [
             "contact",
@@ -22692,7 +22918,9 @@
               "enum": [
                 "anyone",
                 "via-bridge",
-                "unknown"
+                "unknown",
+                "notify-allowed",
+                "peer-notify"
               ],
               "type": "string"
             },
@@ -22743,8 +22971,168 @@
                 "org"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "direct-introduction": {
+                  "properties": {
+                    "org": {
+                      "$ref": "#/$defs/OrgId"
+                    },
+                    "principal": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/PrincipalId"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "org"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "direct-introduction"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "destination-outside": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "destination-outside"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "peer-below": {
+                  "$ref": "#/$defs/EnforcementClass"
+                }
+              },
+              "required": [
+                "peer-below"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "label-below": {
+                  "$ref": "#/$defs/ConfidentialityLabel"
+                }
+              },
+              "required": [
+                "label-below"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "secret": {
+                  "properties": {
+                    "class": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/UseClass"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "name": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "principal": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/PrincipalId"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "relay": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "sealed": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "required": [
+                "secret"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "operation": {
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "principal": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/PrincipalId"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "operation"
+              ],
+              "type": "object"
             }
           ]
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
         },
         "NarrowDecision": {
           "enum": [
@@ -22778,6 +23166,17 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "UseClass": {
+          "enum": [
+            "MRA-1",
+            "MRA-2",
+            "MRA-3",
+            "MRA-4",
+            "MRA-5",
+            "veiled"
+          ],
+          "type": "string"
         },
         "WakeLevel": {
           "enum": [

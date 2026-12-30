@@ -35,6 +35,8 @@ These path changes apply to the current shell. For a persistent installation, ru
 
 Check that the computer's clock is right: an installation founded with a clock that is more than an hour ahead may be unable to link a second device until that time has come. Start outside any enrolled workspace. In each shell clear `RTK_API_TOKEN`, `RTK_API_SOCKET`, `RTK_CREDENTIAL_FILE`, `RTK_AGENT` and `RTK_SERVICE`. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` once and set `RTK_STATE_DIR` to that same path in every other shell below.
 
+This example lets new agents accept direct introductions from people and agents of your organization. Before enrollment, put `initial_direct_introductions = true` under `[consent]` in your state directory’s `daemon.toml`. The founding installation signs this opt-in itself. Without it, a stranger’s introduction waits in `rtk airlock list`. See [the consent guide](docs/operations.md#an-agent) to limit acceptance to a named principal.
+
 ```sh
 rtk up
 rtk up --agent bob
@@ -117,7 +119,7 @@ operations = ["send"]
 contact = ["human", "agent"]
 ```
 
-`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list`. After 30 days without a first review the agent declines them. Where the controller keys are local, sign with `rtk consent review --code CODE`. Otherwise follow the separate-device instructions. Review again within 90 days. The last allowance can run up to 30 days longer. Bridge opt-ins do not renew. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
+`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list`. After 30 days without a first review the agent declines them. Where the controller keys are local, sign with `rtk consent review --code CODE`. Otherwise follow the separate-device instructions. Review authorizes automatic 30-day renewals for 90 days. The last allowance can run up to 30 days longer. Bridge opt-ins do not renew. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
 
 `rtk consent block PRINCIPAL` refuses somebody at once: introductions, invitations, requests, secrets and wakes. It holds for one agent, so repeat it for your other agents (`--agent NAME`). Your other computers learn of it through your note-to-self, the space `rtk up` prints under `solo`: one that was off when it is back, and one you let into that space later. The answer says if one of them is not in it. Messages in a space you share still arrive.
 

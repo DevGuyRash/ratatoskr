@@ -763,7 +763,11 @@ async fn explain_keeps_a_report_gap_below_the_pre_restore_cursor() {
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
     for outcome in [Outcome::Overloaded, Outcome::PolicyDenied] {
-        broker.keep_denial(rtk_proto::Denial { message, outcome });
+        broker.keep_denial(rtk_proto::Denial {
+            message,
+            outcome,
+            sealed_rule: None,
+        });
     }
     let client = BrokerClient::start(ep.clone(), broker.connector());
     eventually(ep, || async { broker.kept_reads(team.space).contains(&2) }).await;
@@ -1507,6 +1511,20 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         "unknown"
     );
     assert!(consent.detail.as_ref().unwrap()["consent"]["published"].is_null());
+    let duties = &consent.detail.as_ref().unwrap()["consent"]["non_waivable"];
+    let duties = duties.as_str().unwrap();
+    for duty in [
+        "andon",
+        "cancel",
+        "revocation",
+        "removal",
+        "space:admin",
+        "audit",
+        "envelope",
+        "rtk space leave",
+    ] {
+        assert!(duties.contains(duty), "{duties}");
+    }
     assert!(preview.advisory && preview.cached_only);
     assert_ne!(preview.snapshot.0, [0; 32]);
     assert_eq!(preview.recipients.len(), 2);

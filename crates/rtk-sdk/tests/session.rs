@@ -1515,6 +1515,7 @@ async fn silent_report_reads_release_the_window_for_another_space() {
     assert!(broker.kept_reads(space).is_empty());
     broker.lose_reports(space, 7);
     broker.keep_denial(rtk_proto::Denial {
+        sealed_rule: None,
         message,
         outcome: Outcome::PolicyDenied,
     });

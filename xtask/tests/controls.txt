@@ -28,6 +28,7 @@ rtk-sdk.call/1
 rtk-sdk.capability-issuer/1
 rtk-sdk.ceremony
 rtk-sdk.comparison/2
+rtk-sdk.consent-boundary
 rtk-sdk.consent-openings/1
 rtk-sdk.contact-consent
 rtk-sdk.coordination

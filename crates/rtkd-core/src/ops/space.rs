@@ -1154,12 +1154,35 @@ async fn remove(
                 _ => Err(refusal),
             };
         }
+        let current = endpoint
+            .endpoint()
+            .space_info(space)
+            .await
+            .map_err(domain)?;
+        if current.state == rtk_sdk::SpaceState::Removed {
+            return crate::api::completed(
+                operation,
+                rtk_api::dto::Departure {
+                    generation: current.policy_generation,
+                    seq: current.cursor,
+                    ended_secrets,
+                },
+            );
+        }
+        let deadline = match current.pending_leaves.get(&principal) {
+            Some((at, true)) => format!(
+                "Removal is overdue since {}. Ask another member to come online.",
+                at.rfc3339()
+            ),
+            Some((at, false)) => format!("Members must commit your removal by {}.", at.rfc3339()),
+            None => "Removal is pending.".to_owned(),
+        };
         return crate::api::reported(
             operation,
             Outcome::LeavePending,
             None,
             Some(&format!(
-                "you left: nothing is sent or read here any more. Another member's device takes you off the list when it is online. {ended_secrets} secrets you shared in the space have ended for everybody, since nobody else could revoke them. To come back you need a new invitation"
+                "{deadline} You left: nothing is sent or read here any more. Another member's device takes you off the list when it is online. {ended_secrets} secrets you shared in the space have ended for everybody, since nobody else could revoke them. To come back you need a new invitation"
             )),
         );
     }

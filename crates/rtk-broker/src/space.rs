@@ -4308,6 +4308,7 @@ where
         {
             closed = true;
             let denial = rtk_proto::Denial {
+                sealed_rule: None,
                 message,
                 outcome: Outcome::NoWillingExecutor,
             };
@@ -4389,6 +4390,7 @@ where
             if let Some(filter) = self.shared.consent_at(Some(txn), *target).await? {
                 let world = self.consent_world(caller, header);
                 if self
+                    .shared
                     .consent_ceiling(filter, now, rtk_proto::ConsentAction::Dispatch, world)
                     .await?
                     .is_none()
@@ -4398,54 +4400,6 @@ where
             }
         }
         Ok(())
-    }
-
-    async fn consent_ceiling(
-        &self,
-        filter: Arc<rtk_policy::BrokerConsentFilter>,
-        now: Timestamp,
-        action: rtk_proto::ConsentAction,
-        mut world: rtk_policy::ConsentWorld,
-    ) -> BrokerResult<Option<WakeLevel>> {
-        if !filter.applies_at(now, action) {
-            return Ok(Some(WakeLevel::Interrupt));
-        }
-        if let Some((maximum, window)) = filter.rate_limit() {
-            let category = if action == rtk_proto::ConsentAction::Wake {
-                "consent-wake"
-            } else {
-                "consent-dispatch"
-            };
-            let Some(used) =
-                self.shared
-                    .limiter
-                    .consent_usage(category, filter.principal, maximum, window, now)
-            else {
-                return Ok(None);
-            };
-            world.rate_usage = Some((window, used));
-        }
-        self.shared
-            .journals
-            .compute()
-            .submit(move || {
-                for wake in [
-                    WakeLevel::Interrupt,
-                    WakeLevel::Urgent,
-                    WakeLevel::Normal,
-                    WakeLevel::None,
-                ] {
-                    if filter.permits(now, action, wake, &world, &[], now)? {
-                        return Ok(Some(wake));
-                    }
-                    if action != rtk_proto::ConsentAction::Wake {
-                        break;
-                    }
-                }
-                Ok::<_, rtk_policy::PolicyError>(None)
-            })?
-            .await?
-            .map_err(BrokerError::from)
     }
 
     fn install_wakes(&mut self, seq: Seq, pending: PendingWakes) {
@@ -4569,7 +4523,8 @@ where
             let consent_ceiling = match self.shared.consent_at(Some(txn), *target).await? {
                 Some(filter) => {
                     let world = self.consent_world(caller, header);
-                    self.consent_ceiling(filter, now, rtk_proto::ConsentAction::Wake, world)
+                    self.shared
+                        .consent_ceiling(filter, now, rtk_proto::ConsentAction::Wake, world)
                         .await?
                         .unwrap_or(WakeLevel::None)
                 }

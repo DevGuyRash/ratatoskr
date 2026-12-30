@@ -167,6 +167,11 @@ impl Member {
     }
 
     async fn enroll_at(operator: &Daemon, state: tempfile::TempDir, endpoint: String) -> Self {
+        std::fs::write(
+            state.path().join("daemon.toml"),
+            "[consent]\ninitial_direct_introductions = true\n",
+        )
+        .unwrap();
         let mut daemon = Daemon::resume(state).await;
         let ticket = done(operator, &["enroll", "--issue-ticket"]).await;
         let presented = done(&daemon, &["enroll", "--ticket", text(&ticket["handoff"])]).await;

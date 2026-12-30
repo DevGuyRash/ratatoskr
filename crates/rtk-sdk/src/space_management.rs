@@ -144,6 +144,7 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         .validate()
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     policy.policy.floor.check()?;
+    policy.policy.leave_window()?;
     crate::auto_admit::check_shape(policy)?;
     crate::transparent::check_agreement(policy, group)?;
     // The policy says what newcomers and later members see, and the group does it (§7.3).
@@ -2170,6 +2171,7 @@ const LEAVING: &str = "incoming-space-leave";
 const SELF_REMOVE: &str = "automatic-self-remove";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LeaveRequest {
+    pub(crate) due_at: Timestamp,
     principal: PrincipalId,
     devices: BTreeSet<DeviceId>,
 }
@@ -2362,7 +2364,11 @@ pub(crate) fn leave(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
         return Err(Outcome::NotFound.into());
     }
     crate::outbox::cancel_unsent(ctx, space)?;
-    let request = LeaveRequest { principal, devices };
+    let request = LeaveRequest {
+        principal,
+        devices,
+        due_at: ctx.now.saturating_add(record.policy.policy.leave_window()?),
+    };
     let id = crate::outbox::queue(
         ctx,
         Compose::new(
@@ -2393,7 +2399,7 @@ pub(crate) fn apply_leave(
     body: &[u8],
 ) -> Result<()> {
     let sender = author.principal;
-    let request: LeaveRequest = rtk_codec::from_slice(body)?;
+    let mut request: LeaveRequest = rtk_codec::from_slice(body)?;
     if request.principal != sender || request.devices.is_empty() || request.devices.len() > 256 {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2405,8 +2411,16 @@ pub(crate) fn apply_leave(
     if expected != request.devices {
         return Err(Outcome::PolicyDenied.into());
     }
-    ctx.tx.put(LEAVING, &leave_key(space, sender), &request)?;
-    ctx.tx.delete(LEAVING_REFUSED, &leave_key(space, sender))?;
+    // No sender may extend the policy window, and a replay cannot restart it.
+    let key = leave_key(space, sender);
+    let window = space::load(ctx.tx, space)?.policy.policy.leave_window()?;
+    request.due_at = request.due_at.min(ctx.now.saturating_add(window));
+    if let Some(previous) = ctx.tx.get::<LeaveRequest>(LEAVING, &key)? {
+        request.due_at = request.due_at.min(previous.due_at);
+    } else {
+        ctx.tx.delete(LEAVING_REFUSED, &key)?;
+    }
+    ctx.tx.put(LEAVING, &key, &request)?;
     if sender == ctx.principal()? {
         crate::outbox::cancel_unsent(ctx, space)?;
         let mut record = space::load(ctx.tx, space)?;
@@ -2450,7 +2464,12 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
         let key = leave_key(space, principal);
         match ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)? {
             None => due.push((request, 0)),
-            Some(refused) if refused.is_over(ctx.now) => due.push((request, refused.times)),
+            Some(refused)
+                if refused.is_over(ctx.now)
+                    || refused.at < request.due_at && ctx.now >= request.due_at =>
+            {
+                due.push((request, refused.times));
+            }
             Some(_) => {}
         }
     }
@@ -2458,6 +2477,7 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
         return Ok(());
     }
     let members = space::roster(ctx, space)?;
+    due.sort_by_key(|(request, _)| request.due_at);
     for (request, refused) in due {
         let remaining = members
             .iter()

@@ -25,8 +25,14 @@ struct Installation {
 
 impl Installation {
     fn new() -> Self {
+        let state = rtk_testkit::private_tempdir().unwrap();
+        // Direct conversations in these journeys are pre-approved at enrollment.
+        operator_edits(
+            state.path(),
+            "[consent]\ninitial_direct_introductions = true\n",
+        );
         Self {
-            state: rtk_testkit::private_tempdir().unwrap(),
+            state,
             work: rtk_testkit::private_tempdir().unwrap(),
             daemon: None,
             deadline: None,
@@ -420,7 +426,7 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
             .as_str()
             .map(str::to_owned)
     });
-    assert_eq!(outcome, "declined-by-executor");
+    assert_eq!(outcome, "declined-by-recipient-policy");
     assert!(
         machine
             .inbox(Some("bob"))
@@ -491,7 +497,7 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     let request = machine.request(id, thread, bob, 3);
     machine.eventually("the blocked request is declined", || {
         let args = ["request", "get", "--args", &request.to_string()];
-        (machine.rtk(None, &args)["result"]["status"]["outcome"] == "declined-by-executor")
+        (machine.rtk(None, &args)["result"]["status"]["outcome"] == "declined-by-recipient-policy")
             .then_some(())
     });
 
@@ -829,6 +835,7 @@ fn an_operator_reviews_what_their_agents_accept() {
         let (hints, decision) = version.split_once("Decision covered by the code:").unwrap();
         assert!(hints.contains("Local hints only"));
         assert!(hints.contains("another 89 days") || hints.contains("another 90 days"));
+        assert!(hints.contains("up to 30 days longer"), "{hints}");
         assert!(decision.contains("operations executed on request: send"));
         assert!(!decision.contains("days left"));
         let code = version.rsplit_once("Code: ").unwrap().1;
@@ -1131,10 +1138,14 @@ space=$(printf '%s' "$ref" | sed 's/.*"space":"\([^"]*\)".*/\1/')
             .iter()
             .map(|receipt| (text(receipt, "kind").to_owned(), receipt["tier"].clone()))
             .collect();
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| kind == "acknowledged-by-agent")
+        );
         [
             ("dispatch-attempted", json!("D")),
             ("injected-into-context", json!("D")),
-            ("acknowledged-by-agent", Value::Null),
             ("acted-upon", Value::Null),
         ]
         .into_iter()

@@ -1173,6 +1173,22 @@ async fn configure_first_consent(
             }),
             Some(rtk_policy::AgentConsentPolicy {
                 own_org: Some(pki.org),
+                operation_allow_list: if endpoint
+                    .identity()
+                    .await
+                    .unwrap()
+                    .credential
+                    .statement
+                    .kind
+                    == PrincipalKind::Agent
+                {
+                    operations()
+                        .descriptors()
+                        .map(|op| op.op_name.clone())
+                        .collect()
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             }),
         )

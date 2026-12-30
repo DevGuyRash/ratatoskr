@@ -76,6 +76,8 @@ pub enum BackupOmission {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceContents {
     pub space: SpaceId,
+    /// The author's sequenced copy generation here, separate from the private manifest version.
+    pub copy_generation: u64,
     pub name: String,
     pub messages: u64,
     pub omitted: Vec<(BackupOmission, u64)>,
@@ -613,6 +615,7 @@ impl Endpoint {
             let messages = came.values().sum::<u64>() as usize;
             let mut spaces = metadata.contents;
             for space in &mut spaces {
+                crate::derivation::restored(ctx, space.space, space.copy_generation)?;
                 let got = came.get(&space.space).copied().unwrap_or(0);
                 if got < space.messages {
                     let lost = space.messages - got;
@@ -784,7 +787,7 @@ fn restore_consent(
     let kind = ctx.identity()?.credential.statement.kind;
     let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
     if let Some(restored) = &restored {
-        crate::governance::publish_narrowing(ctx, held.as_ref(), restored)?;
+        crate::consent::changing(ctx)?;
         crate::consent_review::denied_here(ctx, held.as_ref(), restored)?;
         ctx.tx
             .put(crate::store::kind::SINGLETON, b"consent-manifest", restored)?;
@@ -1075,7 +1078,10 @@ fn build(
             });
             *omitted.entry(why).or_default() += 1;
         }
+        let copy_generation =
+            crate::derivation::last_published(ctx, record.space, me)?.map_or(0, |held| held.cg);
         metadata.contents.push(SpaceContents {
+            copy_generation,
             space: record.space,
             name: if record.policy.name.is_empty() {
                 record.policy.template.id().to_owned()

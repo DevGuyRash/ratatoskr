@@ -168,14 +168,14 @@ Publish a higher generation to replace a list. Removing the file does not clear 
 
 On an organization-managed agent the approval service must have a matching manifest reviewed by the organization's security owner within 90 days. The daemon asks the service to renew expiring allowances. Without a matching signed reissue the allowances lapse. A local controller review cannot substitute for this approval. Bridge opt-ins keep their own expiry.
 
-On a founding installation, nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
+On a founding installation, nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to authorize automatic 30-day renewals for 90 days. The last renewal can keep the agent accepting work through day 120. Bridge opt-ins do not renew. To stop an allowance sooner, withdraw it.
 
 ```sh
 rtk consent review
 rtk consent review --code CODE
 ```
 
-Until you approve, introductions wait in `rtk airlock list`. After 30 days without a first review the agent declines them.
+A stranger’s direct introduction waits in `rtk airlock list` even after a general review. To accept one sender in advance, sign a Contact allowance with subject `{"direct-introduction":{"org":"ORG","principal":"PRINCIPAL"}}` in a replacement manifest. To propose this for all listed members of your organization, set `initial_direct_introductions = true` under `[consent]` in `daemon.toml` **before enrollment**. The controller must sign the version containing it. The founding installation signs its first version itself. Changing the setting later does not change existing agents. To withdraw the opt-in, remove the rule. Your organization’s contact limits still apply. Introductions within a space always wait. This is how the prior consent in §4.3 and F3 fits the airlock in §12.9. After 30 days without a first review the agent declines pending introductions.
 
 Run these commands in the directory the agent works in. Check for a warning at enrollment. If it wrote `.ratatoskr/identity`, `rtk` refuses to act as another agent here or below. If it failed, name the state directory with `--state-dir DIR`.
 
@@ -206,6 +206,40 @@ rtkd device enroll --state-dir DIR --invitation invitation
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**. Write it down with the principal and keep them apart from the computer. Type `CONFIRM` and the short prompt code to finish. Until you confirm, run the same command again after an interruption. The first display needs the server to record the code. After that, you can repeat the display and confirm offline even if you already deleted the invitation. Anyone who has the recovery code can take over the identity. Without the code and without a device only you, the operator, can give that person a new identity.
 
 After confirmation delete `invitation` and leave `rtk --state-dir DIR daemon run` running. Use another shell and the same `--state-dir DIR` for the commands that follow.
+
+A controller widening a rule must name the current manifest version, even after an automatic renewal. On `cas-conflict`, read `rtk consent ls` again and review and sign the change against the new version.
+
+A tighter rule applies before the next dispatch, even if the daemon has prepared the briefing. New permissions for requests, secrets and notifications take effect after the device sequences an empty marker in each space. A request that arrived at the server earlier still faces the earlier rules even if you were offline. The marker carries no rules.
+
+For agents, `operations` under `[consent]` in `daemon.toml` and the operations you provision for extensions set the maximum set of requests the agent can accept. A blanket controller approval cannot expand that set. To refuse one operation from one sender, use `"action":"dispatch"` and `"subject":{"operation":{"name":"send","principal":"PRINCIPAL"}}` in an `add-deny` change. Omit `principal` to cover every sender.
+
+To decline relays from a principal while still receiving direct offers, use `"action":"secrets"` and `"subject":{"secret":{"principal":"PRINCIPAL","relay":true}}`. You can combine this with `"sealed":true` for S2 (`false` for S1), a use `name`, and a `class` such as `"MRA-3"` or `"veiled"`. Each use must pass. For agents, contained S2 uses require the operator to list the sender in `contained_secrets_from`. The recipient checks both creator and relayer before accepting a relay.
+
+By default `rtk ack` marks an ordinary message read on your device only. An Observation allowance for its sender and scope also sends a read receipt. A local acknowledgment completes with the message position. A receipt going to the sender reports `durably-queued`. Requests, limited views, after-ack burns and register replacements keep their required acknowledgments. An explicit claim to have acted is a separate receipt (§9.2).
+
+A request refused before dispatch reads `declined-by-recipient-policy` at the sender. To share which dispatch rule refused it, mark that rule `"reveal":true`. The sender’s `rtk explain message` then shows the rule reference under `published_reason`. The server forwards an encrypted reference. A refusal is advisory and carries no signature.
+
+With `rtk consent broker-filter`, the broker learns the rules you select. Contact rules and their rate limit apply to new introductions before delivery. Retrying an accepted introduction costs no extra slot. After one hour, your endpoint decides on its own again.
+
+### Leaving a space
+
+`rtk explain consent PRINCIPAL` explains which duties remain even if contact is denied. A block cannot veto an emergency stop, cancellation, revocation, removal, an administrator’s safety notice or the audit and envelope obligations declared before joining. You can leave. If already removed, no further request is needed.
+
+`rtk space leave SPACE` stops local work immediately. While a member must still commit the removal, `rtk space get SPACE` shows `pending_leaves` with a deadline and an `overdue` flag. The default window is one hour from submission. Set `leave_window_minutes` in the space template policy to a value from 1 to 1440. The first deadline stands across retries. An online peer can commit the removal without administrative rights. If overdue, ask a member to reconnect. A deadline cannot remove a member while every peer is offline.
+
+### Stop sending when a space changes
+
+Use `rtk consent ls` to check your rules. To refuse spaces that allow notices, use the current version in place of 1 in `rtk consent narrow --args '{"base_version":1,"changes":[{"kind":"add-deny","action":"space-posture","scope":"global","subject":"notify-allowed"}]}'`. Use `"peer-notify"` instead to refuse only when another member has a notice registration.
+
+Other subjects include `{"peer-below":"X1"}` (a peer with no current enforcement declaration counts as X0), `{"label-below":"sealed"}`, `"via-bridge"` and `{"destination-outside":["email"]}`. Use the names in the space inventory, or the platform for notices and bridges. An agent also needs its operator's approval for destinations under `[consent]` in `daemon.toml`.
+
+Your endpoint checks the invitation policy first and the current members and destinations when it receives the Welcome. It checks again before sending, including when releasing queued drafts. A failed check pauses sends. Acknowledging a change to the audience does not lift a personal restriction.
+
+### Reopen copying in a thread
+
+A copy restriction you sign applies in the spaces you already use. Global restrictions also go to spaces you join later. Members receive only the copy restrictions for their space. The controller who removes a thread restriction from the private manifest with `rtk consent replace` must also release the signed restriction that other members hold. Run `rtk consent lift-thread SPACE THREAD`, check the publication and repeat with `--code CODE`. A single signature waits for the objection window. If several devices published restrictions, repeat for each until the command reports no matching publication. Other rules and the limits each message carried still apply.
+
+After you restore a backup and rejoin, the device checks the space's latest copy decision. If it is newer than the backup, the device publishes again above that generation, keeping a refusal and granting at most copying within the space. A backup cannot renew a bridge permission.
 
 ### When the consent rules are lost
 

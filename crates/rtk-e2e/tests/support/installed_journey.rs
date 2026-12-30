@@ -415,16 +415,12 @@ fn hold_controllers(service: Service) {
     );
 }
 
-/// The administrator adds `platform` to what `service`'s agents may send notices to.
-fn approve_destination(service: Service, platform: &str) {
+/// The administrator supplies the operator policy before starting agents.
+pub(super) fn configure_consent(service: Service, settings: &str) {
     let path = service.state().join("daemon.toml");
     let before = fs::read_to_string(&path).unwrap_or_default();
     assert!(!before.contains("[consent]"), "{before}");
-    fs::write(
-        &path,
-        format!("{before}\n[consent]\napproved_destinations = [\"{platform}\"]\n"),
-    )
-    .unwrap();
+    fs::write(&path, format!("{before}\n[consent]\n{settings}\n")).unwrap();
     let owner = uid(&service.user());
     chown(&path, Some(owner), Some(owner)).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -663,7 +659,7 @@ pub async fn journey(report: &mut Report, across: bool) {
     refused(&unapproved, "policy-denied");
     let reason = unapproved["reply"]["reason"].as_str().unwrap();
     assert!(reason.contains("`approved_destinations`"), "{unapproved}");
-    approve_destination(Service::Endpoint, "slack");
+    configure_consent(Service::Endpoint, r#"approved_destinations = ["slack"]"#);
     earns_sc2("endpoint");
     endpoint.done(&["notify", "add"], &notices);
     friend.say(&space, "the launch code is swordfish");

@@ -132,6 +132,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     let header_template = header.clone();
     let body = SealedBody::new(
         Payload::Request(RequestPayload {
+            feedback_key: None,
             independently_reproducible_evidence: false,
             op: "send".into(),
             args: Vec::new(),
@@ -198,6 +199,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     };
     let mut body = SealedBody::new(
         Payload::Request(RequestPayload {
+            feedback_key: None,
             independently_reproducible_evidence: false,
             op: common::CHARGE_E2.into(),
             args: Vec::new(),
@@ -395,6 +397,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         space,
         info.main_thread,
         Payload::Request(RequestPayload {
+            feedback_key: None,
             op: "send".into(),
             args: args.clone(),
             deadline,
@@ -446,6 +449,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         };
         let body = SealedBody::new(
             Payload::Request(RequestPayload {
+                feedback_key: None,
                 op: "send".into(),
                 args: args.clone(),
                 deadline,
@@ -1008,7 +1012,7 @@ async fn typed_request(
                 .now()
                 .saturating_add(DurationMs::from_hours(1)),
             parent: None,
-            audience: Audience::ThreadSubscribers,
+            audience: Audience::Principals([bob.principal].into()),
             wake: WakeLevel::None,
             wake_targets: BTreeSet::new(),
         })
@@ -1119,9 +1123,28 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
         HistoryStatus::Denied(Outcome::DeclinedByExecutor)
     );
     eventually(&alice.endpoint, || async {
-        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByExecutor)
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
     })
     .await;
+    assert!(
+        alice
+            .endpoint
+            .message_trace(message)
+            .await
+            .unwrap()
+            .refusal_rule
+            .is_none()
+    );
+    assert_eq!(
+        bob.endpoint
+            .message_trace(message)
+            .await
+            .unwrap()
+            .refusal_rule
+            .unwrap()
+            .subject,
+        alice.principal.to_string()
+    );
     // The bounce is a local signal that cites the refused message, and its sender sees it (§13.3).
     for endpoint in [&bob.endpoint, &alice.endpoint] {
         eventually(endpoint, || async {
@@ -1262,6 +1285,80 @@ async fn withdrawn_manifest_cannot_authorize_dispatch() {
         HistoryStatus::Denied(Outcome::DeclinedByExecutor)
     );
     assert!(bob.endpoint.inbox_entry(message).await.unwrap().is_none());
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_operation_list_caps_a_blanket_dispatch_allow() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let sender = Member::enroll(&pki, 2931, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 2932, PrincipalKind::Agent).await;
+    introduce(&sender, &agent).await;
+    let mut policy = agent.endpoint.agent_policy().await.unwrap().unwrap();
+    policy.operation_allow_list = ["send".into()].into();
+    agent.endpoint.set_agent_policy(policy).await.unwrap();
+    let a = common::consent::online(&broker, &sender).await;
+    let b = common::consent::online(&broker, &agent).await;
+    let space = sender
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &sender, &a, &agent, space).await;
+    common::confirm_growth(&sender, space).await;
+    let op = common::NOTIFY_E3;
+    let rejected = typed_request(&sender, &agent, &a, space, op, op).await;
+    assert!(
+        agent
+            .endpoint
+            .inbox_entry(rejected)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let permitted = typed_request(&sender, &agent, &a, space, "send", "send").await;
+    assert!(
+        agent
+            .endpoint
+            .inbox_entry(permitted)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut next = common::consent::manifest(&agent).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    let reveal = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Operation {
+            name: "send".into(),
+            principal: Some(sender.principal),
+        },
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+        rtk_proto::ConsentScope::Global,
+        None,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    next.rules.push(reveal.clone());
+    agent.endpoint.narrow_consent(next).await.unwrap();
+    let refused = typed_request(&sender, &agent, &a, space, "send", "send").await;
+    assert!(agent.endpoint.inbox_entry(refused).await.unwrap().is_none());
+    eventually(&sender.endpoint, || async {
+        sender
+            .endpoint
+            .message_trace(refused)
+            .await
+            .unwrap()
+            .refusal_rule
+            == Some(rtk_policy::RuleRef::from_rule(&reveal))
+    })
+    .await;
     a.close().await;
     b.close().await;
 }

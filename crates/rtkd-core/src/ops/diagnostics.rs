@@ -1547,13 +1547,19 @@ async fn explain_endpoint(
     let trace = endpoint.message_trace(message).await.map_err(domain)?;
     let entry = &trace.entry;
     let mut denials = Vec::new();
+    let published_reason = trace
+        .refusal_rule
+        .as_ref()
+        .map(|rule| format!("{} ({:?}, {})", rule.subject, rule.action, rule.scope));
     match &entry.status {
         HistoryStatus::Validated | HistoryStatus::Own => {}
         HistoryStatus::Denied(outcome) => denials.push(rtk_api::dto::DenialTrace {
             retry_after: None,
             outcome: outcome.clone(),
             published_reason: None,
-            meaning: None,
+            meaning: published_reason
+                .clone()
+                .map(|rule| format!("Refused by your rule for {rule}.")),
         }),
         HistoryStatus::Burned => denials.push(rtk_api::dto::DenialTrace {
             retry_after: None,
@@ -1584,7 +1590,7 @@ async fn explain_endpoint(
         && let Some(outcome) = endpoint.denial(message).await.map_err(domain)?
     {
         let mut meaning = String::from(
-            "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names.",
+            "The server reports a refusal of this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names.",
         );
         meaning.push_str(match outcome {
             Outcome::EpochStale => " That device was let into the space again and may have missed that somebody restricted or withdrew what was asked before, so it does not begin. Cancel the request, because somebody else may still take it, and submit it again with a new key.",
@@ -1594,7 +1600,7 @@ async fn explain_endpoint(
         denials.push(rtk_api::dto::DenialTrace {
             retry_after: None,
             outcome,
-            published_reason: None,
+            published_reason,
             meaning: Some(meaning),
         });
     }

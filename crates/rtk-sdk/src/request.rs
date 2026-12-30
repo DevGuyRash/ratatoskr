@@ -61,6 +61,96 @@ pub(crate) struct RequestRecord {
     pub history_only: bool,
 }
 
+const FEEDBACK_KEY: &str = "rtk-sdk.consent-feedback";
+const FEEDBACK: &[u8] = b"ratatoskr.consent-feedback";
+const RULE: &str = "dispatch-refusal-rule";
+
+pub(crate) fn feedback_key(ctx: &mut Ctx<'_>) -> Result<rtk_crypto::X25519Public> {
+    let store = &ctx.inner.keystore;
+    if let Some(key) = store.agreement_key(FEEDBACK_KEY)? {
+        return Ok(key.public_key());
+    }
+    let key = rtk_crypto::X25519Secret::generate(ctx.rng);
+    store.put_agreement_key(FEEDBACK_KEY, &key)?;
+    Ok(key.public_key())
+}
+
+/// A refusal is durable even if a request carried an unusable feedback key.
+pub(crate) fn refused(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    payload: &RequestPayload,
+    result: &rtk_policy::ConsentResult,
+    record: &crate::space::SpaceRecord,
+    sender: PrincipalId,
+    thread: rtk_types::ThreadId,
+) -> Result<()> {
+    let rtk_policy::ConsentResult::Deny { revealed_rule } = result else {
+        return Ok(());
+    };
+    let Some(rule) = revealed_rule else {
+        let world = crate::receive::dispatch_world(ctx, record, sender, thread, &payload.op)?;
+        if let Some(manifest) = crate::consent::for_decision(ctx)?.manifest
+            && let Some(rule) = rtk_policy::denial_rule(
+                ctx.now,
+                &manifest,
+                rtk_proto::ConsentAction::Dispatch,
+                &world,
+            )
+        {
+            ctx.tx.put(
+                RULE,
+                &crate::store::seq_key(message.space, message.seq),
+                &(
+                    rtk_policy::RuleRef::from_rule(rule),
+                    None::<rtk_crypto::HpkeEnvelope>,
+                ),
+            )?;
+        }
+        return Ok(());
+    };
+    let aad = rtk_codec::to_vec(&message)?;
+    let bytes = rtk_codec::to_vec(rule)?;
+    let sealed = payload
+        .feedback_key
+        .and_then(|public| rtk_crypto::hpke_seal(&public, FEEDBACK, &aad, &bytes).ok());
+    ctx.tx.put(
+        RULE,
+        &crate::store::seq_key(message.space, message.seq),
+        &(rule, sealed),
+    )
+}
+
+type Disclosure = (rtk_policy::RuleRef, Option<rtk_crypto::HpkeEnvelope>);
+
+pub(crate) fn disclosure(tx: &Tx<'_>, key: &[u8]) -> Result<Option<Disclosure>> {
+    tx.get(RULE, key)
+}
+
+pub(crate) fn published_rule(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<Option<rtk_policy::RuleRef>> {
+    let key = crate::store::seq_key(message.space, message.seq);
+    let Some(denial) = ctx.tx.get::<rtk_proto::Denial>(kind::DENIAL, &key)? else {
+        return Ok(None);
+    };
+    if denial.message != message || denial.outcome != Outcome::DeclinedByRecipientPolicy {
+        return Ok(None);
+    }
+    let (Some(sealed), Some(secret)) = (
+        denial.sealed_rule,
+        ctx.inner.keystore.agreement_key(FEEDBACK_KEY)?,
+    ) else {
+        return Ok(None);
+    };
+    // A server can forge a denial. Never trust it as authority or let it break diagnostics.
+    let aad = rtk_codec::to_vec(&message)?;
+    Ok(rtk_crypto::hpke_open(&secret, FEEDBACK, &aad, &sealed)
+        .ok()
+        .and_then(|bytes| rtk_codec::from_slice(&bytes).ok()))
+}
+
 impl RequestRecord {
     pub(crate) fn last_generation(&self, tx: &Tx<'_>) -> Result<Generation> {
         match self.claim {
@@ -69,6 +159,22 @@ impl RequestRecord {
                 .get("released-generation", &key(self.space, self.request_id()))?
                 .unwrap_or(Generation(0))),
         }
+    }
+
+    pub(crate) fn dispatch_allowed(
+        &self,
+        ctx: &Ctx<'_>,
+        record: &crate::space::SpaceRecord,
+    ) -> Result<bool> {
+        Ok(crate::receive::dispatch_consent(
+            ctx,
+            record,
+            self.requester,
+            &self.header.statement,
+            &self.op,
+            self.message(),
+        )?
+        .is_allow())
     }
 
     pub fn message(&self) -> MessageRef {
@@ -234,7 +340,7 @@ pub(crate) fn record(
 /// A sequenced claim-related state change on a request (`claim`, `renew`, `decline`): the
 /// broker fenced it, so the sequence order decides which claim is current.
 pub(crate) fn apply_claim(
-    ctx: &crate::endpoint::Ctx<'_>,
+    ctx: &Ctx<'_>,
     header: &PublicHeader,
     principal: PrincipalId,
     at: Timestamp,
@@ -305,11 +411,7 @@ pub(crate) fn apply_claim(
 
 /// The last eligible holder declined (§6.6). This header can arrive after the broker
 /// erased the progress body, so release the fence here even on header-only catch-up.
-pub(crate) fn exhausted(
-    ctx: &crate::endpoint::Ctx<'_>,
-    header: &PublicHeader,
-    at: Timestamp,
-) -> Result<()> {
+pub(crate) fn exhausted(ctx: &Ctx<'_>, header: &PublicHeader, at: Timestamp) -> Result<()> {
     let (space, request) = (header.space, header.subject_request());
     let Some(mut held) = load(ctx.tx, space, request)? else {
         return Ok(());

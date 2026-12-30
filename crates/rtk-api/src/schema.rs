@@ -525,6 +525,10 @@ impl WireSchema for rtk_proto::JoinMode {
     }
 }
 
+fn default_leave_minutes() -> u16 {
+    rtk_policy::TemplatePolicy::default().leave_window_minutes
+}
+
 fn default_webhooks_allowed() -> bool {
     rtk_policy::TemplatePolicy::default().webhooks_allowed
 }
@@ -536,6 +540,8 @@ struct TemplatePolicySchema {
     #[schemars(default)]
     pub checkpoint_before: std::collections::BTreeSet<String>,
     pub notify_allowed: bool,
+    #[schemars(default = "default_leave_minutes", range(min = 1, max = 1440))]
+    pub leave_window_minutes: u16,
     #[schemars(default = "default_webhooks_allowed")]
     pub webhooks_allowed: bool,
     #[schemars(default)]
@@ -864,11 +870,34 @@ serde_enums!(rtk_proto::ConsentAction; rtk_proto::ConsentAction::Contact, rtk_pr
 #[serde(rename_all = "kebab-case")]
 enum ConsentSubjectSchema {
     Principal(Via<PrincipalId>),
-    Role { space: Via<SpaceId>, role: String },
+    Role {
+        space: Via<SpaceId>,
+        role: String,
+    },
     Org(Via<OrgId>),
     Anyone,
     ViaBridge,
     Unknown,
+    DirectIntroduction {
+        org: Via<OrgId>,
+        principal: Option<Via<PrincipalId>>,
+    },
+    NotifyAllowed,
+    PeerNotify,
+    DestinationOutside(std::collections::BTreeSet<String>),
+    PeerBelow(Via<EnforcementClass>),
+    LabelBelow(Via<ConfidentialityLabel>),
+    Secret {
+        principal: Option<Via<PrincipalId>>,
+        sealed: Option<bool>,
+        relay: Option<bool>,
+        class: Option<Via<UseClass>>,
+        name: Option<String>,
+    },
+    Operation {
+        name: String,
+        principal: Option<Via<PrincipalId>>,
+    },
 }
 impl WireSchema for rtk_proto::ConsentSubject {
     const NAME: &'static str = "ConsentSubject";

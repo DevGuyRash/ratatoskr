@@ -455,15 +455,32 @@ pub(super) async fn dispatch(
             {
                 return Ok(answer);
             }
-            if input.acted_upon {
-                endpoint.endpoint().acted_upon(input.message).await
+            let local = if input.acted_upon {
+                endpoint
+                    .endpoint()
+                    .acted_upon(input.message)
+                    .await
+                    .map_err(domain)?;
+                None
             } else {
-                endpoint.endpoint().acknowledge(input.message).await
-            }
-            .map_err(domain)?;
+                endpoint
+                    .endpoint()
+                    .acknowledge_read(input.message)
+                    .await
+                    .map_err(domain)?
+            };
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
+            if let Some(generation) = local {
+                return crate::api::completed(
+                    operation,
+                    rtk_api::dto::Committed {
+                        generation,
+                        seq: input.message.seq,
+                    },
+                );
+            }
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::ReactionSend, Request::ReactionSend(input)) => {

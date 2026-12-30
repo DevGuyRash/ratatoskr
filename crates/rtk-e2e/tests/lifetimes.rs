@@ -49,6 +49,11 @@ impl Machine {
     /// A machine that shares `clock` with another one.
     fn at(clock: Rc<MovedClock>) -> Self {
         let disk = rtk_testkit::private_tempdir().unwrap();
+        std::fs::write(
+            disk.path().join("daemon.toml"),
+            "[consent]\ninitial_direct_introductions = true\n",
+        )
+        .unwrap();
         Self {
             state: disk.path().to_owned(),
             _disk: disk,

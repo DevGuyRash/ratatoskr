@@ -27,7 +27,7 @@ pub(crate) async fn assemble(
     occasion: Occasion,
     wakes: &[WokenMessage],
     limit: usize,
-) -> Result<Rendered> {
+) -> Result<(Rendered, Vec<rtk_types::MessageRef>)> {
     let endpoint = runtime.endpoint();
     let mut messages = Vec::new();
     for wake in wakes {
@@ -96,6 +96,7 @@ pub(crate) async fn assemble(
     };
     let mut constraints: BTreeMap<Constraint, Own> = BTreeMap::new();
     let mut open_requests = Vec::new();
+    let mut references = Vec::new();
     let requests = endpoint
         .open_request_page(MAX_ITEMS)
         .await
@@ -114,6 +115,7 @@ pub(crate) async fn assemble(
                 continue;
             }
         };
+        references.push(request.message);
         for constraint in inherited.as_set() {
             constraints.entry(constraint.clone()).or_insert_with(|| {
                 Own::new("with request ")
@@ -189,7 +191,7 @@ pub(crate) async fn assemble(
         )));
     }
     let (secret_handles, more_handles) = secret_handles(context, runtime, state_dir).await;
-    Ok(Briefing {
+    let rendered = Briefing {
         agent: runtime.principal(),
         occasion,
         unread_messages: messages,
@@ -212,7 +214,8 @@ pub(crate) async fn assemble(
         more_registers,
         more_handles,
         requests.omitted_constraints,
-    ))
+    );
+    Ok((rendered, references))
 }
 
 fn unreadable(error: &Error) {

@@ -947,6 +947,7 @@ async fn reports_while_away(env: Env) {
     };
     open_or_refusal::<Accepted>(&bob.call(&receipts).await).unwrap();
     let denial = rtk_proto::Denial {
+        sealed_rule: None,
         message: message(&refusal),
         outcome: Outcome::PolicyDenied,
     };

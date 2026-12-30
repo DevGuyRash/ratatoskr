@@ -298,7 +298,7 @@ fn deny(
     Ok(DeliveryReport {
         message,
         receipts,
-        denial: Some(Denial { message, outcome }),
+        denial: Some(feedback(ctx.tx, message, outcome)?),
         expired_undelivered: false,
     })
 }
@@ -333,7 +333,23 @@ pub(crate) fn queue_feedback(
     outcome: Outcome,
 ) -> Result<()> {
     tx.put(kind::DENIAL_SENT, key, &())?;
-    tx.put(kind::DENIAL_OUT, key, &Denial { message, outcome })
+    tx.put(kind::DENIAL_OUT, key, &feedback(tx, message, outcome)?)
+}
+
+fn feedback(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -> Result<Denial> {
+    let mut denial = Denial {
+        message,
+        outcome,
+        sealed_rule: None,
+    };
+    if denial.outcome == Outcome::DeclinedByExecutor
+        || denial.outcome == Outcome::DeclinedByRecipientPolicy
+    {
+        denial.outcome = Outcome::DeclinedByRecipientPolicy;
+        denial.sealed_rule = crate::request::disclosure(tx, &seq_key(message.space, message.seq))?
+            .and_then(|(_, sealed)| sealed);
+    }
+    Ok(denial)
 }
 
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
@@ -561,15 +577,39 @@ fn apply_consent(
     // recipient's consent to receive them; mentions and wakes are decided by the dispatch gates.
     match &opened.body().payload {
         Payload::Request(payload) => {
-            let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
-                .map_err(at_step(5))?;
-            if let Some(outcome) = result.sender_outcome(rtk_proto::ConsentAction::Dispatch) {
-                return Err(Rejection::Step(5, outcome));
+            let result = dispatch_consent(
+                ctx,
+                record,
+                sender.principal,
+                &header,
+                &payload.op,
+                opened.annotation().statement.message_ref(),
+            )
+            .map_err(at_step(5))?;
+            if !result.is_allow() {
+                crate::request::refused(
+                    ctx,
+                    opened.annotation().statement.message_ref(),
+                    payload,
+                    &result,
+                    record,
+                    sender.principal,
+                    header.thread,
+                )
+                .map_err(Rejection::Local)?;
+                return Err(Rejection::Step(5, Outcome::DeclinedByExecutor));
             }
         }
         Payload::Secret(secret) => {
-            crate::secret_consent::receive(ctx, record, sender.principal, header.thread, secret)
-                .map_err(at_step(5))?;
+            crate::secret_consent::receive(
+                ctx,
+                record,
+                sender.principal,
+                header.thread,
+                opened.annotation().statement.message_ref(),
+                secret,
+            )
+            .map_err(at_step(5))?;
         }
         _ => {}
     }
@@ -674,6 +714,7 @@ pub(crate) fn dispatch_consent(
     sender: PrincipalId,
     header: &rtk_proto::PublicHeader,
     op: &str,
+    message: MessageRef,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
     let mut world = dispatch_world(ctx, record, sender, header.thread, op)?;
@@ -712,7 +753,12 @@ pub(crate) fn dispatch_consent(
         policy.own_org = Some(own);
         world.sender_org = Some(own);
     }
-    rules.evaluate(ctx, rtk_proto::ConsentAction::Dispatch, &world, own)
+    let action = rtk_proto::ConsentAction::Dispatch;
+    let current = rules.evaluate(ctx, action, &world, own)?;
+    if own {
+        return Ok(current);
+    }
+    crate::consent::at_event(ctx, message, action, &world, current)
 }
 
 /// Step 4 (§6.4): the capability token against effective authority for this operation and
@@ -2661,6 +2707,8 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::egress::REATTEST_CONTROL,
             crate::external::INGEST_DECLARED_CONTROL,
             crate::gateway_inventory::CONTROL,
+            crate::consent::BOUNDARY_CONTROL,
+            crate::governance::LIFT_CONTROL,
             crate::governance::NARROWING_CONTROL,
             crate::links::REVOKED_CONTROL,
             crate::request_lifecycle::CONTROL,

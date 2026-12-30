@@ -952,7 +952,8 @@ pub(crate) fn suspect_actions(
                         SuspectRemedy::RevertControllerSet
                     }
                     ControllerStatementBody::DerivativeRelax { .. }
-                    | ControllerStatementBody::DerivativeLoosen { .. } => SuspectRemedy::Quarantine,
+                    | ControllerStatementBody::DerivativeLoosen { .. }
+                    | ControllerStatementBody::LiftThread { .. } => SuspectRemedy::Quarantine,
                     body if body.is_consent_change() => SuspectRemedy::NarrowAuthority,
                     _ => SuspectRemedy::Quarantine,
                 },
@@ -1009,6 +1010,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
                 body,
                 ControllerStatementBody::DerivativeRelax { .. }
                     | ControllerStatementBody::DerivativeLoosen { .. }
+                    | ControllerStatementBody::LiftThread { .. }
             )
             && crate::identity_journal::applied_here(ctx, record)?
             && !ctx.tx.exists(kind::SUSPECT_REVERTED, &record.digest)?
@@ -1031,6 +1033,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
         .min_by_key(|version| version.replaced_at);
     if let Some(version) = first {
         tracing::warn!(target: "rtk_sdk", "consent manifest returned to its version before a suspect range");
+        crate::consent::changing(ctx)?;
         let reverted = match ctx
             .tx
             .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?

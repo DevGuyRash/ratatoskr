@@ -222,6 +222,10 @@ impl Machine {
         // The daemon approved nothing in their name, however often it renewed.
         let unsigned = "No controller has signed this version";
         assert!(decision.contains(unsigned), "{decision}");
+        assert!(
+            decision.contains("accept direct introductions"),
+            "{decision}"
+        );
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let approved = self.rtk(&[agent, &["consent", "review", "--code", code]].concat());
         assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
@@ -365,6 +369,11 @@ impl Server {
         assert_eq!(shown["connection"]["fingerprint"], self.fingerprint);
         let joined = machine.rtk(&["connect", &file, "--fingerprint", &self.fingerprint]);
         assert_eq!(joined["installed"], true, "{joined}");
+        std::fs::write(
+            machine.state.join("daemon.toml"),
+            "[consent]\ninitial_direct_introductions = true\n",
+        )
+        .unwrap();
         machine
     }
     fn invitation(&self, kind: &[&str]) -> String {

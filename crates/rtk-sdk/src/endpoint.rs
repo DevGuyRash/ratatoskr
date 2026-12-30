@@ -250,6 +250,8 @@ pub(crate) struct Ctx<'a> {
     /// its own: it could not read it, or does not know the key it was signed with. Other members may
     /// have applied it.
     pub unjudged: std::cell::Cell<bool>,
+    /// Prior private choices to put in space order before this transaction commits.
+    pub consent_before: std::cell::RefCell<Option<crate::consent::DecisionRules>>,
     /// Whether a gap in what this endpoint read of a space is being repaired
     /// ([`crate::derivation::repairing`]).
     pub repairing: std::cell::Cell<bool>,
@@ -1310,6 +1312,7 @@ impl Inner {
                 delegate: None,
                 v_quorum: None,
                 unjudged: std::cell::Cell::new(false),
+                consent_before: Default::default(),
                 repairing: std::cell::Cell::default(),
                 waiting: std::cell::Cell::default(),
                 opening: None,
@@ -1326,6 +1329,7 @@ impl Inner {
             // Also catch up a generation committed by an earlier transaction whose reply was
             // lost. Reading it does not retry that transaction's mutation.
             if value.is_ok() {
+                crate::consent::sequence_change(&mut ctx)?;
                 crate::effect::replay::finish(&ctx)?;
                 durable_generation.set(
                     tx.get::<LocalDevice>(kind::SINGLETON, LOCAL)?

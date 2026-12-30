@@ -151,6 +151,7 @@ enum Entry {
     Held(Box<crate::governance::Narrowing>),
     Missing(Seq, MissingRestriction),
     Replay(PrincipalId, Digest),
+    Lift(Box<crate::governance::Lift>),
 }
 
 /// A signed handoff commits to the whole list, including any tail fetched after
@@ -197,6 +198,31 @@ impl Page {
         Ok(())
     }
 
+    fn restriction(
+        &mut self,
+        tx: &Tx<'_>,
+        space: SpaceId,
+        used: &mut usize,
+        held: crate::governance::Narrowing,
+    ) -> Result<()> {
+        let position = held.seq;
+        self.push(tx, space, used, Entry::Held(Box::new(held)))?;
+        self.releases(tx, space, used, position)
+    }
+
+    fn releases(
+        &mut self,
+        tx: &Tx<'_>,
+        space: SpaceId,
+        used: &mut usize,
+        position: Seq,
+    ) -> Result<()> {
+        for lift in crate::governance::lifts(tx, space, position)? {
+            self.push(tx, space, used, Entry::Lift(Box::new(lift)))?;
+        }
+        Ok(())
+    }
+
     /// Every holder at the Add can answer, including after the committer leaves.
     pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Self> {
         let mut page = Self::default();
@@ -212,12 +238,13 @@ impl Page {
             }
         }
         for held in crate::governance::narrowings(tx, space, space.as_bytes())? {
-            page.push(tx, space, &mut used, Entry::Held(Box::new(held)))?;
+            page.restriction(tx, space, &mut used, held)?;
         }
         let mut seen = BTreeSet::new();
         for (seq, missing) in missing_restrictions(tx, space)? {
             let (author, device) = (missing.author, missing.device);
             page.push(tx, space, &mut used, Entry::Missing(seq, missing))?;
+            page.releases(tx, space, &mut used, seq)?;
             if seen.insert((author, device)) {
                 // Recovery of this signer's first gap can change which later
                 // statements fit. Only this author's copies need those pages.
@@ -227,7 +254,7 @@ impl Page {
                 };
                 let mut size = 0;
                 crate::governance::pending_replay(tx, space, author, device, seq, |held| {
-                    tail.push(tx, space, &mut size, Entry::Held(Box::new(held)))
+                    tail.restriction(tx, space, &mut size, held)
                 })?;
                 if !tail.entries.is_empty() {
                     tails.insert(author, tail.cache(tx, space)?);
@@ -269,6 +296,9 @@ impl Page {
                     if receive::verdict(held.keep(tx, space, header.is_some()))?.is_ok() {
                         tx.delete(MISSING_RESTRICTION, &key)?;
                     }
+                }
+                Entry::Lift(lift) if lift.at < through => {
+                    let _ = receive::verdict(lift.keep(tx, space))?;
                 }
                 Entry::Missing(seq, gap) if main && *seq < through => {
                     if !crate::governance::said_anew(tx, space, gap.author, gap.device, *seq)?

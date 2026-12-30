@@ -4833,7 +4833,9 @@
             "enum": [
               "anyone",
               "via-bridge",
-              "unknown"
+              "unknown",
+              "notify-allowed",
+              "peer-notify"
             ],
             "type": "string"
           },
@@ -4882,6 +4884,158 @@
             },
             "required": [
               "org"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "direct-introduction": {
+                "properties": {
+                  "org": {
+                    "$ref": "#/components/schemas/OrgId"
+                  },
+                  "principal": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/PrincipalId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "org"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "direct-introduction"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "destination-outside": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "destination-outside"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "peer-below": {
+                "$ref": "#/components/schemas/EnforcementClass"
+              }
+            },
+            "required": [
+              "peer-below"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "label-below": {
+                "$ref": "#/components/schemas/ConfidentialityLabel"
+              }
+            },
+            "required": [
+              "label-below"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "secret": {
+                "properties": {
+                  "class": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/UseClass"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "principal": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/PrincipalId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "relay": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "sealed": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "secret"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "principal": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/PrincipalId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "operation"
             ],
             "type": "object"
           }
@@ -15574,6 +15728,26 @@
         "required": [
           "principal",
           "ticket"
+        ],
+        "type": "object"
+      },
+      "PendingLeave": {
+        "description": "A self-removal still awaiting a peer commit (§12.9).",
+        "properties": {
+          "due_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "overdue": {
+            "type": "boolean"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "due_at",
+          "overdue"
         ],
         "type": "object"
       },
@@ -35593,6 +35767,12 @@
           "name": {
             "type": "string"
           },
+          "pending_leaves": {
+            "items": {
+              "$ref": "#/components/schemas/PendingLeave"
+            },
+            "type": "array"
+          },
           "policy_generation": {
             "$ref": "#/components/schemas/Generation"
           },
@@ -36153,6 +36333,13 @@
           },
           "join_mode": {
             "$ref": "#/components/schemas/JoinMode"
+          },
+          "leave_window_minutes": {
+            "default": 60,
+            "format": "uint16",
+            "maximum": 1440,
+            "minimum": 1,
+            "type": "integer"
           },
           "min_label": {
             "$ref": "#/components/schemas/ConfidentialityLabel"

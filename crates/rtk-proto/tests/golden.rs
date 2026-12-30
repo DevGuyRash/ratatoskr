@@ -380,6 +380,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 4,
                 &Denial {
+                    sealed_rule: None,
                     message: message_ref(),
                     outcome: Outcome::HeaderMismatch,
                 },

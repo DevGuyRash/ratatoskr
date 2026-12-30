@@ -680,15 +680,7 @@ impl Endpoint {
             if manifest.principal != principal {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            let old = in_force(ctx)?;
-            rtk_policy::validate_narrowing(&old, &manifest)?;
-            publish_narrowing(ctx, Some(&old), &manifest)?;
-            crate::consent_review::narrows(ctx, &manifest)?;
-            crate::identity_bindings::retain_manifest(ctx, &old)?;
-            let denied = crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
-            crate::blocks::decided(ctx, &denied)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
+            install_narrowing(ctx, &manifest)?;
             crate::blocks::tell(ctx, None)
         })
         .await?;
@@ -2371,6 +2363,18 @@ fn signers(
     )?)
 }
 
+// Both device and controller narrowings have the same effect at every delivery boundary.
+fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
+    let old = in_force(ctx)?;
+    rtk_policy::validate_narrowing(&old, manifest)?;
+    crate::consent::changing(ctx)?;
+    crate::consent_review::narrows(ctx, manifest)?;
+    crate::identity_bindings::retain_manifest(ctx, &old)?;
+    let denied = crate::consent_review::denied_here(ctx, Some(&old), manifest)?;
+    crate::blocks::decided(ctx, &denied)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)
+}
+
 /// A routine controller statement at this endpoint: a narrowing or an `ask` answer, signed by
 /// the set's use threshold. Everything else is an authority event of the principal's journal.
 fn apply_routine(
@@ -2402,7 +2406,11 @@ fn apply_routine(
             };
             crate::space::answer_airlock(ctx, space, *proposal, *answer)?;
         }
-        _ => apply_effect(ctx, &statement)?,
+        ControllerStatementBody::ConsentNarrow(manifest) => {
+            install_narrowing(ctx, manifest)?;
+            crate::blocks::tell(ctx, None)?;
+        }
+        _ => return Err(Outcome::JournalUnavailable.into()),
     }
     Ok(ControllerWrite::Applied)
 }
@@ -2495,6 +2503,7 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
         }
+        ControllerStatementBody::LiftThread { .. } => check_lift(ctx, statement)?,
         ControllerStatementBody::DerivativeLoosen { space, base, value } => {
             crate::derivation::check_base(ctx, *space, *base, *value)?;
         }
@@ -2519,12 +2528,8 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
 pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
     bridge_signer(ctx, statement)?;
     match statement.statement.body.opened() {
-        ControllerStatementBody::ConsentNarrow(manifest) => {
-            let old = in_force(ctx)?;
-            rtk_policy::validate_narrowing(&old, manifest)?;
-            crate::identity_bindings::retain_manifest(ctx, &old)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
-        }
+        // Routine statements go through apply_routine, never journal replay.
+        ControllerStatementBody::ConsentNarrow(_) => return Err(Outcome::JournalUnavailable.into()),
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
             let next = crate::consent_review::replacement(ctx, manifest)?;
@@ -2561,6 +2566,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
         }
         ControllerStatementBody::DerivativeRelax { .. }
+        | ControllerStatementBody::LiftThread { .. }
         | ControllerStatementBody::DerivativeLoosen { .. } => {
             crate::derivation::schedule(ctx, statement)?;
         }
@@ -2590,6 +2596,7 @@ fn put_in_force(
     next: ConsentManifest,
 ) -> Result<()> {
     let next = crate::consent_review::keep_denials(ctx, statement, next)?;
+    crate::consent::changing(ctx)?;
     crate::identity_bindings::retain_manifest(ctx, &in_force(ctx)?)?;
     ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
     crate::consent_review::reviewed(ctx, &next, statement.statement.signed_at)
@@ -2605,6 +2612,7 @@ pub(crate) fn restore_refusals(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Resul
         }
     }
     if next.rules != held.rules {
+        crate::consent::changing(ctx)?;
         next.base_version = Some(held.version);
         next.version = held.version.saturating_add(1);
         next.issued_at = ctx.now;
@@ -2675,51 +2683,79 @@ pub(crate) fn publish_narrowing(
     old: Option<&ConsentManifest>,
     manifest: &ConsentManifest,
 ) -> Result<()> {
-    use crate::space::SpaceState::{Contradicted, Leaving, Removed};
     for record in crate::space::all(ctx.tx)? {
-        let mut rules = derivative_rules(manifest, record.space);
-        let unchanged =
-            old.map_or_else(Vec::new, |old| derivative_rules(old, record.space)) == rules;
-        // A space this device sends nothing to any more holds up no narrowing elsewhere.
-        if unchanged || matches!(record.state, Contradicted | Leaving | Removed) {
-            continue;
-        }
-        // A controller can change the private base. A device statement cannot
-        // lift an earlier refusal, so sign those again with the new restriction.
-        let prefix = branch(record.space, manifest.principal, ctx.inner.device);
-        for held in narrowings(ctx.tx, record.space, &prefix)? {
-            for rule in held.signed.statement.rules {
-                if !rules.contains(&rule) {
-                    rules.push(rule);
-                }
+        if record.is_operational() {
+            let rules = derivative_rules(manifest, record.space);
+            if rules
+                .iter()
+                .any(|rule| old.is_none_or(|held| !held.rules.contains(rule)))
+            {
+                publish_in(ctx, &record, manifest, rules)?;
             }
         }
-        if let Some(all) = rules.iter().find(|rule| closes_space(rule)) {
-            rules = vec![all.clone()];
-        }
-        let projection = rtk_proto::Signed::sign(
-            ConsentManifest {
-                rules,
-                ..manifest.clone()
-            },
-            ctx.inner.keys().signing(),
-        )?;
-        let body = rtk_codec::to_vec(&projection)?;
-        if body.len() > MAX_NARROWING {
-            return Err(SdkError::CopyRestrictionTooLarge);
-        }
-        crate::outbox::queue(
-            ctx,
-            crate::Compose::new(
-                record.space,
-                record.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: NARROWING_CONTROL.into(),
-                    body,
-                }),
-            ),
-        )?;
     }
+    Ok(())
+}
+
+/// Publish restrictions made before creating or joining the space.
+pub(crate) fn share_restrictions(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let held = in_force(ctx)?;
+    let rules = derivative_rules(&held, space);
+    let prefix = branch(space, held.principal, ctx.inner.device);
+    if rules.is_empty() {
+        return Ok(());
+    }
+    for prior in narrowings(ctx.tx, space, &prefix)? {
+        let effective = prior.remaining(ctx, space)?;
+        if rules.iter().all(|r| effective.rules.contains(r)) {
+            return Ok(());
+        }
+    }
+    publish_in(ctx, &space::load(ctx.tx, space)?, &held, rules)?;
+    Ok(())
+}
+
+fn publish_in(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    manifest: &ConsentManifest,
+    mut rules: Vec<rtk_proto::ConsentRule>,
+) -> Result<()> {
+    // A controller can change the private base. A device statement cannot
+    // lift an earlier refusal, so sign those again with the new restriction.
+    let prefix = branch(record.space, manifest.principal, ctx.inner.device);
+    for held in narrowings(ctx.tx, record.space, &prefix)? {
+        for rule in held.remaining(ctx, record.space)?.rules {
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+    }
+    if let Some(all) = rules.iter().find(|rule| closes_space(rule)) {
+        rules = vec![all.clone()];
+    }
+    let projection = rtk_proto::Signed::sign(
+        ConsentManifest {
+            rules,
+            ..manifest.clone()
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    let body = rtk_codec::to_vec(&projection)?;
+    if body.len() > MAX_NARROWING {
+        return Err(SdkError::CopyRestrictionTooLarge);
+    }
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            record.space,
+            record.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: NARROWING_CONTROL.into(),
+                body,
+            }),
+        ),
+    )?;
     Ok(())
 }
 /// The highest version of `principal`'s consent manifest that the members of a space this endpoint
@@ -3082,7 +3118,218 @@ fn restrictions(tx: &Tx<'_>, space: SpaceId, author: PrincipalId) -> Result<Vec<
     Ok(held)
 }
 
+pub(crate) const LIFT_CONTROL: &str = "rtk-sdk.lift-thread";
+const LIFTS: &str = "copy-thread-releases";
+
+/// A release is kept separately from the signed restriction. Replaying earlier
+/// controls must never turn the release into permission for a later position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Lift {
+    pub(crate) at: Seq,
+    published: Timestamp,
+    decision: SignedControllerStatement,
+}
+
+impl Lift {
+    pub(crate) fn keep(&self, tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+        let ControllerStatementBody::LiftThread {
+            space: named,
+            position,
+            ..
+        } = *self.decision.statement.body.opened()
+        else {
+            return Err(Outcome::Malformed.into());
+        };
+        if named != space || position >= self.at || rtk_codec::to_vec(self)?.len() > MAX_NARROWING {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let mut key = seq_key(space, position);
+        key.extend_from_slice(&self.decision.digest()?);
+        tx.put(LIFTS, &key, self)
+    }
+}
+
+pub(crate) fn lifts(tx: &Tx<'_>, space: SpaceId, position: Seq) -> Result<Vec<Lift>> {
+    Ok(tx
+        .scan::<Lift>(LIFTS, &seq_key(space, position))?
+        .into_iter()
+        .map(|(_, lift)| lift)
+        .collect())
+}
+
+impl Narrowing {
+    fn digest(&self) -> Result<[u8; 32]> {
+        Ok(rtk_proto::tagged_digest(
+            "ratatoskr.sdk.copy-base",
+            &self.signed,
+        )?)
+    }
+
+    // Verification is at use, also for a handoff. The signing set and any
+    // objection window may be learned only after the sealed control arrives.
+    fn remaining(&self, ctx: &Ctx<'_>, space: SpaceId) -> Result<ConsentManifest> {
+        let mut held = self.signed.statement.clone();
+        for lift in lifts(ctx.tx, space, self.seq)? {
+            let ControllerStatementBody::LiftThread {
+                space: named,
+                thread,
+                position,
+                digest,
+                ..
+            } = *lift.decision.statement.body.opened()
+            else {
+                continue;
+            };
+            if named != space
+                || position != self.seq
+                || digest != self.digest()?
+                || lift.decision.statement.principal != self.author()
+                || lift.at <= position
+            {
+                continue;
+            }
+            if counts_at_once(ctx, &lift.decision)?
+                || crate::identity_journal::unopposed(
+                    ctx,
+                    &lift.decision,
+                    lift.published.min(ctx.now),
+                )?
+            {
+                held.rules
+                    .retain(|rule| rule.scope() != rtk_proto::ConsentScope::Thread(space, thread));
+            }
+        }
+        Ok(held)
+    }
+}
+
+fn lift_body(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    thread: rtk_types::ThreadId,
+) -> Result<ControllerStatementBody> {
+    let author = ctx.principal()?;
+    let record = space::load(ctx.tx, space)?;
+    let scope = rtk_proto::ConsentScope::Thread(space, thread);
+    if crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)? {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    if derivative_rules(&in_force(ctx)?, space)
+        .iter()
+        .any(|r| r.scope() == scope)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    for held in restrictions(ctx.tx, space, author)? {
+        if held
+            .remaining(ctx, space)?
+            .rules
+            .iter()
+            .any(|r| r.scope() == scope)
+        {
+            return Ok(ControllerStatementBody::LiftThread {
+                space,
+                generation: record.policy.generation,
+                thread,
+                position: held.seq,
+                digest: held.digest()?,
+            });
+        }
+    }
+    Err(Outcome::NotFound.into())
+}
+
+fn check_lift(ctx: &Ctx<'_>, decision: &SignedControllerStatement) -> Result<()> {
+    let ControllerStatementBody::LiftThread { space, thread, .. } =
+        *decision.statement.body.opened()
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    match lift_body(ctx, space, thread) {
+        Ok(expected)
+            if decision.statement.principal == ctx.principal()?
+                && &expected == decision.statement.body.opened() =>
+        {
+            Ok(())
+        }
+        Ok(_) | Err(SdkError::Outcome(Outcome::NotFound)) => Err(Outcome::CasConflict.into()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn queue_lift(
+    ctx: &mut Ctx<'_>,
+    decision: SignedControllerStatement,
+) -> Result<crate::OutboxId> {
+    crate::identity_journal::require_high_risk(ctx)?;
+    check_lift(ctx, &decision)?;
+    if !counts_at_once(ctx, &decision)?
+        && !crate::identity_journal::unopposed(ctx, &decision, ctx.now)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let ControllerStatementBody::LiftThread { space, .. } = *decision.statement.body.opened()
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    let body = rtk_codec::to_vec(&decision)?;
+    if body.len() + 32 > MAX_NARROWING {
+        return Err(SdkError::CopyRestrictionTooLarge);
+    }
+    let thread = space::load(ctx.tx, space)?.main_thread;
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: LIFT_CONTROL.into(),
+                body,
+            }),
+        ),
+    )
+}
+
+pub(crate) fn apply_lift(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    at: Seq,
+    published: Timestamp,
+    bytes: &[u8],
+) -> Result<()> {
+    let decision: SignedControllerStatement = rtk_codec::from_slice(bytes)?;
+    let ControllerStatementBody::LiftThread { generation, .. } = *decision.statement.body.opened()
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    if !counts_at_once(ctx, &decision)?
+        && !crate::identity_journal::unopposed(ctx, &decision, published)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if decision.statement.principal != sender || generation != record.policy.generation {
+        return Err(Outcome::CasConflict.into());
+    }
+    Lift {
+        at,
+        published,
+        decision,
+    }
+    .keep(ctx.tx, record.space)
+}
+
 impl Endpoint {
+    /// After removing a private thread restriction, review the first matching
+    /// published restriction. Sign and submit through Self::widen_derivative_consent.
+    pub async fn thread_release(
+        &self,
+        space: SpaceId,
+        thread: rtk_types::ThreadId,
+    ) -> Result<ControllerStatementBody> {
+        self.run(move |ctx| lift_body(ctx, space, thread)).await
+    }
+
     /// All signed branches. Copies require agreement of every branch (§12.9).
     pub async fn derivative_narrowings(
         &self,
@@ -3177,8 +3424,8 @@ pub(crate) fn derivative_narrowing_gate(
     }
     let mut projections = restrictions(ctx.tx, record.space, author)?
         .into_iter()
-        .map(|held| held.signed.statement)
-        .collect::<Vec<_>>();
+        .map(|held| held.remaining(ctx, record.space))
+        .collect::<Result<Vec<_>>>()?;
     // Private policy applies here immediately, even before the control is sequenced.
     if author == ctx.principal()? {
         projections.push(in_force(ctx)?);

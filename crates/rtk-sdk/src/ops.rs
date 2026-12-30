@@ -1096,6 +1096,20 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::consent::BOUNDARY_CONTROL if bytes.is_empty() => {}
+            crate::governance::LIFT_CONTROL if !history_only => {
+                if !crate::state_control::is_for_all(
+                    &header.statement.audience,
+                    &crate::space::roster(ctx, record.space)?,
+                ) {
+                    return Ok(Some(Outcome::PolicyDenied));
+                }
+                if let Err(error) =
+                    crate::governance::apply_lift(ctx, record, sender, message.seq, at, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::governance::NARROWING_CONTROL => {
                 if !crate::state_control::is_for_all(
                     &header.statement.audience,
@@ -2000,9 +2014,10 @@ impl Endpoint {
         manifest: Option<ConsentManifest>,
         policy: Option<AgentConsentPolicy>,
     ) -> Result<()> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             let principal = ctx.principal()?;
             let (old, _) = consent_config(ctx.tx)?;
+            crate::consent::changing(ctx)?;
             if let Some(new) = &manifest {
                 if new.principal != principal {
                     return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -4227,6 +4242,7 @@ pub(crate) fn queue_request(
         spec.space,
         spec.thread,
         Payload::Request(RequestPayload {
+            feedback_key: None,
             op: spec.op.clone(),
             args: spec.args,
             deadline: spec.deadline,

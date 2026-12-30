@@ -842,6 +842,7 @@ async fn reproducible_request_rejects_short_lived_attachment() {
             space,
             thread,
             Payload::Request(rtk_proto::RequestPayload {
+                feedback_key: None,
                 op: "send".into(),
                 args: rtk_codec::to_vec(&std::collections::BTreeMap::from([(
                     "text",

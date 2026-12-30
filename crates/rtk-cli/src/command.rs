@@ -1151,7 +1151,7 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
-    /// Show what this agent accepts, and approve it for another 90 days with the printed code.
+    /// Review allowances. The code permits 30-day renewals for 90 days (up to 120 days of work).
     Review {
         #[arg(long)]
         code: Option<String>,
@@ -1160,6 +1160,14 @@ pub enum ConsentCommand {
     /// requests, secrets and wakes. Messages in a space you share still arrive. Your other agents
     /// (`--agent NAME`) and devices each need their own block.
     Block { principal: rtk_types::PrincipalId },
+    /// After removing a private copy ban, release its publication for this thread.
+    /// Repeat with the printed code. Other publications still apply.
+    LiftThread {
+        space: rtk_types::SpaceId,
+        thread: rtk_types::ThreadId,
+        #[arg(long)]
+        code: Option<String>,
+    },
     /// Let others do more again with what you send in a space, after `publish-derivatives` narrowed
     /// it. It shows what that means; repeat it with the printed code. `--agent NAME` does it for one
     /// of your agents.
@@ -1200,7 +1208,9 @@ impl ConsentCommand {
         match self {
             Self::Review { .. } | Self::Reset { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
-            Self::Widen { .. } | Self::AllowPull { .. } => OperationId::ConsentLoosen,
+            Self::LiftThread { .. } | Self::Widen { .. } | Self::AllowPull { .. } => {
+                OperationId::ConsentLoosen
+            }
             Self::Operation(command) => command.request().0,
         }
     }
@@ -3909,6 +3919,18 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             ConsentCommand::Block { principal } => Ok(Some(consent_step(
                 operation,
                 rtkd_core::consent::Step::Block { principal },
+            ))),
+            ConsentCommand::LiftThread {
+                space,
+                thread,
+                code,
+            } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::LiftThread {
+                    space,
+                    thread,
+                    code,
+                },
             ))),
             ConsentCommand::Widen { space, to, code } => Ok(Some(consent_step(
                 operation,

@@ -588,7 +588,7 @@ async fn consent_narrow_and_withdraw_sequence_only_derivative_rules() {
         a.call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
             base_version: 2,
             changes: vec![ConsentNarrowChange::ChangeDecision {
-                rule: 9,
+                rule: 10,
                 decision: NarrowDecision::Ask,
             }],
         })

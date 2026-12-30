@@ -1637,6 +1637,8 @@ fn member_classes(
 pub struct SpaceInfo {
     /// Authenticated member name changes observed in this space (§25 F4).
     pub handle_changes: Vec<crate::HandleChange>,
+    /// Self-removals waiting for a commit, with each deadline and whether it passed.
+    pub pending_leaves: BTreeMap<PrincipalId, (Timestamp, bool)>,
     /// One row per MLS device, including members with no current declarations.
     pub member_classes: Vec<MemberClasses>,
     /// Persisted member-visible name.
@@ -2380,7 +2382,7 @@ impl Endpoint {
                     ctx.tx.delete(kind::PROPOSAL, proposal.id.as_bytes())?;
                     label = Some(completed);
                 }
-            } else if !agent_policy_validates(ctx, &record)? {
+            } else if !crate::egress::posture_allows(ctx, &record, None)? {
                 return Ok(Err(SdkError::Outcome(Outcome::PolicyDenied)));
             }
             acknowledge(ctx, &mut record)?;
@@ -2719,34 +2721,6 @@ fn separation_for(
     }
 }
 
-/// An agent's endpoint applies its policy to a membership growth (§4.3 rule 49): every newly
-/// added principal must be one it accepts sending into a space with (its `space-posture`
-/// consent, with its operator's F3 allowances). Anything else is refused.
-pub(crate) fn agent_policy_validates(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
-    let (added, _) = growth(ctx, record)?;
-    let me = ctx.principal()?;
-    for principal in added
-        .iter()
-        .map(|cert| cert.principal)
-        .collect::<BTreeSet<_>>()
-    {
-        if principal == me {
-            continue;
-        }
-        let result = crate::consent::decide(
-            ctx,
-            rtk_proto::ConsentAction::SpacePosture,
-            record,
-            principal,
-            None,
-        )?;
-        if !result.is_allow() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Record that this device acknowledged the space's current membership.
 pub(crate) fn acknowledge(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Result<()> {
     record.acknowledged_generation = record.membership_generation;
@@ -3048,6 +3022,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     crate::label_state::advance(ctx, space)?;
     // The space's locator key exists from its creation; members receive it on admission.
     crate::ops::initial_locator_key(ctx, space)?;
+    crate::governance::share_restrictions(ctx, space)?;
     tracing::info!(target: "rtk_sdk", "created a space");
     Ok(space)
 }
@@ -3215,6 +3190,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let only_inviter = only_inviter(ctx, &record.policy, &roster);
     Ok(SpaceInfo {
         handle_changes: crate::org_handles::changes(ctx, &record, &roster)?,
+        pending_leaves: crate::space_management::leaving(ctx.tx, space)?
+            .into_iter()
+            .map(|(principal, request)| (principal, (request.due_at, ctx.now >= request.due_at)))
+            .collect(),
         member_classes: roster
             .iter()
             .map(|member| member_classes(ctx, space, epoch, member))
@@ -3942,6 +3921,19 @@ fn admission_consent_at(
     asked: Asked,
 ) -> Result<(rtk_proto::ConsentDecision, bool)> {
     let identity = ctx.identity()?;
+    // The complete roster and its declarations arrive with the Welcome.
+    let (action, mut world) = admission_world(
+        ctx,
+        invitation.space,
+        invitation.inviter,
+        &invitation.policy,
+        &invitation.group,
+        at,
+    )?;
+    world.notify_allowed = invitation.policy.policy.notify_allowed;
+    if !crate::consent::evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
+        return Ok((rtk_proto::ConsentDecision::Deny, false));
+    }
     // A device returns to the space it was in under the consent given when it joined.
     if let Some(record) = find(ctx.tx, invitation.space)?
         && returns(ctx.tx, &record)?
@@ -3954,14 +3946,6 @@ fn admission_consent_at(
     let shares_a_space = invitation.inviter == ctx.principal()?
         || shared_space(ctx, invitation.inviter, |_| Ok(true))?.is_some();
     let direct = matches!(invitation.group.membership, MembershipLock::Pair(..));
-    let (action, mut world) = admission_world(
-        ctx,
-        invitation.space,
-        invitation.inviter,
-        &invitation.policy,
-        &invitation.group,
-        at,
-    )?;
     world.shared_space = shares_a_space;
     // A link's invitation names no member's rights (§13.9). It answers this device's own redemption
     // and comes from who made the link, which takes `invite` (§13.8, `verify_invitation`).
@@ -5805,6 +5789,11 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         admission_path(statement.join_intent.is_some()),
     )?;
     crate::label_state::advance(ctx, space)?;
+    if !crate::egress::posture_allows(ctx, &record, None)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::governance::share_restrictions(ctx, space)?;
+    crate::derivation::republish_restored(ctx, space)?;
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
     crate::blocks::pass_on(ctx, space)?;

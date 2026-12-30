@@ -3180,7 +3180,7 @@ async fn take_reports(
                 ctx.tx.put(
                     kind::DENIAL,
                     &crate::store::seq_key(denial.message.space, denial.message.seq),
-                    &denial.outcome,
+                    &denial,
                 )?;
             }
             crate::activation::receive_receipts(ctx, receipts.receipts)
@@ -3304,7 +3304,7 @@ pub(crate) fn denial(
     message: rtk_types::MessageRef,
 ) -> Result<Option<Outcome>> {
     let key = crate::store::seq_key(message.space, message.seq);
-    let Some(outcome) = ctx.tx.get(kind::DENIAL, &key)? else {
+    let Some(Denial { outcome, .. }) = ctx.tx.get(kind::DENIAL, &key)? else {
         return Ok(None);
     };
     let asked = match crate::receive::message(ctx.tx, message.space, message.seq)? {

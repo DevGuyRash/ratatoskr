@@ -107,6 +107,21 @@ async fn a_withdrawn_mechanism_is_refused_by_every_member_it_reaches() {
             .await
             .unwrap()
     );
+    // A withdrawn requirement must not prevent an edit for the other space.
+    let mut policy = alice.endpoint.agent_policy().await.unwrap().unwrap();
+    policy.operation_allow_list.insert("send".into());
+    alice
+        .endpoint
+        .set_agent_policy(policy.clone())
+        .await
+        .unwrap();
+    policy.operation_allow_list.clear();
+    alice
+        .endpoint
+        .set_agent_policy(policy.clone())
+        .await
+        .unwrap();
+    assert_eq!(alice.endpoint.agent_policy().await.unwrap(), Some(policy));
     let withdrawn = Outcome::CapabilityWithdrawn {
         id: locator.clone(),
     };

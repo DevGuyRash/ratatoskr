@@ -78,6 +78,43 @@ pub enum ConsentSubject {
     ViaBridge,
     /// An unknown party.
     Unknown,
+    /// A controller opts into direct introductions without a further ceremony.
+    DirectIntroduction {
+        /// Only members of this organization.
+        org: OrgId,
+        /// Optionally only this member.
+        principal: Option<PrincipalId>,
+    },
+    /// A space whose policy permits notice registrations.
+    NotifyAllowed,
+    /// A current peer has registered a notice destination.
+    PeerNotify,
+    /// An egress destination outside the listed names or platforms.
+    DestinationOutside(BTreeSet<String>),
+    /// A peer with less enforcement than required.
+    PeerBelow(rtk_types::EnforcementClass),
+    /// A space with less confidentiality than required.
+    LabelBelow(rtk_types::ConfidentialityLabel),
+    /// A secret delivery. All specified conditions must match the same use.
+    Secret {
+        /// Creator or relayer.
+        principal: Option<PrincipalId>,
+        /// S2 when true, S1 when false.
+        sealed: Option<bool>,
+        /// An onward transfer rather than the original offer.
+        relay: Option<bool>,
+        /// Exact authorized use class.
+        class: Option<rtk_types::UseClass>,
+        /// Exact use name.
+        name: Option<String>,
+    },
+    /// An operation requested by a particular principal or by anyone.
+    Operation {
+        /// Registry name, matched exactly.
+        name: String,
+        /// Limit the rule to this sender.
+        principal: Option<PrincipalId>,
+    },
 }
 
 /// The ten consent-controlled actions (§12.9).
@@ -176,6 +213,36 @@ impl ConsentRule {
     ) -> Result<Self, ProtoError> {
         if decision == ConsentDecision::Allow && expiry.is_none() {
             return Err(ProtoError::Invalid("consent rule: allow without expiry"));
+        }
+        if matches!(
+            subject,
+            ConsentSubject::NotifyAllowed
+                | ConsentSubject::PeerNotify
+                | ConsentSubject::DestinationOutside(_)
+                | ConsentSubject::PeerBelow(_)
+                | ConsentSubject::LabelBelow(_)
+        ) && (action != ConsentAction::SpacePosture || decision == ConsentDecision::Allow)
+        {
+            return Err(ProtoError::Invalid(
+                "consent rule: expected a space posture restriction",
+            ));
+        }
+        if matches!(subject, ConsentSubject::DirectIntroduction { .. })
+            && (action != ConsentAction::Contact || decision != ConsentDecision::Allow)
+        {
+            return Err(ProtoError::Invalid(
+                "direct introduction needs a contact allowance",
+            ));
+        }
+        if matches!(subject, ConsentSubject::Secret { .. }) && action != ConsentAction::Secrets {
+            return Err(ProtoError::Invalid("consent rule: secret requires secrets"));
+        }
+        if let ConsentSubject::Operation { name, .. } = &subject
+            && (action != ConsentAction::Dispatch || name.trim().is_empty())
+        {
+            return Err(ProtoError::Invalid(
+                "consent rule: operation requires dispatch",
+            ));
         }
         Ok(ConsentRule {
             subject,
@@ -477,6 +544,20 @@ pub enum ControllerStatementBody {
     },
     /// An external-key role binding (the controller direction).
     RoleBinding(RoleBinding),
+    /// Stop applying just the named thread's restrictions in one signed projection (§12.9).
+    /// All other rules, positions and per-message limits continue unchanged.
+    LiftThread {
+        /// Space in which the statement can take effect.
+        space: SpaceId,
+        /// Policy generation at publication.
+        generation: rtk_types::Generation,
+        /// The only scope being reopened.
+        thread: ThreadId,
+        /// Sequence of the device-signed projection.
+        position: rtk_types::Seq,
+        /// Digest of that signed projection.
+        digest: [u8; 32],
+    },
 }
 
 /// What a sealed consent statement says, with the random bytes that keep anybody from guessing it
@@ -597,6 +678,7 @@ impl ControllerStatementBody {
                 | Self::BridgeOptIn { .. }
                 | Self::DerivativeRelax { .. }
                 | Self::DerivativeLoosen { .. }
+                | Self::LiftThread { .. }
         )
     }
 
@@ -689,6 +771,7 @@ impl Statement for ControllerStatement {
             ControllerStatementBody::DerivativeLoosen { .. } => {
                 classes::CONTROLLER_DERIVATIVE_LOOSEN
             }
+            ControllerStatementBody::LiftThread { .. } => classes::CONTROLLER_LIFT_THREAD,
             ControllerStatementBody::MentionPull { .. } => classes::CONTROLLER_MENTION_PULL,
             ControllerStatementBody::BridgeOptIn { .. } => classes::CONTROLLER_BRIDGE_OPT_IN,
             ControllerStatementBody::AskAnswer { .. } => classes::CONTROLLER_ASK_ANSWER,

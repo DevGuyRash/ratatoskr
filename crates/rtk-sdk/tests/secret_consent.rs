@@ -625,3 +625,65 @@ async fn an_answer_counts_at_once_though_the_askers_clock_is_behind() {
     creators.close().await;
     agents.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_secret_use_and_the_operator_containment_list_must_allow_the_offer() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7301, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7302, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let a = common::consent::online(&broker, &creator).await;
+    let b = common::consent::online(&broker, &agent).await;
+    let space = space_with(&pki, &creator, &a, &[&agent]).await;
+    let contained = secret(&creator, 21, 1, MraClass::Mra4);
+    let refused = ask(&a, space, &agent, contained, WAIT).await.unwrap();
+    assert_eq!(refused.refusal, Some(Outcome::DeclinedByRecipientPolicy));
+    assert!(refused.acceptance.is_none());
+    let mut next = common::consent::manifest(&agent).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    let subject = serde_json::from_value(serde_json::json!({
+        "secret": { "principal": creator.principal, "class": "MRA-3", "sealed": true }
+    }))
+    .unwrap();
+    next.rules.push(common::consent::rule(
+        subject,
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+    ));
+    next.rules.push(common::consent::rule(
+        rtk_proto::ConsentSubject::Secret {
+            principal: Some(creator.principal),
+            sealed: Some(true),
+            relay: Some(true),
+            class: None,
+            name: Some("deploy".to_owned()),
+        },
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+    ));
+    agent.endpoint.narrow_consent(next).await.unwrap();
+    let mut relay = secret(&creator, 24, 1, MraClass::Mra1);
+    relay.transfer = Some(rtk_types::RequestId::from_bytes([24; 16]));
+    let refused = ask(&a, space, &agent, relay, WAIT).await.unwrap();
+    assert_eq!(refused.refusal, Some(Outcome::DeclinedByRecipientPolicy));
+    assert!(refused.acceptance.is_none());
+    let bound = secret(&creator, 22, 1, MraClass::Mra1);
+    assert!(
+        ask(&a, space, &agent, bound, WAIT)
+            .await
+            .unwrap()
+            .acceptance
+            .is_some()
+    );
+    let mut mixed = secret(&creator, 23, 1, MraClass::Mra1);
+    mixed
+        .uses
+        .push(("publish".into(), UseClass::Mediated(MraClass::Mra3)));
+    let refused = ask(&a, space, &agent, mixed, WAIT).await.unwrap();
+    assert_eq!(refused.refusal, Some(Outcome::DeclinedByRecipientPolicy));
+    assert!(refused.acceptance.is_none());
+    a.close().await;
+    b.close().await;
+}

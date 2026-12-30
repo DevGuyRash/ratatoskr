@@ -85,7 +85,6 @@ impl ConsentResult {
                     reason: Some(rtk_types::WakeReason::RecipientPolicy),
                 },
                 ConsentAction::Mention => rtk_types::Outcome::NotNotifiedRecipientPolicy,
-                ConsentAction::Dispatch => rtk_types::Outcome::DeclinedByExecutor,
                 _ => rtk_types::Outcome::DeclinedByRecipientPolicy,
             }),
             Self::Unknown => Some(rtk_types::Outcome::Unknown),
@@ -123,6 +122,10 @@ pub struct ConsentWorld {
     pub secret_class: Option<String>,
     /// Whether the requested secret use is contained (`env`, `file`, or `stdin`).
     pub secret_contained: bool,
+    /// One use under consideration. Every use must be accepted.
+    pub secret_use: Option<(String, rtk_types::UseClass)>,
+    /// Whether the offer or delivery is a relay.
+    pub relayed: bool,
     /// Whether the sender and recipient share a space for secret defaults.
     pub shared_space: bool,
     /// Rights held by the sender for admission decisions.
@@ -131,6 +134,14 @@ pub struct ConsentWorld {
     pub space_confidentiality: Option<Confidentiality>,
     /// Destination named by a space-posture request.
     pub destination: Option<String>,
+    /// Whether the space permits notice registrations.
+    pub notify_allowed: bool,
+    /// Whether the destination is a peer's notice registration.
+    pub peer_notify: bool,
+    /// Effective enforcement of a peer device, absent for a space-wide fact.
+    pub peer_enforcement: Option<rtk_types::EnforcementClass>,
+    /// Current earned label when available.
+    pub space_label: Option<rtk_types::ConfidentialityLabel>,
     /// Window and prior-request count from the broker's atomic rate-limit counter.
     pub rate_usage: Option<(rtk_types::DurationMs, u64)>,
     /// Effect class supplied by the operation registry for dispatch.
@@ -142,6 +153,9 @@ pub struct ConsentWorld {
 pub struct AgentConsentPolicy {
     /// Organization the agent belongs to.
     pub own_org: Option<OrgId>,
+    /// Include an explicit direct-introduction opt-in in the first version for review.
+    #[serde(default)]
+    pub initial_direct_introductions: bool,
     /// Roles in which another principal's membership is trusted for contact/admission: a role
     /// name in a space, or [`org_role`], the role an org gives a principal by its credential.
     pub allowed_org_roles: BTreeSet<(OrgId, String)>,
@@ -251,21 +265,21 @@ struct BrokerProjection {
     wake_ceiling: Option<WakeLevel>,
 }
 fn broker_projection(manifest: &ConsentManifest) -> Result<BrokerProjection, PolicyError> {
-    if manifest
-        .rules
-        .iter()
-        .any(|rule| rule.bridge().is_some() || rule.derivative().is_some())
-    {
+    if manifest.rules.iter().any(|rule| {
+        rule.bridge().is_some()
+            || rule.derivative().is_some()
+            || matches!(
+                rule.subject(),
+                ConsentSubject::Operation { .. }
+                    | ConsentSubject::Secret { .. }
+                    | ConsentSubject::DirectIntroduction { .. }
+            )
+    }) {
         return Err(PolicyError::PolicyDenied);
     }
     Ok(BrokerProjection {
         actions: manifest.rules.iter().map(ConsentRule::action).collect(),
-        closed_to_introductions: manifest.rules.iter().any(|rule| {
-            rule.action() == ConsentAction::Contact
-                && *rule.subject() == ConsentSubject::Anyone
-                && rule.scope() == ConsentScope::Global
-                && rule.decision() == ConsentDecision::Deny
-        }),
+        closed_to_introductions: manifest.rules.iter().any(closes_introductions),
         wake_ceiling: manifest
             .rules
             .iter()
@@ -489,8 +503,22 @@ impl BrokerConsentFilter {
             Err(PolicyError::PolicyDenied) => return Ok(false),
             Err(error) => return Err(error),
         }
-        let action_rules: Vec<_> = self
-            .manifest
+        // The broker has checked both memberships. A blanket closure to
+        // introductions concerns strangers. Named refusals and rates still apply.
+        let mut member_rules;
+        let manifest = if action == ConsentAction::Contact
+            && world.shared_space
+            && self.closed_to_introductions
+        {
+            member_rules = self.manifest.clone();
+            member_rules
+                .rules
+                .retain(|rule| !closes_introductions(rule));
+            &member_rules
+        } else {
+            &self.manifest
+        };
+        let action_rules: Vec<_> = manifest
             .rules
             .iter()
             .filter(|rule| rule.action() == action)
@@ -521,7 +549,7 @@ impl BrokerConsentFilter {
         Ok(
             match evaluate_private_consent(
                 now,
-                Some(&self.manifest),
+                Some(manifest),
                 action,
                 world,
                 PrincipalKind::Human,
@@ -569,6 +597,15 @@ pub fn evaluate_consent(
     let Some(published) = published else {
         return ConsentResult::Unknown;
     };
+    // F3 is a ceiling on agent egress, including an explicit blanket allowance.
+    if action == ConsentAction::SpacePosture
+        && principal_kind == PrincipalKind::Agent
+        && !approved_destination(world, policy)
+    {
+        return ConsentResult::Deny {
+            revealed_rule: None,
+        };
+    }
     published
         .0
         .and_then(|manifest| ruled_consent(now, manifest, action, world, principal_kind, policy))
@@ -593,6 +630,13 @@ pub fn ruled_consent(
         if rule.action() != action
             || !scope_matches(rule.scope(), world)
             || !subject_matches(rule.subject(), world)
+        {
+            continue;
+        }
+        if principal_kind == PrincipalKind::Agent
+            && rule.decision() == ConsentDecision::Allow
+            && matches!(action, ConsentAction::Dispatch | ConsentAction::Secrets)
+            && !default_consent(action, principal_kind, world, policy).is_allow()
         {
             continue;
         }
@@ -656,6 +700,13 @@ pub fn evaluate_private_consent(
         principal_kind,
         policy,
     )
+}
+
+fn approved_destination(world: &ConsentWorld, policy: Option<&AgentConsentPolicy>) -> bool {
+    world
+        .destination
+        .as_ref()
+        .is_none_or(|name| policy.is_some_and(|p| p.approved_destinations.contains(name)))
 }
 
 // F3 operator policy gates live allowances; it must not itself grant an expired allowance.
@@ -786,11 +837,12 @@ pub fn default_consent(
             ceiling: Some(WakeLevel::None),
         },
         ConsentAction::SpacePosture => {
-            let label_ok = world.space_confidentiality == Some(Confidentiality::Sealed);
-            let destination_ok = world.destination.as_ref().is_none_or(|destination| {
-                policy.is_some_and(|p| p.approved_destinations.contains(destination))
-            });
-            if label_ok && destination_ok {
+            if !agent
+                || world.space_label.map_or(
+                    world.space_confidentiality == Some(Confidentiality::Sealed),
+                    |label| label <= rtk_types::ConfidentialityLabel::Sealed,
+                ) && approved_destination(world, policy)
+            {
                 ConsentResult::Allow { ceiling: None }
             } else {
                 ConsentResult::Deny {
@@ -818,7 +870,18 @@ pub fn withdraws(
     action: ConsentAction,
     world: &ConsentWorld,
 ) -> bool {
-    manifest.rules.iter().any(|rule| {
+    denial_rule(now, manifest, action, world).is_some()
+}
+
+/// A matching denial for the recipient's private record. Only the rule selected
+/// by `ConsentResult::Deny` may be disclosed to a sender.
+pub fn denial_rule<'a>(
+    now: Timestamp,
+    manifest: &'a ConsentManifest,
+    action: ConsentAction,
+    world: &ConsentWorld,
+) -> Option<&'a ConsentRule> {
+    manifest.rules.iter().find(|rule| {
         rule.action() == action
             && rule.decision() == ConsentDecision::Deny
             && rule_live(rule, now)
@@ -847,10 +910,56 @@ fn subject_matches(subject: &ConsentSubject, world: &ConsentWorld) -> bool {
         ConsentSubject::Anyone => true,
         ConsentSubject::ViaBridge => world.via_bridge,
         ConsentSubject::Unknown => world.unknown_sender || world.sender.is_none(),
+        ConsentSubject::Secret {
+            principal,
+            sealed,
+            relay,
+            class,
+            name,
+        } => {
+            principal.is_none_or(|p| world.sender == Some(p))
+                && sealed.is_none_or(|yes| {
+                    world.secret_class.as_deref() == Some(if yes { "S2" } else { "S1" })
+                })
+                && relay.is_none_or(|yes| world.relayed == yes)
+                && class.is_none_or(|c| {
+                    world
+                        .secret_use
+                        .as_ref()
+                        .is_some_and(|(_, used)| c == *used)
+                })
+                && name
+                    .as_ref()
+                    .is_none_or(|n| world.secret_use.as_ref().is_some_and(|(used, _)| n == used))
+        }
+        ConsentSubject::Operation { name, principal } => {
+            world.operation.as_ref() == Some(name)
+                && principal.is_none_or(|p| world.sender == Some(p))
+        }
+        ConsentSubject::DirectIntroduction { org, principal } => {
+            !world.via_bridge
+                && !world.shared_space
+                && world.sender_org == Some(*org)
+                && world
+                    .sender
+                    .is_some_and(|sender| principal.is_none_or(|named| named == sender))
+        }
+        ConsentSubject::NotifyAllowed => world.notify_allowed,
+        ConsentSubject::PeerNotify => world.peer_notify,
+        ConsentSubject::DestinationOutside(list) => world
+            .destination
+            .as_ref()
+            .is_some_and(|name| !list.contains(name)),
+        ConsentSubject::PeerBelow(floor) => {
+            world.peer_enforcement.is_some_and(|class| class < *floor)
+        }
+        // Confidentiality labels are ordered strongest first.
+        ConsentSubject::LabelBelow(floor) => world.space_label.is_some_and(|label| label > *floor),
     }
 }
 
-fn format_subject(subject: &ConsentSubject) -> String {
+/// Text identifying a rule subject, including the limits of a posture restriction.
+pub fn format_subject(subject: &ConsentSubject) -> String {
     match subject {
         ConsentSubject::Principal(principal) => principal.to_string(),
         ConsentSubject::Role { space, role } => format!("role:{space}:{role}"),
@@ -858,6 +967,44 @@ fn format_subject(subject: &ConsentSubject) -> String {
         ConsentSubject::Anyone => "anyone".to_owned(),
         ConsentSubject::ViaBridge => "via-bridge".to_owned(),
         ConsentSubject::Unknown => "unknown".to_owned(),
+        ConsentSubject::Secret {
+            principal,
+            sealed,
+            relay,
+            class,
+            name,
+        } => {
+            let mut text = String::from("secrets");
+            if let Some(p) = principal {
+                text.push_str(&format!(" from {p}"));
+            }
+            if let Some(yes) = sealed {
+                text.push_str(if *yes { " S2" } else { " S1" });
+            }
+            if let Some(yes) = relay {
+                text.push_str(if *yes { " relayed" } else { " direct" });
+            }
+            if let Some(class) = class {
+                text.push_str(&format!(" {class}"));
+            }
+            if let Some(name) = name {
+                text.push_str(&format!(" use {name:?}"));
+            }
+            text
+        }
+        ConsentSubject::Operation { name, principal } => format!(
+            "operation {name:?} from {}",
+            principal.map_or_else(|| "anyone".into(), |p| p.to_string())
+        ),
+        ConsentSubject::DirectIntroduction { org, principal } => {
+            let who = principal.map_or_else(|| "listed members".to_owned(), |p| p.to_string());
+            format!("accept direct introductions from {who} of {org} without asking")
+        }
+        ConsentSubject::NotifyAllowed => "spaces permitting notify".into(),
+        ConsentSubject::PeerNotify => "peers with notify registrations".into(),
+        ConsentSubject::DestinationOutside(list) => format!("destinations outside {list:?}"),
+        ConsentSubject::PeerBelow(class) => format!("peers below {class}"),
+        ConsentSubject::LabelBelow(label) => format!("spaces below {label}"),
     }
 }
 
@@ -1580,7 +1727,10 @@ fn subject_narrows(old: &ConsentSubject, new: &ConsentSubject) -> bool {
         return true;
     }
     match old {
-        ConsentSubject::Anyone => true,
+        ConsentSubject::Anyone => !matches!(new, ConsentSubject::DirectIntroduction { .. }),
+        ConsentSubject::Principal(p) => {
+            matches!(new, ConsentSubject::Operation { principal: Some(sender), .. } | ConsentSubject::Secret { principal: Some(sender), .. } if p == sender)
+        }
         ConsentSubject::Unknown => matches!(new, ConsentSubject::Unknown),
         _ => false,
     }
@@ -1979,4 +2129,11 @@ mod coverage_tests {
             old + new < count
         }));
     }
+}
+
+fn closes_introductions(rule: &ConsentRule) -> bool {
+    rule.action() == ConsentAction::Contact
+        && *rule.subject() == ConsentSubject::Anyone
+        && rule.scope() == ConsentScope::Global
+        && rule.decision() == ConsentDecision::Deny
 }

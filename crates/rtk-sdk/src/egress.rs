@@ -329,41 +329,112 @@ impl EgressGrowth {
 
 /// Re-evaluate the active declarations so a withdrawal or an operator policy change
 /// takes effect even for drafts already waiting in the outbox.
-pub(crate) fn agent_allows(ctx: &mut Ctx<'_>, record: &crate::space::SpaceRecord) -> Result<bool> {
-    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent {
+pub(crate) fn posture_allows(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    thread: Option<rtk_types::ThreadId>,
+) -> Result<bool> {
+    use rtk_proto::{ConsentAction::SpacePosture, ConsentDecision, ConsentSubject};
+    let rules = crate::consent::for_decision(ctx)?;
+    let agent = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent;
+    let mut restrictions = rules
+        .manifest
+        .iter()
+        .flat_map(|m| &m.rules)
+        .filter(|r| r.action() == SpacePosture && r.decision() != ConsentDecision::Allow);
+    let personal = restrictions.clone().next().is_some();
+    if !agent && !personal {
         return Ok(true);
     }
-    let policy = crate::ops::consent_config(ctx.tx)?.1.unwrap_or_default();
-    let approved = &policy.approved_destinations;
-    for row in crate::bridge_approval::standing(ctx, record.space)? {
-        if !approved.contains(&row.attachment.platform) {
+    let space = record.space;
+    let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
+        Ok(rtk_mls::Group::from_space(space).info(p, v)?)
+    })?;
+    let roster = &snapshot.members;
+    let mut base = crate::consent::world(ctx, record, ctx.principal()?, thread)?;
+    base.notify_allowed = record.policy.policy.notify_allowed;
+    if agent
+        || restrictions
+            .clone()
+            .any(|r| matches!(r.subject(), ConsentSubject::LabelBelow(_)))
+    {
+        base.space_label = Some(
+            crate::space::earned_label(
+                ctx,
+                space,
+                &record.policy,
+                &record.group,
+                roster,
+                snapshot.epoch,
+            )?
+            .label,
+        );
+    }
+    let allows = |world: &rtk_policy::ConsentWorld| -> Result<bool> {
+        Ok(rules.evaluate(ctx, SpacePosture, world, true)?.is_allow())
+    };
+    if !allows(&base)? {
+        return Ok(false);
+    }
+    let check_class = restrictions.any(|r| matches!(r.subject(), ConsentSubject::PeerBelow(_)));
+    for member in roster.iter().filter(|_| personal) {
+        if member.principal == ctx.principal()? {
+            continue;
+        }
+        let mut peer = crate::consent::world(ctx, record, member.principal, thread)?;
+        if check_class {
+            peer.peer_enforcement = Some(
+                crate::posture::current(ctx.tx, &ctx.inner.trust, member.device, ctx.now)?
+                    .filter(|p| p.principal == member.principal)
+                    .map_or(rtk_types::EnforcementClass::X0, |p| {
+                        p.declaration.enforcement
+                    }),
+            );
+        }
+        if !allows(&peer)? {
             return Ok(false);
         }
     }
-    let declarations = declarations(ctx, record.space)?;
-    if !declarations.is_empty() {
-        let roster = crate::space::roster(ctx, record.space)?;
-        for declaration in declarations {
-            let d = declaration.declaration();
-            if d.device == ctx.inner.device || !roster.iter().any(|m| m.device == d.device) {
-                continue;
+    let destination = |member, name: String, via_bridge, notify| -> Result<bool> {
+        let mut world = crate::consent::world(ctx, record, member, thread)?;
+        world.via_bridge = via_bridge;
+        world.peer_notify = notify && member != ctx.principal()?;
+        world.destination = Some(name);
+        allows(&world)
+    };
+    if let rtk_mls::MembershipLock::BridgedPair {
+        bridge, platform, ..
+    } = &record.group.membership
+        && !destination(*bridge, platform.clone(), true, false)?
+    {
+        return Ok(false);
+    }
+    for row in crate::bridge_approval::standing(ctx, space)? {
+        if !destination(row.attachment.bridge, row.attachment.platform, true, false)? {
+            return Ok(false);
+        }
+    }
+    for declaration in declarations(ctx, space)? {
+        let d = declaration.declaration();
+        if !roster
+            .iter()
+            .any(|m| m.device == d.device && m.principal == d.member)
+        {
+            continue;
+        }
+        for dest in &d.destinations {
+            let (name, bridge, notify) = match &dest.kind {
+                DestinationKind::Notify { platform, .. } => (platform, false, true),
+                DestinationKind::Bridge { platform, .. } => (platform, true, false),
+                _ => (&dest.name, false, false),
+            };
+            if !destination(d.member, name.clone(), bridge, notify)? {
+                return Ok(false);
             }
-            let mut world = crate::consent::world(ctx, record, d.member, None)?;
-            let names = d.destinations.iter().map(|dest| match &dest.kind {
-                DestinationKind::Notify { platform, .. }
-                | DestinationKind::Bridge { platform, .. } => platform.clone(),
-                _ => dest.name.clone(),
-            });
-            for name in names.chain(paths(d)) {
-                if !approved.contains(&name) {
-                    return Ok(false);
-                }
-                world.destination = Some(name);
-                if !crate::consent::evaluate(ctx, rtk_proto::ConsentAction::SpacePosture, &world)?
-                    .is_allow()
-                {
-                    return Ok(false);
-                }
+        }
+        for path in paths(d) {
+            if !destination(d.member, path, false, false)? {
+                return Ok(false);
             }
         }
     }

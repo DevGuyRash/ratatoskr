@@ -537,6 +537,7 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
                         format!("people through {bridge}")
                     }),
                 ConsentSubject::Unknown => "parties nobody vouches for".into(),
+                other => rtk_policy::format_consent_subject(other),
             },
             what: what.into(),
             decision: match rule.decision() {

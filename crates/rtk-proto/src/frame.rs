@@ -253,6 +253,9 @@ pub struct Denial {
     pub message: MessageRef,
     /// Why.
     pub outcome: Outcome,
+    /// Only for a rule marked for disclosure. The broker cannot read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_rule: Option<rtk_crypto::HpkeEnvelope>,
 }
 
 /// Read a space from a cursor (§5); allowed even when the broker is fail-closed (§19).

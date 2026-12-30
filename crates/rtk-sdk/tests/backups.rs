@@ -786,3 +786,68 @@ async fn backup_keeps_a_peer_after_a_full_page_of_comparisons() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restoring_an_older_backup_republishes_the_learned_copy_ban_above_its_generation() {
+    use common::consent::online;
+    use rtk_proto::DerivativeValue;
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 6411, PrincipalKind::Human).await;
+    let mut author = Member::enroll(&pki, 6412, PrincipalKind::Human).await;
+    common::introduce(&owner, &author).await;
+    let a = online(&broker, &owner).await;
+    let b = online(&broker, &author).await;
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &owner, &a, &author, space).await;
+    let recovery = X25519Secret::generate(&mut SeededRng::from_u64(6413));
+    let plan = BackupPlan {
+        space,
+        history: Vec::new(),
+        recovery: Some(recovery.public_key()),
+        expires: pki.now().saturating_add(DurationMs::from_days(1)),
+    };
+    let backup = author.endpoint.create_backup(plan, None).await.unwrap();
+    for (_, id) in backup.disclosed {
+        b.wait_accepted(id, WAIT).await.unwrap();
+    }
+    for value in [DerivativeValue::WithinSpace, DerivativeValue::Deny] {
+        let id = author
+            .endpoint
+            .publish_derivative_consent(space, value)
+            .await
+            .unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let replacement = author.link_device(&pki, 6414).await;
+    common::introduce(&owner, &replacement).await;
+    let endpoint = &replacement.endpoint;
+    let opened = endpoint
+        .open_backup(backup.envelope, recovery)
+        .await
+        .unwrap();
+    endpoint.restore_backup(opened).await.unwrap();
+    let c = online(&broker, &replacement).await;
+    common::confirm_growth(&owner, space).await;
+    common::join(&pki, &owner, &a, &replacement, space).await;
+    common::eventually(&owner.endpoint, || async {
+        let held = owner
+            .endpoint
+            .consent_projections(space, [author.principal].into())
+            .await
+            .unwrap();
+        held.fresh(author.principal, space, pki.now(), DurationMs::from_days(1))
+            .is_some_and(|p| {
+                p.cg == 3 && p.value == DerivativeValue::Deny && p.bridge_attachments.is_empty()
+            })
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+    c.close().await;
+}

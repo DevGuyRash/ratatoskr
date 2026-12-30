@@ -145,11 +145,8 @@ impl Endpoint {
                     crate::ceremony::keep(ctx.tx, &proposal)?;
                     answer.proposals.push(proposal.id);
                 }
-            } else if record.membership_generation > record.acknowledged_generation {
-                // An agent's own policy decides a growth; a refused one holds its sends.
-                answer.paused = !space::agent_policy_validates(ctx, &record)?;
             }
-            answer.paused |= !crate::egress::agent_allows(ctx, &record)?;
+            answer.paused |= !crate::egress::posture_allows(ctx, &record, None)?;
             for growth in unseen_growth(ctx, space)? {
                 for path in &growth.paths {
                     answer.changes.push(format!(

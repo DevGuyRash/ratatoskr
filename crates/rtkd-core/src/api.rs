@@ -1391,10 +1391,19 @@ impl crate::ops::DispatchContext {
                         Outcome::DurablyQueued,
                         None,
                         Some(
-                            "approved. The allowances renew themselves for 90 days, and what waited for this decision is decided now",
+                            "approved. Allowances may renew for 30 days at a time for 90 days and last up to 120 days. Bridge opt-ins do not renew. Check `rtk airlock list` for introductions still waiting",
                         ),
                     ),
                 }
+            }
+            Step::LiftThread {
+                space,
+                thread,
+                code,
+            } => {
+                let (shown, effect) =
+                    crate::consent::lift_thread(&runtime, space, thread, code.as_deref()).await?;
+                shell_consent(shown, effect)
             }
             Step::Widen { space, value, code } => {
                 let (shown, effect) =
@@ -2066,7 +2075,9 @@ async fn consent_step<E: ApiExecutor>(
             rtk_api::OperationId::ConsentReplace
         }
         crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
-        crate::consent::Step::Widen { .. } => rtk_api::OperationId::DerivativeConsentPublish,
+        crate::consent::Step::LiftThread { .. } | crate::consent::Step::Widen { .. } => {
+            rtk_api::OperationId::DerivativeConsentPublish
+        }
         crate::consent::Step::AllowPull { .. } => rtk_api::OperationId::ConsentLoosen,
     };
     let taken = state.shared.executor.consent_step(caller, request).await;

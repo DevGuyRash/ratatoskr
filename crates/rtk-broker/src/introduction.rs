@@ -304,12 +304,15 @@ where
         } => (IntroductionStep::Introduce(sealed), Some(shared_space)),
         step => (step, None),
     };
-    if matches!(step, IntroductionStep::Introduce(_)) {
+    let introducing = matches!(step, IntroductionStep::Introduce(_));
+    let mut verified_member = false;
+    if introducing {
         // A probationary identity introduces itself to nobody (§13.3).
         if caller.probationary && request.recipient != caller.principal {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if request.recipient != caller.principal
+        if let Some(space) = common
+            && request.recipient != caller.principal
             && shared
                 .consent_filter(request.recipient)
                 .await?
@@ -322,7 +325,7 @@ where
                 Outcome::NotFound => closed(),
                 _ => error,
             };
-            let space = common.ok_or_else(closed)?;
+
             let (evidence, required) =
                 crate::identity::co_member(shared, caller, space, request.recipient)
                     .await
@@ -336,12 +339,18 @@ where
             )
             .await
             .map_err(uniform)?;
+            verified_member = true;
         }
     }
-    let now = shared.now();
     let scope = Scope::Principal(request.recipient);
     let lock = shared.scope_lock(scope);
     let _guard = lock.lock().await;
+    let filter = if introducing {
+        shared.consent_filter(request.recipient).await?
+    } else {
+        None
+    };
+    let now = shared.now();
     let mut txn = shared
         .journals
         .primary
@@ -380,6 +389,24 @@ where
                 .is_none_or(|devices| devices.is_empty())
             {
                 return Err(BrokerError::not_found());
+            }
+            // Count only a new submission. Retrying an accepted step does not
+            // spend another slot, and answers to it are never introductions.
+            if let Some(filter) = filter {
+                let world = rtk_policy::ConsentWorld {
+                    shared_space: verified_member,
+                    sender: Some(caller.principal),
+                    sender_org: Some(caller.org),
+                    sender_kind: Some(caller.credential.statement.kind),
+                    ..Default::default()
+                };
+                if shared
+                    .consent_ceiling(filter, now, rtk_proto::ConsentAction::Contact, world)
+                    .await?
+                    .is_none()
+                {
+                    return Err(BrokerError::refused(Outcome::DeclinedByRecipientPolicy));
+                }
             }
             let org: Option<rtk_types::OrgId> = read(&mut txn, org_key()).await?;
             let (category, rate) = if org == Some(caller.org) {

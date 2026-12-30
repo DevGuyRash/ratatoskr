@@ -3217,6 +3217,81 @@ async fn a_removed_device_joins_the_same_space_again() {
     t.close(vec![c, d]).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsent_allowance_gets_a_new_boundary_after_readmission() {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let t = team(10_421).await;
+    let (carol, c) = carol_of(&t, 10_423).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    common::confirm_growth(&t.alice, t.space).await;
+    let endpoint = &carol.endpoint;
+    let mut manifest = common::consent::manifest(&carol).await;
+    manifest.base_version = Some(manifest.version);
+    manifest.version += 1;
+    let allow = manifest
+        .rules
+        .iter_mut()
+        .find(|rule| rule.action() == ConsentAction::Dispatch)
+        .unwrap();
+    *allow = ConsentRule::new(
+        ConsentSubject::Principal(carol.principal),
+        ConsentAction::Dispatch,
+        ConsentDecision::Allow,
+        None,
+        ConsentScope::Global,
+        allow.expiry(),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    endpoint.narrow_consent(manifest).await.unwrap();
+    let thread = endpoint.space_info(t.space).await.unwrap().main_thread;
+    let fence = endpoint
+        .send_text(t.space, thread, "before".into())
+        .await
+        .unwrap();
+    c.wait_accepted(fence, WAIT).await.unwrap();
+    c.close().await;
+    let (old, _) = request_of(&t, &t.alice, &t.a).await;
+    let mut policy = endpoint.agent_policy().await.unwrap().unwrap();
+    policy.operation_allow_list.insert("send".into());
+    endpoint.set_agent_policy(policy.clone()).await.unwrap();
+    let removal = t
+        .alice
+        .endpoint
+        .remove_device(t.space, carol.device)
+        .await
+        .unwrap();
+    t.a.wait_accepted(removal, WAIT).await.unwrap();
+    let from = t.info_cursor(&carol).await;
+    for item in t.broker.log(t.space).await {
+        if item.annotation.statement.seq > from {
+            endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    assert_eq!(t.state(&carol).await, SpaceState::Removed);
+    let c = common::consent::online(&t.broker, &carol).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    common::confirm_growth(&t.alice, t.space).await;
+    policy.operation_allow_list.insert(common::NOTIFY_E3.into());
+    endpoint.set_agent_policy(policy).await.unwrap();
+    let fence = endpoint
+        .send_text(t.space, thread, "after".into())
+        .await
+        .unwrap();
+    c.wait_accepted(fence, WAIT).await.unwrap();
+    let (new, _) = request_of(&t, &t.alice, &t.a).await;
+    eventually(endpoint, || async {
+        endpoint.inbox_entry(new).await.unwrap().is_some()
+    })
+    .await;
+    assert!(endpoint.inbox_entry(old).await.unwrap().is_none());
+    t.close(vec![c]).await;
+}
+
 /// Leaving is asked for once per stay (§12.4): Carol leaves, is admitted again, and leaves again.
 /// The first leave, long carried out, does not answer for the second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3277,6 +3352,34 @@ async fn a_refused_removal_of_somebody_who_leaves_is_not_repeated_at_once() {
         t.state(&carol).await == SpaceState::Removed
     })
     .await;
+    t.close(vec![c]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_leave_does_not_extend_the_commit_deadline() {
+    let clock = clock_at(0);
+    let t = team_on(Pki::new(clock.clone()), 10_331).await;
+    let (carol, c) = carol_of(&t, 10_333).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.broker.keep(&[carol.device]);
+    carol.endpoint.request_space_leave(t.space).await.unwrap();
+    c.flush();
+    eventually(&t.alice.endpoint, || async {
+        t.broker.refused_removals() >= 2
+    })
+    .await;
+    let due = clock.now().saturating_add(DurationMs::from_hours(1));
+    for member in [&carol, &t.alice] {
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert_eq!(info.pending_leaves[&carol.principal], (due, false));
+    }
+    clock.advance(DurationMs::from_hours(1));
+    carol.endpoint.request_space_leave(t.space).await.unwrap();
+    for member in [&carol, &t.alice] {
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert_eq!(info.pending_leaves[&carol.principal], (due, true));
+    }
     t.close(vec![c]).await;
 }
 

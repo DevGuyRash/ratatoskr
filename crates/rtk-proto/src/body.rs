@@ -282,8 +282,9 @@ pub struct RequestPayload {
     /// The deadline; when it passes the outcome is `timed-out (state unknown)`.
     pub deadline: Timestamp,
     /// The acceptance contract requires evidence reproducible through dispute closure (§8.4).
-    /// Ordinary requests retain their original three-field wire representation.
     pub independently_reproducible_evidence: bool,
+    /// Device public key for consent feedback (§12.9), inside the sealed request only.
+    pub feedback_key: Option<rtk_crypto::X25519Public>,
 }
 
 impl Serialize for RequestPayload {
@@ -291,11 +292,15 @@ impl Serialize for RequestPayload {
         use serde::ser::SerializeStruct;
         let mut fields = serializer.serialize_struct(
             "RequestPayload",
-            3 + usize::from(self.independently_reproducible_evidence),
+            3 + usize::from(self.independently_reproducible_evidence)
+                + usize::from(self.feedback_key.is_some()),
         )?;
         fields.serialize_field("op", &self.op)?;
         fields.serialize_field("args", serde_bytes::Bytes::new(&self.args))?;
         fields.serialize_field("deadline", &self.deadline)?;
+        if let Some(key) = self.feedback_key {
+            fields.serialize_field("feedback_key", &key)?;
+        }
         if self.independently_reproducible_evidence {
             fields.serialize_field("independently_reproducible_evidence", &true)?;
         }
@@ -321,11 +326,15 @@ impl<'de> Deserialize<'de> for RequestPayload {
                 let mut args = None;
                 let mut deadline = None;
                 let mut contract = None;
+                let mut feedback_key = None;
                 while let Some(field) = map.next_key::<String>()? {
                     match field.as_str() {
                         "op" if op.is_none() => op = Some(map.next_value()?),
                         "args" if args.is_none() => {
                             args = Some(map.next_value::<serde_bytes::ByteBuf>()?.into_vec());
+                        }
+                        "feedback_key" if feedback_key.is_none() => {
+                            feedback_key = Some(map.next_value()?)
                         }
                         "deadline" if deadline.is_none() => deadline = Some(map.next_value()?),
                         "independently_reproducible_evidence" if contract.is_none() => {
@@ -349,6 +358,7 @@ impl<'de> Deserialize<'de> for RequestPayload {
                     args: args.ok_or_else(|| serde::de::Error::missing_field("args"))?,
                     deadline: deadline
                         .ok_or_else(|| serde::de::Error::missing_field("deadline"))?,
+                    feedback_key,
                     independently_reproducible_evidence: contract.unwrap_or(false),
                 })
             }

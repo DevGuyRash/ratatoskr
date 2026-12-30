@@ -13,6 +13,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
                 | ControllerStatementBody::DerivativeLoosen { .. }
+                | ControllerStatementBody::LiftThread { .. }
                 | ControllerStatementBody::MentionPull { .. }
         ) | (
             OperationId::ConsentReplace,
@@ -699,7 +700,15 @@ pub(super) async fn dispatch(
                         .await
                 }
             }
-            .map_err(domain)?;
+            .map_err(|error| {
+                if matches!(operation, OperationId::ConsentReplace | OperationId::ConsentLoosen)
+                    && error.outcome() == Outcome::CasConflict
+                {
+                    Error::refused(Outcome::CasConflict, "Consent changed. Run `rtk consent ls`, review the current rules and sign the edit against that version.")
+                } else {
+                    domain(error)
+                }
+            })?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));

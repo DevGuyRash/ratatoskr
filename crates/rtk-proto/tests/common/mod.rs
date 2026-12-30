@@ -147,6 +147,7 @@ pub fn text_body(text: &str) -> SealedBody {
 pub fn request_body() -> SealedBody {
     let mut body = SealedBody::new(
         Payload::Request(RequestPayload {
+            feedback_key: None,
             independently_reproducible_evidence: false,
             op: "webhook.deliver".to_owned(),
             args: vec![1, 2, 3],
@@ -249,6 +250,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
         (
             "request",
             Payload::Request(RequestPayload {
+                feedback_key: None,
                 independently_reproducible_evidence: false,
                 op: "webhook.deliver".to_owned(),
                 args: vec![1, 2, 3],

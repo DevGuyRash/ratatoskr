@@ -149,40 +149,49 @@ pub(crate) fn require_recipient(ctx: &Ctx<'_>, principal: PrincipalId) -> Result
     Ok(())
 }
 
-/// This principal's decision on a secret from `sender` (§12.9, §25 F3): one it only carries is S1,
-/// one sealed to it is S2, contained where a use is.
-fn consents(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    sender: PrincipalId,
+/// The offer, the message and the final handoff all check both principals
+/// and every use of a relayed secret (§12.9, F3).
+struct Delivery {
+    message: MessageRef,
     thread: Option<ThreadId>,
-    sealed_to_me: bool,
+    sender: PrincipalId,
+    creator: PrincipalId,
+    sealed: bool,
     shared: bool,
-    uses: &Uses,
-) -> Result<()> {
+    relay: bool,
+}
+
+fn consents(ctx: &Ctx<'_>, record: &SpaceRecord, delivery: Delivery, uses: &Uses) -> Result<()> {
     let identity = ctx.identity()?;
-    if sealed_to_me {
-        require_recipient(ctx, ctx.principal()?)?;
+    let me = ctx.principal()?;
+    if delivery.sealed {
+        require_recipient(ctx, me)?;
     }
-    let own = sender == ctx.principal()?;
-    let mut world = crate::consent::world(ctx, record, sender, thread)?;
-    world.shared_space = shared;
-    world.secret_class = Some(if sealed_to_me { "S2" } else { "S1" }.to_owned());
-    world.secret_contained = sealed_to_me && uses.iter().any(|(_, class)| contained(*class));
     let mut rules = crate::consent::for_decision(ctx)?;
     let policy = rules.policy.get_or_insert_with(Default::default);
     policy.own_org = policy.own_org.or(Some(identity.credential.statement.org));
-    if own {
-        // Another device of this principal sealing to this one is the principal's own act: only
-        // its own rule against that refuses it.
-        policy.contained_secret_principals.insert(sender);
+    policy.contained_secret_principals.insert(me);
+    for sender in BTreeSet::from([delivery.sender, delivery.creator]) {
+        let own = sender == me;
+        let mut world = crate::consent::world(ctx, record, sender, delivery.thread)?;
+        world.shared_space = sender != delivery.creator || delivery.shared;
+        world.secret_class = Some(if delivery.sealed { "S2" } else { "S1" }.to_owned());
+        world.relayed = delivery.relay;
+        for used in uses.iter().map(Some).chain(uses.is_empty().then_some(None)) {
+            world.secret_use = used.cloned();
+            world.secret_contained =
+                delivery.sealed && used.is_some_and(|(_, class)| contained(*class));
+            let action = ConsentAction::Secrets;
+            let mut result = rules.evaluate(ctx, action, &world, own)?;
+            if !own {
+                result = crate::consent::at_event(ctx, delivery.message, action, &world, result)?;
+            }
+            if !(result.is_allow() || own && matches!(result, rtk_policy::ConsentResult::Ask)) {
+                return Err(Outcome::DeclinedByRecipientPolicy.into());
+            }
+        }
     }
-    let result = rules.evaluate(ctx, ConsentAction::Secrets, &world, own)?;
-    if result.is_allow() || own && matches!(result, rtk_policy::ConsentResult::Ask) {
-        Ok(())
-    } else {
-        Err(Outcome::DeclinedByRecipientPolicy.into())
-    }
+    Ok(())
 }
 
 /// Step 5 for a received `secret` message (§6.4): the space's constraints and this principal's
@@ -192,6 +201,7 @@ pub(crate) fn receive(
     record: &SpaceRecord,
     sender: PrincipalId,
     thread: ThreadId,
+    message: MessageRef,
     payload: &SecretPayload,
 ) -> Result<()> {
     let uses = uses(payload);
@@ -202,7 +212,31 @@ pub(crate) fn receive(
         sealed_to_me |= envelope.device == ctx.inner.device
             || crate::facts::principal_of(ctx.tx, envelope.device)? == Some(me);
     }
-    consents(ctx, record, sender, Some(thread), sealed_to_me, true, &uses)
+    let creator = payload
+        .authority
+        .as_ref()
+        .map_or(sender, |a| a.statement.creator);
+    let relay = if let Some(a) = &payload.authority {
+        creator != sender
+            || crate::secret_standing::original(ctx, &a.statement)?
+                .is_some_and(|original| original.message != message)
+    } else {
+        false
+    };
+    consents(
+        ctx,
+        record,
+        Delivery {
+            message,
+            thread: Some(thread),
+            sender,
+            creator,
+            sealed: sealed_to_me,
+            shared: true,
+            relay,
+        },
+        &uses,
+    )
 }
 
 const TAKEN: &str = "secret-generation-taken";
@@ -318,9 +352,22 @@ pub(crate) fn answer(
     } else {
         let uses = &offer.secret.uses;
         crate::receive::verdict(
-            crate::handoff::check_secret_constraints(ctx, record, uses)
-                .and_then(|()| consents(ctx, record, sender, None, true, true, uses))
-                .and_then(|()| consents(ctx, record, creator, None, true, true, uses)),
+            crate::handoff::check_secret_constraints(ctx, record, uses).and_then(|()| {
+                consents(
+                    ctx,
+                    record,
+                    Delivery {
+                        message: annotation.statement.message_ref(),
+                        thread: None,
+                        sender,
+                        creator,
+                        sealed: true,
+                        shared: true,
+                        relay: sender != creator || offer.secret.transfer.is_some(),
+                    },
+                    uses,
+                )
+            }),
         )?
         .err()
     };
@@ -854,7 +901,25 @@ impl Endpoint {
                     }
                 }
             }
-            consents(ctx, &record, creator, None, true, shared, &uses)
+            let held = crate::receive::held(ctx.tx, message)?;
+            let sender = held.sender;
+            let relay = sender != creator
+                || (given.gift.space == message.space
+                    && crate::secret_standing::gift_in(ctx, message)?.is_none());
+            consents(
+                ctx,
+                &record,
+                Delivery {
+                    message,
+                    thread: Some(held.header.statement.thread),
+                    sender,
+                    creator,
+                    sealed: true,
+                    shared,
+                    relay,
+                },
+                &uses,
+            )
         })
         .await
     }
