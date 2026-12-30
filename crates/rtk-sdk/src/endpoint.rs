@@ -1146,6 +1146,7 @@ impl Endpoint {
             crate::verification::keep_verified(ctx.tx, &log, &checkpoint)?;
             crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
             crate::verification::judge_waiting(ctx)?;
+            crate::bundle::release_synchronized(ctx)?;
             crate::receive::retry_waiting(ctx)?;
             Ok(Ok(()))
         })

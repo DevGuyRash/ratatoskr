@@ -632,3 +632,5 @@ During a custodian key rotation the daemon hands over unopened local envelopes, 
 ## Carry messages without a connection
 
 Use `rtk bundle export` on the disconnected device and `rtk bundle import` on a connected member’s device. Keep the files or QR parts in export order. The connected member forwards queued messages to the sequencer. Even if the recipient is online, a message sequenced from a bundle cannot wake them. For urgent work, check for a reply and follow up over a live connection.
+
+If the inbox or a message shows `offline-stale`, this device is missing authoritative information. Ordinary text remains readable. Reconnect and let the device synchronize before taking a counted view. The warning clears automatically for each synchronized space. Content marked `history-only` stays history.

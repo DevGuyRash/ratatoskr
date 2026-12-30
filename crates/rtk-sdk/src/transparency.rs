@@ -1087,6 +1087,7 @@ impl Endpoint {
             ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
             crate::verification::judge_waiting(ctx)?;
+            crate::bundle::release_synchronized(ctx)?;
             Ok(Ok(status))
         })
         .await?

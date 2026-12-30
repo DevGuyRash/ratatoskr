@@ -123,6 +123,8 @@ pub enum MessageStateView {
     AwaitingView,
     /// A permitted view was taken and never acknowledged. It is not shown again (§8.4).
     ViewConsumedUnconfirmed,
+    /// Imported offline and awaiting synchronization of authoritative feeds (§5.1).
+    OfflineStale,
 }
 
 /// Provenance, lowest first (§14.8).

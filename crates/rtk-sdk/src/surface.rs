@@ -268,6 +268,12 @@ fn counted(ctx: &Ctx<'_>, held: &MessageRecord) -> Result<Option<MessageStateVie
         return Ok(None);
     }
     let message = held.reference();
+    if ctx.tx.exists(
+        crate::bundle::OFFLINE,
+        &crate::store::seq_key(message.space, message.seq),
+    )? {
+        return Ok(Some(MessageStateView::OfflineStale));
+    }
     let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
         matches!(
             entry.state,
@@ -383,6 +389,7 @@ pub(crate) fn held_view(
     let state = match held.status {
         MessageStatus::Own => MessageStateView::Own,
         MessageStatus::HistoryOnly => MessageStateView::HistoryOnly,
+        _ if view.offline_stale => MessageStateView::OfflineStale,
         _ => MessageStateView::Validated,
     };
     Ok(MessageView {

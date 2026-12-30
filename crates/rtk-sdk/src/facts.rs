@@ -1923,6 +1923,7 @@ fn apply_heads(
         &private_heads,
         &(revocation_private, burn_private),
     )?;
+    crate::bundle::release_synchronized(ctx)?;
     Ok(())
 }
 

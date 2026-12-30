@@ -903,23 +903,49 @@ impl Endpoint {
     /// Release content imported `offline-stale` once every mark is synchronized.
     pub async fn release_offline_stale(&self) -> Result<usize> {
         self.run_changed(|ctx| {
-            let marks = facts::marks(ctx.tx)?;
-            if marks.revocation.is_none() || marks.burn.is_none() || marks.kt.is_none() {
-                return Err(SdkError::Outcome(Outcome::OfflineStale));
-            }
-            let entries: Vec<(Vec<u8>, dispatch::InboxEntry)> = ctx.tx.scan(kind::INBOX, &[])?;
-            let mut released = 0;
-            for (_, mut entry) in entries {
-                if entry.state == InboxState::Held(Outcome::OfflineStale) {
-                    entry.state = InboxState::InboxOnly;
-                    dispatch::store_entry(ctx.tx, &entry)?;
-                    released += 1;
-                }
+            let released = release_synchronized(ctx)?;
+            if released == 0
+                && !ctx
+                    .tx
+                    .scan::<rtk_types::MessageRef>(OFFLINE, &[])?
+                    .is_empty()
+            {
+                return Err(Outcome::OfflineStale.into());
             }
             Ok(released)
         })
         .await
     }
+}
+
+// Some validated messages have no inbox row. Keep the warning on the message
+// and visit only these rows when the endpoint receives authoritative heads.
+pub(crate) const OFFLINE: &str = "offline-stale";
+
+pub(crate) fn release_synchronized(ctx: &Ctx<'_>) -> Result<usize> {
+    let mut released = 0;
+    let mut last = None;
+    for (key, message) in ctx.tx.scan::<rtk_types::MessageRef>(OFFLINE, &[])? {
+        if last.is_none_or(|(space, _)| space != message.space) {
+            last = Some((
+                message.space,
+                FreshnessStamp::missing(&high_water(ctx, message.space)?).is_empty(),
+            ));
+        }
+        if !matches!(last, Some((_, true))) {
+            continue;
+        }
+        if let Some(mut entry) = dispatch::inbox_entry(ctx.tx, message)?
+            && entry.message == message
+            && entry.state == InboxState::Held(Outcome::OfflineStale)
+        {
+            entry.state = InboxState::InboxOnly;
+            dispatch::store_entry(ctx.tx, &entry)?;
+        }
+        ctx.tx.delete(OFFLINE, &key)?;
+        released += 1;
+    }
+    Ok(released)
 }
 
 impl Endpoint {
