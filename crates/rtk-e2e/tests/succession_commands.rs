@@ -207,7 +207,7 @@ fn test_replacement(state: &std::path::Path) -> rtk_crypto::SigningKey {
     let dir = state.join("sequencer-2");
     fs::create_dir_all(&dir).unwrap();
     let seed = zeroize::Zeroizing::new([81u8; 32]);
-    rtk_crypto::private_fs::create(&dir.join("broker.seed"))
+    rtk_crypto::private_fs::create(dir.join("broker.seed"))
         .unwrap()
         .write_all(&seed[..])
         .unwrap();
