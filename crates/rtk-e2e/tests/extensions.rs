@@ -1249,7 +1249,19 @@ impl Endpoint {
     }
     async fn run_counter(&self, tag: u8, grants: Vec<RequestId>) -> Reply<ExtensionInvocation> {
         let request = self.submit(tag, serde_json::json!({})).await;
-        self.invoke(request, grants).await
+        let reply = self.invoke(request, grants).await;
+        if let Reply::Reported {
+            outcome: Outcome::JournalUnavailable,
+            ..
+        } = &reply
+        {
+            let log = self.daemon.process.as_ref().unwrap().stderr();
+            eprintln!(
+                "counter invocation {tag} daemon log\n{}",
+                String::from_utf8_lossy(&log)
+            );
+        }
+        reply
     }
 }
 
