@@ -1,6 +1,6 @@
-//! Visible-mode pictures (§6.10, §6.14, B4). Each authenticated media slot carries
+//! Call pictures (§6.10, §6.14, B4). Each authenticated media slot carries
 //! one strip beside its Opus frame. A missing strip loses only this picture.
-use crate::{Error, keys::FRAME_BYTES, machine::SpeakingMode};
+use crate::{Error, keys::FRAME_BYTES};
 use rtk_types::DeviceId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -8,6 +8,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// RGB332, top to bottom, left to right. Six strips of nine rows at 20 ms each.
 pub const PIXELS: usize = 96 * 54;
+/// §25 B4 release evidence. Set to the measured reservation only after
+/// hidden_picture_slots_have_identical_forwarder_traces passes on this profile.
+/// No caller, SDP or operator setting can assert that the evidence exists.
+pub const HIDDEN_VIDEO_STREAM_BPS: Option<u64> = None;
+
 const STRIP: usize = 96 * 9;
 const HEADER: usize = 8 + 1;
 pub(crate) const COMBINED: usize = FRAME_BYTES + HEADER + STRIP;
@@ -34,9 +39,9 @@ pub(crate) struct Video {
 }
 
 impl Video {
-    pub fn queue(&mut self, pixels: Vec<u8>, mode: SpeakingMode, muted: bool) -> Result<(), Error> {
+    pub fn queue(&mut self, pixels: Vec<u8>, enabled: bool, muted: bool) -> Result<(), Error> {
         let pixels = Zeroizing::new(pixels);
-        if mode != SpeakingMode::Visible {
+        if !enabled {
             rtk_env::log::note!(
                 Refused,
                 rtk_env::log::Step::Media,
@@ -90,6 +95,11 @@ impl Video {
             return;
         };
         let timestamp = u64::from_be_bytes(bytes);
+        // 0xff marks padding when no picture is ready, including after a mute.
+        if strip[8] >= (PIXELS / STRIP) as u8 {
+            self.partial.remove(&sender);
+            return;
+        }
         let offset = usize::from(strip[8]) * STRIP;
         if offset == 0 {
             if self.partial.len() >= cap && !self.partial.contains_key(&sender) {

@@ -73,9 +73,12 @@ pub struct EndpointOutput {
     pub rejected_frames: u64,
 }
 
-fn slot_size(mode: SpeakingMode, bytes: usize) -> bool {
-    bytes == ENCRYPTED_FRAME_BYTES
-        || (mode == SpeakingMode::Visible && bytes == crate::video::ENCRYPTED)
+fn slot_size(mode: SpeakingMode, hidden_video: bool, bytes: usize) -> bool {
+    match mode {
+        SpeakingMode::Hidden if hidden_video => bytes == crate::video::ENCRYPTED,
+        SpeakingMode::Hidden => bytes == ENCRYPTED_FRAME_BYTES,
+        SpeakingMode::Visible => matches!(bytes, ENCRYPTED_FRAME_BYTES | crate::video::ENCRYPTED),
+    }
 }
 
 fn rtc_config(lite: bool, mode: SpeakingMode) -> RtcConfig {
@@ -181,6 +184,7 @@ pub struct Endpoint {
     forwarder: SocketAddr,
     send_mid: Mid,
     mode: SpeakingMode,
+    hidden_video: bool,
     next_frame: Option<Instant>,
     media_ticks: u64,
     last_now: Instant,
@@ -197,6 +201,12 @@ pub struct Endpoint {
     muted: bool,
 }
 impl Endpoint {
+    /// B4 conformance harness only. Production never negotiates this from a peer.
+    #[cfg(feature = "test-support")]
+    pub fn measure_hidden_video(&mut self) {
+        self.hidden_video = true;
+    }
+
     pub fn new(
         keys: EpochKeys,
         cap: usize,
@@ -237,6 +247,7 @@ impl Endpoint {
             local,
             forwarder,
             send_mid,
+            hidden_video: crate::video::HIDDEN_VIDEO_STREAM_BPS.is_some(),
             mode,
             next_frame: None,
             media_ticks: 0,
@@ -302,10 +313,14 @@ impl Endpoint {
         if self.is_closed() {
             return Err(Error::Inactive);
         }
-        self.video.queue(pixels, self.mode, self.muted)
+        self.video.queue(
+            pixels,
+            self.mode == SpeakingMode::Visible || self.hidden_video,
+            self.muted,
+        )
     }
     pub fn read_video(&mut self) -> Result<Vec<crate::video::Picture>, Error> {
-        if self.mode != SpeakingMode::Visible {
+        if self.mode == SpeakingMode::Hidden && !self.hidden_video {
             return Err(Error::VideoUnavailable);
         }
         Ok(self.video.read())
@@ -457,6 +472,11 @@ impl Endpoint {
             if self.mode == SpeakingMode::Hidden || !pcm.is_silent() || self.video.sending() {
                 let mut encoded = self.encoder.encode(&pcm)?;
                 self.video.append(&mut encoded, timestamp);
+                if self.mode == SpeakingMode::Hidden && self.hidden_video {
+                    // Padding is encrypted too. Never change packet size or cadence for
+                    // camera availability, missed pictures, speech, silence or mute.
+                    encoded.resize(crate::video::COMBINED, 0xff);
+                }
                 let data = self
                     .crypto
                     .as_mut()
@@ -518,7 +538,7 @@ impl Endpoint {
             ..Default::default()
         };
         for media in batch.media {
-            if !slot_size(self.mode, media.data.len()) {
+            if !slot_size(self.mode, self.hidden_video, media.data.len()) {
                 out.rejected_frames += 1;
                 continue;
             }
@@ -603,6 +623,7 @@ pub struct Forwarder {
     revision: u64,
     local: SocketAddr,
     mode: SpeakingMode,
+    hidden_video: bool,
     cap: usize,
     legs: BTreeMap<DeviceId, Leg>,
     last_now: Instant,
@@ -615,6 +636,12 @@ pub struct ForwarderOutput {
     pub disconnected: Vec<DeviceId>,
 }
 impl Forwarder {
+    /// B4 conformance harness only. Production never negotiates this from a peer.
+    #[cfg(feature = "test-support")]
+    pub fn measure_hidden_video(&mut self) {
+        self.hidden_video = true;
+    }
+
     pub fn new(
         call: impl Into<RelayedCall>,
         local: SocketAddr,
@@ -634,6 +661,7 @@ impl Forwarder {
             call: call.id,
             revision: call.revision,
             local,
+            hidden_video: crate::video::HIDDEN_VIDEO_STREAM_BPS.is_some(),
             mode: call.mode,
             cap: call.cap,
             legs: BTreeMap::new(),
@@ -817,7 +845,7 @@ impl Forwarder {
         let uplink = source.session.uplink;
         for data in batch.media {
             if Some(data.mid) != uplink
-                || !slot_size(self.mode, data.data.len())
+                || !slot_size(self.mode, self.hidden_video, data.data.len())
                 || (self.mode == SpeakingMode::Hidden && data.audio_start_of_talk_spurt)
             {
                 self.leave(from);

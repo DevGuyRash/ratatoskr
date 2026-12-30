@@ -465,7 +465,9 @@ impl Worker {
         })?;
         Ok(Bandwidth {
             downlink_bps,
-            stream_bps: CALL_STREAM_BPS,
+            // The cap survives an explicit speaking-mode change. Reserve for the
+            // largest constant profile with a B4 record from the start.
+            stream_bps: rtk_calls::video::HIDDEN_VIDEO_STREAM_BPS.unwrap_or(CALL_STREAM_BPS),
         })
     }
     fn bind_ip(&self) -> Result<IpAddr> {
@@ -681,7 +683,9 @@ impl Worker {
                     .call_session(input.announcement)
                     .await
                     .map_err(domain)?;
-                if state.call.mode() == SpeakingMode::Hidden {
+                if state.call.mode() == SpeakingMode::Hidden
+                    && rtk_calls::video::HIDDEN_VIDEO_STREAM_BPS.is_none()
+                {
                     rtk_env::log::note!(
                         Refused,
                         rtk_env::log::Step::Media,

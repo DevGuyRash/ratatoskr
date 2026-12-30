@@ -401,6 +401,57 @@ fn three_endpoints_exchange_over_loopback_udp_without_forwarder_keys() {
 }
 
 #[test]
+fn hidden_picture_slots_have_identical_forwarder_traces() {
+    let trace = |voice, muted, camera| {
+        let mut h = Harness::new();
+        h.forwarder.measure_hidden_video();
+        for endpoint in &mut h.endpoints {
+            endpoint.measure_hidden_video();
+        }
+        h.endpoints[0].set_muted(muted);
+        let pixels: Vec<_> = (0..96 * 54).map(|i| (i % 251) as u8).collect();
+        for ms in 0..12_000 {
+            if camera && ms >= 1_000 && ms % 160 == 0 {
+                h.endpoints[0].queue_video(pixels.clone()).unwrap();
+            }
+            h.step(voice, false);
+        }
+        let pictures = h.endpoints[1].read_video().unwrap();
+        if camera && !muted {
+            assert!(!pictures.is_empty());
+            for picture in pictures {
+                assert_eq!(picture.sender, h.fixture.devices[0].certificate.device);
+                assert_eq!(picture.pixels, pixels);
+            }
+        } else {
+            assert!(pictures.is_empty());
+        }
+        assert!(h.trace.len() > 600);
+        // Count SRTP and SRTCP with UDP/IPv6 headers. The forwarder also
+        // rejects any hidden slot that is shorter than a complete picture strip.
+        let bits: u64 = h.trace.iter().map(|(_, n)| (*n as u64 + 48) * 8).sum();
+        let bps = bits.div_ceil(12);
+        eprintln!("B4 hidden pictures, measured uplink {bps} bit/s");
+        let reservation = rtk_calls::video::HIDDEN_VIDEO_STREAM_BPS.unwrap_or(450_000);
+        assert!(bps <= reservation);
+        assert_eq!(
+            Bandwidth {
+                downlink_bps: 2 * reservation,
+                stream_bps: reservation
+            }
+            .participant_cap()
+            .unwrap(),
+            3
+        );
+        h.trace
+    };
+    let sending = trace(Voice::Speaking, false, true);
+    assert_eq!(sending, trace(Voice::Silent, false, true));
+    assert_eq!(sending, trace(Voice::Speaking, true, true));
+    assert_eq!(sending, trace(Voice::Silent, false, false));
+}
+
+#[test]
 fn hidden_speaking_and_silence_have_identical_forwarder_traces() {
     let trace = |voice, muted| {
         let mut h = Harness::new();
