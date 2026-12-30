@@ -184,21 +184,58 @@ pub fn read(files: Files, dir: &Path, filter: Filter<'_>) -> io::Result<Vec<serd
                 continue;
             };
             if row["version"] == 1
-                && row["time_us"]
-                    .as_u64()
-                    .is_some_and(|t| t >= filter.since_us)
-                && filter.level.is_none_or(|l| row["level"] == l)
-                && filter.id.is_none_or(|id| {
-                    row["story"] == id
-                        || row["request"] == id
-                        || row["attempt"] == id
-                        || row["message"]["header_digest"] == id
-                })
+                && row["story"]
+                    .as_str()
+                    .is_some_and(|id| super::Story::local(id).is_some())
             {
                 rows.push(row);
             }
         }
     }
-    rows.sort_by_key(|r| r["time_us"].as_u64());
+    select(&mut rows, filter);
     Ok(rows)
+}
+
+/// Join only explicit link events. A request can have several attempts and a retry can be
+/// in another process. Build the index before applying level or time constraints.
+pub fn select(rows: &mut Vec<serde_json::Value>, filter: Filter<'_>) {
+    use std::collections::{HashMap, HashSet};
+    let mut selected = HashSet::new();
+    if let Some(id) = filter.id {
+        let mut graph = HashMap::<&str, Vec<&str>>::new();
+        for row in rows.iter().filter(|r| r["event"] == "link") {
+            let Some(story) = row["story"].as_str() else {
+                continue;
+            };
+            for key in [
+                &row["request"],
+                &row["attempt"],
+                &row["message"]["header_digest"],
+            ] {
+                if let Some(key) = key.as_str() {
+                    graph.entry(story).or_default().push(key);
+                    graph.entry(key).or_default().push(story);
+                }
+            }
+        }
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            if selected.insert(id.to_owned())
+                && let Some(next) = graph.remove(id)
+            {
+                pending.extend(next);
+            }
+        }
+    }
+    rows.retain(|row| {
+        row["time_us"]
+            .as_u64()
+            .is_some_and(|t| t >= filter.since_us)
+            && filter.level.is_none_or(|level| row["level"] == level)
+            && (filter.id.is_none()
+                || row["story"]
+                    .as_str()
+                    .is_some_and(|id| selected.contains(id)))
+    });
+    rows.sort_by_key(|r| r["time_us"].as_u64());
 }

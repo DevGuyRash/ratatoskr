@@ -32,3 +32,43 @@ pub const PRIVATE: Files = Files {
 pub fn init(program: Program, state: Option<PathBuf>) {
     start(program, state.map(|s| s.join(".ratatoskr-logs")), PRIVATE);
 }
+
+/// Read-only service view. Only OS-granted access, no ACL edits or elevation. The caller
+/// enumerates fixed service roots, never a path from an API call or an agent.
+pub const SERVICE_READER: Files = Files {
+    directory: |path| {
+        let meta = path.symlink_metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !nix::unistd::geteuid().is_root() || meta.mode() & 0o077 != 0 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        if !meta.is_dir() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    },
+    create: |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+    open: |path| {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let file = options.read(true).open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(file)
+    },
+};

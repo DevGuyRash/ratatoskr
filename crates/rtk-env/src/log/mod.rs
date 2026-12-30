@@ -15,7 +15,7 @@
 //! failure(Step::Api, std::io::Error::other("a private error"));
 //! ```
 mod files;
-pub use files::{Files, Filter, read};
+pub use files::{Files, Filter, read, select};
 use rtk_types::{AttemptId, HasOutcome, MessageRef, Outcome, RequestId};
 use serde::Serialize;
 use std::{
@@ -497,6 +497,15 @@ pub fn directory() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
     {
         return Some(path);
+    }
+    #[cfg(feature = "dev-logs")]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(root) = exe.ancestors().skip(1).take(2).find(|dir| {
+            dir.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("rtk-test-run-"))
+        })
+    {
+        return Some(root.join("diagnostics"));
     }
     #[cfg(windows)]
     let home = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
