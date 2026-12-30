@@ -3760,3 +3760,100 @@ async fn request_explanation_keeps_per_hop_versions_and_lower_settlement() {
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disclosure_explanation_requires_more_than_a_routed_header() {
+    use rtk_crypto::KeyStore;
+    let team = Team::new().await;
+    let mut compose = Compose::new(
+        team.space,
+        team.thread,
+        Payload::Text(TextPayload {
+            text: "addressed only to the sender".into(),
+            supersedes: None,
+        }),
+    );
+    compose.audience = Audience::Principals([team.alice.principal].into());
+    let id = team.alice.endpoint.send(compose).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    team.settle().await;
+    let message = team.alice.endpoint.sent_ref(id).await.unwrap();
+    assert_eq!(
+        team.bob
+            .endpoint
+            .message_trace(message)
+            .await
+            .unwrap()
+            .entry
+            .status,
+        rtk_sdk::HistoryStatus::NotAddressed
+    );
+    let ledger_id = rtk_proto::LedgerId::from_bytes([76; 16]);
+    let signed = rtk_proto::Signed::sign(
+        rtk_proto::DisclosureIntent {
+            ledger_id,
+            attempt_id: rtk_types::AttemptId::from_bytes([77; 16]),
+            space: team.space,
+            object: rtk_proto::DisclosedObject::Message(message),
+            path: rtk_proto::DisclosurePath::Projection,
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            host_operated: false,
+            actor: team.alice.device,
+            time: team.pki.now(),
+            expiry: None,
+        },
+        &team
+            .alice
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let id = team
+        .alice
+        .endpoint
+        .send(Compose::new(
+            team.space,
+            team.thread,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.disclosure".into(),
+                body: rtk_codec::to_vec(&signed).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    team.settle().await;
+    let control = team.alice.endpoint.sent_ref(id).await.unwrap();
+    assert!(team.bob.endpoint.refusal(control).await.unwrap().is_none());
+    let (a, b) = team.sockets().await;
+    let input = ExplainRequest {
+        target: ExplainTarget::Disclosure(ledger_id.into()),
+        diagram: true,
+    };
+    assert!(
+        completed(a.call::<ops::Explain>(&input).await)
+            .mermaid
+            .is_some()
+    );
+    refused(b.call::<ops::Explain>(&input).await, Outcome::NotFound);
+    assert!(
+        team.bob
+            .endpoint
+            .disclosures(team.space, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    team.alice.endpoint.burn_local(message).await.unwrap();
+    assert!(
+        completed(a.call::<ops::Explain>(&input).await)
+            .detail
+            .is_some()
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}

@@ -255,6 +255,18 @@ pub(crate) fn maintain(inner: &Inner, now: Timestamp, rng: &mut dyn rtk_crypto::
     }
     Ok(())
 }
+/// A header routed without its body is insufficient (§6.3, §7.10). A local
+/// burn preserves the certificate authenticated at opening. A header-only
+/// tombstone never had that certificate.
+fn visible_object(held: &crate::receive::MessageRecord) -> bool {
+    held.has_content()
+        || (matches!(
+            held.status,
+            crate::receive::MessageStatus::Burned | crate::receive::MessageStatus::Commit
+        ) && held.sender_certificate.is_some()
+            && held.refused_at.is_none())
+}
+
 /// A range is in space sequence order. Missing positions might belong to
 /// the thread, so require coverage of the interval and a matching object.
 pub(crate) fn access(
@@ -275,7 +287,7 @@ pub(crate) fn access(
             DisclosedObject::Message(message) => {
                 message.space == space
                     && crate::receive::message(ctx.tx, space, message.seq)?
-                        .is_some_and(|held| held.reference() == *message)
+                        .is_some_and(|held| held.reference() == *message && visible_object(&held))
             }
             DisclosedObject::ThreadRange { thread, from, to } => {
                 let mut matched = false;
@@ -285,7 +297,12 @@ pub(crate) fn access(
                     else {
                         return Ok(Default::default());
                     };
-                    matched |= held.header.statement.thread == *thread;
+                    if held.header.statement.thread == *thread {
+                        if !visible_object(&held) {
+                            return Ok(Default::default());
+                        }
+                        matched = true;
+                    }
                 }
                 matched
             }
