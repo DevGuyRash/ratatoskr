@@ -86,44 +86,37 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     };
     found(state, text);
     let broker = layout.broker();
-    let keys = rtk_sdk::local_broker::key(&broker).map_err(domain)?;
-    let log = rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?;
-    let same = connection.broker.broker == keys
-        && connection.kt.log_key == log.log_key
-        && connection.kt.vrf == log.vrf;
-    found(
-        State::broken_unless(same),
-        if same {
-            "The connection file names this broker's keys.".into()
-        } else {
+    match rtk_sdk::local_broker::existing_identity(&broker) {
+        Err(_) => found(
+            State::Broken,
+            "Cannot read broker.seed. The broker needs its original seed.".into(),
+        ),
+        Ok((key, log))
+            if connection.broker.broker == key
+                && connection.kt.log_key == log.log_key
+                && connection.kt.vrf == log.vrf =>
+        {
+            found(
+                State::Good,
+                "The connection file names this broker's keys.".into(),
+            )
+        }
+        Ok(_) => found(
+            State::Broken,
             "The connection file names other keys than this broker has: nobody can join with it."
-                .into()
-        },
-    );
+                .into(),
+        ),
+    }
     let now = rtk_env::SystemClock.now();
-    let chain = config.state_path(&config.server.tls_cert);
-    if config.acme.is_some() && !chain.try_exists()? {
-        found(State::Good, "The certificate comes over ACME.".into());
-    } else {
-        let text = std::fs::read_to_string(&chain)?;
-        let leaf = text
-            .split_inclusive("-----END CERTIFICATE-----")
-            .next()
-            .unwrap_or_default();
-        let der = rtk_sdk::provision::certificate_from_pem(leaf).map_err(domain)?;
-        let until = rtk_net::tls::certificate_expiry(&der).map_err(domain)?;
-        let left = until.saturating_since(now);
-        found(
-            State::broken_unless(left > rtk_types::DurationMs::from_days(30)),
-            format!(
-                "The certificate is valid until {}{}",
-                day(until),
-                if left > rtk_types::DurationMs::from_days(30) {
-                    "."
-                } else {
-                    ": renew it. `rtkd server certificate` does that for a server with an authority of its own."
-                }
-            ),
+    // ACME can supersede the bootstrap file or run without one.
+    if config.acme.is_none() {
+        let chain = config.state_path(&config.server.tls_cert);
+        found_certificate(
+            &mut found,
+            "The certificate on disk",
+            file_expiry(&chain),
+            now,
+            "replace it and restart. For a server with its own authority use `rtkd server certificate`.",
         );
     }
     let witnesses = &connection.kt.witnesses;
@@ -175,22 +168,20 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             })
             .collect();
         let chain = layout.broker().join("peering/tls.pem");
-        let der = rtk_sdk::provision::certificate_from_pem(&std::fs::read_to_string(chain)?)
-            .map_err(domain)?;
-        let until = rtk_net::tls::certificate_expiry(&der).map_err(domain)?;
-        let good = until.saturating_since(now) > rtk_types::DurationMs::from_days(30);
-        found(
-            State::broken_unless(good),
-            format!(
-                "It peers with the servers of {}. Its certificate for them is valid until {}{}",
-                names.join(", "),
-                day(until),
-                if good {
-                    "."
-                } else {
-                    ": renew it with `rtkd server certificate`."
-                }
-            ),
+        found_certificate(
+            &mut found,
+            "The partner certificate on disk",
+            file_expiry(&chain),
+            now,
+            "renew it with `rtkd server certificate` and restart.",
+        );
+        let live = partner_expiry(layout, &config, &connection).await;
+        found_certificate(
+            &mut found,
+            &format!("The certificate served to {}", names.join(", ")),
+            live,
+            now,
+            "renew it with `rtkd server certificate` if needed and restart.",
         );
     }
     let statement = rtk_broker::operator_statement(&config.operator);
@@ -232,7 +223,20 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             ),
         },
     );
-    if let Ok(note) = answer
+    if let Ok((_, until)) = &answer {
+        found_certificate(
+            &mut found,
+            "The certificate served to members",
+            Ok(*until),
+            now,
+            if config.acme.is_some() {
+                "check ACME renewal."
+            } else {
+                "renew it if needed and restart the broker."
+            },
+        );
+    }
+    if let Ok((note, _)) = answer
         && !witnesses.is_member_operated()
     {
         let signed = rtk_kt::evaluate_freshness(
@@ -257,8 +261,67 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     Ok((connection, findings))
 }
 
+fn file_expiry(chain: &Path) -> Result<Timestamp> {
+    let text = std::fs::read_to_string(chain)?;
+    let leaf = text
+        .split_inclusive("-----END CERTIFICATE-----")
+        .next()
+        .unwrap_or_default();
+    let der = rtk_sdk::provision::certificate_from_pem(leaf).map_err(domain)?;
+    rtk_net::tls::certificate_expiry(&der).map_err(domain)
+}
+
+fn found_certificate(
+    found: &mut impl FnMut(State, String),
+    what: &str,
+    expiry: Result<Timestamp>,
+    now: Timestamp,
+    action: &str,
+) {
+    let Ok(until) = expiry else {
+        found(State::Broken, format!("{what} could not be checked."));
+        return;
+    };
+    let good = until.saturating_since(now) > rtk_types::DurationMs::from_days(30);
+    let mut text = format!("{what} expires on {}.", day(until));
+    if !good {
+        text.push_str(&format!(" Within 30 days or expired: {action}"));
+    }
+    found(State::broken_unless(good), text);
+}
+
+// TLS 1.3 authenticates the listener before it requires a partner's client proof.
+// Read only that server certificate. No peer session or request is needed.
+async fn partner_expiry(
+    layout: &Layout,
+    config: &rtk_broker::BrokerConfig,
+    connection: &Connection,
+) -> Result<Timestamp> {
+    let listen = config
+        .federation
+        .as_ref()
+        .ok_or_else(|| Error::malformed("peer listener"))?
+        .listen;
+    let ip = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    let name = super::peering::own_name(connection)?;
+    let destination = rtk_net::Destination::parse(&format!("https://{name}:{}/", listen.port()))
+        .map_err(domain)?;
+    let ca = std::fs::read_to_string(layout.broker().join("peering/ca.pem"))?;
+    let der = rtk_sdk::provision::certificate_from_pem(&ca).map_err(domain)?;
+    let network = crate::endpoint::pinned_network(&destination, der, vec![ip], None)?;
+    network
+        .connect_https(destination, Default::default(), Default::default())
+        .await
+        .and_then(|tls| tls.peer_certificate_expiry())
+        .map_err(domain)
+}
+
 /// Read the log's head the way a member's machine does: its address, its certificate, its key.
-pub(super) async fn reach(connection: &Connection) -> Result<rtk_kt::CheckpointNote> {
+pub(super) async fn reach(connection: &Connection) -> Result<(rtk_kt::CheckpointNote, Timestamp)> {
     let destination =
         rtk_net::Destination::parse(&format!("{}/v1/kt/checkpoint", connection.broker.origin()))
             .map_err(domain)?;
@@ -268,19 +331,28 @@ pub(super) async fn reach(connection: &Connection) -> Result<rtk_kt::CheckpointN
         connection.broker.addresses.clone(),
         None,
     )?;
-    let response = network
-        .send(
+    let limits = rtk_net::Limits {
+        absolute: rtk_types::DurationMs::from_secs(15),
+        response_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let tls = network
+        .connect_https(
+            destination.clone(),
+            limits,
+            rtk_net::SendProgress::default(),
+        )
+        .await
+        .map_err(domain)?;
+    let expiry = tls.peer_certificate_expiry().map_err(domain)?;
+    let response = tls
+        .send_http(
             rtk_net::HttpRequest::new(
                 http::Method::GET,
                 destination,
                 zeroize::Zeroizing::new(Vec::new()),
             ),
-            rtk_net::Limits {
-                absolute: rtk_types::DurationMs::from_secs(15),
-                response_bytes: 64 * 1024,
-                ..Default::default()
-            },
-            rtk_net::SendProgress::default(),
+            limits,
         )
         .await
         .map_err(domain)?;
@@ -290,7 +362,7 @@ pub(super) async fn reach(connection: &Connection) -> Result<rtk_kt::CheckpointN
     let note = rtk_kt::CheckpointNote::from_note(response.body.to_vec()).map_err(domain)?;
     note.verify_log_signature(&connection.kt.log_key)
         .map_err(domain)?;
-    Ok(note)
+    Ok((note, expiry))
 }
 
 /// Replace the certificate of a server with an authority of its own. Members keep trusting that

@@ -107,7 +107,9 @@ If members have to use a private address, add `--member-address 10.0.0.5`. Witho
 rtkd server check --dir /srv/ratatoskr/server
 ```
 
-This compares the connection file with the broker's keys, looks at the certificate and connects to the address as a member's machine does. It changes nothing, and it fails when members cannot use the server or soon cannot, so your monitoring can run it.
+This compares the connection file with the broker's keys, looks at the certificate and connects to the address as a member's machine does. It changes nothing, and it fails when members cannot use the server or soon cannot, so your monitoring can run it. If it cannot read `broker.seed`, it leaves the file alone. The broker needs its original seed.
+
+Check the expiry shown for the certificate served to members, including with ACME. The check fails with 30 days or less left. A replacement on disk only takes effect after restart, so check again afterwards. With ACME the broker renews the live certificate itself and the bootstrap file may be absent or out of date. For partners the check also reads the certificate served on the local peer listener.
 
 ## Let people and agents join
 

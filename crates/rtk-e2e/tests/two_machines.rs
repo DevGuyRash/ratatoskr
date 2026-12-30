@@ -783,6 +783,97 @@ fn a_server_moves_to_another_machine() {
 }
 
 #[test]
+fn monitoring_never_replaces_a_missing_broker_seed() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let seed = server.directory.join("broker/broker.seed");
+    std::fs::remove_file(&seed).unwrap();
+    let output = server
+        .machine
+        .command(rtkd())
+        .args(["server", "check", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!seed.try_exists().unwrap());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("broker.seed"));
+    let out = server.directory.join("local.toml");
+    let local = server
+        .machine
+        .command(rtkd())
+        .args(["server", "local-connection", "--state-dir"])
+        .arg(&server.directory)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!local.status.success());
+    assert!(!seed.try_exists().unwrap() && !out.try_exists().unwrap());
+    let config =
+        rtk_broker::BrokerConfig::load(&server.directory.join("broker/broker.toml")).unwrap();
+    assert!(rtk_broker::logged_principals(&config).is_err());
+    assert!(!seed.try_exists().unwrap());
+}
+
+fn monitor(server: &Server) -> (bool, String) {
+    let output = server
+        .machine
+        .command(rtkd())
+        .args(["server", "check", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn monitoring_checks_the_served_certificate_until_restart() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let broker = server.directory.join("broker");
+    let key = |file| {
+        let pem = zeroize::Zeroizing::new(std::fs::read_to_string(broker.join(file)).unwrap());
+        rcgen::KeyPair::from_pem(&pem).unwrap()
+    };
+    let ca = std::fs::read_to_string(broker.join("ca.pem")).unwrap();
+    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca, key("ca-key.pem")).unwrap();
+    let mut leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    leaf.not_after = rcgen::date_time_ymd(1970, 1, 1)
+        + Duration::from_millis(now.as_millis())
+        + Duration::from_secs(86_400);
+    let cert = leaf.signed_by(&key("tls-key.pem"), &issuer).unwrap();
+    std::fs::write(broker.join("tls.pem"), cert.pem()).unwrap();
+    let running = server.run();
+    step(
+        &server.machine,
+        &[
+            "server",
+            "certificate",
+            "--dir",
+            server.directory.to_str().unwrap(),
+        ],
+    );
+    let (usable, said) = monitor(&server);
+    assert!(!usable && said.contains("The broker answers at"), "{said}");
+    assert!(
+        said.contains("BROKEN  The certificate served to members"),
+        "{said}"
+    );
+    assert!(said.contains("ok      The certificate on disk"), "{said}");
+    running.stop();
+    let running = server.run();
+    let (usable, said) = monitor(&server);
+    assert!(
+        usable && said.contains("ok      The certificate served to members"),
+        "{said}"
+    );
+    running.stop();
+}
+
+#[test]
 fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     let server = Server::set_up(rtk_testkit::free_port());
     let keep = |args: &[&str]| {
@@ -1983,6 +2074,11 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
     let _watching = [watched(&mut here), watched(&mut there)];
     let running = peer_operators(&here, &there);
+    let (_, said) = monitor(&here);
+    assert!(
+        said.contains("ok      The certificate served to example.net"),
+        "{said}"
+    );
     let (petra, petra_daemon, petra_id) = partner_member(&here);
     let (nils, nils_daemon, nils_id) = partner_member(&there);
     let status = petra.done(&["daemon", "status"]);
@@ -2220,4 +2316,79 @@ fn a_partner_that_claims_our_domain_is_refused() {
         std::fs::read(dir.join("broker/broker.toml")).unwrap(),
         before
     );
+}
+
+#[test]
+fn monitoring_audit_reads_the_requested_range_without_initializing_a_database() {
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+    use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
+    use rtk_types::{Generation, SpaceId, Timestamp};
+    let machine = Machine::new();
+    let path = machine.disk.path().join("audit.db");
+    let space = SpaceId::from_bytes([3; 16]);
+    let scope = rtk_proto::Scope::Space(space);
+    let read = || {
+        machine
+            .command(rtkd())
+            .args(["audit-log", "--database"])
+            .arg(&path)
+            .args(["--space", &space.to_string(), "--from", "2"])
+            .output()
+            .unwrap()
+    };
+    let key = SigningKey::generate(&mut SeededRng::from_seed([17; 32]), KeyClass::Broker);
+    let audit = rtk_broker::audit::AuditStore::open(&path).unwrap();
+    for id in [1u8, 2] {
+        let event = AuditEvent {
+            kind: AuditKind::RoleChanged,
+            subject: AuditSubject::Policy(Generation(u64::from(id))),
+            actor: None,
+            at: Timestamp::from_millis(10_000),
+        };
+        audit
+            .append(scope, [id; 32], event, Generation(1), &key)
+            .unwrap();
+    }
+    let all = audit.read(scope, 1, 256).unwrap();
+    assert_eq!(all.len(), 2);
+    let output = read();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!(&all[1..])
+    );
+    drop(audit);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, []).unwrap();
+    let output = read();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    assert!(!output.status.success());
+}
+
+#[test]
+fn monitoring_witness_key_is_the_key_used_in_the_signed_declaration() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let party = Machine::new();
+    party.receive(&server.directory.join("connection.toml"), "connection.toml");
+    let name = "north";
+    let output = party
+        .command(rtkd())
+        .args(["witness-key", "--state-dir"])
+        .arg(party.disk.path().join("witness"))
+        .args(["--name", name])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let public: rtk_kt::TransparencyPublicKey = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(public.name(), name);
+    let ca = rtk_testkit::TestCa::new();
+    let configured = journal_witness::configure(
+        party.command(rtkd()),
+        party.disk.path(),
+        name,
+        &ca.issue_localhost(),
+    );
+    let record: rtk_kt::WitnessRecord = serde_json::from_slice(&configured).unwrap();
+    record.verify_declaration().unwrap();
+    assert_eq!(record.public_key, public);
 }

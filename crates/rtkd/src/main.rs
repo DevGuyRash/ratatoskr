@@ -1346,11 +1346,9 @@ fn execute(cli: Cli) -> Result<()> {
                 if !database.is_file() {
                     return Err(Error::refused(Outcome::NotFound, "audit database"));
                 }
-                let audit = rtk_broker::audit::AuditStore::open(database)
-                    .map_err(|e| Error::refused(e.outcome(), "audit database"))?;
-                let records = audit
-                    .read(rtk_proto::Scope::Space(space), from, 256)
-                    .map_err(|e| Error::refused(e.outcome(), "audit stream"))?;
+                let records =
+                    rtk_broker::audit::read_file(&database, rtk_proto::Scope::Space(space), from)
+                        .map_err(|e| Error::refused(e.outcome(), "audit stream"))?;
                 serde_json::to_writer(std::io::stdout().lock(), &records)
                     .map_err(|_| Error::refused(Outcome::Failed, "audit output"))
             }
