@@ -516,6 +516,17 @@ async fn cancellation_reports_are_fenced_and_force_close_retains_undone_cleanup(
             .state,
         RequestStateView::OperationallyClosed
     );
+    let explanation = completed(
+        daemon
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Request(reference.request),
+                diagram: false,
+            })
+            .await,
+    );
+    let detail = explanation.detail.unwrap();
+    assert_eq!(detail["request"]["state"], "OperationallyClosed");
+    assert_eq!(detail["request"]["force_close"], serde_json::json!(report));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

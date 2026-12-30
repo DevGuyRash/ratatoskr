@@ -581,7 +581,7 @@ Use `rtk request get --args` with the same `space` and `request`. Before the seq
 
 Use `rtk request cancel` on the step to stop it, its child requests and steps that depend on it. This also reaches steps submitted independently before you created the workflow. Compensation steps remain available for undoing work. Use `safety.get` for each affected request to distinguish a requested stop from a confirmed stop.
 
-A cleanup deadline does not prove that a worker stopped. Inspect `overdue_cleanup` in `safety.get` for unfinished step IDs. The daemon checks deadlines even if the worker never reports. A late completion removes the step from that list and retains the actual completion time.
+A cleanup deadline does not prove that a worker stopped. Inspect `overdue_cleanup` in `safety.get` for unfinished step IDs. After a force-close, `rtk explain request` includes the outstanding steps, late completions and unknown attempts under `force_close`. The daemon checks deadlines even if the worker never reports. A late completion removes the step from that list and retains the actual completion time.
 
 ## Cancel a paid generation
 
