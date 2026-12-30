@@ -1050,12 +1050,18 @@ impl Delivery {
             .run(client, self.request_space(), request, &system)
             .await
             .map_err(mapped)?;
-        // A refusal of a repeat says nothing about the first post. Keep the
-        // original request in flight across every bridge delivery path.
+        // A refusal of a repeat says nothing about the first post. Each run can
+        // advance the log revision, so hand the current one to the reconciler.
         Ok(match outcome {
             EffectOutcome::FailedDefinite {
                 earlier_open: true, ..
-            } => EffectOutcome::OutcomeUnknown { reason: None },
+            } => {
+                runner
+                    .hand_over(self.request_space(), request)
+                    .await
+                    .map_err(mapped)?;
+                EffectOutcome::OutcomeUnknown { reason: None }
+            }
             other => other,
         })
     }
