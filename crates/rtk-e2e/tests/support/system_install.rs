@@ -1536,7 +1536,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     // passes for a person's either.
     let invitation = result(as_agent(&minted, &["enroll".into(), "--add-device".into()]));
     let device = machine("minted", OPERATOR, Service::Endpoint);
-    let answer = device.join(&env.path("rtkd-next"), &invitation);
+    let answer = device.join(&next, &invitation);
     refused(&as_agent(&minted, &answer), "separation-required");
     report.step("the operator mints an agent its own credential, and another user cannot; the agent cannot admit a device of its own");
 }
