@@ -23,7 +23,7 @@ struct Standing {
     call: Call,
     forwarder: SocketAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    forwarded_by: Option<rtk_calls::service::Logging>,
+    forwarded_by: Option<Box<rtk_calls::service::Logging>>,
     thread: ThreadId,
     muted: BTreeSet<DeviceId>,
     silenced: BTreeSet<PrincipalId>,

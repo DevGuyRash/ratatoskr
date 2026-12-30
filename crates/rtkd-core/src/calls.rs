@@ -496,7 +496,7 @@ impl Worker {
         &self,
         space: SpaceId,
         id: CallId,
-    ) -> Result<(Component, IpAddr, Option<rtk_calls::service::Logging>)> {
+    ) -> Result<(Component, IpAddr, Option<Box<rtk_calls::service::Logging>>)> {
         let Some(path) = &self.config.forwarder_access else {
             let bind_ip = self.bind_ip()?;
             return Ok((self.component("rtk-forwarder").await?, bind_ip, None));
@@ -526,7 +526,11 @@ impl Worker {
             };
             Error::refused(error.outcome(), why)
         })?;
-        Ok((forwarder, access.address(), Some(access.logging().clone())))
+        Ok((
+            forwarder,
+            access.address(),
+            Some(Box::new(access.logging().clone())),
+        ))
     }
     /// The operator-measured usable downlink: B4 sets the participant cap from a measurement,
     /// so there is no fabricated default.

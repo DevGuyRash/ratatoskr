@@ -1968,12 +1968,12 @@ async fn external_forwarding_requires_a_durable_disclosure_before_connection() {
     };
     rtk_calls::service::init(dir.path(), &settings).unwrap();
     let grant = rtk_calls::service::grant(dir.path(), "owner").unwrap();
-    *forwarded_by = Some(
+    *forwarded_by = Some(Box::new(
         rtk_calls::service::Access::parse(&grant)
             .unwrap()
             .logging()
             .clone(),
-    );
+    ));
     let nonce = *id;
     let endpoint = &t.a.endpoint;
     let db = rusqlite::Connection::open(&t.a.db).unwrap();

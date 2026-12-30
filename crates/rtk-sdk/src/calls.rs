@@ -53,7 +53,7 @@ pub enum CallCommand {
         id: CallId,
         forwarder: SocketAddr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        forwarded_by: Option<rtk_calls::service::Logging>,
+        forwarded_by: Option<Box<rtk_calls::service::Logging>>,
         bandwidth: Bandwidth,
         mode: SpeakingMode,
     },
@@ -239,7 +239,7 @@ pub struct CallSession {
     /// Who runs the forwarder, by its signed statement, if the starter's own daemon does not. They
     /// see who connects, from where and when packets flow (§3.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forwarded_by: Option<rtk_calls::service::Logging>,
+    pub forwarded_by: Option<Box<rtk_calls::service::Logging>>,
     pub thread: ThreadId,
     pub offers: BTreeMap<DeviceId, Sdp>,
     pub answers: BTreeMap<DeviceId, Sdp>,
