@@ -1505,7 +1505,7 @@ fn gate(
 
 fn evaluate_gate(
     ctx: &mut Ctx<'_>,
-    entry: &InboxEntry,
+    entry: &mut InboxEntry,
     explicit: bool,
     part: u64,
     tier: Option<rtk_types::WakeTier>,
