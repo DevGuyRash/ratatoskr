@@ -86,20 +86,27 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     };
     found(state, text);
     let broker = layout.broker();
-    let keys = rtk_sdk::local_broker::key(&broker).map_err(domain)?;
-    let log = rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?;
-    let same = connection.broker.broker == keys
-        && connection.kt.log_key == log.log_key
-        && connection.kt.vrf == log.vrf;
-    found(
-        State::broken_unless(same),
-        if same {
-            "The connection file names this broker's keys.".into()
-        } else {
+    match rtk_sdk::local_broker::existing_identity(&broker) {
+        Err(_) => found(
+            State::Broken,
+            "Cannot read broker.seed. The broker needs its original seed.".into(),
+        ),
+        Ok((key, log))
+            if connection.broker.broker == key
+                && connection.kt.log_key == log.log_key
+                && connection.kt.vrf == log.vrf =>
+        {
+            found(
+                State::Good,
+                "The connection file names this broker's keys.".into(),
+            )
+        }
+        Ok(_) => found(
+            State::Broken,
             "The connection file names other keys than this broker has: nobody can join with it."
-                .into()
-        },
-    );
+                .into(),
+        ),
+    }
     let now = rtk_env::SystemClock.now();
     let chain = config.state_path(&config.server.tls_cert);
     if config.acme.is_some() && !chain.try_exists()? {

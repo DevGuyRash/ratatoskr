@@ -774,6 +774,39 @@ fn a_server_moves_to_another_machine() {
 }
 
 #[test]
+fn monitoring_never_replaces_a_missing_broker_seed() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let seed = server.directory.join("broker/broker.seed");
+    std::fs::remove_file(&seed).unwrap();
+    let output = server
+        .machine
+        .command(rtkd())
+        .args(["server", "check", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!seed.try_exists().unwrap());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("broker.seed"));
+    let out = server.directory.join("local.toml");
+    let local = server
+        .machine
+        .command(rtkd())
+        .args(["server", "local-connection", "--state-dir"])
+        .arg(&server.directory)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!local.status.success());
+    assert!(!seed.try_exists().unwrap() && !out.try_exists().unwrap());
+    let config =
+        rtk_broker::BrokerConfig::load(&server.directory.join("broker/broker.toml")).unwrap();
+    assert!(rtk_broker::logged_principals(&config).is_err());
+    assert!(!seed.try_exists().unwrap());
+}
+
+#[test]
 fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     let server = Server::set_up(rtk_testkit::free_port());
     let keep = |args: &[&str]| {
