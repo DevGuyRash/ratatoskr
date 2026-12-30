@@ -788,6 +788,97 @@ impl Endpoint {
     }
 }
 
+/// A later link identifies whom to invite. It cannot change the pair's membership (§6.11).
+pub(crate) const PAIR_LINK_CONTROL: &str = "rtk-sdk.bridged-pair-link";
+
+pub(crate) fn receive_pair_link(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let crate::SpaceKind::BridgedPair {
+        bridge,
+        linked_principal: None,
+        counterpart,
+        ..
+    } = &record.policy.kind
+    else {
+        return Err(Outcome::NotAdmitted.into());
+    };
+    let linked: PrincipalId = rtk_codec::from_slice(bytes)?;
+    if *bridge != sender || linked == *bridge || linked == *counterpart {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Bridge,
+            "pair link needs the locked bridge and a distinct peer",
+            from_bridge = *bridge == sender
+        );
+        return Err(Outcome::PolicyDenied.into());
+    }
+    ctx.tx
+        .put(PAIR_LINK_CONTROL, record.space.as_bytes(), &linked)?;
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Bridge,
+        "bridge announced a direct invitation target",
+        from = false,
+        to = true,
+        membership_changed = false
+    );
+    Ok(())
+}
+
+impl Endpoint {
+    /// Enrollment suffices to open an ordinary conversation. Confirming a proposal
+    /// separately requires a separated device (§17.6, §20.1).
+    pub async fn has_enrolled_device(&self, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                return Ok(false);
+            };
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            Ok(set.active_devices().next().is_some())
+        })
+        .await
+    }
+
+    /// Queue the bridge's observation after the counterpart joined the original pair.
+    pub async fn announce_pair_link(
+        &self,
+        space: SpaceId,
+        linked: PrincipalId,
+    ) -> Result<crate::OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let crate::SpaceKind::BridgedPair {
+                bridge,
+                linked_principal: None,
+                counterpart,
+                ..
+            } = record.policy.kind
+            else {
+                return Err(Outcome::NotAdmitted.into());
+            };
+            if bridge != ctx.principal()? || linked == bridge || linked == counterpart {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: PAIR_LINK_CONTROL.into(),
+                        body: rtk_codec::to_vec(&linked)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+}
+
 /// The bridge of a bridged pair this principal is the counterpart of (PRD §6.11).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PairBridge {

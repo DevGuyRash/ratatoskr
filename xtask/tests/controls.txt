@@ -24,6 +24,7 @@ rtk-sdk.archive-request
 rtk-sdk.authority/2
 rtk-sdk.availability
 rtk-sdk.blocks/1
+rtk-sdk.bridged-pair-link
 rtk-sdk.call/1
 rtk-sdk.capability-issuer/1
 rtk-sdk.ceremony

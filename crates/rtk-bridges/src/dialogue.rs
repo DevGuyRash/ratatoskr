@@ -337,6 +337,9 @@ impl<T: PlatformTransport> Bridge<T> {
             return Ok(report);
         }
         let me = self.principal().await?;
+        if registration.is_pair().await? {
+            self.tell_pair_link(registration).await?;
+        }
         let cursor_key = key("dialogue-cursor", &config.id)?;
         let mut cursor: Seq = self.store.get(cursor_key.clone()).await?.unwrap_or(Seq(0));
         // A pass reads a bounded number of pages, so one busy space cannot hold the loop; the
@@ -1098,6 +1101,56 @@ impl<T: PlatformTransport> Bridge<T> {
         })
     }
 
+    /// The linking ceremony can finish long after an invitation was accepted. A later
+    /// service pass catches it even after restart. Never add that person to the old group.
+    async fn tell_pair_link(&self, registration: &Registration) -> Result<()> {
+        let config = registration.config();
+        let info = self
+            .endpoint
+            .space_info(config.space)
+            .await
+            .map_err(mapped)?;
+        let rtk_sdk::SpaceKind::BridgedPair {
+            platform_user,
+            counterpart,
+            linked_principal: None,
+            ..
+        } = info.kind
+        else {
+            return Ok(());
+        };
+        if !info.members.contains(&counterpart) {
+            return Ok(());
+        }
+        let Some(user) = platform_user.strip_prefix(&format!("{}/", config.namespace)) else {
+            return Err(Outcome::TargetMismatch.into());
+        };
+        let account = Account {
+            platform: config.platform,
+            workspace: config.namespace.clone(),
+            user: user.to_owned(),
+        };
+        if account.direct_target() != config.target
+            || self.pair_of(&account, counterpart).await? != Some((config.space, config.id))
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let Some(link) = self.identities().linked(&account).await? else {
+            return Ok(());
+        };
+        let told = key("pair-linked", &config.id)?;
+        if self.store.get::<PrincipalId>(told.clone()).await? == Some(link.principal) {
+            return Ok(());
+        }
+        let id = self
+            .endpoint
+            .announce_pair_link(config.space, link.principal)
+            .await
+            .map_err(mapped)?;
+        self.client.wait_accepted(id, WAIT).await.map_err(mapped)?;
+        self.store.put(told, link.principal).await
+    }
+
     /// The bridged pair between `account` and `counterpart`, once one was made.
     async fn pair_of(
         &self,
@@ -1252,7 +1305,11 @@ impl<T: PlatformTransport> Bridge<T> {
     )> {
         let link = self.identities().linked(account).await?;
         let has_device = match &link {
-            Some(link) => self.can_decide(link).await?,
+            Some(link) => self
+                .endpoint
+                .has_enrolled_device(link.principal)
+                .await
+                .map_err(mapped)?,
             None => false,
         };
         let offer = crate::identity::start_offer(link.as_ref(), has_device);

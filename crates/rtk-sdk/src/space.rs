@@ -1925,12 +1925,22 @@ impl Endpoint {
                 let record = load(ctx.tx, source)?;
                 require_sendable(&record)?;
                 let MembershipLock::BridgedPair {
-                    linked_principal: Some(linked),
+                    linked_principal,
                     counterpart,
                     ..
                 } = record.group.membership
                 else {
                     return Err(Outcome::NotAdmitted.into());
+                };
+                let linked = match linked_principal {
+                    Some(original) => original,
+                    None => ctx
+                        .tx
+                        .get::<PrincipalId>(
+                            crate::bridge_support::PAIR_LINK_CONTROL,
+                            source.as_bytes(),
+                        )?
+                        .ok_or(Outcome::NotAdmitted)?,
                 };
                 let me = ctx.principal()?;
                 let peer = if me == counterpart {
