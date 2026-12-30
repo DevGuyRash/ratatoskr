@@ -415,6 +415,51 @@ impl<T: PlatformTransport> Sender<T> {
         }
     }
 
+    async fn request_summary(
+        &self,
+        registration: &Registration,
+        aliases: &LocalAliases,
+        now: Timestamp,
+    ) -> Result<Option<Batch>> {
+        if !registration.requests_due(now).await? {
+            return Ok(None);
+        }
+        let config = registration.config();
+        let Mode::Notify { opt_ins, .. } = config.mode else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let ids = self
+            .endpoint
+            .open_notice_requests(config.space)
+            .await
+            .map_err(mapped)?;
+        let Some(&source) = ids.last() else {
+            registration.no_open_requests(now).await?;
+            return Ok(None);
+        };
+        let locator = self
+            .locator_for(registration, source, Event::Request)
+            .await?
+            .ok_or(Error(Outcome::NotVisible))?;
+        let notice = crate::notice::Notice::build(
+            aliases,
+            config.space,
+            Event::Request,
+            ids.len() as u64,
+            locator,
+            None,
+            opt_ins,
+        )
+        .map_err(mapped)?;
+        Ok(Some(Batch {
+            notice,
+            source,
+            ids,
+            started: now,
+            open_requests: true,
+        }))
+    }
+
     async fn flush(
         &self,
         registration: &Registration,
@@ -422,16 +467,22 @@ impl<T: PlatformTransport> Sender<T> {
         now: Timestamp,
         mut report: Pass,
     ) -> Result<Pass> {
-        let eligible = self
-            .endpoint
-            .eligible_notice_sources(
-                registration.pending().await?,
-                registration.config().mode.summary_interval().is_some(),
-            )
-            .await
-            .map_err(mapped)?;
-        let Some(batch) = registration.digest(aliases, &eligible, now).await? else {
-            return Ok(report);
+        let batch = if let Some(requests) = self.request_summary(registration, aliases, now).await?
+        {
+            requests
+        } else {
+            let eligible = self
+                .endpoint
+                .eligible_notice_sources(
+                    registration.pending().await?,
+                    registration.config().mode.summary_interval().is_some(),
+                )
+                .await
+                .map_err(mapped)?;
+            let Some(batch) = registration.digest(aliases, &eligible, now).await? else {
+                return Ok(report);
+            };
+            batch
         };
         if now.saturating_since(batch.started) >= rtk_types::defaults::RETRY_HORIZON {
             // Only a proven unsent batch reaches flush. Never retire an uncertain flight here.

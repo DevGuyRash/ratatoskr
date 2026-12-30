@@ -1849,6 +1849,7 @@ async fn shared_egress() {
     // What members say is not only text (§17.3 "selected messages").
     r.says("", |compose| {
         compose.payload = rtk_proto::Payload::Notice(rtk_proto::NoticePayload {
+            safety: false,
             text: "the bridge is closed".into(),
             scope: "north road".into(),
             expiry: r

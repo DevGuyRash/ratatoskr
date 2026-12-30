@@ -209,6 +209,7 @@ pub enum MessageContent {
     /// Where and until when the notice applies; the notice is the message's text. Its author had
     /// the right to post it, or to cancel the notice it names.
     Notice {
+        safety: bool,
         scope: String,
         #[schemars(with = "Via<Timestamp>")]
         expiry: Timestamp,

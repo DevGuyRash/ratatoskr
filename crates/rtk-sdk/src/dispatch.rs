@@ -1986,7 +1986,7 @@ fn evaluate_gate(
         reply,
         reply_meta,
         inherited_constraints,
-        active_notices: crate::ops::active_notices(ctx, message.space)?,
+        active_notices: crate::ops::briefing_notices(ctx, message.space)?,
         message_value: value,
     })))
 }

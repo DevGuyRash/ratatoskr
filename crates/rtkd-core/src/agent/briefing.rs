@@ -155,10 +155,14 @@ pub(crate) async fn assemble(
     let notices = endpoint.briefing_notices().await.map_err(domain)?;
     let more_notices = notices.len().saturating_sub(MAX_ITEMS);
     for (space, notice) in notices.into_iter().take(MAX_ITEMS) {
-        let own = Own::new("from ")
-            .fact(&notice.author)
-            .say(" in ")
-            .fact(&space);
+        let own = Own::new(if notice.safety {
+            "safety notice from "
+        } else {
+            "from "
+        })
+        .fact(&notice.author)
+        .say(" in ")
+        .fact(&space);
         let own = transparent
             .name(space, own)
             .await?

@@ -31995,6 +31995,10 @@
             "expiry": {
               "$ref": "#/$defs/Timestamp"
             },
+            "safety": {
+              "default": false,
+              "type": "boolean"
+            },
             "scope": {
               "type": "string"
             },

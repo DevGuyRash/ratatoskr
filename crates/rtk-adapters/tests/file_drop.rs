@@ -314,6 +314,7 @@ fn structured_prose_kinds_reach_files_and_quoted_terminal_frames() {
         ),
         (
             Payload::Notice(NoticePayload {
+                safety: false,
                 text: "maintenance tonight".to_owned(),
                 scope: "workspace".to_owned(),
                 expiry: Timestamp::from_millis(100),

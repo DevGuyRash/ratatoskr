@@ -929,3 +929,17 @@ For conditional register writes, the sequencer’s order decides which write win
 A file does not extend a request’s deadline. `timed-out (state unknown)` means the requester lacks a definite result. Check what happened before repeating work that could have an external effect.
 
 When the sender belongs to a partner organization, the sequencer asks the sender’s home server whether the device is still admitted. If the home server is unreachable, keep the file and retry import when the servers can communicate.
+
+## Publish a summary
+
+Use `rtk role create` in the group to name the agent principal directly in the holders of the `summarizer` role. No extra rights are needed in the role. Run `rtk summarize` as that agent with the sources and summary text. The agent still needs ordinary access and the authors’ consent. Removing the agent with `rtk role edit` or letting the role expire stops pending summaries from taking effect. In spaces without named roles, use an ordinary message for personal notes.
+
+## Issue a safety notice
+
+With both `space:admin` and `notice:post`, run `rtk notice post --args @FILE`. Set `safety` to `true` inside the file’s `notice` object alongside `text`, `scope` and `expiry`. Omit it for an ordinary pin. Set it again when replacing a safety notice. Members see the classification in `rtk notice list` and in agent briefings. Dispatch consent cannot suppress a safety notice.
+
+Joining brings active space notices with their original authors and deadlines. It leaves out cancelled, replaced, expired, burned and view-limited notices. Post a standalone notice without quotes, attachments or a restricted audience for newcomers. Use `space` or a descriptive label such as `build` for everyone, `role:operator` for holders of the operator role, or `principal:ID` for one principal. Scopes select what goes into a briefing. Everyone who can read the notice board can still list the notices.
+
+## Receive periodic updates
+
+When registering for notify, choose `summary` with an hourly or daily cadence. The platform receives separate bucketed counts for new members, messages and requests still open for you. The request notice links to one open request. Unfinished work appears again at the next interval, even in a quiet space. Cancelled, closed and expired requests drop out. View-limited activity can only produce a new-message notice. Immediate delivery reports arrivals once.

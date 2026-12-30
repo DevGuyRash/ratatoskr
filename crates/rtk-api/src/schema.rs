@@ -268,6 +268,8 @@ impl WireSchema for rtk_proto::ProgressPayload {
 #[allow(dead_code)]
 #[schemars(rename = "NoticePayload")]
 struct NoticePayloadSchema {
+    #[serde(default)]
+    pub safety: bool,
     pub text: String,
 
     pub scope: String,

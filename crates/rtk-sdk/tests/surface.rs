@@ -789,6 +789,7 @@ async fn a_notice_whose_views_are_counted_is_not_listed_with_its_text() {
     let mut listed = Vec::new();
     for burn in [None, Some(BurnTrigger::ViewOnce)] {
         let mut compose = w.compose(Payload::Notice(rtk_proto::NoticePayload {
+            safety: false,
             text: "the build is red".into(),
             scope: "space".into(),
             expiry: w
@@ -844,6 +845,7 @@ async fn an_edit_or_a_cancellation_of_someone_elses_message_names_nothing() {
     // A notice that names a message that is no notice cancels nothing.
     let view = w
         .shown(Payload::Notice(rtk_proto::NoticePayload {
+            safety: false,
             text: String::new(),
             scope: "space".into(),
             expiry: Timestamp::from_millis(1),

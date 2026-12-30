@@ -1829,3 +1829,33 @@ pub async fn permit_spend(
     })
     .await;
 }
+
+/// Declare the member responsible for summaries without granting any extra rights.
+pub async fn declare_summarizer(
+    owner: &Member,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    member: &Member,
+) {
+    let write = rtk_sdk::RoleWrite {
+        role: "summarizer".into(),
+        expected: rtk_types::Generation(0),
+        rights: Default::default(),
+        constraints: Default::default(),
+        holders: [member.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "produce summaries".into(),
+        stop: Default::default(),
+    };
+    let id = owner
+        .endpoint
+        .write_role(space, write, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let seq = client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+}

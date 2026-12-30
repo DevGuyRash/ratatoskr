@@ -275,6 +275,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
         (
             "notice",
             Payload::Notice(NoticePayload {
+                safety: false,
                 text: "maintenance".to_owned(),
                 scope: "space".to_owned(),
                 expiry: at(3_600_000),

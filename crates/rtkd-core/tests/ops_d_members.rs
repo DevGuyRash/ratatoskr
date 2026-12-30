@@ -729,6 +729,7 @@ async fn notice_replacement_is_active_and_another_author_cannot_replace_it() {
     let initial = NoticeRequest {
         space: team.space,
         notice: rtk_proto::NoticePayload {
+            safety: false,
             text: "first maintenance".into(),
             scope: "space".into(),
             expiry: team.pki.now().saturating_add(DurationMs::from_hours(1)),

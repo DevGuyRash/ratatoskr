@@ -432,6 +432,9 @@ pub struct ProgressPayload {
 /// `notice` (§14.7).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoticePayload {
+    /// A non-waivable safety notice from a space administrator (§12.9).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub safety: bool,
     /// The notice.
     pub text: String,
     /// Where it applies.

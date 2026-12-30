@@ -1029,40 +1029,15 @@ async fn cancel_before_resume(cancel_count: usize) {
     // snapshot. A request arrival by itself is not an activity digest item.
     let requests = [peer_request(&s).await, peer_request(&s).await];
     let now = s.world.pki.now();
-    for request in requests {
-        let message = s
-            .bob
-            .endpoint
-            .request_message(s.space, request)
-            .await
-            .unwrap();
-        let locator = rtk_bridges::notice::Locator::parse(
-            s.bob.endpoint.create_locator(message).await.unwrap(),
-        )
-        .unwrap();
-        s.registration
-            .accumulate(
-                rtk_bridges::digest::Activity {
-                    message,
-                    locator,
-                    event: rtk_bridges::notice::Event::Request,
-                    sender: None,
-                    per_principal_burn: false,
-                },
-                &rtk_delivery::NotifyAuthorization {
-                    registration: Ok(()),
-                    space_policy: Ok(()),
-                    event_opted_in: true,
-                    burn: Ok(()),
-                },
-                now,
-            )
-            .await
-            .unwrap();
-        s.registration.set_cursor(message.seq).await.unwrap();
-    }
     let time = rtk_env::ManualClock::new(now);
     let sender = s.sender(Arc::new(time.clone()));
+    assert!(
+        !sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
     time.advance(DurationMs::from_hours(1));
     rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
     let interrupted = sender.pass(&s.registration, &s.aliases).await;
@@ -1245,4 +1220,109 @@ async fn losing_the_platform_reply_retries_the_notice_and_counts_the_duplicate()
             .delivered
     );
     assert_eq!(s.fake.count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_summary_counts_only_work_still_open_and_repeats_it_until_closed() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            cadence: Cadence::Hourly,
+            choice: DigestChoice::Summary,
+        },
+        false,
+    )
+    .await;
+    let poster = &s.alice.endpoint;
+    let thread = poster.space_info(s.space).await.unwrap().main_thread;
+    let ask = async || {
+        let lifetime = DurationMs::from_hours(4);
+        let capability = poster
+            .request_capability(s.space, "send".into(), lifetime)
+            .await
+            .unwrap();
+        let (id, request) = poster
+            .request(rtk_sdk::RequestSpec {
+                space: s.space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability,
+                deadline: poster.now().saturating_add(lifetime),
+                parent: None,
+                audience: rtk_proto::Audience::Principals([s.bob.principal].into()),
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+            })
+            .await
+            .unwrap();
+        let seq = s.a.wait_accepted(id, sdk::WAIT).await.unwrap();
+        sdk::eventually(&s.bob.endpoint, || async {
+            s.bob.endpoint.space_info(s.space).await.unwrap().cursor >= seq
+        })
+        .await;
+        request
+    };
+    let cancel = async |request| {
+        let id = poster
+            .safety_control(
+                s.space,
+                rtk_delivery::SafetyCommand::Cancel {
+                    request,
+                    cleanup: Vec::new(),
+                    reason: "no longer needed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let seq = s.a.wait_accepted(id, sdk::WAIT).await.unwrap();
+        sdk::eventually(&s.bob.endpoint, || async {
+            s.bob.endpoint.space_info(s.space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+    s.peer_says("initial message").await;
+    let first = ask().await;
+    let second = ask().await;
+    let manual = rtk_env::ManualClock::new(s.world.pki.now());
+    let sender = s.sender(Arc::new(manual.clone()));
+    let pass = || sender.pass(&s.registration, &s.aliases);
+    assert!(!pass().await.unwrap().delivered);
+    cancel(first).await;
+    for n in 1..=2 {
+        manual.advance(DurationMs::from_hours(1));
+        let report = pass().await.unwrap();
+        assert!(report.delivered, "{report:?}");
+        let notices = s.notices();
+        assert_eq!(notices.len(), n * 2 - 1);
+        assert_eq!(notices.last().unwrap()["event"], "request");
+        assert_eq!(notices.last().unwrap()["count"], "1");
+        assert!(pass().await.unwrap().delivered);
+        let notices = s.notices();
+        assert_eq!(notices.len(), n * 2);
+        assert_eq!(notices.last().unwrap()["event"], "digest");
+        assert_eq!(notices.last().unwrap()["count"], "1");
+        assert!(!pass().await.unwrap().delivered);
+        s.peer_says("next interval").await;
+        assert!(!pass().await.unwrap().delivered);
+    }
+    manual.advance(DurationMs::from_hours(1));
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let interrupted = pass().await;
+    rtk_env::failpoints::remove("executor.pb2");
+    assert!(!interrupted.unwrap().delivered);
+    assert!(s.registration.flight().await.unwrap().is_some());
+    cancel(second).await;
+    // Resume the recorded attempt after backoff. No stale request count may escape,
+    // and the independent ordinary message still goes out exactly once.
+    for _ in 0..3 {
+        manual.advance(DurationMs::from_mins(3));
+        if pass().await.unwrap().delivered {
+            break;
+        }
+    }
+    assert_eq!(s.fake.count(), 5);
+    assert_eq!(s.notices()[4]["event"], "digest");
+    assert!(!pass().await.unwrap().delivered);
 }

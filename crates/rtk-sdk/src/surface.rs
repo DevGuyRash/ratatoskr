@@ -680,6 +680,7 @@ fn content(
         Payload::Notice(notice) => Content::with_text(
             notice.text,
             MessageContent::Notice {
+                safety: notice.safety,
                 scope: notice.scope,
                 expiry: notice.expiry,
                 supersedes: notice.supersedes.filter(|_| header.is_some()),

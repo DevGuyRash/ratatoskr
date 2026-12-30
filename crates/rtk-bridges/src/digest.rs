@@ -20,6 +20,7 @@ pub struct Activity {
 #[derive(Default, Serialize, Deserialize)]
 struct Pending {
     since: Option<Timestamp>,
+    requests_since: Option<Timestamp>,
     items: Vec<Item>,
 }
 #[derive(Serialize, Deserialize)]
@@ -33,7 +34,8 @@ pub struct Batch {
     pub(crate) started: Timestamp,
     pub notice: Notice,
     pub source: MessageRef,
-    ids: BTreeSet<MessageRef>,
+    pub(crate) ids: BTreeSet<MessageRef>,
+    pub(crate) open_requests: bool,
 }
 impl Batch {
     /// The activity this notice reports, for the durable in-flight record.
@@ -49,6 +51,7 @@ pub struct Flight {
     pub request: RequestId,
     pub source: MessageRef,
     ids: BTreeSet<MessageRef>,
+    pub(crate) open_requests: bool,
     pub started: Timestamp,
 }
 impl Flight {
@@ -220,6 +223,7 @@ impl Registration {
         Ok(Some(Batch {
             started: started.unwrap_or(now),
             notice,
+            open_requests: false,
             source: last.activity.message,
             ids: items.into_iter().map(|a| a.activity.message).collect(),
         }))
@@ -237,6 +241,37 @@ impl Registration {
 }
 
 impl Registration {
+    /// Requests are a snapshot at each interval, independent of message arrivals.
+    /// A nonempty interval advances atomically with the acknowledgement of its flight.
+    pub(crate) async fn requests_due(&self, now: Timestamp) -> Result<bool> {
+        let Some(interval) = self.config.mode.summary_interval() else {
+            return Ok(false);
+        };
+        let k = key("digest", &self.config.id)?;
+        self.store
+            .transaction(move |tx| {
+                let mut pending: Pending = get(tx, &k)?.unwrap_or_default();
+                if let Some(since) = pending.requests_since {
+                    return Ok(now >= since.saturating_add(interval));
+                }
+                pending.requests_since = Some(now);
+                put(tx, &k, &pending)?;
+                Ok(false)
+            })
+            .await
+    }
+
+    pub(crate) async fn no_open_requests(&self, now: Timestamp) -> Result<()> {
+        let k = key("digest", &self.config.id)?;
+        self.store
+            .transaction(move |tx| {
+                let mut pending: Pending = get(tx, &k)?.unwrap_or_default();
+                pending.requests_since = Some(now);
+                put(tx, &k, &pending)
+            })
+            .await
+    }
+
     /// Activity not yet reported, oldest first.
     pub async fn pending(&self) -> Result<Vec<MessageRef>> {
         let k = key("digest", &self.config.id)?;
@@ -264,6 +299,7 @@ impl Registration {
             request,
             source: batch.source,
             ids: batch.ids.clone(),
+            open_requests: batch.open_requests,
             started: batch.started,
         };
         self.store
@@ -299,8 +335,15 @@ impl Registration {
                     history.drain(..history.len().saturating_sub(128));
                     put(tx, &history_key, &history)?;
                     let mut p: Pending = get(tx, &digest_key)?.unwrap_or_default();
-                    p.items
-                        .retain(|a| !flight.ids.contains(&a.activity.message));
+                    if flight.open_requests {
+                        p.requests_since = Some(now);
+                    } else {
+                        p.items
+                            .retain(|a| !flight.ids.contains(&a.activity.message));
+                        if p.items.is_empty() {
+                            p.since = None;
+                        }
+                    }
                     put(tx, &digest_key, &p)?;
                 }
                 put(tx, &flight_key, &None::<Flight>)

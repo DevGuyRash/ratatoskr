@@ -1042,6 +1042,7 @@ async fn a_burned_summary_that_left_in_a_bundle_does_not_stop_its_sender() {
         let space = world.team((&alice, &a), &[(&bob, &b)]).await;
         a.refresh_authority().await.unwrap();
         b.refresh_authority().await.unwrap();
+        sdk::declare_summarizer(&alice, &a, space, &alice).await;
         let source = sent(&alice, &a, space).await;
         let within = rtk_proto::DerivativeValue::WithinSpace;
         let consent = alice.endpoint.publish_derivative_consent(space, within);

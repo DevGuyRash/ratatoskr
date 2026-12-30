@@ -195,6 +195,8 @@ impl State {
 /// committer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Handoff {
+    /// Only a commitment stays in the signed evidence after the welcome is opened.
+    notice_digest: [u8; 32],
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
@@ -585,10 +587,13 @@ fn mandatory(
     newcomer: DeviceId,
     state: State,
     roster: &[DeviceCertificate],
-) -> Result<Handoff> {
+) -> Result<(Handoff, Vec<crate::ops::StandingNotice>)> {
+    let notices = crate::ops::standing_notices(ctx, space)?;
     let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
     let mut departed = Vec::new();
-    for principal in signers(ctx, &state)?.difference(&present) {
+    let mut authors = signers(ctx, &state)?;
+    authors.extend(notices.iter().map(|notice| notice.author));
+    for principal in authors.difference(&present) {
         departed.extend(crate::facts::load(ctx.tx, *principal)?);
     }
     let labels = Some(crate::label_state::snapshot(ctx, space, roster)?);
@@ -599,17 +604,21 @@ fn mandatory(
         labels
     };
     let roots = crate::trust::rotations(ctx, roster)?;
-    Ok(Handoff {
-        space,
-        commit,
-        newcomer,
-        state,
-        departed,
-        labels,
-        roots,
-        missed: missed::stated(ctx.tx, space, u64::MAX)?,
-        hole: missed::hole(ctx.tx, space)?,
-    })
+    Ok((
+        Handoff {
+            notice_digest: rtk_proto::tagged_digest("ratatoskr.sdk.standing-notices", &notices)?,
+            space,
+            commit,
+            newcomer,
+            state,
+            departed,
+            labels,
+            roots,
+            missed: missed::stated(ctx.tx, space, u64::MAX)?,
+            hole: missed::hole(ctx.tx, space)?,
+        },
+        notices,
+    ))
 }
 
 /// Budget the signed statement's field names, Ed25519 signature, AEAD tag,
@@ -652,7 +661,7 @@ pub(crate) fn projected_size(
             asked_at: None,
         },
     );
-    let mut handoff = mandatory(ctx, space, commit, candidate.device, state, &roster)?;
+    let (mut handoff, notices) = mandatory(ctx, space, commit, candidate.device, state, &roster)?;
     if let Some(labels) = &mut handoff.labels {
         labels.admissions.insert(
             candidate.device,
@@ -672,7 +681,7 @@ pub(crate) fn projected_size(
             labels.declarations.push((commit, d.clone()));
         }
     }
-    Ok(rtk_codec::to_vec(&handoff)?.len() + SEAL_OVERHEAD)
+    Ok(rtk_codec::to_vec(&(handoff, notices))?.len() + SEAL_OVERHEAD)
 }
 
 /// The committer of the Add at `commit`, once it is applied in full: the state sealed for
@@ -687,7 +696,7 @@ pub(crate) fn handoff(
     #[cfg(feature = "test-support")]
     let state = falsified(ctx, space, state)?;
     let roster = space::roster(ctx, space)?;
-    let handoff = mandatory(ctx, space, commit, newcomer, state, &roster)?;
+    let (handoff, notices) = mandatory(ctx, space, commit, newcomer, state, &roster)?;
     #[cfg(feature = "test-support")]
     let handoff = match ctx.tx.get::<FalseState>(FALSIFIED, space.as_bytes())? {
         Some(FalseState {
@@ -702,8 +711,12 @@ pub(crate) fn handoff(
     let signed = Signed::sign(handoff, ctx.inner.keys().signing())?;
     // The key is used once: it is bound to this epoch, commit and newcomer.
     let (key, aad) = handoff_key(ctx, space, commit, newcomer)?;
-    key.seal(&AeadNonce::ZERO, &aad, &rtk_codec::to_vec(&signed)?)
-        .map_err(|_| crate::store::corrupt("state handoff seal"))
+    key.seal(
+        &AeadNonce::ZERO,
+        &aad,
+        &rtk_codec::to_vec(&(signed, notices))?,
+    )
+    .map_err(|_| crate::store::corrupt("state handoff seal"))
 }
 
 /// The principals whose signatures the documents in `state` carry.
@@ -743,11 +756,17 @@ pub(crate) fn accept(
     let opened = key
         .open(&AeadNonce::ZERO, &aad, sealed)
         .map_err(|_| Outcome::HeaderMismatch)?;
-    let signed: Signed<Handoff> = rtk_codec::from_slice(&opened)?;
+    let (signed, notices): (Signed<Handoff>, Vec<crate::ops::StandingNotice>) =
+        rtk_codec::from_slice(&opened)?;
     let handoff = signed
         .verify(committer_key)
         .map_err(|_| Outcome::HeaderMismatch)?;
-    if handoff.space != space || handoff.commit != commit || handoff.newcomer != me {
+    if handoff.notice_digest
+        != rtk_proto::tagged_digest("ratatoskr.sdk.standing-notices", &notices)?
+        || handoff.space != space
+        || handoff.commit != commit
+        || handoff.newcomer != me
+    {
         return Err(Outcome::HeaderMismatch.into());
     }
     let labels = handoff.labels.clone();
@@ -804,6 +823,7 @@ pub(crate) fn accept(
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::request_close::install(ctx.tx, space, &state.requests)?;
     install(ctx, space, &state)?;
+    crate::ops::install_notices(ctx, space, commit, &notices)?;
     crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
     for (&device, &binding) in &state.bridge_admissions {

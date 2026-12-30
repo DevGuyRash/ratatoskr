@@ -229,18 +229,19 @@ async fn inherited_restrictions_cannot_be_dropped_by_existing_or_new_children() 
 async fn ordinary_derived_messages_carry_the_lowest_input_trust_floor() {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
-    let member = Member::enroll(&pki, 883, PrincipalKind::Human).await;
+    let member = Member::enroll(&pki, 883, PrincipalKind::Agent).await;
     let space = member
         .endpoint
         .create_space(
-            pki.template(rtk_policy::SpaceTemplate::Solo),
-            SpaceKind::Solo,
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
         )
         .await
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    common::declare_summarizer(&member, &client, space, &member).await;
     let id = member
         .endpoint
         .send(Compose::new(
@@ -488,18 +489,19 @@ async fn a_burn_withholds_the_prepared_suffix_then_relinks_unaffected_text() {
 async fn burned_summaries(prepared: bool) {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
-    let mut member = Member::enroll(&pki, 1900, PrincipalKind::Human).await;
+    let mut member = Member::enroll(&pki, 1900, PrincipalKind::Agent).await;
     let space = member
         .endpoint
         .create_space(
-            pki.template(rtk_policy::SpaceTemplate::Solo),
-            SpaceKind::Solo,
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
         )
         .await
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    common::declare_summarizer(&member, &client, space, &member).await;
     let id = member
         .endpoint
         .send_text(space, thread, "retained source".into())
@@ -2685,4 +2687,169 @@ async fn the_recipient_checks_the_sequenced_request_hop_limit() {
     }
     assert!(rejected);
     source_client.close().await;
+}
+
+#[tokio::test]
+async fn only_the_named_agent_can_publish_a_summary() {
+    for kind in [PrincipalKind::Human, PrincipalKind::Agent] {
+        let pki = system_pki();
+        let broker = pki.sqlite_broker();
+        let member = Member::enroll(&pki, 1961, kind).await;
+        let endpoint = &member.endpoint;
+        let space = endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let client = BrokerClient::start(endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let sent = endpoint
+            .send_text(space, thread, "plan".into())
+            .await
+            .unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        let source = endpoint.sent_ref(sent).await.unwrap();
+        let consent = endpoint
+            .publish_derivative_consent(space, rtk_proto::DerivativeValue::WithinSpace)
+            .await
+            .unwrap();
+        client.wait_accepted(consent, WAIT).await.unwrap();
+        let draft = || endpoint.summarize(space, thread, vec![source], "plan".into());
+        assert_eq!(draft().await.unwrap_err().outcome(), Outcome::PolicyDenied);
+        common::declare_summarizer(&member, &client, space, &member).await;
+        if kind == PrincipalKind::Human {
+            assert_eq!(draft().await.unwrap_err().outcome(), Outcome::PolicyDenied);
+        } else {
+            let id = draft().await.unwrap();
+            client.wait_accepted(id, WAIT).await.unwrap();
+            let accepted = endpoint.sent_ref(id).await.unwrap();
+            assert!(
+                endpoint
+                    .body(accepted)
+                    .await
+                    .unwrap()
+                    .lineage
+                    .derived_from
+                    .contains(&source)
+            );
+        }
+        client.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_admins_can_send_safety_notices() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 1962, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, 1963, PrincipalKind::Agent).await;
+    common::introduce(&owner, &peer).await;
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = owner
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    common::join(&pki, &owner, &a, &peer, space).await;
+    let thread = owner.endpoint.space_info(space).await.unwrap().main_thread;
+    let payload: rtk_proto::NoticePayload = serde_json::from_value(serde_json::json!({
+        "text": "stop deployment", "safety": true, "scope": "space",
+        "expiry": pki.now().saturating_add(DurationMs::from_hours(1)), "supersedes": null
+    }))
+    .unwrap();
+    let compose = || Compose::new(space, thread, Payload::Notice(payload.clone()));
+    assert_eq!(
+        peer.endpoint.send(compose()).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = owner.endpoint.send(compose()).await.unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&peer.endpoint, || async {
+        peer.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let notices = peer.endpoint.briefing_notices().await.unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].1.text, "stop deployment");
+    let body = peer.endpoint.body(notices[0].1.message).await.unwrap();
+    let Payload::Notice(received) = body.payload else {
+        panic!("notice")
+    };
+    assert_eq!(serde_json::to_value(received).unwrap()["safety"], true);
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joining_brings_only_live_notices_and_briefings_follow_scope() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 1964, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, 1965, PrincipalKind::Human).await;
+    common::introduce(&owner, &peer).await;
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = owner
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let thread = owner.endpoint.space_info(space).await.unwrap().main_thread;
+    let expiry = pki.now().saturating_add(DurationMs::from_hours(1));
+    let post = async |text: &str, scope: &str| {
+        let id = owner
+            .endpoint
+            .post_notice(space, thread, text.into(), scope.into(), expiry)
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        owner.endpoint.sent_ref(id).await.unwrap()
+    };
+    let old = post("old", "space").await;
+    let replacement = owner
+        .endpoint
+        .post_notice_superseding(space, thread, "freeze".into(), "space".into(), expiry, old)
+        .await
+        .unwrap();
+    a.wait_accepted(replacement, WAIT).await.unwrap();
+    let current = owner.endpoint.sent_ref(replacement).await.unwrap();
+    post("operators", "role:operator").await;
+    post("personal", &format!("principal:{}", peer.principal)).await;
+    common::join(&pki, &owner, &a, &peer, space).await;
+    assert_eq!(peer.endpoint.notices(space).await.unwrap().len(), 3);
+    assert!(peer.endpoint.body(old).await.is_err());
+    let briefing = peer.endpoint.briefing_notices().await.unwrap();
+    assert_eq!(
+        briefing
+            .iter()
+            .map(|(_, item)| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["freeze", "personal"]
+    );
+    assert_eq!(briefing[0].1.message, current);
+    let cancel = owner.endpoint.cancel_notice(current, thread).await.unwrap();
+    let seq = a.wait_accepted(cancel, WAIT).await.unwrap();
+    common::eventually(&peer.endpoint, || async {
+        peer.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let remaining = peer.endpoint.briefing_notices().await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].1.text, "personal");
+    a.close().await;
+    b.close().await;
 }

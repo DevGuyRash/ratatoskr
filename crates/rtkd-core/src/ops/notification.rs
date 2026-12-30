@@ -208,31 +208,9 @@ pub(super) async fn dispatch(
             let info = endpoint.space_info(input.space).await.map_err(domain)?;
             queued(
                 operation,
-                match input.notice.supersedes {
-                    Some(supersedes) => {
-                        endpoint
-                            .post_notice_superseding(
-                                input.space,
-                                info.main_thread,
-                                input.notice.text,
-                                input.notice.scope,
-                                input.notice.expiry,
-                                supersedes,
-                            )
-                            .await
-                    }
-                    None => {
-                        endpoint
-                            .post_notice(
-                                input.space,
-                                info.main_thread,
-                                input.notice.text,
-                                input.notice.scope,
-                                input.notice.expiry,
-                            )
-                            .await
-                    }
-                },
+                endpoint
+                    .post_notice_payload(input.space, info.main_thread, input.notice)
+                    .await,
                 &context,
             )
             .await

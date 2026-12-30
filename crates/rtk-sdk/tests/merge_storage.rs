@@ -12,18 +12,19 @@ use rtk_types::{DurationMs, MessageRef, SpaceId, ThreadId};
 async fn source(seed: u64) -> (Pki, Member, SpaceId, ThreadId, MessageRef) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    let member = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let member = Member::enroll(&pki, seed, PrincipalKind::Agent).await;
     let space = member
         .endpoint
         .create_space(
-            pki.template(rtk_policy::SpaceTemplate::Solo),
-            SpaceKind::Solo,
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
         )
         .await
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    common::declare_summarizer(&member, &client, space, &member).await;
     let id = member
         .endpoint
         .send_text(space, thread, "retained source".into())

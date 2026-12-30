@@ -987,6 +987,17 @@ pub(crate) fn check_mechanisms(
     payload: &Payload,
     refs: &[Locator],
 ) -> Result<()> {
+    if let Payload::Notice(notice) = payload
+        && notice.safety
+        && !crate::ops::may_post(&record.policy, ctx.principal()?, notice, ctx.now)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == crate::SUMMARY_CONTROL)
+        && !crate::summary::declared(ctx, &record.policy, ctx.principal()?, ctx.now)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
         && name == crate::reputation::SHARED_CONTROL
     {
