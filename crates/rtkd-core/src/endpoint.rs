@@ -7,9 +7,7 @@
 #![cfg(any(unix, windows))]
 
 use crate::{Error, Result};
-use rtk_crypto::{
-    ComputePool, FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, OsRng, SigningKey, Unlock,
-};
+use rtk_crypto::{ComputePool, FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey};
 use rtk_env::Clock;
 use rtk_identity::{
     EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
@@ -1808,7 +1806,7 @@ impl EndpointRuntime {
     /// its identity are gone it is `not-found`, and never enrolled as somebody new.
     pub async fn reopen_agent(state_dir: &Path, owner: &Self) -> Result<Self> {
         let gone = || Error::refused(Outcome::NotFound, "agent identity is missing");
-        for file in ["endpoint/machine.key", "endpoint/keys.rce", "endpoint.db"] {
+        for file in ["endpoint/keys.rce", "endpoint.db"] {
             if !state_dir.join(file).try_exists()? {
                 return Err(gone());
             }
@@ -2643,20 +2641,12 @@ const KEY_STORE: &str = "this installation's key store";
 const BROKER_KEYS: &str = "the keys of this installation's own broker";
 const RECORDS: &str = "this installation's records";
 
-fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
+pub(crate) fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
     let key_dir = state_dir.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&key_dir)?;
-    let machine = MachineId::detect().map_err(opening("this machine's identity"))?;
-    let machine_key = MachineKey::load_or_create(&key_dir.join("machine.key"))
-        .map_err(opening("this machine's key"))?;
-    let key_file = key_dir.join("keys.rce");
-    let unlock = Unlock::MachineKey(&machine_key);
-    let keystore = if key_file.exists() {
-        FileKeyStore::open(&key_file, unlock, &machine)
-    } else {
-        FileKeyStore::create(&key_file, unlock, Default::default(), &machine)
-    };
-    Ok(Arc::new(keystore.map_err(opening(KEY_STORE))?))
+    FileKeyStore::open_device(&key_dir.join("keys.rce"))
+        .map(Arc::new)
+        .map_err(opening(KEY_STORE))
 }
 
 async fn open_endpoint(

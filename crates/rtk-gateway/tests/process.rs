@@ -2388,3 +2388,53 @@ fn undeclared_binary_refuses_before_listening() {
         Some((error["outcome"].clone(), error["reason"].clone()))
     );
 }
+
+#[tokio::test]
+async fn gateway_declaration_reopens_the_same_passphrase_protected_device() {
+    let place = rtk_testkit::private_tempdir().unwrap();
+    let dir = place.path();
+    let connection = sdk::system_pki().connection(
+        "127.0.0.1:9443".parse().unwrap(),
+        rtk_testkit::TestCa::new().cert_der().to_vec(),
+    );
+    std::fs::write(dir.join("connection.toml"), connection.to_toml().unwrap()).unwrap();
+    let config = dir.join("config.json");
+    let state = dir.join("state");
+    json(
+        &config,
+        &serde_json::json!({
+            "state":state, "listen":"127.0.0.1:8443","origin":"https://localhost:8443",
+            "tls_certificate":dir.join("server.crt"), "tls_key":dir.join("server.key"),
+            "connection":dir.join("connection.toml")
+        }),
+    );
+    let path = dir.join("passphrase");
+    let phrase = rtk_crypto::Passphrase::generate(&mut rtk_crypto::OsRng, 96).unwrap();
+    private(&path, phrase.expose_secret().as_bytes());
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"));
+    command
+        .arg("declare")
+        .arg(config)
+        .args(["gateway test operator", "gateway account"])
+        .env("RTK_DEVICE_PASSPHRASE_FILE", &path);
+    let first = command.output().await.unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(!state.join("endpoint-keys/machine.key").exists());
+    command.env_remove("RTK_DEVICE_PASSPHRASE_FILE");
+    assert!(!command.output().await.unwrap().status.success());
+    let again = command
+        .env("RTK_DEVICE_PASSPHRASE_FILE", &path)
+        .output()
+        .await
+        .unwrap();
+    assert!(again.status.success());
+    let device = |bytes: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["device"].clone()
+    };
+    assert!(device(&first.stdout).is_string());
+    assert_eq!(device(&first.stdout), device(&again.stdout));
+}

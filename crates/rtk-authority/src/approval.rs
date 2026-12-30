@@ -23,6 +23,19 @@ pub struct ProvisionApprovalKey {
     pub operator_separation: rtk_types::ControllerSeparation,
     pub keys_on_agent_host: bool,
 }
+/// The approval service's non-exporting controller (§25 F1). The service supplies
+/// only the closed statement after checking policy and any required ceremonies.
+pub trait ApprovalSigner: Send + Sync {
+    fn public_key(&self, principal: PrincipalId) -> Result<VerifyingKey>;
+    fn sign(&self, statement: &ControllerStatement) -> Result<rtk_crypto::Signature>;
+}
+
+pub(crate) enum ApprovalSource {
+    Unconfigured,
+    SeparateService,
+    External(std::sync::Arc<dyn ApprovalSigner>),
+}
+
 pub fn approval_key_name(principal: PrincipalId) -> String {
     format!("rtk-authority.approval.{principal}")
 }
@@ -146,6 +159,26 @@ pub fn render_approval(statement: &ControllerStatement) -> Result<String> {
 }
 
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
+    /// Use the external signer for all agents. Errors never select the local store.
+    pub fn with_approval_signer(mut self, signer: impl ApprovalSigner + 'static) -> Self {
+        self.approval_signer = ApprovalSource::External(std::sync::Arc::new(signer));
+        self
+    }
+
+    /// Explicit §12.9 deployment on a separate service without hardware custody.
+    pub fn with_separate_approval_service(mut self) -> Self {
+        self.approval_signer = ApprovalSource::SeparateService;
+        self
+    }
+
+    fn signer(&self) -> Result<Option<std::sync::Arc<dyn ApprovalSigner>>> {
+        match &self.approval_signer {
+            ApprovalSource::Unconfigured => Err(Error::Refused(Outcome::CapabilityAbsent)),
+            ApprovalSource::SeparateService => Ok(None),
+            ApprovalSource::External(signer) => Ok(Some(signer.clone())),
+        }
+    }
+
     pub async fn provision_approval_key(
         &self,
         command: Signed<OperatorCommand<ProvisionApprovalKey>>,
@@ -177,6 +210,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
+        let principal = request.principal;
+        let previous: Option<VerifyingKey> = self.db.read(key("approval-key", &principal)?).await?;
+        let signer = self.signer()?;
         let keys = self.keys.clone();
         let name = approval_key_name(request.principal);
         let mut seed = zeroize::Zeroizing::new([0; 32]);
@@ -185,17 +221,36 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let public = self
             .compute
             .submit(move || -> Result<_> {
+                if let Some(signer) = signer {
+                    return signer.public_key(principal);
+                }
                 if let Some(key) = keys.signing_key(&name)? {
                     if key.class() != KeyClass::Controller {
                         return Err(denied());
                     }
                     return Ok(key.verifying_key());
                 }
+                if previous.is_some() {
+                    return Err(missing());
+                }
                 let key = SigningKey::generate(&mut rng, KeyClass::Controller);
                 keys.put_signing_key(&name, &key)?;
                 Ok(key.verifying_key())
             })?
             .await??;
+        if previous.is_some_and(|held| held != public) {
+            return Err(denied());
+        }
+        let owner = key("approval-key-owner", &public)?;
+        if self
+            .db
+            .read::<PrincipalId>(owner)
+            .await?
+            .is_some_and(|held| held != principal)
+        {
+            return Err(denied());
+        }
+        tx.changes.push(self.db.change(owner, &principal).await?);
         let operator_key = operator
             .enrollment
             .credential
@@ -594,18 +649,26 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         let keys = self.keys.clone();
-        let name = approval_key_name(principal);
+        let signer = self.signer()?;
         let mut signed = request.statement;
         signed = self
             .compute
             .submit(move || -> Result<_> {
-                let key = keys.signing_key(&name)?.ok_or_else(missing)?;
-                let addition =
-                    SignedControllerStatement::sign_ed25519(signed.statement.clone(), &[&key])?;
+                let closed = signed.statement.closed();
+                let class = closed.statement_class();
+                let signature = match signer {
+                    Some(signer) => signer.sign(&closed)?,
+                    None => keys
+                        .signing_key(&approval_key_name(principal))?
+                        .ok_or_else(missing)?
+                        .sign(class, &*closed)?,
+                };
+                service_key.verify(class, &*closed, &signature)?;
+                let id = rtk_proto::KeyMaterial::Ed25519(service_key).id()?;
+                signed.signatures.retain(|(existing, _)| *existing != id);
                 signed
                     .signatures
-                    .retain(|(id, _)| *id != addition.signatures[0].0);
-                signed.signatures.extend(addition.signatures);
+                    .push((id, rtk_proto::ControllerSignature::Ed25519(signature)));
                 Ok(signed)
             })?
             .await??;

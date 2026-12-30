@@ -6,6 +6,32 @@ This guide takes one server and some other machines to people and agents who wri
 
 Three roles take part. The **operator** runs the server and decides who belongs to the organization. **People** use computers of their own. **Agents** run on any joined machine. The server orders and stores messages. In a sealed space it cannot read them, but it sees who writes to whom and when.
 
+## Protect device keys on disk
+
+These settings apply to `rtkd` and `rtk-gateway`. For the gateway use `endpoint-keys` wherever this section says `endpoint`, starting with `rtk-gateway declare`. Its separate custodian has its own key store.
+
+On Linux with `/dev/tpmrm0`, a new endpoint by default uses `/usr/bin/systemd-creds` to seal a random wrapping secret to TPM 2.0. It keeps only the encrypted credential in `endpoint/device.cred`. Check the service account can use the TPM before enrollment. Losing access to the original TPM or its policy can prevent unlocking, including after moving a server backup. Keep recovery material separately.
+
+For independent rollback detection, have the administrator allocate and initialize a dedicated TPM NV counter for each endpoint before enrollment. Give the service account access through the resource manager and use index authorization with empty auth for read and increment. Protect owner authorization and restrict device access. Put the hexadecimal index handle on one line in the owner-only file `endpoint/tpm-counter` inside the private endpoint directory. Install `tpm2_nvread` and `tpm2_nvincrement` under `/usr/bin`. Never share or reset an index. The encrypted credential binds its name to the index. Startup checks it even if the whole state directory came from an older snapshot. Without this index the local generation check uses the encrypted file counter and broker and peer evidence.
+
+On Windows a new endpoint protects its machine key under the current account with DPAPI. On macOS or Linux you can set `RTK_DEVICE_KEYRING` to a previously provisioned item name. Store 32 random bytes encoded as 64 hexadecimal characters in a macOS Keychain generic password with service `ratatoskr-device` and that account name, or a Linux Secret Service item with attribute `ratatoskr-device` set to that name. Linux needs `/usr/bin/secret-tool` and the user's unlocked collection. Keep the same setting for every start. Provider failure stops opening the device. These methods protect the wrapping key at rest. Signing still runs in process memory.
+
+On Unix without a selected provider or usable TPM device node, the default machine key is a private file beside the encrypted file. To keep the unlock secret separate, choose a passphrase before creation.
+
+## Unlock a device with a passphrase
+
+Before the first start or enrollment, set `RTK_DEVICE_PASSPHRASE_FILE` to the absolute path of an owner-only file (0600 on Unix) supplied by a password manager or mounted separately from the state directory and its backups. Use one nonempty UTF-8 line, at most 4096 bytes including an optional newline. Anyone who obtains the wrapped object can guess it offline. Use a randomly generated passphrase with at least 96 bits of entropy and keep an independent recovery copy.
+
+Supply the same path setting whenever you open that device, including `rtkd run`, stopped-device commands and server restore. The setting applies to every endpoint the process opens, including its agents. Each encrypted file has its own Argon2id salt and recorded parameters. No endpoint machine key is written in this mode. A missing or incorrect passphrase stops startup. Changing the setting does not convert existing files. This protects endpoint keys only. Broker and custodian storage have separate protection.
+
+## Provision the approval service for an org-managed agent
+
+Run the authority separately from the agent. For the default controller set, configure the authority account’s `/usr/bin/openssl` (OpenSSL 3) with the `pkcs11` provider and the HSM vendor’s driver. Configure token login there using a protected PIN source. Keep the token and provider configuration out of the agent’s reach. The authority uses `/dev/stdin` for seekable input when signing.
+
+After allocating the agent principal and before requesting its approval key, generate a non-extractable Ed25519 signing key inside the HSM. Give its private object the unique label `rtk-ORG-PRINCIPAL`, replacing both identifiers with their bare base32 text (omit the type and colon). Make the public half available to the provider. Use a distinct key for each agent. The service checks the returned Ed25519 signature against the enrolled public key before journaling it. A missing provider or key returns `target-unavailable`. The operator must verify the token’s hardware origin and non-extractability.
+
+A separate service deployment without hardware can explicitly select software storage by writing the single line `separate-service` with a final newline to the owner-only file `authority/approval-store` before startup. This deployment relies on host separation for CC-1 and does not provide HSM custody. Neither mode automatically switches to the other or replaces an enrolled public key.
+
 ## Set up the server
 
 Give the server an account and a directory of its own. As an administrator on Linux, with `rtk` and `rtkd` built with `--release`:
