@@ -16,6 +16,8 @@ use rtk_ipc::{ClientToken, TokenRegistry};
 use rtk_secrets::custody::Conformance;
 use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
+#[cfg(all(target_os = "linux", any(feature = "notify", feature = "egress-proxy")))]
+pub(crate) mod control;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod service;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -674,6 +676,8 @@ enum Command {
     },
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
     Proxy(crate::secret_proxy::ProxyRequest),
+    #[cfg(all(target_os = "linux", feature = "notify"))]
+    Veiled(Box<rtk_custodian::protocol::UseCall>),
     /// Provisioning is separate from signing a rotation. An installed
     /// custodian requires independent evidence of the current certificate.
     Provision {
@@ -1127,28 +1131,43 @@ impl CustodianPeer {
         listener: std::net::TcpListener,
         output: std::os::unix::net::UnixStream,
     ) -> Result<crate::secret_proxy::ProxyConnection> {
+        let (socket, token) = self.control(Command::Proxy(request)).await?;
+        crate::secret_proxy::ProxyConnection::connect(&socket, self.uid(), token, listener, output)
+            .await
+    }
+
+    #[cfg(all(target_os = "linux", any(feature = "notify", feature = "egress-proxy")))]
+    async fn control(&self, command: Command) -> Result<(PathBuf, ClientToken)> {
         let mut seed = Zeroizing::new([0; 32]);
         rand_core::OsRng
             .try_fill_bytes(&mut *seed)
-            .map_err(|_| Error::refused(Outcome::Failed, "proxy entropy"))?;
+            .map_err(|_| Error::refused(Outcome::Failed, "session entropy"))?;
         let (_, token) = token_from_entropy(seed.clone())?;
         // The frame ends with the raw seed, so it is zeroized wherever it is dropped.
-        let mut bytes = Zeroizing::new(encode(&Command::Proxy(request))?);
+        let mut bytes = Zeroizing::new(encode(&command)?);
         bytes.extend_from_slice(&*seed);
         match decode(&self.command(std::mem::take(&mut *bytes)).await?)? {
-            Answer::Creator(socket) => {
-                crate::secret_proxy::ProxyConnection::connect(
-                    &socket,
-                    self.uid(),
-                    token,
-                    listener,
-                    output,
-                )
-                .await
-            }
-            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian proxy")),
-            _ => Err(Error::malformed("custodian proxy reply")),
+            Answer::Creator(socket) => Ok((socket, token)),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian session")),
+            _ => Err(Error::malformed("custodian session reply")),
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "notify"))]
+    pub(crate) async fn veiled(
+        &self,
+        call: rtk_custodian::protocol::UseCall,
+        gate: control::Gate<'_>,
+    ) -> Result<GateAnswer> {
+        let (socket, token) = self.control(Command::Veiled(Box::new(call))).await?;
+        let mut stream = control::connect(&socket, self.uid(), token).await?;
+        control::receive(
+            &mut stream,
+            rtk_custodian::cells::VEILED_USE_WAIT,
+            Some(gate),
+        )
+        .await
+        .map(GateAnswer::Use)
     }
     /// Whether this custodian takes on the keys and secrets of a backup, for the caller of this
     /// daemon's API. An installed one does not: whoever asks may be an agent of the operator's
@@ -2158,6 +2177,43 @@ impl Calls {
     ) -> Result<Answer> {
         let room = self.sessions.len() < MAX_CREATORS;
         Ok(match command {
+            #[cfg(all(target_os = "linux", feature = "notify"))]
+            Ok(Command::Veiled(call)) => {
+                if !room {
+                    return Ok(Answer::Refused(Outcome::Overloaded));
+                }
+                let (tokens, _) = token_from_entropy(seed)?;
+                let directory = tempfile::Builder::new()
+                    .prefix("cell-")
+                    .tempdir_in(&self.runtime_directory)?;
+                let socket = directory.path().join("control.sock");
+                let listener = rtk_ipc::UnixPeerListener::bind(&socket, self.gate_uid).await?;
+                let custodian = self.custodian.clone();
+                let cancel = self.cancellation.child_token();
+                self.session(async move {
+                    let work = async {
+                        let mut stream = control::accept(&listener, &tokens).await?;
+                        let (gate, ready) = oneshot::channel();
+                        control::complete(
+                            &mut stream,
+                            Some(ready),
+                            custodian.use_with_gate(*call, gate),
+                        )
+                        .await
+                    };
+                    // A disconnect ends only this session. The use task still
+                    // owns any admitted call until its scheduled release.
+                    tokio::select! {
+                        () = cancel.cancelled() => {},
+                        result = work => if let Err(error) = result {
+                            tracing::debug!(%error, "veiled session ended early");
+                        },
+                    }
+                    drop(directory);
+                    Ok(())
+                });
+                Answer::Creator(socket)
+            }
             #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
             Ok(Command::Proxy(request)) if room => {
                 let (tokens, _) = token_from_entropy(seed)?;
