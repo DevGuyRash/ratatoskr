@@ -82,19 +82,20 @@ fn host(arguments: &[&str]) {
         .unwrap();
     let bin = work.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
+    // The installed gateway's custodian runs in rtkd. Its cancellation uses the CI adapter.
+    let daemon = rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["adapter-ci"]);
+    // The proof names the `rtkd` it ran, and release signers take it for exactly those bytes.
+    if std::env::var_os("RTK_GUEST_SHORT_RTKD").is_none() {
+        std::fs::copy(daemon, bin.join("rtkd")).unwrap();
+    } else {
+        stage(&daemon, &bin.join("rtkd"));
+    }
     for (package, name) in [
-        ("rtkd", "rtkd"),
         ("rtk-cli", "rtk"),
         ("rtk-gateway", "rtk-gateway"),
         ("rtk-broker", "rtk-broker"),
     ] {
-        let (built, to) = (rtk_testkit::bin_path(package, name), bin.join(name));
-        // The proof names the `rtkd` it ran, and release signers take it for exactly those bytes.
-        if name == "rtkd" && std::env::var_os("RTK_GUEST_SHORT_RTKD").is_none() {
-            std::fs::copy(&built, &to).unwrap();
-        } else {
-            stage(&built, &to);
-        }
+        stage(&rtk_testkit::bin_path(package, name), &bin.join(name));
     }
     stage(&std::env::current_exe().unwrap(), &bin.join("program"));
     // The veiled cell's init ships beside `rtkd` (§7.11).

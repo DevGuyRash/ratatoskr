@@ -633,6 +633,8 @@ pub fn guest() {
         for unit in [
             "rtkd-custodian",
             "rtkd-run",
+            "rtkd-custodian-gateway",
+            "rtkd-gateway",
             "rtkd-custodian-bridge-slack",
             "rtkd-bridge-slack",
             "rtkd-custodian-bridge-discord",
@@ -1486,7 +1488,16 @@ async fn upgrades(world: &World, report: &mut Report) {
     use_once();
 
     // ---- Upgrades ----
-    let next = env.path("rtkd-next");
+    // Keep the candidate on the host-backed share and compare files in chunks.
+    // The guest's root is tmpfs and rollback itself needs both versions there.
+    let check_installed = |expected: &Path| {
+        must(
+            Command::new("/usr/bin/cmp")
+                .arg("/opt/ratatoskr/rtkd")
+                .arg(expected),
+        );
+    };
+    let next = Path::new(PROOF).join("rtkd-next");
     fs::copy(rtkd, &next).unwrap();
     fs::OpenOptions::new()
         .append(true)
@@ -1507,7 +1518,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     // A version that opens the service's own store and then fails on that of an agent it made has
     // served nobody: the previous one comes back, with the stores it left.
     let minted = must(as_user(OPERATOR, program("rtkd")).args(["token", "--service", "endpoint"]));
-    let before = fs::read("/opt/ratatoskr/rtkd").unwrap();
+    check_installed(rtkd);
     let only_new = Path::new("/etc/systemd/system/rtkd-run.service.d");
     fs::create_dir_all(only_new).unwrap();
     fs::write(
@@ -1525,7 +1536,7 @@ async fn upgrades(world: &World, report: &mut Report) {
             .contains("the previous version is installed again"),
         "{failed}"
     );
-    assert_eq!(fs::read("/opt/ratatoskr/rtkd").unwrap(), before);
+    check_installed(rtkd);
     earns_sc2("endpoint");
     use_once();
     // The agent the service made is there too, with the credential it had.
@@ -1533,10 +1544,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     fs::remove_dir_all(only_new).unwrap();
     systemctl(&["daemon-reload"]);
     installed(&release.options(&next, true));
-    assert_eq!(
-        fs::read("/opt/ratatoskr/rtkd").unwrap(),
-        fs::read(&next).unwrap()
-    );
+    check_installed(&next);
     assert!(!Path::new("/opt/ratatoskr/rtkd.previous").exists());
     earns_sc2("endpoint");
     earns_sc2("bridge-slack");
@@ -1557,10 +1565,7 @@ async fn upgrades(world: &World, report: &mut Report) {
             .contains("previous version"),
         "{failed}"
     );
-    assert_eq!(
-        fs::read("/opt/ratatoskr/rtkd").unwrap(),
-        fs::read(&next).unwrap()
-    );
+    check_installed(&next);
     for service in ["endpoint", "bridge-slack"] {
         earns_sc2(service);
         refused(
@@ -1640,7 +1645,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     // passes for a person's either.
     let invitation = result(as_agent(&minted, &["enroll".into(), "--add-device".into()]));
     let device = machine("minted", OPERATOR, Service::Endpoint);
-    let answer = device.join(&env.path("rtkd-next"), &invitation);
+    let answer = device.join(&next, &invitation);
     refused(&as_agent(&minted, &answer), "separation-required");
     report.step("the operator mints an agent its own credential, and another user cannot; the agent cannot admit a device of its own");
 }
