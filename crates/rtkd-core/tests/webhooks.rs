@@ -1,4 +1,5 @@
 #![cfg(all(unix, feature = "notify"))]
+#![recursion_limit = "256"]
 //! Ping, egress and ingest webhooks through members' running daemons and a real broker (PRD §17.3,
 //! §25 C1 and E4): registration and its approval, the origin challenge, signed delivery to a sink
 //! that also fails, limits and loses its answers, key rotation, redrive, removal, and events a
