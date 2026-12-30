@@ -931,16 +931,16 @@ pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
     match find(tx, record.space)? {
         Some(old) if old.policy.generation == record.policy.generation => {}
         old => {
+            // A linked device can restore history before its very first Welcome (§7.9).
+            let rules = &record.policy.tightenings;
+            let known = old.as_ref().map_or(0, |r| r.policy.tightenings.len());
+            if let Some(added) = rules.get(known..).filter(|rules| !rules.is_empty()) {
+                crate::backup::tighten(tx, record.space, added)?;
+            }
             if let Some(old) = old {
                 retention_notice(tx, record.space, &old.policy, &record.policy)?;
-                for rule in record
-                    .policy
-                    .tightenings
-                    .iter()
-                    .skip(old.policy.tightenings.len())
-                {
+                for rule in rules.iter().skip(known) {
                     crate::dispatch::schedule_tightening(tx, record.space, *rule)?;
-                    crate::backup::tighten(tx, record.space, *rule)?;
                 }
                 if old.policy.retention_floor != record.policy.retention_floor
                     || old.policy.retention_ceiling != record.policy.retention_ceiling

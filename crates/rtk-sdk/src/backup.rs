@@ -668,16 +668,13 @@ const HISTORY: &str = "backup-history";
 pub(crate) fn tighten(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
-    rule: rtk_retention::policy::Tightening,
+    rules: &[rtk_retention::policy::Tightening],
 ) -> Result<()> {
     for (key, (_, header, annotation)) in
         tx.scan::<(Timestamp, SignedHeader, SignedAnnotation)>(HISTORY, space.as_bytes())?
     {
         let seq = annotation.statement.seq;
-        if seq > rule.through {
-            break;
-        }
-        if !rtk_retention::policy::timed_class(&[rule], seq, &header.statement)
+        if !rtk_retention::policy::timed_class(rules, seq, &header.statement)
             .triggers
             .is_none()
         {
