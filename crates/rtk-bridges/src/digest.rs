@@ -26,8 +26,10 @@ struct Pending {
 struct Item {
     activity: Activity,
     count: u64,
+    started: Option<Timestamp>,
 }
 pub struct Batch {
+    pub(crate) started: Timestamp,
     pub notice: Notice,
     pub source: MessageRef,
     ids: BTreeSet<MessageRef>,
@@ -123,7 +125,11 @@ impl Registration {
                     return Ok(Accumulation::Full);
                 }
                 p.since.get_or_insert(now);
-                p.items.push(Item { activity, count });
+                p.items.push(Item {
+                    activity,
+                    count,
+                    started: None,
+                });
                 put(tx, &k, &p)?;
                 Ok(Accumulation::Added)
             })
@@ -169,7 +175,16 @@ impl Registration {
         {
             return Ok(None);
         }
-        let items: Vec<_> = p.items.iter().collect();
+        // New arrivals must never inherit a previous refusal or renew its horizon.
+        let Some(first) = p.items.first() else {
+            return Ok(None);
+        };
+        let started = first.started;
+        let items: Vec<_> = p
+            .items
+            .iter()
+            .filter(|item| item.started == started)
+            .collect();
         let Some(last) = items.last() else {
             return Ok(None);
         };
@@ -196,6 +211,7 @@ impl Registration {
         )
         .map_err(crate::error::mapped)?;
         Ok(Some(Batch {
+            started: started.unwrap_or(now),
             notice,
             source: last.activity.message,
             ids: items.into_iter().map(|a| a.activity.message).collect(),
@@ -235,18 +251,27 @@ impl Registration {
         request: RequestId,
         now: Timestamp,
     ) -> Result<()> {
+        let _admit = self.admit(now).await?;
         let k = key("notify-flight", &self.config.id)?;
+        let digest = key("digest", &self.config.id)?;
         let flight = Flight {
             request,
             source: batch.source,
             ids: batch.ids.clone(),
-            started: now,
+            started: batch.started,
         };
         self.store
             .transaction(move |tx| {
                 if get::<Option<Flight>>(tx, &k)?.flatten().is_some() {
                     return Err(Outcome::CasConflict.into());
                 }
+                let mut pending: Pending = get(tx, &digest)?.unwrap_or_default();
+                for item in &mut pending.items {
+                    if flight.ids.contains(&item.activity.message) {
+                        item.started.get_or_insert(flight.started);
+                    }
+                }
+                put(tx, &digest, &pending)?;
                 put(tx, &k, &Some(flight))
             })
             .await

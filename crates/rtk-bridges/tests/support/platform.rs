@@ -190,6 +190,8 @@ impl PlatformTransport for FakeTransport {
         };
         if response.status.is_success() {
             rtk_sdk::CallResult::Done(observed)
+        } else if response.status == http::StatusCode::FORBIDDEN {
+            rtk_sdk::CallResult::Refused(observed)
         } else {
             rtk_sdk::CallResult::Ambiguous(observed)
         }

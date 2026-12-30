@@ -158,7 +158,7 @@ impl Scenario {
                 namespace: namespace.into(),
                 target: target.into(),
                 placement: rtk_labels::inventory::Placement::EndpointLocal,
-                expires: now.saturating_add(DurationMs::from_hours(4)),
+                expires: now.saturating_add(DurationMs::from_days(2)),
             },
             RegistrationChecks {
                 caller: bob.principal,
@@ -807,4 +807,33 @@ async fn each_new_principal_between_registration_and_the_first_scan_counts() {
             .observed,
         0
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_platform_refusal_does_not_renew_the_original_retry_horizon() {
+    let _serial = SERIAL.lock().await;
+    let mut s = Scenario::new(immediate(), true).await;
+    s.fake = HttpsFake::with(&s.transport_ca, Arc::new(|_, _| (403, Vec::new()))).await;
+    s.peer_says("long lived").await;
+    let time = rtk_env::ManualClock::new(s.world.pki.now());
+    for _ in 0..2 {
+        let pass = s
+            .sender(Arc::new(time.clone()))
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap();
+        assert_eq!(pass.deferred, Some(rtk_types::Outcome::Failed));
+        time.advance(DurationMs::from_mins(1));
+    }
+    assert_eq!(s.fake.count(), 2);
+    time.advance(DurationMs::from_hours(24));
+    let expired = s
+        .sender(Arc::new(time))
+        .pass(&s.registration, &s.aliases)
+        .await
+        .unwrap();
+    assert_eq!(expired.deferred, Some(rtk_types::Outcome::TimedOut));
+    assert!(s.registration.pending().await.unwrap().is_empty());
+    assert_eq!(s.fake.count(), 2);
+    assert!(s.registration.delivered_notices().await.unwrap().is_empty());
 }

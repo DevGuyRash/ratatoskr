@@ -15,7 +15,7 @@ use rtk_delivery::{NotifyAuthorization, OutboundKind};
 use rtk_proto::{AuthorityEvent, RegistrationKind};
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, Endpoint};
 use rtk_types::{
-    DurationMs, Generation, Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
+    Generation, Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
 };
 use rtk_webhooks::workers::Workers;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -23,10 +23,6 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 const WAIT: Duration = Duration::from_secs(30);
 /// Most activity rows one pass will absorb; the cursor resumes where it stopped.
 const SCAN_LIMIT: usize = 256;
-/// Backoff after a definite refusal: doubles from this to [`MAX_BACKOFF`].
-const MIN_BACKOFF: DurationMs = DurationMs::from_secs(30);
-const MAX_BACKOFF: DurationMs = DurationMs::from_hours(1);
-
 /// What one pass did for one registration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pass {
@@ -419,6 +415,18 @@ impl<T: PlatformTransport> Sender<T> {
         let Some(batch) = registration.digest(aliases, &eligible, now).await? else {
             return Ok(report);
         };
+        if now.saturating_since(batch.started) >= rtk_types::defaults::RETRY_HORIZON {
+            // Only a proven unsent batch reaches flush. Never retire an uncertain flight here.
+            registration.acknowledge_digest(batch, now).await?;
+            registration
+                .set_retry(Retry {
+                    last: Some(Outcome::TimedOut),
+                    ..Retry::default()
+                })
+                .await?;
+            report.deferred = Some(Outcome::TimedOut);
+            return Ok(report);
+        }
         let request = fresh_request();
         registration.begin_flight(&batch, request, now).await?;
         let outcome = self
@@ -454,7 +462,7 @@ impl<T: PlatformTransport> Sender<T> {
             batch.notice.clone(),
             batch.source,
             &authorization,
-            now,
+            batch.started,
         )?
         .carried_in(self.carrier);
         delivery
@@ -529,9 +537,9 @@ impl<T: PlatformTransport> Sender<T> {
             if standing == rtk_sdk::EffectStanding::Done {
                 self.delivered(registration, now, &mut report).await?;
             } else {
-                registration.finish_flight(false, now).await?;
                 self.back_off(registration, Outcome::Failed, now, &mut report)
                     .await?;
+                registration.finish_flight(false, now).await?;
             }
             return Ok(report);
         }
@@ -583,7 +591,6 @@ impl<T: PlatformTransport> Sender<T> {
                 self.delivered(registration, now, report).await?;
             }
             Ok(EffectOutcome::FailedDefinite { response, .. }) => {
-                registration.finish_flight(false, now).await?;
                 // Our own gates and the custody layer refuse with the typed outcome's
                 // exact string; any other body is a platform rejection.
                 let outcome = std::str::from_utf8(&response.body)
@@ -591,6 +598,7 @@ impl<T: PlatformTransport> Sender<T> {
                     .and_then(|body| body.parse::<Outcome>().ok())
                     .unwrap_or(Outcome::Failed);
                 self.back_off(registration, outcome, now, report).await?;
+                registration.finish_flight(false, now).await?;
             }
             Ok(EffectOutcome::Abandoned) => {
                 // A reconciler resolved it as not done and gave up: release the flight and
@@ -621,14 +629,23 @@ impl<T: PlatformTransport> Sender<T> {
     ) -> Result<()> {
         let previous = registration.retry().await?;
         let failures = previous.failures.saturating_add(1);
-        let delay = MIN_BACKOFF
-            .as_millis()
-            .saturating_mul(1u64 << failures.min(7).saturating_sub(1))
-            .min(MAX_BACKOFF.as_millis());
+        let started = registration
+            .flight()
+            .await?
+            .ok_or(Error(Outcome::NotFound))?
+            .started;
+        let policy = rtk_delivery::RetryPolicy::webhook(u32::MAX, u32::MAX).map_err(mapped)?;
+        let until =
+            match rtk_delivery::retry_after(policy, failures, now, started, &mut rtk_crypto::OsRng)
+                .map_err(mapped)?
+            {
+                rtk_delivery::RetryDecision::RetryAt(due) => due,
+                _ => started.saturating_add(policy.horizon),
+            };
         registration
             .set_retry(Retry {
                 failures,
-                until: now.saturating_add(DurationMs::from_millis(delay)),
+                until,
                 last: Some(outcome.clone()),
             })
             .await?;

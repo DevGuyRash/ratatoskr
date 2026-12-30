@@ -264,7 +264,7 @@ async fn deliver<G: Gate + 'static>(
         .await
         .map_err(|error| Error::refused(error.outcome(), "notify sender"))?;
     if let Some(outcome) = report.deferred {
-        tracing::info!(%outcome, "notice not delivered; kept for the next due pass");
+        tracing::info!(%outcome, "notice not delivered");
     }
     Ok(())
 }
