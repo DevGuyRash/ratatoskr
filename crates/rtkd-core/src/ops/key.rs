@@ -101,6 +101,7 @@ pub(super) async fn views(
             bindings: Vec::new(),
             revoked: false,
             external_status_checked_at: None,
+            external_status_warning: None,
         });
     }
     if principal != runtime.principal() {
@@ -151,35 +152,54 @@ pub(super) async fn views(
 
     // The endpoint's journal can already contain a revocation the monitor has not seen.
     for binding in endpoint.external_bindings().await.map_err(domain)? {
-        bindings.push((
-            rtk_proto::RoleBinding {
+        bindings.push(rtk_authority::MonitoredBinding {
+            binding: rtk_proto::RoleBinding {
                 role: binding.role(),
                 key: binding.key().clone(),
                 validity_start: binding.validity_start(),
                 expiry: binding.expiry(),
                 status_sources: binding.status_sources().to_vec(),
             },
-            binding.revoked_at().is_some(),
-            binding.status_high_water(),
-        ));
+            revoked: binding.revoked_at().is_some(),
+            checked_at: binding.status_high_water(),
+            polling: rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
+        });
     }
-    for (binding, revoked, checked_at) in bindings {
+    let now = endpoint.now();
+    for observed in bindings {
+        let rtk_authority::MonitoredBinding {
+            binding,
+            revoked,
+            checked_at,
+            polling,
+        } = observed;
         let id = binding.key.id().map_err(domain)?;
         let encoded = rtk_api::dto::Rce::new(&binding).map_err(domain)?;
-        if let Some(item) = items.iter_mut().find(|item| item.key == id.into()) {
-            if !item.bindings.contains(&encoded) {
-                item.bindings.push(encoded);
-            }
-            item.revoked |= revoked;
-            item.external_status_checked_at = item.external_status_checked_at.max(checked_at);
+        let item = if let Some(index) = items.iter().position(|item| item.key == id.into()) {
+            &mut items[index]
         } else {
             items.push(rtk_api::dto::KeyView {
                 key: id.into(),
                 material: rtk_api::dto::Rce::new(&binding.key).map_err(domain)?,
-                bindings: vec![encoded],
-                revoked,
-                external_status_checked_at: checked_at,
+                bindings: Vec::new(),
+                revoked: false,
+                external_status_checked_at: None,
+                external_status_warning: None,
             });
+            items
+                .last_mut()
+                .ok_or_else(|| Error::malformed("key list"))?
+        };
+        item.revoked |= revoked;
+        // The authority's watch precedes the journal copy and knows its configured bound.
+        if !item.bindings.contains(&encoded) {
+            item.bindings.push(encoded);
+            item.external_status_checked_at = item.external_status_checked_at.max(checked_at);
+            if !binding.status_sources.is_empty()
+                && checked_at.is_none_or(|at| !at.is_fresh(now, polling))
+            {
+                item.external_status_warning = Some(rtk_labels::ux::STALE_KEY_WARNING.into());
+            }
         }
     }
     Ok((items, status))

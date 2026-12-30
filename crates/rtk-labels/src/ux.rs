@@ -586,6 +586,7 @@ pub struct KeyMaterialView {
     pub material: String,
     pub roles: Vec<KeyRoleView>,
     pub external_status: ExternalKeyStatus,
+    pub external_status_warning: Option<String>,
     pub revoked: bool,
     /// Whether both directions of its identity attestation were verified when it was bound.
     /// `null` for a native key, which needs none.
@@ -792,6 +793,9 @@ pub struct SecurityAnswer {
     text: String,
     not_established: Vec<String>,
 }
+pub const STALE_KEY_WARNING: &str =
+    "external-status-stale: An external revocation could be unseen.";
+
 impl SecurityAnswer {
     fn new(question: QuestionId, answer: TypedAnswer, text: String) -> Self {
         Self {
@@ -1088,6 +1092,9 @@ impl SecurityAnswer {
                                 Some(format!(" (its issuer's status read {})", when(at)))
                             }
                         },
+                        key.external_status_warning
+                            .as_ref()
+                            .map(|warning| format!(" ({warning})")),
                         (key.two_way_attested == Some(false))
                             .then(|| " (not attested in both directions)".to_owned()),
                     ]

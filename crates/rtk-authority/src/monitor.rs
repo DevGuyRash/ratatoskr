@@ -82,6 +82,14 @@ pub struct StatusHighWater {
 }
 /// PRD §4.11's advisory overlay. Stale external status does not revoke a live binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitoredBinding {
+    pub binding: rtk_proto::RoleBinding,
+    pub revoked: bool,
+    pub checked_at: Option<Timestamp>,
+    pub polling: DurationMs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalStatus {
     pub high_water: Option<Signed<StatusHighWater>>,
     pub stale: bool,
@@ -430,10 +438,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     }
     /// Public binding metadata from applied KT and the status monitor, including revocations.
     /// A stale poll is disclosed by its high-water time and never erases a key from a listing.
-    pub async fn key_bindings(
-        &self,
-        principal: PrincipalId,
-    ) -> Result<Vec<(rtk_proto::RoleBinding, bool, Option<Timestamp>)>> {
+    pub async fn key_bindings(&self, principal: PrincipalId) -> Result<Vec<MonitoredBinding>> {
         self.db.sync().await?;
         let record = self.principal(principal).await?;
         let entry = self.kt_entry(&record).await?;
@@ -454,8 +459,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 continue;
             };
             let role = rtk_proto::BindingRole::from_kt_name(&binding.role).ok_or_else(denied)?;
-            bindings.push((
-                rtk_proto::RoleBinding {
+            bindings.push(MonitoredBinding {
+                binding: rtk_proto::RoleBinding {
                     role,
                     key: watch.registration.key,
                     validity_start: watch.validity_start,
@@ -467,9 +472,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         .map(|source| source.url().to_owned())
                         .collect(),
                 },
-                binding.revoked_at.is_some(),
-                watch.high_water.map(|value| value.statement.polled_at),
-            ));
+                revoked: binding.revoked_at.is_some(),
+                checked_at: watch.high_water.map(|value| value.statement.polled_at),
+                polling: watch.registration.polling,
+            });
         }
         Ok(bindings)
     }

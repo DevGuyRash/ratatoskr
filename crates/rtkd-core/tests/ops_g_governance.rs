@@ -1781,6 +1781,26 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
     assert_eq!(observed.bindings.len(), 1);
     assert_eq!(observed.bindings[0].decode().unwrap(), binding);
     assert!(!observed.revoked);
+    let page = api::completed(
+        a.call::<ops::KeyList>(&PrincipalPageRequest {
+            principal,
+            cursor: None,
+            limit: 10,
+        })
+        .await,
+    );
+    let listed = page
+        .items
+        .iter()
+        .find(|item| item.key == observed.key)
+        .unwrap();
+    for card in [&observed, listed] {
+        let json = serde_json::to_value(card).unwrap();
+        assert_eq!(
+            json["external_status_warning"],
+            "external-status-stale: An external revocation could be unseen."
+        );
+    }
     let revocation = rtk_identity::RevocationRecord {
         id: rtk_proto::RevocationId::from_bytes([108; 16]),
         target: rtk_proto::RevocationTarget::ExternalBinding { principal, key },

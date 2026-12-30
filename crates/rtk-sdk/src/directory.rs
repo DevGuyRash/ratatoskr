@@ -131,11 +131,24 @@ fn disclosures(ctx: &Ctx<'_>) -> Result<Vec<String>> {
     {
         lines.push(marking.text().into());
     }
+    if crate::identity_bindings::live(ctx, principal)?
+        .iter()
+        .any(|binding| {
+            !binding.status_sources().is_empty()
+                && binding.revoked_at().is_none()
+                && binding.status_high_water().is_none_or(|at| {
+                    !at.is_fresh(ctx.now, rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING)
+                })
+        })
+    {
+        lines.push(rtk_labels::ux::STALE_KEY_WARNING.into());
+    }
     Ok(lines)
 }
 
 fn is_disclosure(line: &str) -> bool {
-    line == rtk_identity::IdentityMarking::OneKeyControllerTakeover.text()
+    line == rtk_labels::ux::STALE_KEY_WARNING
+        || line == rtk_identity::IdentityMarking::OneKeyControllerTakeover.text()
         || (line.starts_with("admitted by ") && line.ends_with(" enrollment"))
 }
 

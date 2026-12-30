@@ -281,11 +281,11 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     assert_eq!(binding.status_high_water(), Some(fetch_start));
     let listed = a.key_bindings(principal).await.unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].0.key.id().unwrap(), id);
-    assert_eq!(listed[0].0.role, BindingRole::Controller);
-    assert_eq!(listed[0].0.expiry, expiry);
-    assert_eq!(listed[0].2, Some(fetch_start));
-    assert!(!listed[0].1);
+    assert_eq!(listed[0].binding.key.id().unwrap(), id);
+    assert_eq!(listed[0].binding.role, BindingRole::Controller);
+    assert_eq!(listed[0].binding.expiry, expiry);
+    assert_eq!(listed[0].checked_at, Some(fetch_start));
+    assert!(!listed[0].revoked);
     assert_eq!(
         binding
             .state(
@@ -397,7 +397,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     a.revoke_binding_by_controllers(request.clone(), signatures)
         .await
         .unwrap();
-    assert!(a.key_bindings(principal).await.unwrap()[0].1);
+    assert!(a.key_bindings(principal).await.unwrap()[0].revoked);
     let mut request = DeviceBindingRevocation { device, request };
     request.request.revoke.id = RevocationId::from_bytes([61; 16]);
     let recovery = f.recovery[&principal]

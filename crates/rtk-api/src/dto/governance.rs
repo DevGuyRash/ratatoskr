@@ -1219,6 +1219,7 @@ pub struct KeyView {
     pub revoked: bool,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub external_status_checked_at: Option<Timestamp>,
+    pub external_status_warning: Option<String>,
 }
 
 /// Read or rotate this endpoint's custodian key.

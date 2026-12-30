@@ -172,6 +172,8 @@ A name is not listed anywhere: whoever knows it can look it up, and nobody can l
 
 In `rtk explain key`, read `holds` for the observation at the current key transparency head. The role binding protocol is still `unreviewed`, so its enforcement guarantee is `unavailable` even when that check succeeds. Signature and algorithm checks describe the original acceptance of the binding.
 
+`rtk key list` and `rtk security keys` show `external-status-stale` when a monitored key has no successful poll within its polling interval. An external revocation could be unseen. The role still ends at expiry or revocation. A published principal description reflects the device’s evidence when it signed the card.
+
 ### A second computer for the same person
 
 A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.

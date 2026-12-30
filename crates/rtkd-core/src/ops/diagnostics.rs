@@ -1079,6 +1079,7 @@ async fn explain_endpoint(
                     .collect::<Result<_>>()?,
                 revoked: false,
                 external_status_checked_at: None,
+                external_status_warning: None,
             });
         }
         let external_key = result.key.as_ref().is_some_and(|key| {
@@ -1510,7 +1511,7 @@ async fn external_key_metadata(
     }
     let mut result = metadata_result(rtk_api::dto::ExplainTarget::Key(id));
     result.detail = Some(
-        serde_json::json!({"properties":properties,"role_binding_evidence":rtk_types::EvidenceStatus::Unreviewed,"binding_acceptance_scope":"Signature, algorithm, OpenPGP and WebAuthn properties describe the verified binding accepted by the identity authority. Current role and revocation status are separate observations.","external_status_stale":status.as_ref().map(|s|s.stale)}),
+        serde_json::json!({"properties":properties,"role_binding_evidence":rtk_types::EvidenceStatus::Unreviewed,"binding_acceptance_scope":"Signature, algorithm, OpenPGP and WebAuthn properties describe the verified binding accepted by the identity authority. Current role and revocation status are separate observations.","external_status_stale":status.as_ref().map(|s|s.stale).or_else(||accepted.then_some(key.external_status_warning.is_some()))}),
     );
     if diagram {
         let roles = key

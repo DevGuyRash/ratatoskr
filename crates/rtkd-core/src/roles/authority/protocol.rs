@@ -14,8 +14,7 @@ use rtk_authority::{
 };
 use rtk_identity::{EnrollmentProof, EnrollmentTicket, EnrollmentTicketId};
 use rtk_proto::{
-    AuthorityEvent, CeremonyConfirmation, ControllerKeyId, DeviceCertificate, Proposal,
-    RoleBinding, Signed,
+    AuthorityEvent, CeremonyConfirmation, ControllerKeyId, DeviceCertificate, Proposal, Signed,
 };
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -209,7 +208,7 @@ pub enum AuthorityResponse {
     Checkpoint(Option<Box<rtk_kt::CheckpointNote>>),
     Consistency(#[serde(with = "serde_bytes")] Vec<u8>),
     ExternalStatus(Box<ExternalStatus>),
-    KeyBindings(Vec<(RoleBinding, bool, Option<Timestamp>)>),
+    KeyBindings(Vec<rtk_authority::MonitoredBinding>),
     OpaqueMessage {
         login: Option<super::opaque::OpaqueLoginId>,
         #[serde(with = "serde_bytes")]
@@ -234,7 +233,7 @@ pub enum AuthorityResponse {
     },
     Done,
     MonitoredKeys {
-        bindings: Vec<(RoleBinding, bool, Option<Timestamp>)>,
+        bindings: Vec<rtk_authority::MonitoredBinding>,
         status: Option<Box<ExternalStatus>>,
     },
     Handle(Option<rtk_authority::HandleEvent>),

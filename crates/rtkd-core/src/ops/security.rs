@@ -636,6 +636,7 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
             binding_expiry: None,
         }],
         external_status: ux::ExternalKeyStatus::NotApplicable,
+        external_status_warning: None,
         revoked,
         two_way_attested: None,
     };
@@ -713,6 +714,7 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
                 rtk_proto::KeyMaterial::X509 { .. } => "S/MIME",
             }
             .into(),
+            external_status_warning: view.external_status_warning,
             external_status: match view.external_status_checked_at {
                 _ if !external => ux::ExternalKeyStatus::NotApplicable,
                 Some(at) => ux::ExternalKeyStatus::CheckedAt(at),

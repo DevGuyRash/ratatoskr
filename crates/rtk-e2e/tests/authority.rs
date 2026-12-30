@@ -867,7 +867,7 @@ async fn the_status_monitor_polls_registered_bindings_and_one_failing_source_sta
         panic!("key bindings")
     };
     assert_eq!(bindings.len(), 2);
-    assert!(bindings.iter().all(|(_, revoked, _)| !revoked));
+    assert!(bindings.iter().all(|entry| !entry.revoked));
 
     let observed = |authority, key| AuthorityRequest::MonitoredKeys {
         authority: Box::new(authority),
