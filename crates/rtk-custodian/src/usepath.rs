@@ -2375,10 +2375,19 @@ impl Custodian {
         let Ok(destination) = rtk_net::Destination::parse(origin) else {
             return false;
         };
-        network
+        let (protocol, port) = (destination.protocol(), destination.port());
+        match network
             .validate(destination, rtk_net::Limits::default())
             .await
-            .is_ok()
+        {
+            Ok(_) => true,
+            Err(error) => {
+                if error.kind == rtk_net::ErrorKind::PortDenied {
+                    crate::net::note_closed_port(rtk_env::log::Step::Custodian, protocol, port);
+                }
+                false
+            }
+        }
     }
 }
 

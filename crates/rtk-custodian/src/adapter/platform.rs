@@ -6,6 +6,7 @@ pub(super) mod github;
 mod mail;
 mod matrix;
 mod socket;
+pub mod staged;
 mod telegram;
 mod transfer;
 
@@ -194,6 +195,21 @@ pub enum Request {
         #[serde(with = "serde_bytes")]
         body: Vec<u8>,
     },
+    /// The same for a delivery that was staged before ([`staged`]), named by its SHA-256.
+    VerifyStagedGithub {
+        signature: String,
+        body: [u8; 32],
+    },
+    /// Verify a request of Slack's HTTP mode (PRD §25 E4): the credential is the app's signing
+    /// secret, a handle of its own, and only the verdict leaves custody.
+    VerifySlack {
+        /// The `X-Slack-Request-Timestamp` header, as received.
+        timestamp: String,
+        /// The `X-Slack-Signature` header, as received.
+        signature: String,
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
     /// Read one Twilio message for authenticated inbound creation-time checks.
     TwilioMessage {
         sid: String,
@@ -340,6 +356,20 @@ impl Request {
                     return Err(outside());
                 }
             }
+            Self::VerifySlack {
+                timestamp,
+                signature,
+                body,
+            } => {
+                if timestamp.len() > 20 || signature.len() > 128 || body.len() > MAX_FILE {
+                    return Err(outside());
+                }
+            }
+            Self::VerifyStagedGithub { signature, .. } => {
+                if signature.len() > 128 {
+                    return Err(outside());
+                }
+            }
             Self::VerifyTwilio {
                 url,
                 form,
@@ -389,7 +419,10 @@ impl Request {
             | Self::TelegramFile { .. }
             | Self::TwilioMessage { .. }
             | Self::Repository => "download",
-            Self::VerifyTwilio { .. } | Self::VerifyGithub { .. } => "verify",
+            Self::VerifyTwilio { .. }
+            | Self::VerifyGithub { .. }
+            | Self::VerifySlack { .. }
+            | Self::VerifyStagedGithub { .. } => "verify",
         }
     }
 }
@@ -429,10 +462,17 @@ impl PlatformPlan {
     pub(crate) fn uses_network(&self) -> bool {
         !matches!(
             self.request,
-            Request::VerifyTwilio { .. } | Request::VerifyGithub { .. }
+            Request::VerifyTwilio { .. }
+                | Request::VerifyGithub { .. }
+                | Request::VerifySlack { .. }
+                | Request::VerifyStagedGithub { .. }
         )
     }
 }
+/// What a person who used a command or a button on a platform is told, at once and alone. It is
+/// true whatever becomes of the event: whoever answers knows neither the conversations a bridge
+/// serves nor whose account it is.
+pub const PROPOSED: &str = "If this conversation is bridged to a Ratatoskr space, this is now a proposal there. Nothing has run. It runs only if someone confirms it on a device of their own: the member your account is linked to or, if it is linked to nobody, someone the space names to approve such requests. If nobody confirms it, it lapses.";
 pub(crate) struct Adapter;
 impl BoundAdapter for Adapter {
     fn manifest(&self) -> &'static AdapterManifest {
@@ -478,7 +518,10 @@ impl BoundAdapter for Adapter {
             Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
             Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
             Request::TelegramFile { .. } => platform == "telegram",
-            Request::VerifyGithub { .. } | Request::Repository => platform == "github",
+            Request::VerifySlack { .. } => platform == "slack",
+            Request::VerifyGithub { .. }
+            | Request::VerifyStagedGithub { .. }
+            | Request::Repository => platform == "github",
             Request::Phone(_) => platform == "voice",
             _ => !matches!(platform.as_str(), "email" | "voice"),
         };
@@ -621,6 +664,21 @@ impl Sessions {
         Ok(())
     }
 }
+/// GitHub signs the raw body: `sha256=` and the lowercase hex HMAC-SHA-256.
+fn hmac_verdict(
+    value: &SecretValue,
+    tag: Option<&str>,
+    signed: &[u8],
+) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+    let tag: Option<[u8; 32]> = tag
+        .and_then(|hex| data_encoding::HEXLOWER.decode(hex.as_bytes()).ok())
+        .and_then(|tag| tag.try_into().ok());
+    let valid =
+        tag.is_some_and(|tag| rtk_crypto::verify_hmac_sha256(value.expose(), signed, &tag).is_ok());
+    let verdict =
+        serde_json::to_vec(&serde_json::json!({"valid":valid})).map_err(|_| fixed_error())?;
+    Ok((200, Zeroizing::new(verdict)))
+}
 impl Custodian {
     pub(crate) async fn execute_platform(
         &self,
@@ -757,21 +815,21 @@ impl Custodian {
                 )
             }
             Request::VerifyGithub { signature, body } => {
-                // GitHub signs the raw body: `sha256=` and the lowercase hex HMAC-SHA-256.
-                let tag: Option<[u8; 32]> = signature
-                    .strip_prefix("sha256=")
-                    .and_then(|hex| data_encoding::HEXLOWER.decode(hex.as_bytes()).ok())
-                    .and_then(|tag| tag.try_into().ok());
-                let valid = tag.is_some_and(|tag| {
-                    rtk_crypto::verify_hmac_sha256(value.expose(), body, &tag).is_ok()
-                });
-                (
-                    200,
-                    Zeroizing::new(
-                        serde_json::to_vec(&serde_json::json!({"valid":valid}))
-                            .map_err(|_| fixed_error())?,
-                    ),
-                )
+                hmac_verdict(value, signature.strip_prefix("sha256="), body)?
+            }
+            Request::VerifyStagedGithub { signature, body } => hmac_verdict(
+                value,
+                signature.strip_prefix("sha256="),
+                &self.staged(body)?,
+            )?,
+            Request::VerifySlack {
+                timestamp,
+                signature,
+                body,
+            } => {
+                let mut signed = Zeroizing::new(format!("v0:{timestamp}:").into_bytes());
+                signed.extend_from_slice(body);
+                hmac_verdict(value, signature.strip_prefix("v0="), &signed)?
             }
             #[cfg(not(feature = "adapter-platform-twilio"))]
             Request::VerifyTwilio { .. } => return Err(Outcome::CapabilityAbsent.into()),

@@ -66,6 +66,8 @@ pub(crate) struct Inner {
     pub test_read: std::sync::OnceLock<crate::adapter::twin_review::Review>,
     #[cfg(feature = "adapter-platform")]
     pub platform_sessions: crate::adapter::platform::Sessions,
+    #[cfg(feature = "adapter-platform")]
+    pub platform_staged: crate::adapter::platform::staged::Staged,
     pub verifier: Option<crate::verifier::VerifierConfig>,
     pub keys: Arc<CustodianKeys>,
     key_store: Arc<dyn KeyStore>,
@@ -218,6 +220,8 @@ impl Custodian {
                 let inner = Arc::new(Inner {
                     #[cfg(feature = "adapter-platform")]
                     platform_sessions: Default::default(),
+                    #[cfg(feature = "adapter-platform")]
+                    platform_staged: Default::default(),
                     #[cfg(feature = "adapter-reference")]
                     test_read: Default::default(),
                     verifier,
@@ -285,6 +289,8 @@ impl Custodian {
         let inner = Arc::new(Inner {
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
+            #[cfg(feature = "adapter-platform")]
+            platform_staged: Default::default(),
             #[cfg(feature = "adapter-reference")]
             test_read: Default::default(),
             verifier,

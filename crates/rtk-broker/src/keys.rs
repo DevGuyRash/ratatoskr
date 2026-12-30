@@ -350,6 +350,13 @@ impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
                     .map_err(mac_failed)?;
                 rtk_crypto::verify_hmac_sha256(key.as_ref(), &content, tag).is_ok()
             }
+            // No sender whose events a broker takes in signs so: a bridge judges Slack's.
+            MacInput::Slack { .. } => {
+                return Err(rtk_webhooks::Error::new(
+                    rtk_types::Outcome::CapabilityAbsent,
+                    "Slack's signature at a broker",
+                ));
+            }
         })
     }
 }

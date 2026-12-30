@@ -19,8 +19,8 @@ use rtk_types::{Generation, HasOutcome, Outcome, RegistrationId, SpaceId, Timest
 use rtk_webhooks::{
     Ed25519VerifyingKey,
     ingest::{
-        Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, Sender,
-        VerifiedIngest,
+        Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, Published, Sender,
+        VerifiedIngest, VerifiedProfile,
     },
     registration::Kind,
     signing::TrustedKey,
@@ -31,6 +31,8 @@ use zeroize::Zeroizing;
 
 /// Events of one registration waiting for its device. Past it the sender is told to come back.
 const PENDING: usize = 64;
+/// What one answer carries of an event's body.
+const PART: usize = 512 * 1024;
 /// Keys accepted at once while a rotation retires earlier ones.
 const KEYS: usize = 8;
 /// Concurrent deliveries of one registration may each lose a race to store theirs.
@@ -53,6 +55,8 @@ fn event_key(id: RegistrationId, event: DedupKey) -> DedupKey {
 struct Hook {
     config: IngestConfig,
     sender: Sender,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published: Option<Published>,
     expires: Timestamp,
     /// Who registered it: their current rights are read again for every event.
     owner: Caller,
@@ -69,6 +73,12 @@ enum Key {
 }
 
 impl Hook {
+    fn profile(&self) -> BrokerResult<VerifiedProfile> {
+        let source = self.sender.source(self.config.id);
+        self.sender
+            .declared(source, self.published.as_ref())
+            .map_err(mapped)
+    }
     fn registration(&self, now: Timestamp) -> BrokerResult<IngestRegistration> {
         let keys = self
             .keys
@@ -86,9 +96,7 @@ impl Hook {
             .map_err(mapped)?;
         IngestRegistration::new(
             self.config.clone(),
-            self.sender
-                .profile(self.sender.source(self.config.id))
-                .map_err(mapped)?,
+            self.profile()?,
             Placement::Host,
             false,
             Ok(()),
@@ -243,6 +251,7 @@ where
             origin,
             key,
             expires,
+            published,
         } => {
             allowed(shared, caller, space).await?;
             if *expires <= now {
@@ -260,6 +269,7 @@ where
                     origin: origin.clone(),
                 },
                 sender: *sender,
+                published: published.clone(),
                 expires: *expires,
                 owner: caller.clone(),
                 generation: Generation(1),
@@ -276,6 +286,9 @@ where
         }
         IngestHookAction::Inspect(id)
         | IngestHookAction::Take(id)
+        | IngestHookAction::TakeMore {
+            registration: id, ..
+        }
         | IngestHookAction::Rotate {
             registration: id, ..
         }
@@ -307,16 +320,27 @@ where
         live(shared, &hook).await?;
         let mut secret = None;
         let event = match &action {
-            IngestHookAction::Take(_) => {
+            IngestHookAction::Take(_) | IngestHookAction::TakeMore { .. } => {
                 let mut status = hook.status(None);
-                if let Some(event) = hook.pending.first() {
+                let (wanted, offset) = match &action {
+                    IngestHookAction::TakeMore { event, offset, .. } => (Some(event), *offset),
+                    _ => (hook.pending.first(), 0),
+                };
+                if let Some(event) = wanted.filter(|event| hook.pending.contains(event)) {
                     let stored = shared
                         .journals
                         .primary
                         .read_register(space, event_key(id, *event))
                         .await?
                         .ok_or(BrokerError::Failed("ingest event"))?;
-                    status.event = Some(wire::decode(&stored)?);
+                    let mut held: HostVerified = wire::decode(&stored)?;
+                    let whole = held.body.len();
+                    if whole > PART {
+                        let from = usize::try_from(offset).map_or(whole, |at| at.min(whole));
+                        held.body = held.body[from..whole.min(from + PART)].to_vec();
+                        held.size = u32::try_from(whole).ok();
+                    }
+                    status.event = Some(held);
                 }
                 return Ok(status);
             }
@@ -425,8 +449,41 @@ where
     Ok(())
 }
 
-/// Take in what a provider posted for `id`: `Ok` once an authentic event is stored.
+/// The largest event whose sender a live registration here has declared (PRD §25 C1).
+pub(crate) async fn largest<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    id: RegistrationId,
+) -> BrokerResult<u64>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let space = shared
+        .member_hooks
+        .ingest_space(id)
+        .ok_or_else(BrokerError::not_found)?;
+    let (_, hook) = load(shared, space, id).await?;
+    Ok(hook.profile()?.declaration().max_body)
+}
+
+/// Take in what a provider posted for `id`: `Ok` once an authentic event is stored, within the time
+/// a provider waits for an answer (PRD §25 C1).
 pub(crate) async fn receive<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    id: RegistrationId,
+    headers: &http::HeaderMap,
+    body: Zeroizing<Vec<u8>>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let deadline = std::time::Duration::from_millis(defaults::INGEST_ACK_DEADLINE.as_millis());
+    tokio::time::timeout(deadline, taken_in(shared, id, headers, body))
+        .await
+        .unwrap_or_else(|_| Err(BrokerError::refused(Outcome::TimedOut)))
+}
+async fn taken_in<P, J>(
     shared: &Arc<Shared<P, J>>,
     id: RegistrationId,
     headers: &http::HeaderMap,
@@ -485,6 +542,7 @@ where
             event_id: payload.event_id.clone(),
             received_at: payload.received_at,
             body: payload.content.clone(),
+            size: None,
         };
         let store = async {
             let stored = wire::encode(&held)?;

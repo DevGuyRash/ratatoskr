@@ -123,7 +123,7 @@ pub use envelope::{LeakGrant, PolicyBundle};
 pub use error::{Error, Result};
 pub use lifecycle::Explanation;
 pub use named::{KeyEvidence, KeyPins};
-pub use net::NetworkConfig;
+pub use net::{NetworkConfig, note_closed_port};
 pub use rotation::KeyRotation;
 pub use state::{CellAttestationRecord, CellKind, LedgerEvent, LedgerScope, UseLedgerEntry};
 pub use store::StoreConfig;

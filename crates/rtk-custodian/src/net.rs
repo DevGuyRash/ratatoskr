@@ -49,6 +49,34 @@ pub(crate) fn coded(headers: &::http::HeaderMap, body: &[u8]) -> bool {
             && only(::http::header::TRANSFER_ENCODING, "chunked"))
 }
 
+/// Log that the operator's network file does not open `port` to `protocol` (PRD §17.3). A log
+/// carries no text, so the field's name is the protocol: `smtps: 465` is the entry `smtps:465` that
+/// the file's `ports` lacks.
+pub fn note_closed_port(step: rtk_env::log::Step, protocol: rtk_net::Protocol, port: u16) {
+    macro_rules! closed {
+        ($($variant:ident => $scheme:ident),+ $(,)?) => {
+            match protocol {
+                $(rtk_net::Protocol::$variant => rtk_env::log::note!(
+                    Refused,
+                    step,
+                    "the custodian's network file does not open this port: its `ports` lacks this entry",
+                    $scheme = port
+                ),)+
+            }
+        };
+    }
+    closed!(
+        Https => https,
+        Wss => wss,
+        Smtps => smtps,
+        Imaps => imaps,
+        Smtp => smtp,
+        Imap => imap,
+        Ssh => ssh,
+        Postgres => postgresql,
+    );
+}
+
 /// The operator's network policy, resolver and trust roots for the custodian's destinations.
 #[derive(Clone)]
 pub struct NetworkConfig {

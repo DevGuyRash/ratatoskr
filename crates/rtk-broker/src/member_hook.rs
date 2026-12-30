@@ -30,6 +30,8 @@ pub(crate) struct Service {
     /// The space of each host-terminated ingest registration: a provider's URL names no space.
     ingesting: Mutex<std::collections::BTreeMap<rtk_types::RegistrationId, SpaceId>>,
     visits: tokio::sync::Semaphore,
+    /// Ingest bodies beyond what every request may bring, which are held whole while judged.
+    pub(crate) large_events: tokio::sync::Semaphore,
 }
 
 impl Service {
@@ -56,6 +58,7 @@ impl Service {
             pinging: Default::default(),
             ingesting: Default::default(),
             visits: tokio::sync::Semaphore::new(limits.pool_workers),
+            large_events: tokio::sync::Semaphore::new(4),
         })
     }
 
@@ -540,7 +543,7 @@ where
                 .bind_member(device, shared.now())
                 .map_err(mapped)?;
             registration
-                .challenge(shared.keys.signing(), &mut OsRng, shared.now())
+                .challenge(shared.keys.signing(), None, &mut OsRng, shared.now())
                 .map_err(mapped)?;
             let binding = Binding {
                 registration,
@@ -586,7 +589,7 @@ where
             } else if binding.registration.challenge_due(now) {
                 binding
                     .registration
-                    .challenge(shared.keys.signing(), &mut OsRng, now)
+                    .challenge(shared.keys.signing(), None, &mut OsRng, now)
                     .map_err(mapped)?;
             }
             live(shared, &binding).await?;
@@ -724,7 +727,7 @@ where
     {
         binding
             .registration
-            .challenge(shared.keys.signing(), &mut OsRng, now)
+            .challenge(shared.keys.signing(), None, &mut OsRng, now)
             .map_err(mapped)?;
         binding.save(shared, Some(bytes), true, false).await?;
     }

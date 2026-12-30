@@ -229,6 +229,17 @@ impl Hook {
             }
         }
     }
+    /// Ask the origin to prove itself with a token that names the key which signs now.
+    fn challenge<P, J>(&mut self, shared: &Arc<Shared<P, J>>, now: Timestamp) -> BrokerResult<()> {
+        let key = match self.signer(shared, self.generation)? {
+            WebhookSigner::Ed25519(key) => Some(key.verifying_key().to_bytes()),
+            WebhookSigner::CompatHmac(_) => None,
+        };
+        self.registration
+            .challenge(shared.keys.signing(), key, &mut OsRng, now)
+            .map(drop)
+            .map_err(mapped)
+    }
     /// The status that answers a new key: the one time its shared secret is shown.
     fn revealed<P, J>(&self, shared: &Arc<Shared<P, J>>) -> BrokerResult<PingHookStatus>
     where
@@ -382,11 +393,8 @@ where
                 .await
                 .map_err(mapped)?;
             registration.bind_ping(caller.device, now).map_err(mapped)?;
-            registration
-                .challenge(shared.keys.signing(), &mut OsRng, now)
-                .map_err(mapped)?;
             let head = tail(shared, space, Seq(0)).await?;
-            let hook = Hook {
+            let mut hook = Hook {
                 registration,
                 owner: caller.clone(),
                 generation: Generation(1),
@@ -398,6 +406,7 @@ where
                 kind,
                 wake_granted,
             };
+            hook.challenge(shared, now)?;
             hook.save(shared, None, true).await?;
             activate(shared, space, id);
             return hook.revealed(shared);
@@ -438,9 +447,7 @@ where
         hook.retired.push((hook.generation, now));
         hook.generation = Generation(hook.generation.0 + 1);
         hook.registration.signing_key_rotated();
-        hook.registration
-            .challenge(shared.keys.signing(), &mut OsRng, now)
-            .map_err(mapped)?;
+        hook.challenge(shared, now)?;
     } else if hook.registration.pending_challenge(now).is_some() {
         hook.registration
             .verify_challenge(
@@ -451,9 +458,7 @@ where
             .await
             .map_err(mapped)?;
     } else if hook.registration.challenge_due(now) {
-        hook.registration
-            .challenge(shared.keys.signing(), &mut OsRng, now)
-            .map_err(mapped)?;
+        hook.challenge(shared, now)?;
     }
     live(shared, &hook).await?;
     hook.save(shared, Some(bytes), false).await?;
@@ -656,12 +661,10 @@ where
     let mut changed = false;
     if hook.registration.challenge_due(now) && hook.registration.pending_challenge(now).is_none() {
         // The owner sees the new token when they look; deliveries go on until the proof lapses.
-        hook.registration
-            .challenge(shared.keys.signing(), &mut OsRng, now)
-            .map_err(mapped)?;
+        hook.challenge(shared, now)?;
         changed = true;
     }
-    if hook.registration.pending_challenge(now).is_none() && !hook.retired.is_empty() {
+    if !hook.registration.rotation_pending() && !hook.retired.is_empty() {
         let pending = hook.pending.as_ref().map(|ping| ping.created);
         let before = hook.retired.len();
         hook.retired.retain(|(_, retired)| {

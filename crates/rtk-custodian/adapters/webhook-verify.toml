@@ -17,7 +17,7 @@ effect = "E1"
 class = "MRA-3"
 safe_idempotent = true
 output = "mac"
-content = { max = 900000 }
+content = { max = 1048576 }
 params = [
     { name = "msg_id", type = "text", max = 512, charset = "printable" },
     { name = "timestamp", type = "integer", min = 0, max = 17179869184 },

@@ -15,8 +15,8 @@ mod common;
 use common::*;
 use rtk_custodian::{
     Custodian,
-    adapter::platform::{File, Output, PhoneCommand, Profile, Request},
-    protocol::{IngestAnswer, UseAnswer, UseCall},
+    adapter::platform::{File, Output, PhoneCommand, Profile, Request, staged::STAGED_PART},
+    protocol::{GateAnswer, GateCall, IngestAnswer, UseAnswer, UseCall},
 };
 use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, UseEffect, UseResult};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause, UsePolicy};
@@ -2909,6 +2909,60 @@ async fn a_github_delivery_signature_is_judged_in_custody() {
             "{signature}"
         );
     }
+
+    // A body that no call holds comes in parts first, and is there for one use.
+    let body = vec![b'e'; 3 * 1024 * 1024];
+    let digest = rtk_crypto::sha256(&body);
+    let good = data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(key, &body));
+    let asked = Request::VerifyStagedGithub {
+        signature: format!("sha256={good}"),
+        body: digest,
+    };
+    let part = |offset: usize, part: &[u8]| {
+        let call = GateCall::StageBody {
+            digest,
+            size: body.len().try_into().unwrap(),
+            offset: offset.try_into().unwrap(),
+            part: part.to_vec(),
+        };
+        rtk_custodian::serve::answer_gate(&c, call)
+    };
+    for (whole, valid) in [(true, true), (false, false)] {
+        if whole {
+            let mut offset = 0;
+            for piece in body.chunks(STAGED_PART) {
+                assert_eq!(part(offset, piece).await, GateAnswer::Done);
+                offset += piece.len();
+            }
+            assert_ne!(part(offset, b"more").await, GateAnswer::Done);
+        }
+        let used = call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &asked,
+            UseEffect::Internal,
+            &env,
+        );
+        let answer = c.use_secret(used).await;
+        if valid {
+            let verdict = output(&answer, key).1;
+            assert_eq!(verdict.as_slice(), br#"{"valid":true}"#);
+        } else {
+            assert!(matches!(answer.result, UseResult::Refused(_)), "{answer:?}");
+        }
+    }
+    // A part out of its order is refused, and so is a body larger than a provider may declare.
+    assert_ne!(part(STAGED_PART, b"late").await, GateAnswer::Done);
+    let huge = GateCall::StageBody {
+        digest,
+        size: 26 * 1024 * 1024,
+        offset: 0,
+        part: b"e".to_vec(),
+    };
+    let huge = rtk_custodian::serve::answer_gate(&c, huge).await;
+    assert_eq!(huge, GateAnswer::Refused(Outcome::Malformed));
 }
 
 /// GitHub answers its rate limits with 403 as well as 429. A limited comment was not refused:

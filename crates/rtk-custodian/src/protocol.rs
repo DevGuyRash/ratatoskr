@@ -20,7 +20,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 
 /// Largest call frame either socket accepts (the value itself streams separately).
-pub const MAX_CALL_BYTES: usize = 1024 * 1024;
+pub const MAX_CALL_BYTES: usize = rtk_ipc::MAX_FRAME_SIZE;
 
 /// Largest stdout and stderr of one confined tool run that its pass-through session collects,
 /// scrubs and returns (§7.11 advisory scrubbing). Scrubbed, it stays within twice this, so the
@@ -721,6 +721,15 @@ pub enum GateCall {
         /// Its declared release need in bits (`cell-would-seal`).
         need_bits: u32,
     },
+    /// One part of a body that a platform signed and no single call holds, before the use that asks
+    /// for the signature's verdict names it by its digest. The parts come in order.
+    StageBody {
+        digest: [u8; 32],
+        size: u32,
+        offset: u32,
+        #[serde(with = "serde_bytes")]
+        part: Vec<u8>,
+    },
     /// Destroy a cell at the end of its run budget (CI-2).
     DestroyCell {
         /// The cell.
@@ -855,6 +864,7 @@ impl GateCall {
                 | Self::Retire { .. }
                 | Self::FinishImport { .. }
                 | Self::DestroyCell { .. }
+                | Self::StageBody { .. }
         )
     }
 }
