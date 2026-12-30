@@ -429,12 +429,12 @@ async fn local_entry_at_the_remote_custodian() {
     assert_eq!(enter(entry)["outcome"], "not-found");
     let space = desk.up.solo.space;
     assert_ne!(
-        signs(&desk.daemon, space, handle).await["status"],
+        signs(&desk.daemon, space, handle, false).await["status"],
         "completed"
     );
     let confirmation = desk.confirm(&proposal).await;
     completed(desk.daemon.call::<ops::Confirm>(&confirmation).await);
-    let used = signs(&desk.daemon, space, handle).await;
+    let used = signs(&desk.daemon, space, handle, false).await;
     assert_eq!(used["status"], "completed", "{used}");
     let (body, signature) = used["result"]["output"]["token"]
         .as_str()
