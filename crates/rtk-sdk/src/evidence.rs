@@ -4,6 +4,7 @@ use crate::{Result, SdkError};
 pub use rtk_broker::endpoint_evidence::EvidenceHead;
 use rtk_proto::{EvidenceEvent, JournalEntry, JournalHead, Scope, Signed};
 use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp, UnknownReason};
+use tokio::sync::OwnedMutexGuard;
 
 pub(crate) type ReplayLocks = crate::endpoint::SharedLocks<SpaceId>;
 
@@ -12,9 +13,14 @@ impl crate::BrokerClient {
     /// This is O(space history) and writes recovered evidence and approval consumption to
     /// the endpoint store. Concurrent replays of a space share a lock.
     pub async fn synchronize_evidence(&self, space: SpaceId) -> Result<()> {
+        self.replay_space(space).await.map(drop)
+    }
+
+    async fn replay_space(&self, space: SpaceId) -> Result<OwnedMutexGuard<()>> {
         let locks = &self.endpoint.inner.evidence_locks;
-        let lock = crate::endpoint::shared_lock(locks, space);
-        let _replay = lock.lock().await;
+        let replay = crate::endpoint::shared_lock(locks, space)
+            .lock_owned()
+            .await;
         let nonce = self.endpoint.begin_evidence_replay(space).await?;
         let mut after = 0;
         loop {
@@ -46,7 +52,8 @@ impl crate::BrokerClient {
             self.endpoint.inner.observe_clock(&sequencer, statement.at);
             let head = self.endpoint.replay_evidence(space, page.entries).await?;
             if head.position == statement.head.position {
-                return self.endpoint.finish_evidence_replay(proof, None).await;
+                self.endpoint.finish_evidence_replay(proof, None).await?;
+                return Ok(replay);
             }
             if head.position <= after {
                 return Err(Outcome::JournalUnavailable.into());
@@ -69,21 +76,27 @@ impl crate::BrokerClient {
     /// to its present head just now, and the broker holds no gap mark for the request. A broker
     /// that cannot be asked, or does not know the question, establishes nothing.
     pub(crate) async fn evidence_is_whole(&self, space: SpaceId, request: RequestId) -> bool {
-        if self.synchronize_evidence(space).await.is_err() {
-            return false;
-        }
-        let Ok(capability) = rtk_proto::caps::SIGNATURE_BINDING.parse() else {
-            return false;
-        };
-        self.domain_request(
-            capability,
-            rtk_broker::endpoint_evidence::EVIDENCE_GAP.into(),
-            rtk_broker::endpoint_evidence::GapRequest { space, request },
-        )
-        .await
-        .ok()
-        .and_then(|frame| rtk_codec::from_slice::<bool>(&frame.body).ok())
-            == Some(false)
+        self.whole_evidence(space, request).await.is_some()
+    }
+
+    /// Keep the completed replay available to the decision that checks its
+    /// attempts. The next replay clears COMPLETE before reading its first page.
+    pub(crate) async fn whole_evidence(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Option<OwnedMutexGuard<()>> {
+        let replay = self.replay_space(space).await.ok()?;
+        let frame = self
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING.parse().ok()?,
+                rtk_broker::endpoint_evidence::EVIDENCE_GAP.into(),
+                rtk_broker::endpoint_evidence::GapRequest { space, request },
+            )
+            .await
+            .ok()?;
+        let gap = rtk_codec::from_slice::<bool>(&frame.body).ok()?;
+        (!gap).then_some(replay)
     }
 }
 

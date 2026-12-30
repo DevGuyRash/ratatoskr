@@ -2286,8 +2286,9 @@ impl EffectRunner {
         if self.endpoint.inner.registry.resolve(&held.op).effect_class == EffectClass::E1 {
             return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
         }
-        let whole = client.evidence_is_whole(space, request).await;
         let _guard = self.lock(space, request).await;
+        let replay = client.whole_evidence(space, request).await;
+        let whole = replay.is_some();
         let attempt = self.latest_attempt(space, request).await?;
         self.endpoint
             .run_changed({
@@ -2331,6 +2332,7 @@ impl EffectRunner {
                 }
             })
             .await??;
+        drop(replay);
         self.settle(client, space, request, attempt, resolution, note, None)
             .await
     }
