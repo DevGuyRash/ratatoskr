@@ -51,7 +51,7 @@ pub enum BudgetCommand {
         model: ProviderModel,
         limits: CostInput,
         /// Optional pinned public key of the provider's billing device.
-        report_key: Option<rtk_crypto::VerifyingKey>,
+        report_key: Option<Box<rtk_crypto::VerifyingKey>>,
         prices: Option<PriceTable>,
     },
     /// Prices for standalone reservations, never a fallback for provider calls.

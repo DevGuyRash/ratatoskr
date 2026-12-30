@@ -3276,7 +3276,7 @@ impl Provider {
                 concurrency: 4,
             },
             rtk_delivery::BudgetCommand::BindProvider {
-                report_key: Some(billing.verifying_key()),
+                report_key: Some(Box::new(billing.verifying_key())),
                 model: rtk_delivery::ProviderModel {
                     adapter: "openai".into(),
                     model: "gpt-test".into(),
