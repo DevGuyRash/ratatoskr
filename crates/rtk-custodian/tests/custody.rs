@@ -2425,3 +2425,50 @@ async fn a_repeated_end_commits_nothing() {
         "commits made by a repeated retirement and a repeated revocation"
     );
 }
+
+#[tokio::test]
+async fn ambiguous_key_armor_is_only_creator_declared() {
+    let env = Env::new();
+    let home = env.open().await;
+    let creator = Creator::new(1);
+    let p = policy(
+        &creator,
+        home.identity().custodian_key,
+        SecretKind::SigningKey,
+        vec![token_clause(api())],
+        None,
+        env.now(),
+    );
+    let value = [
+        "-----BEGIN ",
+        "OPENSSH PRIVATE ",
+        "KEY-----\n",
+        &data_encoding::BASE64.encode(&random32()),
+    ]
+    .concat();
+    let payload = import_payload(&home, &creator, &p, value.as_bytes(), env.now()).await;
+    let held = home
+        .accept(payload.clone(), creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    for handle in [
+        payload.handle,
+        held,
+        home.explain(p.handle).await.unwrap().handle,
+    ] {
+        assert!(
+            handle
+                .labels()
+                .iter()
+                .any(|label| label == "kind: creator-declared"),
+            "{:?}",
+            handle.labels()
+        );
+        assert!(
+            !handle
+                .labels()
+                .iter()
+                .any(|label| label == "kind: corroborated")
+        );
+    }
+}

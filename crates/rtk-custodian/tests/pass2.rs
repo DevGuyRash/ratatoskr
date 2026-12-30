@@ -6232,8 +6232,24 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             user_verified: true,
             ceremony_completed: true,
         });
+        let phase = |answer: &UseAnswer| {
+            rtk_custodian::adapter::harness::compiled("assertion-exchange")
+                .unwrap()
+                .manifest()
+                .operation("exchange")
+                .unwrap()
+                .decode_charged(&done(answer))
+                .unwrap()
+        };
         if minting {
-            let _ = gate.call(call).await;
+            let answer = gate.call(call).await;
+            // This charged channel exposes only the issuance phase, even on a policy error.
+            assert_eq!(
+                phase(&answer).get("phase"),
+                Some(&rtk_custodian::adapter::ProjectedValue::Text(
+                    "pending".into()
+                ))
+            );
             assert!(
                 issuer.seen().is_empty(),
                 "the child did not carry a minting floor"
@@ -6295,15 +6311,8 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             answer
         } else {
             let answer = gate.call(call).await;
-            let decoded = rtk_custodian::adapter::harness::compiled("assertion-exchange")
-                .unwrap()
-                .manifest()
-                .operation("exchange")
-                .unwrap()
-                .decode_charged(&done(&answer))
-                .unwrap();
             assert_eq!(
-                decoded.get("phase"),
+                phase(&answer).get("phase"),
                 Some(&rtk_custodian::adapter::ProjectedValue::Text(
                     "ready".into()
                 ))
