@@ -800,7 +800,7 @@ async fn who_cannot_judge_the_attacher_opts_in_to_nothing() {
     s.adopted().await;
     let (bob, space) = (&s.bob.endpoint, s.space);
     let platforms = || async {
-        let policy = bob.default_derivative_policy(space).await.unwrap();
+        let policy = bob.default_derivative_policy(space, None).await.unwrap();
         policy.bridge_platforms
     };
     let pair = |id| {

@@ -44,7 +44,7 @@ pub struct AttachPlan {
     /// The upper bound on how many messages the attachment carries.
     pub reach_bound: u64,
     pub expires: Timestamp,
-    /// For relay-sealed mail, the attacher's armored OpenPGP certificate. It reaches the bridge
+    /// For relay-sealed mail, the attacher's armored OpenPGP or PEM S/MIME certificate. It reaches the bridge
     /// only in the sealed announcement, never the public declaration, and the bridge trusts it
     /// only as far as the attacher's live mail-encryption binding names it (PRD §4.11, §17.6).
     pub relay_certificate: Option<String>,
@@ -203,7 +203,11 @@ pub(crate) async fn require_mode(endpoint: &rtk_sdk::Endpoint, mode: BridgeMode)
 async fn guards(
     endpoint: &rtk_sdk::Endpoint,
     plan: &AttachPlan,
-    #[cfg_attr(not(feature = "openpgp"), allow(unused_variables))] kt: Option<&rtk_sdk::KtSource>,
+    #[cfg_attr(
+        not(any(feature = "openpgp", feature = "smime")),
+        allow(unused_variables)
+    )]
+    kt: Option<&rtk_sdk::KtSource>,
 ) -> Result<(Config, RegistrationChecks)> {
     require_mode(endpoint, plan.mode).await?;
     // The stance is the platform's declared E3 class, not a choice (PRD §17.6).
@@ -217,7 +221,7 @@ async fn guards(
     }
     // Relay-sealed mail goes to the attacher's own bound key: the certificate must be the one
     // the attacher's live mail-encryption binding names, now (PRD §4.11, §17.6).
-    #[cfg(feature = "openpgp")]
+    #[cfg(any(feature = "openpgp", feature = "smime"))]
     if plan.mode == BridgeMode::RelaySealed {
         let certificate = plan
             .relay_certificate

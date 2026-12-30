@@ -127,13 +127,13 @@ impl Config {
         }
     }
 }
-/// Whether relay-sealed mode can run for `platform` in this build: OpenPGP mail to the key the
-/// recipient's live mail-encryption binding names (PRD §17.6, §4.11), which needs the email
-/// bridge and the OpenPGP feature. Elsewhere its exact refusal is `capability-absent` (§22.8), at
+/// Whether relay-sealed mode can run for `platform` in this build: OpenPGP or S/MIME mail to
+/// the key the recipient's live mail-encryption binding names (PRD §17.6, §4.11), which needs the
+/// email bridge and one of the two features. Elsewhere its exact refusal is `capability-absent` (§22.8), at
 /// the ceremony and again at the attachment, so no destination grows for a bridge that cannot
-/// send. S/MIME is not built.
+/// send.
 pub fn relay_sealed_built(platform: Platform) -> bool {
-    cfg!(feature = "openpgp") && platform == Platform::Email
+    cfg!(any(feature = "openpgp", feature = "smime")) && platform == Platform::Email
 }
 /// Domain decisions from the SDK/policy projection, freshly evaluated at attachment time.
 pub struct RegistrationChecks {

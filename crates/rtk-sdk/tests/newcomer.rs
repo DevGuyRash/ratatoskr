@@ -9313,6 +9313,7 @@ fn decision_on_copies(
         value,
         bridge_attachments: Default::default(),
         published_at: author.endpoint.now().saturating_add(ahead),
+        bridge_threads: Default::default(),
     }
 }
 /// `author` publishes `decision` as it is; where that was sequenced.
@@ -9655,7 +9656,10 @@ async fn phone_ends_with(t: &Team, phone: &Member, last: (u64, rtk_proto::Deriva
         assert_eq!(decision_of(t, member, &t.alice).await, Some(last));
     }
     // Nothing that was given up counts for what the phone itself does next.
-    let policy = phone.endpoint.default_derivative_policy(t.space).await;
+    let policy = phone
+        .endpoint
+        .default_derivative_policy(t.space, None)
+        .await;
     assert_eq!(policy.unwrap().project, last.1);
     p.close().await;
 }

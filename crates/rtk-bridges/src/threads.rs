@@ -6,22 +6,32 @@ use rtk_types::{RegistrationId, SpaceId, ThreadId, Timestamp};
 
 /// The space's thread for the platform's own that `message` answers in. `None` is the main thread:
 /// what is said straight in the conversation, and in private, where a thread only tells whom the
-/// answer is for.
-pub(crate) fn of(
+/// answer is for. A mail that answers one of the bridge's belongs where that one came from.
+pub(crate) async fn of(
+    store: &BridgeStore,
     registration: RegistrationId,
     message: &InboundMessage,
 ) -> Result<Option<ThreadId>> {
+    for mail in &message.answers {
+        if let Some(thread) = store.get(key("mail-root", &(registration, mail))?).await? {
+            return Ok(Some(thread));
+        }
+    }
     let Some(native) = named(message) else {
         return Ok(None);
     };
+    Ok(Some(derived(registration, native)?))
+}
+
+fn derived(registration: RegistrationId, native: &str) -> Result<ThreadId> {
     // Derived, so that an interrupted bridge comes to the same thread again.
     let digest = rtk_crypto::sha256(&key("space-thread", &(registration, native))?);
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
-    Ok(Some(ThreadId::from_bytes(id)))
+    Ok(ThreadId::from_bytes(id))
 }
 
-/// Open the thread that [`of`] names, unless the space has it, and keep where its answers go.
+/// Open the platform's thread that [`of`] names, unless the space has it, and keep where its answers go.
 pub(crate) async fn open(
     store: &BridgeStore,
     endpoint: &rtk_sdk::Endpoint,
@@ -29,9 +39,10 @@ pub(crate) async fn open(
     space: SpaceId,
     message: &InboundMessage,
 ) -> Result<()> {
-    let (Some(native), Some(thread)) = (named(message), of(registration, message)?) else {
+    let Some(native) = named(message) else {
         return Ok(());
     };
+    let thread = derived(registration, native)?;
     store
         .put(
             key("native-thread", &(registration, thread))?,

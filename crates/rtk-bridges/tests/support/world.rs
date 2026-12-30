@@ -1384,9 +1384,19 @@ impl Scenario {
 impl Base {
     pub async fn says(&self, who: &sdk::Member, client: &BrokerClient, text: &str) -> MessageRef {
         let info = who.endpoint.space_info(self.space).await.unwrap();
+        self.says_in(info.main_thread, who, client, text).await
+    }
+    pub async fn says_in(
+        &self,
+        thread: rtk_types::ThreadId,
+        who: &sdk::Member,
+        client: &BrokerClient,
+        text: &str,
+    ) -> MessageRef {
+        let info = who.endpoint.space_info(self.space).await.unwrap();
         let mut compose = rtk_sdk::Compose::new(
             self.space,
-            info.main_thread,
+            thread,
             rtk_proto::Payload::Text(rtk_proto::TextPayload {
                 text: text.into(),
                 supersedes: None,

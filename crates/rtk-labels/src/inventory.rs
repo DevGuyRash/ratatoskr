@@ -104,6 +104,8 @@ pub enum DestinationKind {
     SearchIndexer,
     Summarizer,
 }
+/// What providers still see of relay-sealed mail (PRD §17.6).
+pub const UNPROTECTED_FIELDS: &str = "envelope and header sender and recipient addresses; Date; message size; outer MIME structure (one encrypted part); Message-ID; In-Reply-To; References; transport path; timing";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Destination {
     pub id: DestinationId,
@@ -131,8 +133,9 @@ impl Destination {
                     escaped_text(platform),
                     escaped_text(&self.name)
                 ),
+                // Whoever joins later has only the label to read this in (PRD §17.6).
                 BridgeMode::RelaySealed => format!(
-                    "{} \"{}\" via relay-sealed bridge",
+                    "{} \"{}\" via relay-sealed bridge, whose mail providers see {UNPROTECTED_FIELDS}",
                     escaped_text(platform),
                     escaped_text(&self.name)
                 ),

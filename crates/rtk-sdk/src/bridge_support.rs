@@ -308,7 +308,7 @@ impl Endpoint {
             for author in authors {
                 if let Some(mut projection) = crate::derivation::projection(ctx, space, author)? {
                     let permits = projection.value == rtk_proto::DerivativeValue::Allow
-                        || !projection.bridge_attachments.is_empty();
+                        || projection.names_a_bridge();
                     if permits
                         && crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)?
                     {
@@ -686,6 +686,7 @@ impl Endpoint {
         self.inspect(move |ctx| {
             let permits = bridge_permission(ctx, space)?;
             Ok(permits(
+                None,
                 existing.then_some(candidate.registration),
                 Some(&candidate),
             ))
@@ -716,15 +717,29 @@ impl Endpoint {
             let me = ctx.principal()?;
             // The bridge of a bridged pair is its member from the start, and is announced nowhere.
             candidates.extend(pair_of(ctx, space)?.map(|pair| pair.candidate()));
-            let named: BTreeSet<rtk_types::RegistrationId> = opted_in(ctx, space, candidates)?
-                .into_iter()
-                .map(|candidate| candidate.registration)
-                .collect();
             let old = crate::derivation::latest_to_follow(ctx, space, me)?;
-            let held = old
-                .as_ref()
-                .map(|p| p.bridge_attachments.clone())
-                .unwrap_or_default();
+            let mut projection = rtk_policy::ConsentProjection {
+                principal: me,
+                space,
+                cg: crate::derivation::next_generation(ctx, space, me, old.as_ref())?,
+                value: (old.as_ref())
+                    .map_or(rtk_proto::DerivativeValue::WithinSpace, |old| old.value),
+                bridge_attachments: BTreeSet::new(),
+                published_at: ctx.now,
+                bridge_threads: Default::default(),
+            };
+            {
+                let permits = bridge_permission(ctx, space)?;
+                projection.name_bridges(ruled_threads(ctx, space)?, |thread| {
+                    let named = candidates
+                        .iter()
+                        .filter(|c| permits(thread, Some(c.registration), Some(c)));
+                    named.map(|c| c.registration).collect()
+                });
+            }
+            let same = old.as_ref().map_or(!projection.names_a_bridge(), |old| {
+                old.names_no_bridge_beyond(&projection) && projection.names_no_bridge_beyond(old)
+            });
             let waits = crate::derivation::renewable_projection(ctx, space, me)?.is_none();
             let aged = old.as_ref().is_some_and(|old| {
                 !waits
@@ -734,29 +749,22 @@ impl Endpoint {
                         .saturating_sub(old.published_at.as_millis())
                         >= rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2
             });
-            if named == held && (named.is_empty() || !aged) {
+            if same && (!projection.names_a_bridge() || !aged) {
                 return Ok(None);
             }
-            let projection = rtk_policy::ConsentProjection {
-                principal: me,
-                space,
-                cg: crate::derivation::next_generation(ctx, space, me, old.as_ref())?,
-                value: old.map_or(rtk_proto::DerivativeValue::WithinSpace, |p| p.value),
-                bridge_attachments: named,
-                published_at: ctx.now,
-            };
             crate::derivation::queue_projection(ctx, record.main_thread, &projection).map(Some)
         })
         .await
     }
 
-    /// What a message of this principal in `space` says about derivatives when they say nothing
-    /// (PRD §8.8: the consent manifest sets the default): what they decided for the space, and the
-    /// platforms of the attached bridges their manifest opts in to now. Their projection is brought
+    /// What a message of this principal in `space`, in `thread` or else its main thread, says about
+    /// derivatives when they say nothing (PRD §8.8: the consent manifest sets the default): what they
+    /// decided for the space, and the platforms of the attached bridges their manifest opts in to now. Their projection is brought
     /// up to date first, so that the bridge reads of a new opt-in before it reads the message.
     pub async fn default_derivative_policy(
         &self,
         space: SpaceId,
+        thread: Option<ThreadId>,
     ) -> Result<rtk_proto::DerivativePolicy> {
         let (candidates, preview) = self
             .run(move |ctx| Ok((bridge_candidates(ctx, space)?, ctx.preview.is_some())))
@@ -772,7 +780,17 @@ impl Endpoint {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "bridge consent not published before a message");
         }
         policy.bridge_platforms = self
-            .run(move |ctx| opted_in(ctx, space, candidates))
+            .run(move |ctx| {
+                let thread = match thread {
+                    Some(thread) => thread,
+                    None => crate::space::load(ctx.tx, space)?.main_thread,
+                };
+                let permits = bridge_permission(ctx, space)?;
+                Ok(candidates
+                    .into_iter()
+                    .filter(|c| permits(Some(thread), Some(c.registration), Some(c)))
+                    .collect::<Vec<_>>())
+            })
             .await?
             .into_iter()
             .map(|candidate| candidate.platform)
@@ -880,41 +898,51 @@ fn bridge_candidates(
 /// withdraw it even where the author still has a live opt-in.
 pub(crate) fn can_renew(
     ctx: &crate::endpoint::Ctx<'_>,
-    space: SpaceId,
-    attachments: &BTreeSet<rtk_types::RegistrationId>,
+    held: &rtk_policy::ConsentProjection,
 ) -> Result<bool> {
-    if attachments.is_empty() {
+    if !held.names_a_bridge() {
         return Ok(true);
     }
+    let space = held.space;
     let candidates = bridge_candidates(ctx, space)?;
     let permits = bridge_permission(ctx, space)?;
-    Ok(attachments.iter().all(|id| {
-        let candidate = candidates
-            .iter()
-            .find(|candidate| candidate.registration == *id);
-        permits(Some(*id), candidate)
+    // A thread that a rule names since may need less than its space.
+    let ruled = ruled_threads(ctx, space)?.into_iter().map(Some);
+    Ok(held.bridge_scopes().chain(ruled).all(|scope| {
+        held.bridges_in(scope).iter().all(|id| {
+            let candidate = candidates
+                .iter()
+                .find(|candidate| candidate.registration == *id);
+            permits(scope, Some(*id), candidate)
+        })
     }))
 }
 
-/// Those of `candidates` this principal opts in to: a live rule of their manifest names the bridge,
-/// or they accepted the bridged pair it carries, and no rule withholds it. A withdrawal stands
-/// beside the opt-in it takes back, and it wins (PRD §12.9 "deny over ask over allow").
-fn opted_in(
-    ctx: &crate::endpoint::Ctx<'_>,
-    space: SpaceId,
-    candidates: Vec<BridgeCandidate>,
-) -> Result<Vec<BridgeCandidate>> {
-    let permits = bridge_permission(ctx, space)?;
-    Ok(candidates
-        .into_iter()
-        .filter(|c| permits(Some(c.registration), Some(c)))
+/// The threads of `space` for which this principal's manifest has a rule about bridges of its own.
+fn ruled_threads(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<BTreeSet<ThreadId>> {
+    let manifest = crate::consent::for_decision(ctx)?.manifest;
+    let rules = manifest.map_or_else(Vec::new, |manifest| manifest.rules);
+    Ok(rules
+        .iter()
+        .filter(|rule| *rule.subject() == rtk_proto::ConsentSubject::ViaBridge)
+        .filter_map(|rule| match rule.scope() {
+            rtk_proto::ConsentScope::Thread(scoped, thread) if scoped == space => Some(thread),
+            _ => None,
+        })
         .collect())
 }
 
+/// Whether this principal opts in to a bridge, in one thread or, with none, in every thread that no
+/// rule names: a live rule of their manifest names the bridge, or they accepted the bridged pair it
+/// carries, and no rule withholds it. A withdrawal stands beside the opt-in it takes back, and it
+/// wins (PRD §12.9 "deny over ask over allow").
+#[allow(clippy::type_complexity)]
 fn bridge_permission(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
-) -> Result<impl Fn(Option<rtk_types::RegistrationId>, Option<&BridgeCandidate>) -> bool> {
+) -> Result<
+    impl Fn(Option<ThreadId>, Option<rtk_types::RegistrationId>, Option<&BridgeCandidate>) -> bool,
+> {
     let decision = crate::consent::for_decision(ctx)?;
     let rules = decision
         .manifest
@@ -922,47 +950,49 @@ fn bridge_permission(
     let accepted = pair_of(ctx, space)?
         .filter(|pair| pair.accepted)
         .map(|pair| pair.registration);
-    Ok(move |id: Option<_>, candidate: Option<&BridgeCandidate>| {
-        if decision.withdrawn {
-            return false;
-        }
-        let mut allowed = id.is_some() && accepted == id;
-        for rule in &rules {
-            use rtk_proto::{
-                BridgeTarget, ConsentAction, ConsentDecision, ConsentScope, ConsentSubject,
-            };
-            if *rule.subject() != ConsentSubject::ViaBridge
-                || rule.action() != ConsentAction::Derivatives
-                || rule.expiry().is_some_and(|expiry| ctx.now >= expiry)
-            {
-                continue;
+    Ok(
+        move |thread: Option<ThreadId>, id: Option<_>, candidate: Option<&BridgeCandidate>| {
+            if decision.withdrawn {
+                return false;
             }
-            let grant = rule.decision() == ConsentDecision::Allow;
-            let applies = match rule.scope() {
-                ConsentScope::Global => true,
-                ConsentScope::Space(scoped) => scoped == space,
-                ConsentScope::Thread(scoped, _) => !grant && scoped == space,
-            };
-            if !applies {
-                continue;
-            }
-            // A projection alone gives the registration. Without platform metadata an exact
-            // opt-in can still count, but a platform restriction cannot be ruled out.
-            let matches = match rule.bridge() {
-                Some(BridgeTarget::Attachment(target)) => Some(*target) == id,
-                Some(BridgeTarget::Platform { platform, operator }) => candidate
-                    .map_or(!grant, |c| {
-                        *platform == c.platform && *operator == c.operator
-                    }),
-                None => !grant,
-            };
-            if matches {
-                if !grant {
-                    return false;
+            let mut allowed = id.is_some() && accepted == id;
+            for rule in &rules {
+                use rtk_proto::{
+                    BridgeTarget, ConsentAction, ConsentDecision, ConsentScope, ConsentSubject,
+                };
+                if *rule.subject() != ConsentSubject::ViaBridge
+                    || rule.action() != ConsentAction::Derivatives
+                    || rule.expiry().is_some_and(|expiry| ctx.now >= expiry)
+                {
+                    continue;
                 }
-                allowed |= rule.expiry().is_some();
+                let grant = rule.decision() == ConsentDecision::Allow;
+                let applies = match rule.scope() {
+                    ConsentScope::Global => true,
+                    ConsentScope::Space(scoped) => scoped == space,
+                    ConsentScope::Thread(scoped, named) => scoped == space && thread == Some(named),
+                };
+                if !applies {
+                    continue;
+                }
+                // A projection alone gives the registration. Without platform metadata an exact
+                // opt-in can still count, but a platform restriction cannot be ruled out.
+                let matches = match rule.bridge() {
+                    Some(BridgeTarget::Attachment(target)) => Some(*target) == id,
+                    Some(BridgeTarget::Platform { platform, operator }) => candidate
+                        .map_or(!grant, |c| {
+                            *platform == c.platform && *operator == c.operator
+                        }),
+                    None => !grant,
+                };
+                if matches {
+                    if !grant {
+                        return false;
+                    }
+                    allowed |= rule.expiry().is_some();
+                }
             }
-        }
-        allowed
-    })
+            allowed
+        },
+    )
 }

@@ -121,14 +121,52 @@ impl BridgeAttachment {
         Ok(format!(
             "Attach bridge {} to space {space} in {mode} mode, for principal {}, whose attachment it \
              is. Platform: {platform}. Operator: {}. Infrastructure: {}. Effect stance: {}. \
-             {statement} This attaches the bridge; it does not opt any author in. Until the \
+             {statement} What comes in: {}. {ONCE} This attaches the bridge; it does not opt any author in. Until the \
              bridge's declaration is sequenced and acknowledged, nothing crosses it.\n",
             self.bridge,
             self.attacher,
             party(&self.operator),
             party(&self.infrastructure),
             self.stance,
+            inbound(&self.platform),
         ))
+    }
+}
+/// How long an event counts once, and with it the oldest one a bridge takes (PRD §25 E4).
+const ONCE: &str = "Each event is taken once, and a copy is known for 30 days; none says when its platform stops sending again.";
+/// How a bridge judges what its platform sends: the verifier, who holds the secret, what identifies
+/// an event and how old it may be (PRD §17.3 "Third-party ingest").
+fn inbound(platform: &str) -> &'static str {
+    match platform {
+        "email" => {
+            "mail the bridge reads from its own mailbox over TLS, with the password in the bridge's custody. Anyone can write to that address: a sender counts only by a signature with a key bound to them. Event ID: the mailbox's number for the mail. Mail from before the attachment is not taken"
+        }
+        "slack" => {
+            "events over a connection the bridge opens with a token in its custody (Socket Mode) or, where its operator set up HTTP mode, requests with an HMAC-SHA256 signature. Slack and the bridge's custody hold that secret, and whoever holds it could forge. Event ID: `event_id`, or the digest of a signed command. A signature is valid for five minutes, an event over the connection for 30 days"
+        }
+        "discord" => {
+            "events over a connection the bridge opens with a token in its custody (the Gateway) or, where its operator set up HTTP mode, commands and buttons alone with an Ed25519 signature whose key only Discord holds. Event ID: `id`. A signature is valid for five minutes, an event over the connection for 30 days"
+        }
+        "github" => {
+            "webhook requests with an HMAC-SHA256 signature. GitHub and the bridge's custody hold that secret, and whoever holds it could forge. Event ID: the digest of the signed body. GitHub signs no time, so only that digest stops a replay"
+        }
+        "sms" => {
+            "webhook requests with an Ed25519 signature whose key only Telnyx holds, valid for five minutes (event ID: `data.id`), or with an HMAC-SHA1 signature over Twilio's auth token, which Twilio and the bridge's custody hold. Twilio signs no time, so the bridge reads the message back from Twilio's API and takes none older than 30 days (event ID: `MessageSid`)"
+        }
+        "teams" => {
+            "requests with a token that the Bot Framework signs and only it can, valid until the time it names. Event ID: the activity's `id`"
+        }
+        "voice" => {
+            "webhook requests with an Ed25519 signature whose key only Telnyx holds, valid for five minutes. Event ID: `data.id`"
+        }
+        "matrix" => {
+            "events the bridge fetches from its homeserver with a token in its custody. Event ID: `event_id`. None older than 30 days is taken"
+        }
+        "telegram" => {
+            "events the bridge fetches from Telegram with a token in its custody. Event ID: `update_id`. None older than 30 days is taken"
+        }
+        // `platform` refuses every other name first.
+        _ => "nothing this version knows",
     }
 }
 
@@ -137,7 +175,7 @@ pub const MIRROR_APPROVAL: &str = "this platform keeps what it receives.";
 /// What a relay-sealed bridge protects, and from whom it does not (PRD §17.6).
 pub const RELAY_LABEL: &str =
     "encrypted from the bridge to your key; the bridge operator can read it,";
-pub const UNPROTECTED_FIELDS: &str = "envelope and header sender and recipient addresses; Date; message size; outer MIME structure (one encrypted part); Message-ID; In-Reply-To; References; transport path; timing";
+pub use rtk_labels::inventory::UNPROTECTED_FIELDS;
 
 /// A platform a bridge can carry a space to, by its registered name: the name a person is shown,
 /// and what kind of effect a post there is (PRD §10.6). An unknown one is refused, not repeated.

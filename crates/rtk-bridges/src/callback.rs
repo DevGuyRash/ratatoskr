@@ -1,5 +1,7 @@
 //! The I-1 inbound path of the platforms that offer no outbound connection (PRD §17.3 I-1, §17.6
-//! platform table, §25 E3 and E4): GitHub's webhooks, an SMS provider's and the Bot Framework's.
+//! platform table, §25 E3 and E4): GitHub's webhooks, an SMS provider's and the Bot Framework's. A
+//! deployment that cannot hold Slack's Socket Mode or Discord's Gateway open uses their HTTP mode
+//! here too (§25 E4).
 //!
 //! The platform calls an HTTPS endpoint of the bridge's own process. Each delivery is
 //! authenticated here, under the platform's own scheme, before anything about it is kept; the
@@ -48,6 +50,8 @@ pub enum Answer {
     Accepted,
     /// Stored, and whoever pressed a card's button is told what becomes of it.
     Proposed,
+    /// The platform asked something of the address itself, and takes these words for the answer.
+    Reply(serde_json::Value),
     /// Not authentic, or not in the platform's grammar.
     Refused(Outcome),
     /// Authentic or not yet decided, and not stored: the platform should send it again.
@@ -87,7 +91,8 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
         // Before an attachment is ready there is nowhere for an event to go, and nothing about
         // it is kept; the platform is asked to try again.
         let serving = self.bridge.serving_registrations().await?;
-        if serving.is_empty() {
+        let proves = matches!(&self.check, Check::Signed(verifier) if verifier.proves_itself());
+        if serving.is_empty() && !proves {
             return Err(Outcome::TargetUnavailable.into());
         }
         let provision = &self.bridge.provision;
@@ -138,10 +143,22 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
                 tracing::debug!(%outcome, "platform delivery acknowledged and not taken in");
                 return Ok(Answer::Accepted);
             }
+            Delivered::Answer(words) => return Ok(Answer::Reply(words)),
         };
+        if serving.is_empty() {
+            return Err(Outcome::TargetUnavailable.into());
+        }
         // The hook reports the whole repository or bot: what was said in a conversation this
         // bridge does not serve is acknowledged and never stored.
-        let message = event.message()?;
+        let message = match event.message() {
+            Ok(message) => message,
+            // An edit or somebody joining: a platform stops calling an address that refuses those.
+            Err(Error(outcome)) if proves => {
+                tracing::debug!(%outcome, "platform delivery says nothing");
+                return Ok(Answer::Accepted);
+            }
+            Err(error) => return Err(error),
+        };
         let start = message
             .operation
             .as_ref()
@@ -151,13 +168,17 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
                 .iter()
                 .any(|registration| message.addressed_to(registration.config()))
         {
-            return Ok(Answer::Accepted);
+            // What Slack's and Discord's people are told holds for any conversation.
+            return Ok(if proves && event.awaits_answer() {
+                Answer::Proposed
+            } else {
+                Answer::Accepted
+            });
         }
         if !start {
             self.bridge.route(&event, &message, Some(serving)).await?;
         }
-        // A Teams card's button waits for its answer; a command there is an ordinary message.
-        let waits = event.is_card_action();
+        let waits = event.awaits_answer();
         store_event(&self.bridge.store, source, event).await?;
         Ok(if waits {
             Answer::Proposed
@@ -243,9 +264,10 @@ impl InboundSource for Inbox {
     }
 }
 
-/// Judges GitHub's webhook signature through the custodian that holds the webhook secret.
-pub struct GithubSecret<A, G>(pub CustodianPlatform<A, G>);
-impl<A: BoundUseAuthorizer, G: Gate> MacAdapter for GithubSecret<A, G> {
+/// Judges the signature of GitHub's webhook, or of a request of Slack's HTTP mode, through the
+/// custodian that holds the secret.
+pub struct SignatureSecret<A, G>(pub CustodianPlatform<A, G>);
+impl<A: BoundUseAuthorizer, G: Gate> MacAdapter for SignatureSecret<A, G> {
     async fn sign_webhook(
         &self,
         _: SecretHandleId,
@@ -264,18 +286,31 @@ impl<A: BoundUseAuthorizer, G: Gate> MacAdapter for GithubSecret<A, G> {
         input: MacInput<'_>,
         tag: &[u8],
     ) -> rtk_webhooks::Result<bool> {
-        let MacInput::Github { body } = input else {
-            return Err(rtk_webhooks::Error::new(
-                Outcome::CapabilityAbsent,
-                "only GitHub's signature is judged here",
-            ));
+        let tag = data_encoding::HEXLOWER.encode(tag);
+        let verdict = async {
+            let request = match input {
+                MacInput::Slack { timestamp, body } => Request::VerifySlack {
+                    timestamp: timestamp.to_owned(),
+                    signature: format!("v0={tag}"),
+                    body: body.to_vec(),
+                },
+                MacInput::Github { body }
+                    if body.len() > rtk_custodian::adapter::platform::MAX_FILE =>
+                {
+                    Request::VerifyStagedGithub {
+                        signature: format!("sha256={tag}"),
+                        body: self.0.stage(body).await?,
+                    }
+                }
+                MacInput::Github { body } => Request::VerifyGithub {
+                    signature: format!("sha256={tag}"),
+                    body: body.to_vec(),
+                },
+                MacInput::Standard { .. } => return Err(Outcome::CapabilityAbsent.into()),
+            };
+            self.0.verdict(handle, request).await
         };
-        let request = Request::VerifyGithub {
-            signature: format!("sha256={}", data_encoding::HEXLOWER.encode(tag)),
-            body: body.to_vec(),
-        };
-        self.0
-            .verdict(handle, request)
+        verdict
             .await
             // A refusal by the custodian decides nothing about the signature.
             .map_err(|error| {
@@ -283,6 +318,7 @@ impl<A: BoundUseAuthorizer, G: Gate> MacAdapter for GithubSecret<A, G> {
                 rtk_webhooks::Error::new(
                     match error.0 {
                         Outcome::Malformed => Outcome::Malformed,
+                        Outcome::CapabilityAbsent => Outcome::CapabilityAbsent,
                         _ => Outcome::TargetUnavailable,
                     },
                     "custodian signature verdict",

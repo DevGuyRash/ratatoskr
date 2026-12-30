@@ -17,7 +17,7 @@ use rtk_sdk::{
 };
 use rtk_types::{
     DurationMs, E3Stance, EffectClass, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
-    SpaceId, Timestamp,
+    SpaceId, ThreadId, Timestamp,
 };
 use rtk_webhooks::workers::Workers;
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,8 @@ pub enum MessageOrigin {
 }
 pub struct MirrorInput {
     pub message: MessageRef,
+    /// The thread it was said in, for which its author may have decided apart (PRD §12.9).
+    pub thread: ThreadId,
     pub author: PrincipalId,
     pub policy: DerivativePolicy,
     pub per_principal_burn: bool,
@@ -182,7 +184,7 @@ enum Body {
         text: String,
         urls: Vec<String>,
     },
-    #[cfg_attr(not(feature = "openpgp"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "openpgp", feature = "smime")), allow(dead_code))]
     Mail(Vec<u8>),
     /// A statement from the bridge itself to one platform account: the link code, what a
     /// conversation start creates. It carries no author's content.
@@ -269,6 +271,10 @@ pub struct Delivery {
     /// The platform's own thread it is posted in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thread: Option<String>,
+    /// The subject of a plain mail, and the mails it follows.
+    #[cfg(feature = "email")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mail: Option<crate::email::MailHead>,
 }
 impl Delivery {
     /// Post in this thread of the platform instead of straight into the conversation.
@@ -376,6 +382,9 @@ impl Delivery {
             body: Body,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             thread: Option<String>,
+            #[cfg(feature = "email")]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            mail: Option<crate::email::MailHead>,
         }
         let (event, payload) = rtk_sdk::OutboundEvent::decode_arguments(args).map_err(mapped)?;
         let stored: Stored = rtk_codec::from_slice(&payload).map_err(malformed)?;
@@ -389,6 +398,8 @@ impl Delivery {
             body: stored.body,
             carrier: None,
             thread: stored.thread,
+            #[cfg(feature = "email")]
+            mail: stored.mail,
         }
         .carried_in(carrier);
         if stored.registration != registration.config.id
@@ -582,7 +593,7 @@ impl Delivery {
                     return native_request(Request::Mail {
                         from: from.into(),
                         to: user.clone(),
-                        mime: crate::email::mirror_mail(from, user, text, &[])?,
+                        mime: crate::email::mirror_mail(from, user, None, text, &[])?,
                     });
                 }
                 Request::Post {
@@ -606,8 +617,14 @@ impl Delivery {
                         from: from.into(),
                         to: target.clone(),
                         mime: fit_mail(text, files, _fallback.as_deref(), |text, files| {
-                            crate::email::mirror_mail(from, &target, text, files)
-                                .map(|mail| (mail, ()))
+                            crate::email::mirror_mail(
+                                from,
+                                &target,
+                                self.mail.as_ref(),
+                                text,
+                                files,
+                            )
+                            .map(|mail| (mail, ()))
                         })?
                         .0,
                     });
@@ -675,6 +692,7 @@ impl Delivery {
             projections,
             DerivativeKind::Bridge {
                 platform: registration.config.platform.name().into(),
+                thread: Some(input.thread),
             },
             Some(registration.config.id),
             rtk_types::defaults::CONSENT_FRESHNESS,
@@ -738,7 +756,17 @@ impl Delivery {
     /// Plain mail normally renders at the transport. Resolve a possible file-only
     /// fallback before journaling so a resumed post reports the same disclosure.
     #[cfg(feature = "email")]
-    pub(crate) fn fit_plain_email(mut self, from: &str, to: &str) -> Result<Self> {
+    pub(crate) fn fit_plain_email(
+        mut self,
+        from: &str,
+        to: &str,
+        mut head: crate::email::MailHead,
+    ) -> Result<Self> {
+        if !self.content_allowed {
+            // Of what does not cross, the title of its thread does not either.
+            head.subject = crate::email::MIRROR_SUBJECT.into();
+        }
+        let head = self.mail.insert(head);
         if let Body::Post {
             text,
             files,
@@ -747,7 +775,8 @@ impl Delivery {
         {
             let mut reduced = text.clone();
             if !mark_omission(&mut reduced, marker, Platform::Email)
-                && crate::email::mirror_mail(from, to, text, files)?.len() > MAX_PLATFORM_FILE
+                && crate::email::mirror_mail(from, to, Some(head), text, files)?.len()
+                    > MAX_PLATFORM_FILE
             {
                 self.body = Body::Post {
                     text: reduced,
@@ -762,7 +791,7 @@ impl Delivery {
 
     /// Only an already filtered mirror body may be wrapped in protected mail. The email
     /// module encrypts the complete MIME, including the true subject and attachment names.
-    #[cfg(feature = "openpgp")]
+    #[cfg(any(feature = "openpgp", feature = "smime"))]
     #[allow(clippy::too_many_arguments)]
     pub fn protect_email(
         mut self,
@@ -828,6 +857,8 @@ impl Delivery {
             body,
             carrier: None,
             thread: None,
+            #[cfg(feature = "email")]
+            mail: None,
         }
     }
     /// A statement from the bridge to one platform account, about `about` in the registration's

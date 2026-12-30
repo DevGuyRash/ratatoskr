@@ -242,8 +242,8 @@ fn live(
         &history(ctx.tx, record.space)?,
         snapshot.epoch,
     );
-    if let Some((label, _)) = space::bridged_label(&record.group.membership) {
-        decision.label = label;
+    if let Some((best, _)) = space::bridged_label(&record.group.membership) {
+        decision.label = decision.label.max(best);
     }
     let lost = observe(
         ctx,
@@ -1086,8 +1086,8 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     crate::runtime_facts::scope_to_space(&mut combinations);
     let (ledger, history) = ledger(ctx.tx, space)?;
     let mut current = current_decision(ctx, &input, &facts, &history, epoch);
-    if let Some((label, description)) = space::bridged_label(&record.group.membership) {
-        current.label = label;
+    if let Some((best, description)) = space::bridged_label(&record.group.membership) {
+        current.label = current.label.max(best);
         current.open_paths.push(rtk_labels::labels::OpenPath {
             path: None,
             description,

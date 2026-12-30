@@ -158,7 +158,6 @@ impl BoundUseAuthorizer for Authorizer {
 impl world::Scenario {
     /// Every mail the fake server accepted: sender, recipient and the text the client shows.
     /// The MIME of every mail the bridge sent, as the mail provider received it.
-    #[cfg(feature = "openpgp")]
     fn raw_mails(&self) -> Vec<Vec<u8>> {
         self.fake
             .seen
@@ -390,6 +389,41 @@ async fn scenario() {
         .map(|message| message["text"].as_str().unwrap().trim_end().to_owned())
         .collect();
     assert_eq!(texts, ["hello from the mailbox", "from today"]);
+
+    // A thread of the space is a mail thread under its title, and an answer comes back into it.
+    let bob = &s.bob.endpoint;
+    let plan = bob.create_thread(s.space, "The plan".into()).await.unwrap();
+    s.says_in(plan, &s.bob, &s.b, "first of the plan").await;
+    s.says_in(plan, &s.bob, &s.b, "second of the plan").await;
+    let before = s.raw_mails().len();
+    assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 2);
+    let field = |mime: &[u8], name: &str| {
+        use mailparse::MailHeaderMap;
+        let parsed = mailparse::parse_mail(mime).unwrap();
+        parsed.headers.get_first_value(name)
+    };
+    let sent = &s.raw_mails()[before..];
+    assert_eq!(sent.len(), 2);
+    for mime in sent {
+        assert_eq!(field(mime, "Subject").as_deref(), Some("The plan"));
+    }
+    let root = field(&sent[0], "Message-ID").unwrap();
+    assert_eq!(field(&sent[0], "In-Reply-To"), None);
+    for name in ["In-Reply-To", "References"] {
+        assert_eq!(field(&sent[1], name).as_ref(), Some(&root), "{name}");
+    }
+    let answer = taken(0, "answer@mail.example.test", "an answer to the plan");
+    let answer = answer.replacen("Subject:", &format!("In-Reply-To: {root}\r\nSubject:"), 1);
+    mailbox.mails.lock().unwrap().push((4, answer));
+    assert_eq!(pass().await.unwrap().accepted, 1);
+    sdk::eventually(bob, || async {
+        let heard = bob.history(s.space).await.unwrap();
+        let heard = heard
+            .iter()
+            .filter(|row| row.kind == rtk_types::Kind::External && row.thread == plan);
+        heard.count() == 1
+    })
+    .await;
 }
 
 /// Relay-sealed mail (PRD §17.6, §4.11): the attacher's certificate reaches the bridge in the
@@ -444,18 +478,36 @@ async fn relay_sealed() {
         "the provider sees ciphertext"
     );
     assert!(wire.contains("Subject: Encrypted message\r\n"));
-    let start = wire.find("-----BEGIN PGP MESSAGE-----").unwrap();
-    let end = wire.find("-----END PGP MESSAGE-----").unwrap() + "-----END PGP MESSAGE-----".len();
-    let (message, _) =
-        Message::from_armor(std::io::BufReader::new(&wire.as_bytes()[start..end])).unwrap();
-    let mut decrypted = message.decrypt(&Password::empty(), &secret).unwrap();
-    let clear = String::from_utf8(decrypted.as_data_vec().unwrap()).unwrap();
-    let inner = rtk_bridges::email::ReceivedMail::parse(clear.as_bytes()).unwrap();
+    let opened = |wire: &str| {
+        let start = wire.find("-----BEGIN PGP MESSAGE-----").unwrap();
+        let end =
+            wire.find("-----END PGP MESSAGE-----").unwrap() + "-----END PGP MESSAGE-----".len();
+        let (message, _) =
+            Message::from_armor(std::io::BufReader::new(&wire.as_bytes()[start..end])).unwrap();
+        let mut decrypted = message.decrypt(&Password::empty(), &secret).unwrap();
+        String::from_utf8(decrypted.as_data_vec().unwrap()).unwrap()
+    };
+    let inner = rtk_bridges::email::ReceivedMail::parse(opened(&wire).as_bytes()).unwrap();
     assert!(
         inner.text.contains("sealed for the human"),
         "{}",
         inner.text
     );
+    // The title of a thread travels only inside, and the provider sees who answers whom.
+    let bob = &s.bob.endpoint;
+    let plan = bob.create_thread(s.space, "The plan".into()).await.unwrap();
+    for text in ["one", "two"] {
+        s.says_in(plan, &s.bob, &s.b, text).await;
+    }
+    assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 2);
+    let titled = data_encoding::BASE64.encode(b"The plan");
+    let raw = s.raw_mails();
+    for (mail, answers) in raw[1..].iter().zip([false, true]) {
+        let wire = String::from_utf8(mail.clone()).unwrap();
+        assert!(!wire.contains(&titled) && !wire.contains("The plan"));
+        assert_eq!(wire.contains("\r\nIn-Reply-To: <"), answers);
+        assert!(opened(&wire).contains(&titled));
+    }
 
     // Alice's binding is revoked in KT: the next pass mails nothing and says why.
     let mut facts = s.alice.facts.clone();
@@ -482,7 +534,48 @@ async fn relay_sealed() {
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(report.posted, 0);
     assert_eq!(report.deferred, Some(Outcome::NotFound));
-    assert_eq!(s.raw_mails().len(), 1, "nothing more is mailed");
+    assert_eq!(s.raw_mails().len(), 3, "nothing more is mailed");
+}
+
+/// The same for somebody whose bound key is an S/MIME one (PRD §17.6, §4.11).
+#[cfg(feature = "smime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_sealed_mail_goes_to_a_bound_smime_key() {
+    let _serial = SERIAL.lock().await;
+    let key = rtk_testkit::smime::MailKey::new("alice@example.test");
+    let bound = rtk_proto::KeyMaterial::X509 { spki: key.spki() };
+    let bound = bound.id().unwrap().0.to_vec();
+    let s = Scenario::with_terms(
+        Arc::new(rtk_env::SystemClock),
+        Platform::Email,
+        world::Terms {
+            relay: Some((key.certificate(), bound)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "sealed for the human").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.posted, 1, "{report:?}");
+    let raw = s.raw_mails();
+    let wire = String::from_utf8(raw[0].clone()).unwrap();
+    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains("Subject: Encrypted message\r\n"));
+    assert!(head.contains("smime-type=authEnveloped-data"));
+    let sealed = data_encoding::BASE64_MIME.decode(body.as_bytes()).unwrap();
+    let opened = key.open(&sealed).expect("mail to this key");
+    // The headers a provider sees are named inside as well (RFC 9788).
+    let text = String::from_utf8(opened.clone()).unwrap();
+    assert!(text.contains("HP-Outer: Subject: Encrypted message\r\n"));
+    assert!(text.contains("hp=\"cipher\""));
+    let inner = rtk_bridges::email::ReceivedMail::parse(&opened).unwrap();
+    assert!(
+        inner.text.contains("sealed for the human"),
+        "{}",
+        inner.text
+    );
 }
 
 /// Mail a member signs with a key their live mail-signing binding names is that member's own words

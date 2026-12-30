@@ -168,6 +168,7 @@ impl SpaceKind {
     }
 }
 
+/// What a bridged pair space says of itself, and the best label it can have.
 pub(crate) fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLabel, String)> {
     let MembershipLock::BridgedPair {
         bridge,
@@ -178,6 +179,8 @@ pub(crate) fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLab
     else {
         return None;
     };
+    // The lock keeps the platform's registered name.
+    let platform = crate::platform_display(platform).unwrap_or(platform);
     Some((
         ConfidentialityLabel::Sealed,
         format!(
@@ -2112,6 +2115,17 @@ impl Endpoint {
         .await
     }
 
+    /// Who else reads `space`, where it is a conversation through a bridge (PRD §6.11). `None` for
+    /// any other space, and for one this endpoint does not know.
+    pub async fn bridged_statement(&self, space: SpaceId) -> Result<Option<String>> {
+        self.run(move |ctx| match load(ctx.tx, space) {
+            Ok(record) => Ok(bridged_label(&record.group.membership).map(|(_, text)| text)),
+            Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => Ok(None),
+            Err(error) => Err(error),
+        })
+        .await
+    }
+
     /// A space as this endpoint sees it.
     pub async fn space_info(&self, space: SpaceId) -> Result<SpaceInfo> {
         self.run(move |ctx| view(ctx, space)).await
@@ -3167,33 +3181,32 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     };
     let inventories = crate::label_state::inventories(ctx, space)?;
     let label = &inventories.current;
-    let (shown_label, label_text) = match bridged_label(&record.group.membership) {
-        Some((shown, mut text)) => {
+    let lines = label.render_lines(
+        &inventories.history,
+        &inventories.plaintext,
+        &inventories.exported,
+    );
+    let shown = match bridged_label(&record.group.membership) {
+        Some((best, mut text)) if label.label == best => {
             label.append_device_disclosures(&mut text);
             label.append_operator_statements(&mut text);
-            (shown, text)
+            text
         }
-        None => {
-            let lines = label.render_lines(
-                &inventories.history,
-                &inventories.plaintext,
-                &inventories.exported,
-            );
-            let mut shown = lines.label;
-            if crate::transparent::is_public(&record.policy) {
-                shown = format!("{shown} {}", rtk_labels::labels::PUBLIC_TEXT);
-            }
-            let label_text = [
-                shown,
-                lines.declared_destinations,
-                lines.history,
-                lines.exported_objects,
-            ]
-            .join("\n");
-            (label.label, label_text)
+        Some((_, text)) => format!("{text}\n{}", lines.label),
+        None if crate::transparent::is_public(&record.policy) => {
+            format!("{} {}", lines.label, rtk_labels::labels::PUBLIC_TEXT)
         }
+        None => lines.label,
     };
-    let mut label_text = format!("{label_text}\n{}", record.policy.reporting_label());
+    let shown_label = label.label;
+    let mut label_text = [
+        shown,
+        lines.declared_destinations,
+        lines.history,
+        lines.exported_objects,
+        record.policy.reporting_label(),
+    ]
+    .join("\n");
     label_text.push('\n');
     label_text.push_str(rtk_labels::catalog::SEQUENCER_ASSURANCE);
     if !record.policy.default_burn.triggers.is_none() {

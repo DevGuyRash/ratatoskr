@@ -816,12 +816,12 @@ async fn a_delegate_holding_only_the_attach_right_declares_without_administering
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn relay_sealed_mode_needs_the_attachers_certificate_and_is_absent_without_openpgp() {
+async fn relay_sealed_mode_needs_the_attachers_certificate_and_is_absent_without_encryption() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
-    // Without the OpenPGP build relay-sealed mail does not exist; with it, a plan that names no
+    // Without a build that can encrypt it, relay-sealed mail does not exist; with it, a plan that names no
     // certificate for the attacher's bound key is malformed.
-    let expected = if cfg!(feature = "openpgp") {
+    let expected = if cfg!(any(feature = "openpgp", feature = "smime")) {
         rtk_types::Outcome::Malformed
     } else {
         rtk_types::Outcome::CapabilityAbsent
@@ -1048,6 +1048,7 @@ async fn a_message_right_after_an_opt_in_dated_ahead_reaches_the_platform() {
         value: DerivativeValue::WithinSpace,
         bridge_attachments: [s.id].into(),
         published_at: s.world.pki.now().saturating_add(DurationMs::from_mins(4)),
+        bridge_threads: Default::default(),
     };
     let info = s.bob.endpoint.space_info(s.space).await.unwrap();
     let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
@@ -1115,6 +1116,7 @@ async fn exports(
             decide(
                 DerivativeKind::Bridge {
                     platform: "slack".into(),
+                    thread: None,
                 },
                 Some(s.id),
             ),
@@ -1206,7 +1208,11 @@ async fn a_bridge_opt_in_never_widens_the_general_derivative_decision_and_withdr
     assert!(derived.derivative_policy.bridge_platforms.is_empty());
     assert_eq!(derived.derivative_policy.cross_post, DerivativeValue::Deny);
     // What he writes himself says both: closed to everything else, and open to that bridge.
-    let policy = s.bob.endpoint.default_derivative_policy(s.space).await;
+    let policy = s
+        .bob
+        .endpoint
+        .default_derivative_policy(s.space, None)
+        .await;
     let policy = policy.unwrap();
     assert!(policy.bridge_platforms.contains(s.platform.name()));
     assert_eq!(policy.cross_post, DerivativeValue::WithinSpace);

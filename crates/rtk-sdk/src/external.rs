@@ -5,7 +5,7 @@
 //! reader is told depends on who sealed it: a bridge's account of a platform user counts only from
 //! a bridge the space was told of and approved, and a webhook's provenance only from the member
 //! that declared the webhook. The same bytes from anyone else are that member's own claim.
-use rtk_proto::ExternalPayload;
+use rtk_proto::{ExternalPayload, TrustFloor};
 use rtk_types::{MessageRef, PrincipalId, RegistrationId, SpaceId, Timestamp};
 use rtk_webhooks::ingest::{Forgeability, Provenance, Sealed, Sender};
 use serde::{Deserialize, Serialize};
@@ -212,7 +212,53 @@ pub(crate) fn read(
     payload: &ExternalPayload,
 ) -> Result<External> {
     let (body, voucher) = claimed(payload);
-    let backed = match &voucher {
+    let backed = backed(ctx, message, author, at, payload, &voucher)?;
+    Ok(External {
+        body,
+        source: payload.source.clone(),
+        voucher: if backed { voucher } else { Voucher::Sender },
+    })
+}
+
+/// Whether `payload` says that a bridge knows who said it. Only its reader can tell whether the
+/// member that sealed it is that bridge ([`floor`]).
+pub(crate) fn names_bridge(payload: &ExternalPayload) -> bool {
+    matches!(
+        claimed(payload).1,
+        Voucher::Bridge { .. } | Voucher::LinkedAccount { .. } | Voucher::MemberSignature { .. }
+    )
+}
+
+/// The provenance `body` has for this reader (PRD §14.8). What a bridge says of a platform user is
+/// one step above `external` (§17.6), and only from a bridge the space approved.
+pub(crate) fn floor(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    author: PrincipalId,
+    at: Timestamp,
+    body: &rtk_proto::SealedBody,
+) -> Result<TrustFloor> {
+    let stated = body.lineage.trust_floor;
+    let rtk_proto::Payload::External(payload) = &body.payload else {
+        return Ok(stated);
+    };
+    if stated == TrustFloor::External
+        || !backed(ctx, message, author, at, payload, &claimed(payload).1)?
+    {
+        return Ok(TrustFloor::External);
+    }
+    Ok(stated)
+}
+
+fn backed(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    author: PrincipalId,
+    at: Timestamp,
+    payload: &ExternalPayload,
+    voucher: &Voucher,
+) -> Result<bool> {
+    Ok(match voucher {
         Voucher::Webhook { .. } => match Sender::registration(&payload.source) {
             Some(registration) => {
                 ctx.tx
@@ -231,11 +277,6 @@ pub(crate) fn read(
             crate::bridge_approval::is_bridge(ctx, message, author, platform, at)?
         }
         Voucher::Deposit | Voucher::Sender | Voucher::Copy => true,
-    };
-    Ok(External {
-        body,
-        source: payload.source.clone(),
-        voucher: if backed { voucher } else { Voucher::Sender },
     })
 }
 

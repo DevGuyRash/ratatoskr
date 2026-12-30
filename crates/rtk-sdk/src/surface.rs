@@ -181,6 +181,7 @@ impl Endpoint {
             shared: None,
             burn_label: None,
             host_readable: held.host_readable,
+            conversation: None,
         })
     }
 
@@ -237,6 +238,7 @@ impl Endpoint {
             shared: None,
             burn_label: None,
             host_readable: None,
+            conversation: None,
         })
     }
 }
@@ -295,7 +297,8 @@ pub(crate) fn local_view(
         Err(outcome) => return Ok(Err(outcome)),
     };
     if let Some(state) = counted(ctx, &held)? {
-        return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
+        let trust = crate::lineage::floor(ctx, &held, &body)?;
+        return withheld(ctx, &held, state, trust.into()).map(Ok);
     }
     let view = sealed_view(ctx, message, &body)?;
     held_view(ctx, &held, view).map(Ok)
@@ -446,6 +449,7 @@ fn withheld(
         shared: None,
         burn_label: None,
         host_readable: Some(crate::transparent::travels(&space, &header.kind)?),
+        conversation: crate::space::bridged_label(&space.group.membership).map(|(_, text)| text),
     })
 }
 

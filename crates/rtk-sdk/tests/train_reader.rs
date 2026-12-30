@@ -310,6 +310,7 @@ async fn drops_by_hand(
             value: DerivativeValue::WithinSpace,
             bridge_attachments: Default::default(),
             published_at: at,
+            bridge_threads: Default::default(),
         },
         decision: signs(author, space).await,
         takes_back: says,
@@ -375,6 +376,7 @@ async fn crosses(mirror: &Member, author: &Member, space: SpaceId) -> bool {
         &held,
         rtk_policy::DerivativeKind::Bridge {
             platform: "slack".into(),
+            thread: None,
         },
         Some(BRIDGE),
         rtk_types::defaults::CONSENT_FRESHNESS,

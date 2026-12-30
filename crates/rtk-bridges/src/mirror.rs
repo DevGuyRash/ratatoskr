@@ -22,9 +22,11 @@ use rtk_env::log::{Step, note};
 use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, Endpoint, MessageFacts};
 use rtk_types::{
-    HasOutcome, Kind, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, Seq, Timestamp,
+    HasOutcome, Kind, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, Seq, ThreadId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Most message rows one pass reads; the cursor resumes where it stopped.
@@ -140,6 +142,7 @@ impl BoundaryChecks for MirrorBoundary {
             &projections,
             DerivativeKind::Bridge {
                 platform: config.platform.name().into(),
+                thread: Some(message_view.facts.thread),
             },
             Some(config.id),
             rtk_types::defaults::CONSENT_FRESHNESS,
@@ -162,9 +165,9 @@ fn uncarried() -> File {
 }
 
 /// The key relay-sealed mail is encrypted to on one pass.
-#[cfg(feature = "openpgp")]
+#[cfg(any(feature = "openpgp", feature = "smime"))]
 type RelayKey = crate::email::BoundEncryptionKey;
-#[cfg(not(feature = "openpgp"))]
+#[cfg(not(any(feature = "openpgp", feature = "smime")))]
 type RelayKey = std::convert::Infallible;
 
 impl<T: PlatformTransport> Bridge<T> {
@@ -176,11 +179,11 @@ impl<T: PlatformTransport> Bridge<T> {
         if !matches!(config.mode, Mode::RelaySealed) {
             return Ok(None);
         }
-        #[cfg(not(feature = "openpgp"))]
+        #[cfg(not(any(feature = "openpgp", feature = "smime")))]
         {
             Err(Outcome::CapabilityAbsent.into())
         }
-        #[cfg(feature = "openpgp")]
+        #[cfg(any(feature = "openpgp", feature = "smime"))]
         {
             let certificate: String = self
                 .store
@@ -197,43 +200,126 @@ impl<T: PlatformTransport> Bridge<T> {
         }
     }
 
-    /// A relay-sealed delivery's mail, encrypted to `relay`; any other delivery unchanged.
-    fn sealed(
+    /// The mail a delivery becomes, encrypted to `relay` where it is relay-sealed: in the mail thread
+    /// of its own thread, whose title is the subject. A delivery to another platform is unchanged.
+    #[cfg_attr(not(feature = "email"), allow(clippy::unused_async))]
+    async fn sealed(
         &self,
         registration: &Registration,
+        row: &MessageFacts,
         delivery: Delivery,
         relay: Option<&RelayKey>,
         now: Timestamp,
     ) -> Result<Delivery> {
-        let Some(key) = relay else {
-            #[cfg(feature = "email")]
-            if registration.config().platform == crate::Platform::Email {
-                return delivery.fit_plain_email(
-                    &self.provision.local.namespace,
-                    &registration.config().target,
-                );
-            }
-            return Ok(delivery);
-        };
-        #[cfg(not(feature = "openpgp"))]
+        #[cfg(not(feature = "email"))]
         {
-            let _ = (registration, now);
-            match *key {}
-        }
-        #[cfg(feature = "openpgp")]
-        {
-            let (delivery, _) = delivery.protect_email(
-                registration,
-                &self.provision.local.namespace,
-                &crate::email::date(now),
-                crate::email::MIRROR_SUBJECT,
-                key,
-                now,
-                &mut rtk_crypto::OsRng,
-                None,
-            )?;
+            let _ = (registration, row, relay, now);
             Ok(delivery)
         }
+        #[cfg(feature = "email")]
+        {
+            let config = registration.config();
+            if config.platform != crate::Platform::Email {
+                return Ok(delivery);
+            }
+            let kept = key("mail-thread", &(config.id, row.thread))?;
+            let parent: Option<crate::email::MailThread> = self.store.get(kept.clone()).await?;
+            let subject = self.mail_subject(registration, row).await?;
+            let from = &self.provision.local.namespace;
+            let (delivery, thread) = match relay {
+                None => {
+                    let thread = crate::email::MailThread::following(
+                        parent.as_ref(),
+                        &mut rtk_crypto::OsRng,
+                    );
+                    let head = crate::email::MailHead {
+                        subject,
+                        thread: thread.clone(),
+                    };
+                    let delivery = delivery.fit_plain_email(from, &config.target, head)?;
+                    (delivery, thread)
+                }
+                #[cfg(not(any(feature = "openpgp", feature = "smime")))]
+                Some(key) => match *key {},
+                #[cfg(any(feature = "openpgp", feature = "smime"))]
+                Some(key) => delivery.protect_email(
+                    registration,
+                    from,
+                    &crate::email::date(now),
+                    &subject,
+                    key,
+                    now,
+                    &mut rtk_crypto::OsRng,
+                    parent.as_ref(),
+                )?,
+            };
+            // An answer names the first mail of the thread, and comes back into this one.
+            let root = key("mail-root", &(config.id, thread.root()))?;
+            self.store.put(root, row.thread).await?;
+            self.store.put(kept, thread).await?;
+            Ok(delivery)
+        }
+    }
+
+    /// The title of `row`'s thread. Its author's opt-in lets it cross as it does their messages (PRD
+    /// §12.9); without one, and in the main thread, which has none, the subject says what the mail is.
+    #[cfg(feature = "email")]
+    async fn mail_subject(
+        &self,
+        registration: &Registration,
+        row: &MessageFacts,
+    ) -> Result<String> {
+        let space = registration.config().space;
+        let title = self.endpoint.thread_title(space, row.thread).await;
+        let title = title.map_err(mapped)?.unwrap_or_default();
+        if !title.trim().is_empty()
+            && let Ok(source) = self.endpoint.thread_announcement(space, row.thread).await
+            && let Ok(facts) = self.endpoint.message_facts(source).await
+        {
+            let authors = [facts.author].into();
+            let opted = self.opted_in(registration, authors, Some(row.thread));
+            if !opted.await?.is_empty() {
+                return Ok(crate::email::subject(&title));
+            }
+        }
+        Ok(crate::email::MIRROR_SUBJECT.into())
+    }
+
+    /// Those of `authors` who opt in to this attachment now, in `thread` or else in the space (PRD
+    /// §12.9, §17.6 "each author opts in per platform"). Of a message its own policy counts besides.
+    pub(crate) async fn opted_in(
+        &self,
+        registration: &Registration,
+        authors: BTreeSet<PrincipalId>,
+        thread: Option<ThreadId>,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        let config = registration.config();
+        let projections = self
+            .endpoint
+            .consent_projections(config.space, authors.clone())
+            .await
+            .map_err(mapped)?;
+        let policy = rtk_proto::DerivativePolicy {
+            cross_post: rtk_proto::DerivativeValue::Allow,
+            bridge_platforms: [config.platform.name().to_owned()].into(),
+            ..Default::default()
+        };
+        let may = |author: &PrincipalId| {
+            evaluate_derivative_export_kind(
+                self.endpoint.now(),
+                *author,
+                config.space,
+                &policy,
+                &projections,
+                DerivativeKind::Bridge {
+                    platform: config.platform.name().into(),
+                    thread,
+                },
+                Some(config.id),
+                rtk_types::defaults::CONSENT_FRESHNESS,
+            ) == Ok(DerivativeExportDecision::Allowed)
+        };
+        Ok(authors.into_iter().filter(may).collect())
     }
 
     /// One outbound pass for one attachment. Errors are for this attachment only.
@@ -342,7 +428,11 @@ impl<T: PlatformTransport> Bridge<T> {
             } else {
                 crate::threads::native(&self.store, id, row.thread).await?
             };
-            if !self.bridged(&row, me) || (row.thread != info.main_thread && thread.is_none()) {
+            // A mailbox has threads of its own for every thread of the space.
+            let carried = row.thread == info.main_thread
+                || thread.is_some()
+                || registration.config().platform == crate::Platform::Email;
+            if !carried || !self.bridged(&row, me) {
                 self.set_cursor(id, row.message.seq).await?;
                 continue;
             }
@@ -382,8 +472,7 @@ impl<T: PlatformTransport> Bridge<T> {
         Err(Outcome::PolicyDenied.into())
     }
 
-    /// Only content from other members crosses, and only from the space's main thread and those the
-    /// platform's own threads became ([`crate::threads`]): never what this bridge
+    /// Only content from other members crosses: never what this bridge
     /// sealed itself (the loop guard on the space side, PRD §11.5), and never protocol rows.
     fn bridged(&self, row: &MessageFacts, me: PrincipalId) -> bool {
         !row.commit
@@ -408,7 +497,7 @@ impl<T: PlatformTransport> Bridge<T> {
         };
         let delivery = delivery.in_thread(thread);
         let now = self.clock.now();
-        let delivery = self.sealed(registration, delivery, relay, now)?;
+        let delivery = self.sealed(registration, row, delivery, relay, now).await?;
         // One message of the approval's reach, however often this one is retried.
         registration.spend(row.message).await?;
         let delivery = self.host_media(registration, row.message, delivery).await?;
@@ -532,7 +621,7 @@ impl<T: PlatformTransport> Bridge<T> {
             },
             network: Ok(()),
             relay_header_protection: matches!(config.mode, Mode::RelaySealed)
-                && cfg!(feature = "openpgp"),
+                && cfg!(any(feature = "openpgp", feature = "smime")),
         };
         // An opt-in counts for an hour and is renewed in the log. One that ran out while the bridge
         // was away may be renewed in what it has not read yet, and a placeholder would be for good.
@@ -554,6 +643,7 @@ impl<T: PlatformTransport> Bridge<T> {
             registration,
             MirrorInput {
                 message: row.message,
+                thread: row.thread,
                 author: row.author,
                 policy,
                 per_principal_burn: row.view_limited,

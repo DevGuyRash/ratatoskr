@@ -197,6 +197,27 @@ fn valid(body: &[u8]) -> Option<bool> {
 }
 impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     /// Whether the custodian finds the signature in `request`, a verification use, valid.
+    /// Give the custodian a body that no single call holds, and get the name a use has for it.
+    pub(crate) async fn stage(&self, body: &[u8]) -> Result<[u8; 32]> {
+        let digest = rtk_crypto::sha256(body);
+        let size = u32::try_from(body.len()).map_err(crate::error::malformed)?;
+        let mut offset = 0;
+        for part in body.chunks(rtk_custodian::adapter::platform::staged::STAGED_PART) {
+            let call = GateCall::StageBody {
+                digest,
+                size,
+                offset,
+                part: part.to_vec(),
+            };
+            match self.gate.call(call).await? {
+                GateAnswer::Done => {}
+                GateAnswer::Refused(outcome) => return Err(outcome.into()),
+                _ => return Err(Outcome::Malformed.into()),
+            }
+            offset += u32::try_from(part.len()).map_err(crate::error::malformed)?;
+        }
+        Ok(digest)
+    }
     pub(crate) async fn verdict(&self, handle: SecretHandleId, request: Request) -> Result<bool> {
         let (status, bytes) = self.use_bound(handle, request, None).await?;
         match valid(&bytes) {

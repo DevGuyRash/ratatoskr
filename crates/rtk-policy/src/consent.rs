@@ -1714,13 +1714,75 @@ pub struct ConsentProjection {
     pub cg: u64,
     /// Projection decision.
     pub value: DerivativeValue,
-    /// Attachments explicitly allowed.
+    /// Attachments explicitly allowed, in every thread that `bridge_threads` does not name.
     pub bridge_attachments: BTreeSet<RegistrationId>,
     /// Publication time.
     pub published_at: Timestamp,
+    /// The attachments allowed in each thread whose decision differs (PRD §12.9: "per scope and per
+    /// attachment"). A thread is listed with its whole set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bridge_threads: BTreeMap<ThreadId, BTreeSet<RegistrationId>>,
 }
 
 impl ConsentProjection {
+    /// The attachments allowed in `thread`, or in every thread without a decision of its own.
+    pub fn bridges_in(&self, thread: Option<ThreadId>) -> &BTreeSet<RegistrationId> {
+        thread
+            .and_then(|thread| self.bridge_threads.get(&thread))
+            .unwrap_or(&self.bridge_attachments)
+    }
+
+    /// Whether any attachment is allowed in any thread.
+    pub fn names_a_bridge(&self) -> bool {
+        self.bridge_scopes()
+            .any(|scope| !self.bridges_in(scope).is_empty())
+    }
+
+    /// Whether there is no thread in which this allows an attachment that `other` does not.
+    pub fn names_no_bridge_beyond(&self, other: &Self) -> bool {
+        self.bridge_scopes()
+            .chain(other.bridge_scopes())
+            .all(|scope| self.bridges_in(scope).is_subset(other.bridges_in(scope)))
+    }
+
+    /// Every scope with a set of its own: the space, and each listed thread.
+    pub fn bridge_scopes(&self) -> impl Iterator<Item = Option<ThreadId>> + '_ {
+        std::iter::once(None).chain(self.bridge_threads.keys().copied().map(Some))
+    }
+
+    /// Allow the attachments `named` gives for the space, and for each of `threads`.
+    pub fn name_bridges(
+        &mut self,
+        threads: impl IntoIterator<Item = ThreadId>,
+        named: impl Fn(Option<ThreadId>) -> BTreeSet<RegistrationId>,
+    ) {
+        let whole = named(None);
+        self.bridge_threads = threads
+            .into_iter()
+            .map(|thread| (thread, named(Some(thread))))
+            .filter(|(_, set)| *set != whole)
+            .collect();
+        self.bridge_attachments = whole;
+    }
+
+    /// Take back every attachment that `other` does not allow, thread by thread.
+    pub fn keep_bridges_of(&mut self, other: &Self) {
+        let held = self.clone();
+        let threads = held.bridge_scopes().chain(other.bridge_scopes()).flatten();
+        self.name_bridges(threads, |scope| {
+            held.bridges_in(scope)
+                .intersection(other.bridges_in(scope))
+                .copied()
+                .collect()
+        });
+    }
+
+    /// Take back every attachment, everywhere.
+    pub fn withdraw_bridges(&mut self) {
+        self.bridge_attachments.clear();
+        self.bridge_threads.clear();
+    }
+
     /// Whether this decision, which the members took, still counts at `now` (§3.9, §12.9). It counts
     /// from when it was taken. Its date may lie ahead by [`SIGNER_LEAD`](rtk_types::defaults::SIGNER_LEAD),
     /// and the sequencer's clock, by which that was judged, ahead of the reader's by
@@ -1815,7 +1877,11 @@ pub enum DerivativeKind {
     Snapshot,
     Webhook,
     Project,
-    Bridge { platform: String },
+    /// To `platform`, from `thread`. Without a thread, the decision for the space counts.
+    Bridge {
+        platform: String,
+        thread: Option<ThreadId>,
+    },
 }
 
 /// Evaluate a selected derivative class and, for bridges, the target platform.
@@ -1862,8 +1928,8 @@ pub fn evaluate_derivative_export_kind(
     if general != DerivativeValue::Allow {
         return Ok(DerivativeExportDecision::Denied);
     }
-    if let DerivativeKind::Bridge { platform } = kind
-        && (attachment.is_none_or(|id| !projection.bridge_attachments.contains(&id))
+    if let DerivativeKind::Bridge { platform, thread } = kind
+        && (attachment.is_none_or(|id| !projection.bridges_in(thread).contains(&id))
             || !message_policy.bridge_platforms.contains(&platform))
     {
         return Ok(DerivativeExportDecision::Withheld);

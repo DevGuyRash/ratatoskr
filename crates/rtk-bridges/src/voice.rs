@@ -11,8 +11,6 @@ use crate::outbound::{Delivery, Phone, PlatformTransport};
 use crate::registration::Registration;
 use crate::store::key;
 use crate::{Error, Result};
-use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
-use rtk_proto::DerivativePolicy;
 use rtk_sdk::EffectOutcome;
 use rtk_types::{MessageRef, Outcome, PrincipalId, RegistrationId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -343,38 +341,8 @@ impl<T: PlatformTransport> Bridge<T> {
         registration: &Registration,
         speakers: BTreeSet<PrincipalId>,
     ) -> Result<BTreeSet<PrincipalId>> {
-        let config = registration.config();
-        let projections = self
-            .endpoint
-            .consent_projections(config.space, speakers.clone())
-            .await
-            .map_err(mapped)?;
-        // A voice has no policy of its own as a message does, so nothing here narrows it: its
-        // speaker's projection decides.
-        let policy = DerivativePolicy {
-            cross_post: rtk_proto::DerivativeValue::Allow,
-            bridge_platforms: [config.platform.name().to_owned()].into(),
-            ..Default::default()
-        };
-        Ok(speakers
-            .into_iter()
-            .filter(|speaker| {
-                matches!(
-                    evaluate_derivative_export_kind(
-                        self.endpoint.now(),
-                        *speaker,
-                        config.space,
-                        &policy,
-                        &projections,
-                        DerivativeKind::Bridge {
-                            platform: config.platform.name().into(),
-                        },
-                        Some(config.id),
-                        rtk_types::defaults::CONSENT_FRESHNESS,
-                    ),
-                    Ok(DerivativeExportDecision::Allowed)
-                )
-            })
-            .collect())
+        // A call is held in the space, in none of its threads. A voice has no policy of its own as a
+        // message does, so nothing narrows what its speaker's projection says.
+        self.opted_in(registration, speakers, None).await
     }
 }

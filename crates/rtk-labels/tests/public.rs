@@ -2780,7 +2780,30 @@ fn bridge_assurance_names_each_property_for_each_mode() {
                         .statement
                         .contains("encrypted from the bridge to your key")
                 );
-                assert!(bridge.statement.contains("unprotected addresses, dates, sizes, message and threading IDs, and MIME outer structure"));
+                for field in [
+                    "addresses",
+                    "Date",
+                    "size",
+                    "outer MIME structure",
+                    "Message-ID",
+                    "In-Reply-To",
+                    "References",
+                    "transport path",
+                    "timing",
+                ] {
+                    assert!(bridge.statement.contains(field), "{field}");
+                    // Somebody who joins later never saw the approval, and reads it in the label.
+                    let mail = rtk_labels::inventory::Destination {
+                        id: rtk_labels::inventory::DestinationId([0; 16]),
+                        name: "mail.example".into(),
+                        kind: rtk_labels::inventory::DestinationKind::Bridge {
+                            platform: "email".into(),
+                            mode,
+                        },
+                        placement: rtk_labels::inventory::Placement::EndpointLocal,
+                    };
+                    assert!(mail.display_name().contains(field), "{field}");
+                }
             }
             BridgeMode::Mirror => assert_eq!(
                 bridge.plaintext_recipients,

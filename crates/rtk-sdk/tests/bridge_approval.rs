@@ -177,6 +177,11 @@ where
         "Platform: Slack.",
         "Operator: \"Acme Bridges\", as the attacher declares.",
         "Slack: this platform keeps what it receives.",
+        // Who judges what comes in, who holds the secret, what is an event and how long it counts.
+        "What comes in: events over a connection the bridge opens",
+        "HMAC-SHA256 signature. Slack and the bridge's custody hold that secret",
+        "Event ID: `event_id`",
+        "a copy is known for 30 days",
     ] {
         assert!(text.contains(told), "{told:?} in {text}");
     }

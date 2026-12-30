@@ -222,6 +222,7 @@ impl BoundaryChecks for StaleConsent {
                 value: rtk_proto::DerivativeValue::Allow,
                 bridge_attachments: [registration.config().id].into(),
                 published_at: Timestamp::from_millis(0),
+                bridge_threads: Default::default(),
             })
             .unwrap();
         let decision = rtk_policy::evaluate_derivative_export_kind(
@@ -236,6 +237,7 @@ impl BoundaryChecks for StaleConsent {
             &projections,
             rtk_policy::DerivativeKind::Bridge {
                 platform: registration.config().platform.name().into(),
+                thread: None,
             },
             Some(registration.config().id),
             rtk_types::defaults::CONSENT_FRESHNESS,
@@ -398,6 +400,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         origin: MessageOrigin::Native,
         content,
         locator: locator(),
+        thread: rtk_types::ThreadId::from_bytes([7; 16]),
     };
     let canary = "only an opted-in author can disclose this text";
     let hidden = Delivery::mirror(
@@ -422,6 +425,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             value: rtk_proto::DerivativeValue::Allow,
             bridge_attachments: BTreeSet::from([mirror.config().id]),
             published_at: now,
+            bridge_threads: Default::default(),
         })
         .unwrap();
     let visible = Delivery::mirror(
@@ -1746,7 +1750,7 @@ where
     assert_eq!(info.label, ConfidentialityLabel::Sealed);
     assert!(
         info.label_text
-            .contains("bridge operator and slack read everything here")
+            .contains("bridge operator and Slack read everything here")
     );
     assert!(!info.label_text.contains("direct"));
     assert_eq!(
@@ -2524,6 +2528,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 value: rtk_proto::DerivativeValue::Allow,
                 bridge_attachments: [registration.config().id].into(),
                 published_at: now,
+                bridge_threads: Default::default(),
             })
             .unwrap();
         let policy = rtk_proto::DerivativePolicy {
@@ -2556,6 +2561,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                         }
                     },
                     locator: locator(),
+                    thread: rtk_types::ThreadId::from_bytes([7; 16]),
                 },
                 bridge_auth(),
                 &consent,
@@ -2683,6 +2689,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                     }],
                 },
                 locator: locator(),
+                thread: rtk_types::ThreadId::from_bytes([7; 16]),
             },
             bridge_auth(),
             &consent,
