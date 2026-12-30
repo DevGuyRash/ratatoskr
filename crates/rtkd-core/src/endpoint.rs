@@ -131,6 +131,7 @@ struct RemoteRoute {
     /// Where it answers: the operator's addresses, or the one found on the LAN (§5.1). Empty: the
     /// public addresses its name resolves to.
     addresses: Vec<IpAddr>,
+    behind_proxy: bool,
     identity: Option<Arc<rtk_net::tls::TlsIdentity>>,
 }
 struct Discovery {
@@ -184,6 +185,7 @@ async fn provisioned_route(
         endpoint: provision.endpoint,
         ca: provision.ca,
         addresses: provision.addresses,
+        behind_proxy: provision.behind_proxy,
         identity: lan.and_then(crate::lan::Lan::identity),
     };
     // One found on the LAN is known by the operator's own authority alone.
@@ -975,6 +977,7 @@ impl EndpointRuntime {
             endpoint: provision.endpoint,
             ca: provision.ca,
             addresses: provision.addresses,
+            behind_proxy: provision.behind_proxy,
             identity: None,
         });
         let session = client.map(|client| {
@@ -1033,6 +1036,7 @@ impl EndpointRuntime {
             broker: self.agent_trust()?.broker,
             anchor: self.broker_anchor().await?,
             addresses: route.addresses,
+            behind_proxy: route.behind_proxy,
         })
     }
 
@@ -1470,6 +1474,7 @@ impl EndpointRuntime {
                     endpoint: local.origin(),
                     ca: tokio::fs::read(local.directory.join("tls.der")).await?,
                     addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    behind_proxy: false,
                     identity: None,
                 },
             ));
@@ -1862,7 +1867,12 @@ impl EndpointRuntime {
                     origin: rtk_broker::OperatorRelease::private_origin(&connection.broker.broker),
                     witnesses: connection.kt.witnesses.clone(),
                     log_key: connection.kt.log_key.clone(),
-                    max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+                    max_staleness: self
+                        .endpoint
+                        .security_bounds()
+                        .await
+                        .map_err(domain)?
+                        .kt_max_staleness(),
                 },
                 format!("{}/v1/operator-statement", connection.broker.origin()),
             ))
@@ -2490,6 +2500,7 @@ pub fn remote_connector(
         endpoint: endpoint.to_owned(),
         ca,
         addresses,
+        behind_proxy: false,
         identity: None,
     })
 }
@@ -2515,7 +2526,8 @@ fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
             response_bytes: rtk_proto::MAX_FRAME_LEN,
             ..Default::default()
         },
-    ))
+    )
+    .behind_proxy(route.behind_proxy))
 }
 
 fn dial_network(

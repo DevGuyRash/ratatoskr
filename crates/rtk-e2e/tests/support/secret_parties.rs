@@ -179,6 +179,7 @@ pub fn follow_broker(world: &deployment::Deployment, home: &std::path::Path) {
             generation: 0,
             signers: None,
         },
+        behind_proxy: false,
     };
     std::fs::write(
         home.join("remote-broker.rce"),

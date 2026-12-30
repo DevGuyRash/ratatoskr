@@ -2,6 +2,7 @@
 //! copies of it (PRD §7.6, §19).
 use super::{Layout, Standing, issue};
 use crate::{Error, Result, ops::domain};
+use rtk_env::log::{Step, note};
 use rtk_kt::WitnessRecord;
 use rtk_sdk::provision::{Connection, WitnessRoute};
 use rtk_types::{Outcome, Timestamp};
@@ -106,6 +107,12 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             "The connection file names other keys than this broker has: nobody can join with it."
                 .into(),
         ),
+    }
+    if connection.broker.behind_proxy != config.server.proxy_ca.is_some() {
+        found(
+            State::Broken,
+            "The connection file and proxy_ca in broker.toml disagree about a proxy in front of the broker: nobody can connect. Run `rtkd server proxy` and hand the new connection file out.".into(),
+        );
     }
     let now = rtk_env::SystemClock.now();
     // ACME can supersede the bootstrap file or run without one.
@@ -424,6 +431,26 @@ pub fn follow_root(layout: &Layout) -> Result<Option<Connection>> {
     crate::connection::write(&layout.operator(), &connection)?;
     crate::connection::replace(&layout.root, super::CONNECTION, text.as_bytes())?;
     Ok(Some(connection))
+}
+
+/// After `proxy_ca` was set or taken out of the broker's configuration: have the connection file say
+/// whether a proxy ends TLS, and which `authority` its certificate chains to. A machine that has the
+/// earlier file can open no session any more (§4.9).
+pub fn follow_proxy(layout: &Layout, authority: Option<&Path>) -> Result<Connection> {
+    let mut connection = layout.read_connection()?;
+    let config = rtk_broker::BrokerConfig::load(&layout.broker_configuration()).map_err(domain)?;
+    connection.broker.behind_proxy = config.server.proxy_ca.is_some();
+    connection.broker.ca = super::read_authority(authority)?;
+    let text = connection.to_toml().map_err(domain)?;
+    crate::connection::write(&layout.operator(), &connection)?;
+    crate::connection::replace(&layout.root, super::CONNECTION, text.as_bytes())?;
+    note!(
+        Info,
+        Step::Session,
+        "the connection file follows the proxy setting",
+        behind_proxy = connection.broker.behind_proxy
+    );
+    Ok(connection)
 }
 
 /// An independent party's witness, as its operator describes it.

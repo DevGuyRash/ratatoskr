@@ -1165,6 +1165,7 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
             broker: broker.key,
             anchor: bootstrap.anchor,
             addresses: vec![broker.addr.ip()],
+            behind_proxy: false,
         })
         .unwrap(),
     )
@@ -1451,6 +1452,7 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
             broker: broker.key,
             anchor: bootstrap.anchor,
             addresses: vec![broker.addr.ip()],
+            behind_proxy: false,
         })
         .unwrap(),
     )

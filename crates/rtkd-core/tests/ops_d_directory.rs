@@ -120,6 +120,7 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
             signers: None,
         },
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         state.path().join("remote-broker.rce"),

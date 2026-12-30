@@ -49,6 +49,7 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
             broker: rtk_sdk::local_broker::key(broker_state.path()).unwrap(),
             anchor: bootstrap.anchor.clone(),
             addresses: vec![address.ip()],
+            behind_proxy: false,
         })
         .unwrap(),
     )

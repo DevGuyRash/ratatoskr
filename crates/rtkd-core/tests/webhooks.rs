@@ -278,6 +278,7 @@ impl Running {
                     signers: None,
                 },
                 addresses: vec!["127.0.0.1".parse().unwrap()],
+                behind_proxy: false,
             })
             .unwrap(),
         )

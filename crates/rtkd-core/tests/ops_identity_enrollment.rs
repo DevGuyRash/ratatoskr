@@ -1345,6 +1345,7 @@ async fn without_a_server_no_recovery_code_is_made_and_the_person_reads_why() {
         broker: rtk_sdk::local_broker::key(&broker).unwrap(),
         anchor: first.broker_anchor().await.unwrap(),
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         f.dirs[0].path().join("remote-broker.rce"),

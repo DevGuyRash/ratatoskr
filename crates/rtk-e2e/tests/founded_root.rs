@@ -154,6 +154,7 @@ impl Member {
                     broker: rtk_sdk::local_broker::key(&broker).unwrap(),
                     anchor: operator.public_bootstrap().anchor,
                     addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    behind_proxy: false,
                 }),
             ),
             (
@@ -599,6 +600,7 @@ impl Site {
             anchor: bootstrap.anchor,
             ca: env.ca.cert_der().to_vec(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         });
         std::fs::write(
             operator.state.path().join("kt-trust.rce"),

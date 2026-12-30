@@ -175,6 +175,7 @@ impl Pki {
                     signers: Some(self.signers()),
                 },
                 addresses: vec![address.ip()],
+                behind_proxy: false,
             },
             kt: self.kt_trust.clone(),
             witness_routes: Default::default(),

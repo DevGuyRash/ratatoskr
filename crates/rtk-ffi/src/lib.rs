@@ -248,11 +248,15 @@ struct WssProvision {
     endpoint: String,
     ca: Vec<u8>,
     addresses: Vec<std::net::IpAddr>,
+    /// As the broker's connection file says (§4.9).
+    #[serde(default)]
+    behind_proxy: bool,
 }
 
 #[cfg(any(unix, windows))]
 fn provisioned_connector(config: WssProvision) -> Result<WssConnector, Outcome> {
     rtkd_core::endpoint::remote_connector(&config.endpoint, config.ca, config.addresses)
+        .map(|connector| connector.behind_proxy(config.behind_proxy))
         .map_err(|error| error.outcome())
 }
 

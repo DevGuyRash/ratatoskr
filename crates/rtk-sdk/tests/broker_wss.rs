@@ -166,6 +166,16 @@ async fn start_broker(
     ca: &TestCa,
     keys: BrokerKeys,
 ) -> rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore> {
+    let tls = Arc::new(ca.issue_localhost().server_config());
+    builder(pki, dir, tls, keys).start().await.unwrap()
+}
+
+fn builder(
+    pki: &common::Pki,
+    dir: &tempfile::TempDir,
+    tls: Arc<rustls::ServerConfig>,
+    keys: BrokerKeys,
+) -> BrokerBuilder<SqlitePrimaryStore, SqliteJournalStore> {
     let leases = Leases::single(keys.broker_id());
     BrokerBuilder::new(
         SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
@@ -174,7 +184,7 @@ async fn start_broker(
         keys,
         leases,
         pki.clock.clone(),
-        Arc::new(ca.issue_localhost().server_config()),
+        tls,
         "127.0.0.1:0".parse().unwrap(),
         rtk_broker::operator_statement(&OperatorConfig {
             independence: Default::default(),
@@ -209,9 +219,86 @@ async fn start_broker(
         generation: 0,
         signers: None,
     }])
-    .start()
-    .await
-    .unwrap()
+}
+
+/// PRD §4.9: behind a reverse proxy that ends TLS, a native client proves its device key without an
+/// exporter once its provisioning says so. One that was told nothing signs the proxy's exporter,
+/// and the broker refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_client_connects_through_a_proxy_that_ends_tls() {
+    use rtk_sdk::BrokerClient;
+    use rtk_types::HasOutcome;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 193, PrincipalKind::Human).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (outside, inside) = (TestCa::new(), TestCa::new());
+    let own = inside.issue_localhost();
+    let identity =
+        rtk_net::tls::TlsIdentity::from_pem(own.cert_pem().as_bytes(), own.key_pem().as_bytes())
+            .unwrap();
+    // The broker takes the proxy's client certificate and nobody else's.
+    let clients = rtk_net::tls::TrustRoots::Private(vec![inside.cert_der()]);
+    let tls = rtk_net::tls::server_config(&identity, Some(clients), pki.clock.clone()).unwrap();
+    let keys = BrokerKeys::from_seed(&[18; 32], "sdk-proxied").unwrap();
+    let broker = builder(&pki, &dir, tls, keys)
+        .behind_proxy(true)
+        .start()
+        .await
+        .unwrap();
+    publish_device(&broker, &alice, pki.now()).await;
+    let port = proxy(&outside, &inside, broker.local_addr()).await;
+    let connector = || {
+        WssConnector::new(
+            loopback_network(&outside, pki.clock.clone(), &[port]),
+            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+            Limits::default(),
+        )
+    };
+    let untold = BrokerClient::start(alice.endpoint.clone(), connector());
+    assert_eq!(
+        untold.connected(WAIT).await.unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+    untold.close().await;
+    let told = BrokerClient::start(alice.endpoint.clone(), connector().behind_proxy(true));
+    told.connected(WAIT).await.unwrap();
+    told.close().await;
+    broker.shutdown().await;
+}
+
+/// End TLS for members with a certificate of `outside`, and pass everything on to `broker` over a
+/// connection of its own that shows a client certificate of `inside`.
+async fn proxy(outside: &TestCa, inside: &TestCa, broker: std::net::SocketAddr) -> u16 {
+    let acceptor =
+        tokio_rustls::TlsAcceptor::from(Arc::new(outside.issue_localhost().server_config()));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(inside.cert_der()).unwrap();
+    let shown = inside.issue_client("proxy");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(shown.chain(), shown.key_der())
+        .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((member, _)) = listener.accept().await {
+            let (acceptor, connector) = (acceptor.clone(), connector.clone());
+            tokio::spawn(async move {
+                let mut member = acceptor.accept(member).await.ok()?;
+                let tcp = tokio::net::TcpStream::connect(broker).await.ok()?;
+                let name = rustls::pki_types::ServerName::from(broker.ip());
+                let mut inner = connector.connect(name, tcp).await.ok()?;
+                tokio::io::copy_bidirectional(&mut member, &mut inner)
+                    .await
+                    .ok()
+            });
+        }
+    });
+    port
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

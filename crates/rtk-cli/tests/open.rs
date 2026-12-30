@@ -224,6 +224,7 @@ async fn native_open_scenario(oblivious: bool) {
             "authorities": [], "namespace": null, "probationary": false,
         }))
         .unwrap(),
+        behind_proxy: false,
     };
     std::fs::write(
         state.path().join("remote-broker.rce"),

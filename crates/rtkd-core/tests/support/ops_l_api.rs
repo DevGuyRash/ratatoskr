@@ -202,6 +202,7 @@ pub async fn provision_broker(
         broker: rtk_sdk::local_broker::key(&directory).unwrap(),
         anchor: runtime.broker_anchor().await.unwrap(),
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         state.path().join("remote-broker.rce"),

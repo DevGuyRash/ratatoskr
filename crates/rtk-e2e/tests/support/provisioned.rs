@@ -452,6 +452,7 @@ async fn deployment_with_faults(
         broker: broker_key,
         anchor,
         addresses: vec![address.ip()],
+        behind_proxy: false,
     };
 
     // The deployment hands every endpoint its org's declarations while attached to its broker,
