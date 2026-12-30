@@ -24,7 +24,6 @@ pub(super) async fn dispatch(
             }
         },
         Request::OrgRootMembers(mut input) => {
-            use sha2::{Digest, Sha256};
             crate::identity::require_founder(&runtime).await?;
             if input.space.is_some() {
                 return Err(Error::malformed("organization membership takes no space"));
@@ -60,11 +59,11 @@ pub(super) async fn dispatch(
                 }
             }
             members.sort_by_key(|member| member.principal);
-            let mut hash = Sha256::new();
+            let mut ids = Vec::new();
             for member in &members {
-                hash.update(member.principal.as_bytes());
+                ids.extend_from_slice(member.principal.as_bytes());
             }
-            let digest = format!("{:x}", hash.finalize());
+            let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&ids));
             if let Some(cursor) = input.cursor.take() {
                 let (position, previous) = cursor
                     .split_once('.')
