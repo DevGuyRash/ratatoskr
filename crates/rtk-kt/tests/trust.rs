@@ -1390,6 +1390,29 @@ fn pool() -> WitnessPool {
 }
 
 #[test]
+fn curation_preserves_witness_only_signatures_and_binds_a_verifier_key() {
+    let mut member = curated(1);
+    // The original seven-field curation statement.
+    let original = rtk_codec::to_vec(&(
+        &member.witness,
+        &member.operator_statement,
+        member.operator_key,
+        &member.identity_review_record,
+        &member.durable_state_review_record,
+        &member.release_history,
+        &member.consistency_proof,
+    ))
+    .unwrap();
+    let digest = rtk_crypto::sha256(&original);
+    assert_eq!(member.digest().unwrap(), digest);
+    member.verifier_key = Some(signer(90, KeyClass::Broker).verifying_key());
+    let with_key = member.digest().unwrap();
+    assert_ne!(with_key, digest);
+    member.verifier_key = Some(signer(91, KeyClass::Broker).verifying_key());
+    assert_ne!(member.digest().unwrap(), with_key);
+}
+
+#[test]
 fn pool_counts_only_signed_qualified_history_and_removes_actual_equivocation() {
     let mut pool = pool();
     assert_eq!(pool.eligible(now()).len(), 6);

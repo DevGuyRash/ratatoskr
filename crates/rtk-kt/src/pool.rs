@@ -31,16 +31,21 @@ pub struct CuratedPoolMember {
 }
 impl CuratedPoolMember {
     pub fn digest(&self) -> Result<[u8; 32], KtError> {
-        Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        // Keep existing curator signatures valid for a witness without a verifier role.
+        let review = (
             &self.witness,
-            self.verifier_key,
             &self.operator_statement,
             self.operator_key,
             &self.identity_review_record,
             &self.durable_state_review_record,
             &self.release_history,
             &self.consistency_proof,
-        ))?))
+        );
+        let bytes = match self.verifier_key {
+            None => rtk_codec::to_vec(&review)?,
+            Some(key) => rtk_codec::to_vec(&(review, key))?,
+        };
+        Ok(rtk_crypto::sha256(&bytes))
     }
     fn verify(&self, pool: &WitnessPool, now: Timestamp) -> Result<(), KtError> {
         pool.release_signers
