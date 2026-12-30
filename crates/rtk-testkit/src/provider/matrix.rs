@@ -20,7 +20,11 @@ pub(super) struct Matrix {
     left: Vec<String>,
     /// Rooms whose server does not answer when the bridge joins.
     silent: Vec<String>,
+    /// How often a join is still refused for now, whatever the room.
+    busy: usize,
     direct: Value,
+    /// What else the bridge keeps with its account.
+    data: BTreeMap<String, Value>,
     /// Events already taken, by the transaction that sent them.
     transactions: BTreeMap<String, String>,
     /// Bumped to make every position given out before unknown.
@@ -161,6 +165,10 @@ impl ProviderFake {
         matrix.silent.push(silent.clone());
         (traps, silent)
     }
+    /// The next `times` joins are refused for now.
+    pub fn matrix_is_busy(&self, times: usize) {
+        lock(&self.state).matrix.busy = times;
+    }
     /// Whether the bridge's account left `room` again.
     pub fn matrix_left(&self, room: &str) -> bool {
         lock(&self.state)
@@ -221,10 +229,20 @@ impl Inner {
                 self.matrix.direct = json;
                 return Some(json_reply(200, json!({})));
             }
+            ["client", "v3", "user", _, "account_data", kind] => {
+                self.matrix.data.insert((*kind).into(), json);
+                return Some(json_reply(200, json!({})));
+            }
             ["client", "v3", "rooms", room, "join"] => {
                 if self.matrix.silent.iter().any(|silent| silent == room) {
-                    self.faults.push_front(Fault::LostAnswer);
                     return None;
+                }
+                if self.matrix.busy > 0 {
+                    self.matrix.busy -= 1;
+                    return Some(error(429, "M_LIMIT_EXCEEDED"));
+                }
+                if self.matrix.joined.contains_key(*room) {
+                    return Some(json_reply(200, json!({"room_id": room})));
                 }
                 if self.matrix.invited.remove(*room).is_none() {
                     return Some(error(403, "M_FORBIDDEN"));
@@ -338,6 +356,12 @@ impl Inner {
                     error(404, "M_NOT_FOUND")
                 } else {
                     json_reply(200, self.matrix.direct.clone())
+                }
+            }
+            ["client", "v3", "user", _, "account_data", kind] => {
+                match self.matrix.data.get(*kind) {
+                    Some(data) => json_reply(200, data.clone()),
+                    None => error(404, "M_NOT_FOUND"),
                 }
             }
             ["client", "v3", "rooms", room, ..] if !self.matrix.joined.contains_key(*room) => {
