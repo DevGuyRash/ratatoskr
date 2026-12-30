@@ -999,9 +999,8 @@ async fn burned_locator_keeps_the_signed_acceptance_and_attests_the_loss() {
     team.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
-    let mut team = Team::new(7930).await;
+async fn completed_with_contract(seed: u64) -> (Team, RequestId) {
+    let team = Team::new(seed).await;
     let thread = team
         .alice
         .endpoint
@@ -1046,6 +1045,61 @@ async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
     team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
         .await;
     team.complete(request).await;
+    (team, request)
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_acceptance_still_counts_at_its_sender() {
+    let (mut team, request) = completed_with_contract(7934).await;
+    let space = team.space;
+    let alice = &team.alice.endpoint;
+    let mut evidence = rtk_sdk::Compose::new(
+        space,
+        team.main_thread().await,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "available for exactly one dispute window".into(),
+            supersedes: None,
+        }),
+    );
+    evidence.retention =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(rtk_types::defaults::DISPUTE_WINDOW));
+    let id = alice.send(evidence).await.unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let citation = AcceptanceEvidence::Message(alice.sent_ref(id).await.unwrap());
+    team.a.close().await;
+    let id = alice
+        .accept_request(space, request, vec![citation])
+        .await
+        .unwrap();
+    // Legal at composition, too short at sequencing.
+    team.clock.advance(DurationMs::from_secs(1));
+    team.a = BrokerClient::start(alice.clone(), team.broker.connector());
+    team.a.connected(WAIT).await.unwrap();
+    let refused = team.a.wait_accepted(id, WAIT).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::BurnConflictsAcceptanceContract);
+    let at = alice.space_info(space).await.unwrap().cursor;
+    team.through(at).await;
+    let expected = team.bob.endpoint.false_anchor(space).await.unwrap();
+    for member in [&team.alice, &team.bob, &team.carol] {
+        assert!(
+            member
+                .endpoint
+                .acceptance_evidence(space, request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(member.endpoint.false_anchor(space).await.unwrap(), expected);
+    }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
+    let (mut team, request) = completed_with_contract(7930).await;
+    let thread = team.main_thread().await;
     let mut short = rtk_sdk::Compose::new(
         team.space,
         thread,

@@ -384,13 +384,14 @@ where
                 Erasure::Erased
             );
             assert!(
-                !alice
+                alice
                     .endpoint
                     .inbox_entry(reply)
                     .await
                     .unwrap()
                     .unwrap()
-                    .replied_to
+                    .replied_to,
+                "the remaining reply still notifies the original author"
             );
         }
         a.close().await;
