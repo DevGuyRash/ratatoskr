@@ -444,7 +444,13 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
     assert!(missing.contains("virtual machine") && missing.contains("no image"));
     let mut host = HostProbe::unsupported(Platform::FreeBsd);
     host.sandbox.failed_layer = Some("no VNET".into());
-    let report = classify(&host, context);
+    let report = classify(
+        &host,
+        ClassContext {
+            install: InstallType::System,
+            ..Default::default()
+        },
+    );
     assert!(!report.tier_one);
     let missing = report.x2_unavailable.unwrap().reason;
     assert!(missing.contains("jail") && missing.contains("no VNET"));
