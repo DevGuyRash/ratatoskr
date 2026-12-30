@@ -20,7 +20,12 @@ pub struct Activity {
 #[derive(Default, Serialize, Deserialize)]
 struct Pending {
     since: Option<Timestamp>,
-    items: Vec<Activity>,
+    items: Vec<Item>,
+}
+#[derive(Serialize, Deserialize)]
+struct Item {
+    activity: Activity,
+    count: u64,
 }
 pub struct Batch {
     pub notice: Notice,
@@ -69,7 +74,7 @@ impl Registration {
         authorization: &rtk_delivery::NotifyAuthorization,
         now: Timestamp,
     ) -> Result<()> {
-        match self.try_accumulate(activity, authorization, now).await? {
+        match self.try_accumulate(activity, authorization, now, 1).await? {
             Accumulation::Full => Err(Outcome::Overloaded.into()),
             _ => Ok(()),
         }
@@ -81,6 +86,7 @@ impl Registration {
         mut activity: Activity,
         authorization: &rtk_delivery::NotifyAuthorization,
         now: Timestamp,
+        count: u64,
     ) -> Result<Accumulation> {
         let _admit = self.admit(now).await?;
         let Mode::Notify {
@@ -107,14 +113,17 @@ impl Registration {
         self.store
             .transaction(move |tx| {
                 let mut p: Pending = get(tx, &k)?.unwrap_or_default();
-                if p.items.iter().any(|v| v.message == activity.message) {
+                if p.items
+                    .iter()
+                    .any(|v| v.activity.message == activity.message)
+                {
                     return Ok(Accumulation::Unchanged);
                 }
                 if p.items.len() >= 1024 {
                     return Ok(Accumulation::Full);
                 }
                 p.since.get_or_insert(now);
-                p.items.push(activity);
+                p.items.push(Item { activity, count });
                 put(tx, &k, &p)?;
                 Ok(Accumulation::Added)
             })
@@ -143,7 +152,7 @@ impl Registration {
                 let mut pending: Pending = get(tx, &k)?.unwrap_or_default();
                 pending
                     .items
-                    .retain(|item| eligible.contains(&item.message));
+                    .retain(|item| eligible.contains(&item.activity.message));
                 if pending.items.is_empty() {
                     pending.since = None;
                 }
@@ -165,10 +174,10 @@ impl Registration {
             return Ok(None);
         };
         // View-limited activity can expose only new-message, even inside a summary.
-        let event = if items.iter().any(|v| v.per_principal_burn) {
+        let event = if items.iter().any(|v| v.activity.per_principal_burn) {
             Event::NewMessage
         } else if items.len() == 1 && cadence == crate::registration::Cadence::Immediate {
-            last.event
+            last.activity.event
         } else {
             Event::Digest
         };
@@ -176,10 +185,10 @@ impl Registration {
             aliases,
             self.config.space,
             event,
-            items.len() as u64,
-            last.locator.clone(),
+            items.iter().map(|item| item.count).sum(),
+            last.activity.locator.clone(),
             if items.len() == 1 && cadence == crate::registration::Cadence::Immediate {
-                last.sender
+                last.activity.sender
             } else {
                 None
             },
@@ -188,8 +197,8 @@ impl Registration {
         .map_err(crate::error::mapped)?;
         Ok(Some(Batch {
             notice,
-            source: last.message,
-            ids: items.into_iter().map(|a| a.message).collect(),
+            source: last.activity.message,
+            ids: items.into_iter().map(|a| a.activity.message).collect(),
         }))
     }
     pub async fn acknowledge_digest(&self, batch: Batch, now: Timestamp) -> Result<()> {
@@ -197,7 +206,7 @@ impl Registration {
         self.store
             .transaction(move |tx| {
                 let mut p: Pending = get(tx, &k)?.unwrap_or_default();
-                p.items.retain(|a| !batch.ids.contains(&a.message));
+                p.items.retain(|a| !batch.ids.contains(&a.activity.message));
                 p.since = (!p.items.is_empty()).then_some(now);
                 put(tx, &k, &p)
             })
@@ -210,7 +219,7 @@ impl Registration {
     pub async fn pending(&self) -> Result<Vec<MessageRef>> {
         let k = key("digest", &self.config.id)?;
         let p: Pending = self.store.get(k).await?.unwrap_or_default();
-        Ok(p.items.iter().map(|a| a.message).collect())
+        Ok(p.items.iter().map(|a| a.activity.message).collect())
     }
     pub async fn flight(&self) -> Result<Option<Flight>> {
         Ok(self
@@ -259,7 +268,8 @@ impl Registration {
                     history.drain(..history.len().saturating_sub(128));
                     put(tx, &history_key, &history)?;
                     let mut p: Pending = get(tx, &digest_key)?.unwrap_or_default();
-                    p.items.retain(|a| !flight.ids.contains(&a.message));
+                    p.items
+                        .retain(|a| !flight.ids.contains(&a.activity.message));
                     p.since = (!p.items.is_empty()).then_some(now);
                     put(tx, &digest_key, &p)?;
                 }
@@ -299,15 +309,6 @@ impl Registration {
     pub async fn set_cursor(&self, seq: rtk_types::Seq) -> Result<()> {
         self.store
             .put(key("notify-cursor", &self.config.id)?, seq)
-            .await
-    }
-    /// Principals last seen in the space; growth is a `new-member` event.
-    pub async fn roster(&self) -> Result<Option<BTreeSet<PrincipalId>>> {
-        self.store.get(key("notify-roster", &self.config.id)?).await
-    }
-    pub async fn set_roster(&self, members: BTreeSet<PrincipalId>) -> Result<()> {
-        self.store
-            .put(key("notify-roster", &self.config.id)?, members)
             .await
     }
 }

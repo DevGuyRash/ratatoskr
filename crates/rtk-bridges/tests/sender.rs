@@ -142,6 +142,8 @@ impl Scenario {
             Platform::Sms => ("15550100000", "15550100001"),
             _ => ("team", "channel"),
         };
+        // Same boundary as notify.add, before publishing the destination.
+        let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
         let registration = Registration::create(
             Config {
                 id,
@@ -174,6 +176,7 @@ impl Scenario {
         )
         .await
         .unwrap();
+        registration.set_cursor(cursor).await.unwrap();
         let mut aliases = LocalAliases::default();
         aliases.set_space(space, "local alias".into()).unwrap();
         Self {
@@ -747,4 +750,61 @@ async fn lookup_failures_preserve_the_cursor_and_the_already_queued_notice() {
             .delivered
     );
     assert_eq!(s.fake.count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_new_principal_between_registration_and_the_first_scan_counts() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            choice: DigestChoice::Summary,
+            cadence: Cadence::Hourly,
+        },
+        true,
+    )
+    .await;
+    let mut joined = Vec::new();
+    for n in [9103, 9104] {
+        let new = s
+            .world
+            .member(n, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+            .await;
+        sdk::introduce(&s.bob, &new).await;
+        sdk::introduce(&s.alice, &new).await;
+        for (prior, _) in &joined {
+            sdk::introduce(prior, &new).await;
+        }
+        let client = s.world.client(&new).await;
+        client.flush();
+        s.world.join(&s.bob, &s.b, &new, s.space).await;
+        joined.push((new, client));
+    }
+    let manual = rtk_env::ManualClock::new(s.world.pki.now());
+    let sender = s.sender(Arc::new(manual.clone()));
+    assert_eq!(
+        sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .observed,
+        2
+    );
+    manual.advance(DurationMs::from_hours(1));
+    assert!(
+        sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(s.notices()[0]["count"], "2–5");
+    assert_eq!(
+        sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .observed,
+        0
+    );
 }

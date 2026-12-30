@@ -27,6 +27,8 @@ pub struct MessageFacts {
     /// An MLS membership commit: it has no content to export or burn, and reports only that
     /// the roster changed.
     pub commit: bool,
+    /// Distinct principals who joined at this commit (§17.6).
+    pub joined: u64,
     pub at: Timestamp,
 }
 
@@ -79,6 +81,7 @@ fn message_facts(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
         view_limited: held.header.statement.burn_class.is_per_principal(),
         burn: held.header.statement.burn_class.triggers.clone(),
         commit,
+        joined: held.joined,
         at: held.annotation.statement.delivered_at,
     })
 }
@@ -121,6 +124,7 @@ impl Endpoint {
                 view_limited: held.header.statement.burn_class.is_per_principal(),
                 burn: held.header.statement.burn_class.triggers.clone(),
                 commit: false,
+                joined: 0,
                 at: held.annotation.statement.delivered_at,
             };
             if facts.view_limited {
@@ -199,6 +203,7 @@ impl Endpoint {
                             kind: record.header.statement.kind.clone(),
                             view_limited: record.header.statement.burn_class.is_per_principal(),
                             burn: record.header.statement.burn_class.triggers.clone(),
+                            joined: record.joined,
                             commit: record.status == crate::receive::MessageStatus::Commit,
                             at: record.annotation.statement.delivered_at,
                         }),

@@ -241,23 +241,12 @@ impl<T: PlatformTransport> Sender<T> {
             .deliverable_after(space, cursor, SCAN_LIMIT)
             .await
             .map_err(mapped)?;
-        let roster = self
-            .endpoint
-            .space_info(space)
-            .await
-            .map_err(mapped)?
-            .members;
-        let grown = match registration.roster().await? {
-            Some(known) => roster.difference(&known).any(|member| *member != me),
-            None => false,
-        };
         let mut observed = 0;
         let mut high = cursor;
-        let mut announced = false;
         for row in rows {
             let message = row.message;
             let candidate = if row.commit {
-                (grown && !announced).then_some((Event::NewMember, None, false))
+                (row.joined > 0).then_some((Event::NewMember, None, false))
             } else if row.author == me {
                 None
             } else if row.kind == Kind::Control {
@@ -280,7 +269,16 @@ impl<T: PlatformTransport> Sender<T> {
             };
             if let Some((event, sender, limited)) = candidate {
                 match self
-                    .absorb(registration, message, event, sender, limited, opt_ins, now)
+                    .absorb(
+                        registration,
+                        message,
+                        event,
+                        sender,
+                        limited,
+                        opt_ins,
+                        now,
+                        row.joined.max(1),
+                    )
                     .await?
                 {
                     // Save the handled prefix and let pass resume or flush the existing batch.
@@ -288,15 +286,8 @@ impl<T: PlatformTransport> Sender<T> {
                     Accumulation::Added => observed += 1,
                     Accumulation::Unchanged => {}
                 }
-                announced |= row.commit;
             }
             high = high.max(message.seq);
-        }
-        if grown && !announced {
-            // Growth with no commit row left to attribute it to: keep the roster unchanged
-            // so the next commit row reports it.
-        } else {
-            registration.set_roster(roster).await?;
         }
         if high > cursor {
             registration.set_cursor(high).await?;
@@ -341,6 +332,7 @@ impl<T: PlatformTransport> Sender<T> {
         view_limited: bool,
         opt_ins: crate::notice::OptIns,
         now: Timestamp,
+        count: u64,
     ) -> Result<Accumulation> {
         let Some(locator) = self.locator_for(registration, message, event).await? else {
             // Burned or hidden before it could be reported: nothing is sent about it.
@@ -357,7 +349,7 @@ impl<T: PlatformTransport> Sender<T> {
             per_principal_burn: view_limited,
         };
         match registration
-            .try_accumulate(activity, &authorization, now)
+            .try_accumulate(activity, &authorization, now, count)
             .await
         {
             // Space policy forbids notify, the event is not opted in, or the recipient's
