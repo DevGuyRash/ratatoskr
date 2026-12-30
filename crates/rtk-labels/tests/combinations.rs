@@ -52,7 +52,7 @@ prohibited_cases! {
     pc_10, "PC-10", "burn-conflicts-retention-floor" => {retention_floor: Some(DurationMs::from_hours(1)), trigger_may_fire_before_floor: true};
     pc_11, "PC-11", "prohibited-combination:PC-11" => {ack_or_request_trigger: true, infinite_retention_ceiling: true};
     pc_12, "PC-12", "burn-conflicts-acceptance-contract" => {acceptance_requires_reproducible_evidence: true, evidence_burns_before_dispute_close: true};
-    pc_13, "PC-13", "unsupported-requirement:call.sframe" => {long_term_without_hybrid: true, unsupported_requirement: Some("call.sframe".parse().unwrap())};
+    pc_13, "PC-13", "unsupported-requirement" => {long_term_without_hybrid: true};
     pc_14, "PC-14", "prohibited-combination:PC-14" => {e3_ambiguous_retry: true};
     pc_15, "PC-15", "prohibited-combination:PC-15" => {journal_bare_argument_digest: true};
     pc_16, "PC-16", "journal-unavailable" => {attempt_acknowledged: true};

@@ -306,6 +306,78 @@ async fn fork_attachments(backend: Backend) {
             })
             .await,
     );
+    // T-PC-04/08/13/81. The same invalid policy must stop before preview,
+    // creation, template application or fork can leave a new space behind.
+    let spaces = async || {
+        completed(daemon.call::<ops::SpaceList>(&PageRequest::default()).await)
+            .items
+            .into_iter()
+            .map(|view| view.space)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = spaces().await;
+    assert!(before.contains(&source));
+    let mut hybrid = creation();
+    hybrid.profile = CryptoProfile::LongTermConfidential;
+    let mut stale = creation();
+    stale.kt_max_staleness = Some(DurationMs::from_hours(48));
+    for (create, expected) in [
+        (hybrid, Outcome::UnsupportedRequirementUnqualified),
+        (
+            stale,
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::KtMaxStaleness,
+            },
+        ),
+    ] {
+        let template = TemplateApplyRequest {
+            create: create.clone(),
+        };
+        for action in [
+            PreflightAction::Space(create.clone()),
+            PreflightAction::Template(template.clone()),
+        ] {
+            let reply = daemon
+                .call::<ops::Preflight>(&PreflightRequest {
+                    action,
+                    cached_only: true,
+                })
+                .await
+                .reply;
+            assert!(
+                matches!(reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
+                "{reply:?}"
+            );
+        }
+        let args = serde_json::to_string(&create).unwrap();
+        let (status, envelope) = daemon
+            .cli(&["space", "create", "--args", &args], None)
+            .await;
+        assert!(!status.success());
+        assert_eq!(envelope["reply"]["outcome"], expected.to_string());
+        let reply = daemon.call::<ops::SpaceCreate>(&create).await.reply;
+        assert!(
+            matches!(reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
+            "{reply:?}"
+        );
+        let reply = daemon.call::<ops::TemplateApply>(&template).await.reply;
+        assert!(
+            matches!(reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
+            "{reply:?}"
+        );
+        let reply = daemon
+            .call::<ops::SpaceFork>(&ForkRequest {
+                create,
+                sources: vec![original],
+            })
+            .await
+            .reply;
+        assert!(
+            matches!(reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
+            "{reply:?}"
+        );
+        assert_eq!(spaces().await, before);
+    }
     let fork = completed(
         daemon
             .call::<ops::SpaceFork>(&ForkRequest {

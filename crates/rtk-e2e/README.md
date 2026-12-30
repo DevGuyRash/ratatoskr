@@ -17,7 +17,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [calls](tests/calls.rs) | A call served by the shipped `rtkd` through its media processes against a standalone broker, withdrawal of a killed media process, and the end of a call whose daemon was killed |
 | [links](tests/links.rs) | One-use and passphrase-protected pastes, drop box creation and screening of deposits |
 | [delivery_coordination](tests/delivery_coordination.rs) | Durable decisions and disputes, commit and reveal, cancellation, claim fencing and summaries |
-| [fork_attachments](tests/fork_attachments.rs) | Fork creation, held attachment uploads and restart on both stores |
+| [fork_attachments](tests/fork_attachments.rs) | Refused hybrid profiles and excessive KT staleness through CLI, API, preflight, templates and forks, held attachment uploads and restart on both stores |
 | [labels](tests/labels.rs) | Label history, signed destination policy, retirement and configuration changes across restarts |
 | [kt_retention](tests/kt_retention.rs) and [journal_witness](tests/journal_witness.rs) | Key transparency, retention, independent witnesses, retained heads, mirror regression and outage reporting |
 | [evidence_gap](tests/evidence_gap.rs) | A restored broker's evidence-gap mark, an ordinary restart, and a token that cannot settle the marked effect |

@@ -405,6 +405,13 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
             )
             .await
             .unwrap();
+        assert!(
+            preflight
+                .combinations
+                .not_evaluated
+                .iter()
+                .any(|id| id == "PC-13")
+        );
         // Background MLS maintenance can complete between these independent reads.
         // The decision is checked against the checkpoint carried by its own snapshot.
         let epoch = preflight.labels.history.current_position().unwrap().epoch.0;
@@ -606,6 +613,9 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
             assert_eq!(info.label, ConfidentialityLabel::Sealed);
             assert!(info.label_text.contains("host operates credential proxy"));
             let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+            let unknown = &inventory.combinations.not_evaluated;
+            assert!(unknown.iter().any(|id| id == "PC-80"));
+            assert!(!unknown.iter().any(|id| id == "PC-02"));
             let facts = inventory.operator_statements.join(" ");
             assert!(facts.contains("encryption at rest: none"), "{facts}");
             assert!(facts.contains("up to 0 days after deletion"), "{facts}");

@@ -645,6 +645,7 @@ pub struct ConfigFacts {
     pub async_replication_only: bool,
     pub no_ceremony_channel: bool,
     pub bound_parameter: Option<Param>,
+    /// Reserved for qualified requirements. PC-13 names a profile, not a capability.
     pub unsupported_requirement: Option<CapabilityId>,
 }
 /// Kept for source compatibility. All 83 predicates now run in this crate; drivers still
@@ -654,7 +655,7 @@ pub const DELEGATED_PROHIBITED: &[&str] = &[];
 pub struct CombinationReport {
     pub prohibited: Vec<RuleViolation>,
     pub reductions: Vec<LabelReduction>,
-    /// Always empty: every registered prohibited combination is evaluated.
+    /// Rules outside the observation scope of a partial report.
     pub not_evaluated: Vec<String>,
 }
 fn rid(id: &str) -> RuleId {
@@ -890,10 +891,7 @@ fn outcome_for(rule: &Rule, facts: &ConfigFacts) -> Outcome {
         "PC-80" if facts.no_journal_reachability => Outcome::JournalUnavailable,
         "PC-80" => Outcome::PolicyInputStale,
         "PC-41" => Outcome::UnsupportedForRecipient,
-        "PC-13" => facts.unsupported_requirement.clone().map_or_else(
-            || Outcome::ProhibitedCombination { rule: rid(rule.id) },
-            |id| Outcome::UnsupportedRequirement { id },
-        ),
+        "PC-13" => Outcome::UnsupportedRequirementUnqualified,
         _ => Outcome::ProhibitedCombination { rule: rid(rule.id) },
     }
 }
