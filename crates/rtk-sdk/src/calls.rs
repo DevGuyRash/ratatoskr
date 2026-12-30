@@ -853,11 +853,11 @@ fn carrier(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<String> {
 }
 
 /// Local explanation only. Never persist this member-specific text in shared state.
-fn explain_phones(ctx: &Ctx<'_>, mut state: CallSession) -> Result<CallSession> {
+fn explain_phones(ctx: &mut Ctx<'_>, mut state: CallSession) -> Result<CallSession> {
     if !state.phones.is_empty() {
         let space = state.call.space();
         let me = ctx.principal()?;
-        let roster = space::roster(ctx, space)?;
+        let roster = space::shown_roster(ctx, space)?;
         let attachments = crate::bridge_approval::standing(ctx, space)?;
         for (device, phone) in &mut state.phones {
             let registration = roster
