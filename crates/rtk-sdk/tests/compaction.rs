@@ -1300,6 +1300,8 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
             rtk_proto::DeliveryAnnotation {
                 wake_window: None,
                 readmitted: None,
+                proven_parent: None,
+                request_hop_limit: None,
                 claim_exhausted: false,
                 space,
                 seq: rtk_types::Seq(info.cursor.0 + 1),

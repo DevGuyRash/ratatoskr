@@ -1658,6 +1658,8 @@ fn a_disputed_return_needs_the_sequencers_evidence_for_this_device_space_and_tim
     let annotation = DeliveryAnnotation {
         wake_window: None,
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
         claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),
@@ -1725,6 +1727,8 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     let annotation = DeliveryAnnotation {
         wake_window: None,
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
         claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),

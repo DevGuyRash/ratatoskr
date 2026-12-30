@@ -300,7 +300,7 @@ fn take(
     let parties = ctx.tx.get::<RequestParties>(PARTIES, &key)?;
     if statement.kind == Kind::Request && parties.is_none() {
         ctx.tx.put(ACTIVE, &key, &())?;
-        if let Some(parent) = statement.parent_request
+        if let Some(parent) = annotated.local_parent(statement)
             && active(ctx.tx, space, parent)?
         {
             child(ctx.tx, space, parent, request)?;

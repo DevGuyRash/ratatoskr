@@ -12,6 +12,7 @@ pub struct RoleObservation {
 pub struct MessageTrace {
     /// This sender's space-wide report history has a gap through this position.
     pub reports_missing_through: Option<u64>,
+    pub sender_device: rtk_types::DeviceId,
     pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
     pub generation: Generation,
@@ -476,6 +477,7 @@ impl Endpoint {
                 } else {
                     None
                 },
+                sender_device: held.header.statement.sender_device,
                 roles,
                 broker_wake_outcome: if own {
                     ctx.tx.get(
@@ -589,7 +591,13 @@ impl Endpoint {
                     if held.message() != reference {
                         return Err(Outcome::TargetMismatch.into());
                     }
-                    crate::effect::execution_summary(ctx, &held)
+                    let mut report = crate::effect::execution_summary(ctx, &held)?;
+                    let snapshot = crate::ops::snapshot(ctx, held, false)?;
+                    report.state = snapshot.state;
+                    report.final_outcome = report
+                        .final_outcome
+                        .or(snapshot.outcome.filter(|o| *o != Outcome::DurablyQueued));
+                    Ok(report)
                 })
                 .await?;
             rtk_explain::explain::Item::Request(report)
@@ -622,23 +630,32 @@ impl Endpoint {
     /// Resolve a request only among locally held, readable records. An ID reused in more
     /// than one space is ambiguous, so a diagnostic never silently selects one of them.
     pub async fn request_trace_message(&self, request: RequestId) -> Result<MessageRef> {
+        self.request_trace_snapshot(request)
+            .await?
+            .message
+            .ok_or(Outcome::NotFound.into())
+    }
+
+    /// Resolve an explanation even before an acknowledgment arrives (§6.5).
+    pub async fn request_trace_snapshot(
+        &self,
+        request: RequestId,
+    ) -> Result<crate::RequestSnapshot> {
         self.run(move |ctx| {
             let mut found = None;
-            for (_, held) in ctx
-                .tx
-                .scan::<crate::request::RequestRecord>(crate::store::kind::REQUEST, &[])?
-            {
-                if held.request_id() != request {
-                    continue;
-                }
-                let record = crate::space::load(ctx.tx, held.space)?;
+            for record in crate::space::all(ctx.tx)? {
                 if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                     continue;
                 }
-                if found.is_some() {
+                let status = match crate::request::load(ctx.tx, record.space, request)? {
+                    Some(held) => Some(crate::ops::snapshot(ctx, held, false)?),
+                    None => crate::ops::queued_request(ctx, record.space, request)?,
+                };
+                if let Some(status) = status
+                    && found.replace(status).is_some()
+                {
                     return Err(Outcome::TargetMismatch.into());
                 }
-                found = Some(held.message());
             }
             found.ok_or(SdkError::Outcome(Outcome::NotFound))
         })
@@ -767,7 +784,11 @@ impl Endpoint {
             let mut held = crate::request::require(ctx.tx, space, request)?;
             let mut ancestors = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
-            while let Some(parent) = held.header.statement.parent_request {
+            while let Some(parent) = held
+                .annotation
+                .statement
+                .local_parent(&held.header.statement)
+            {
                 if !seen.insert(parent) || seen.len() > 64 {
                     return Err(Outcome::TargetMismatch.into());
                 }

@@ -240,7 +240,7 @@ impl SpacePolicy {
             confidentiality: Confidentiality::Sealed,
             join_mode: JoinMode::InviteOnly,
             card: None,
-            max_hops: 8,
+            max_hops: crate::config::DEFAULT_MAX_HOPS,
             budgets: BTreeMap::new(),
             webhooks: true,
             awaiting_card: false,

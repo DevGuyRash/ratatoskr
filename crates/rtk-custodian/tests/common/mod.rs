@@ -1165,6 +1165,8 @@ pub fn reserve_message(
         rtk_proto::DeliveryAnnotation {
             wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space: space(),
             seq: rtk_types::Seq(seq),

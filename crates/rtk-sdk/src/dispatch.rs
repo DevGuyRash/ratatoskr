@@ -585,6 +585,10 @@ pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
             entry.state,
             InboxState::Dispatched(_) | InboxState::ViewConsumedUnconfirmed
         ) {
+            if matches!(entry.state, InboxState::Pending | InboxState::InboxOnly) && !entry.bundled
+            {
+                receive::queue_denial(ctx.tx, entry.message, Outcome::BurnedBeforeDelivery)?;
+            }
             entry.state = InboxState::BurnedBeforeDelivery;
         }
         entry.mentioned = false;
@@ -1437,9 +1441,37 @@ fn attempt(
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
 /// `tier` is the wake tier of an agent outside this process. It is given the wake alone: whether
 /// there is room for the content is known only later, so no limited view is spent on it (§8.4).
+/// Report a settled refusal on both automatic and explicit dispatch (§6.4).
+/// A pending dependency and a quiet inbox are not refusals.
 fn gate(
     ctx: &mut Ctx<'_>,
     entry: &mut InboxEntry,
+    explicit: bool,
+    part: u64,
+    tier: Option<rtk_types::WakeTier>,
+) -> Result<Gate> {
+    let result = evaluate_gate(ctx, entry, explicit, part, tier)?;
+    if !entry.bundled
+        && let Gate::Settled(state) = &result
+    {
+        let outcome = match state {
+            InboxState::Held(outcome) if *outcome != Outcome::NoWillingExecutor => {
+                Some(outcome.clone())
+            }
+            InboxState::BurnedBeforeDelivery => Some(Outcome::BurnedBeforeDelivery),
+            InboxState::ViewConsumedUnconfirmed => Some(Outcome::ViewConsumedUnconfirmed),
+            _ => None,
+        };
+        if let Some(outcome) = outcome {
+            receive::queue_denial(ctx.tx, entry.message, outcome)?;
+        }
+    }
+    Ok(result)
+}
+
+fn evaluate_gate(
+    ctx: &mut Ctx<'_>,
+    entry: &InboxEntry,
     explicit: bool,
     part: u64,
     tier: Option<rtk_types::WakeTier>,
@@ -1472,7 +1504,10 @@ fn gate(
     match crate::coordination::wait_gate(ctx, entry.message) {
         Ok(true) => {}
         Ok(false) => return Ok(Gate::Settled(InboxState::Pending)),
-        Err(error) => return Ok(Gate::Settled(InboxState::Held(error.outcome()))),
+        Err(error) if receive::item_error(&error) => {
+            return Ok(Gate::Settled(InboxState::Held(error.outcome())));
+        }
+        Err(error) => return Err(error),
     }
     let record = space::load(ctx.tx, entry.message.space)?;
     if entry.kind == Kind::Request {
@@ -1513,7 +1548,6 @@ fn gate(
         Err(outcome) => {
             // Authority or consent that held at delivery no longer holds at dispatch: the
             // message is not injected, and its sender is told why (§6.4).
-            receive::queue_denial(ctx.tx, entry.message, outcome.clone())?;
             crate::reputation::bounced(ctx, entry.message, &outcome)?;
             return Ok(Gate::Settled(InboxState::Held(outcome)));
         }
@@ -2298,9 +2332,9 @@ impl Endpoint {
                     &record,
                     &validated.header().statement,
                     &sender,
-                    &op,
-                    &args,
+                    (&op, &args),
                     rtk_policy::Boundary::ToolCall,
+                    &[],
                 )
             }) {
                 Ok(()) => {}

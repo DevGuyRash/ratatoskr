@@ -326,10 +326,28 @@ async fn explain(
     let endpoint = runtime.endpoint();
     let target = input.target.clone();
     let evidence = if let rtk_api::dto::ExplainTarget::Request(request) = &target {
-        let message = endpoint
-            .request_trace_message(*request)
+        let snapshot = endpoint
+            .request_trace_snapshot(*request)
             .await
             .map_err(domain)?;
+        let Some(message) = snapshot.message else {
+            let item = rtk_explain::explain::Item::Request(rtk_explain::explain::RequestReport {
+                id: *request,
+                state: snapshot.state,
+                final_outcome: snapshot.outcome,
+                possible_duplicates: 0,
+            });
+            let report = assemble_metadata(endpoint, &item)?;
+            let mut result = metadata_result(target.clone());
+            result.detail = Some(serde_json::json!(report.detail()));
+            result
+                .unknown
+                .push("sequencer acknowledgment and execution history".into());
+            if input.diagram {
+                result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
+            }
+            return crate::api::completed(operation, result);
+        };
         // Check caller visibility before fetching a space's execution evidence. The local
         // attempt log belongs to the executor; every reader needs the journal's current head,
         // including readers who cached an earlier attempt without its eventual outcome.
@@ -1234,6 +1252,35 @@ async fn held_page(
         _ => Err(Error::malformed("custodian explanation")),
     }
 }
+/// Use the device's current declaration, never the observer's class (§14.8–9).
+async fn enforcement_detail(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    device: Option<rtk_types::DeviceId>,
+) -> Result<Value> {
+    let class = if let Some(device) = device {
+        endpoint
+            .space_info(space)
+            .await
+            .map_err(domain)?
+            .member_classes
+            .into_iter()
+            .find(|member| member.device == device)
+            .and_then(|member| member.declared_enforcement)
+    } else {
+        None
+    };
+    let assurance = class.map_or("unknown, no bound", |class| {
+        rtk_labels::authority_presentation(class).1
+    });
+    Ok(serde_json::json!({
+        "device": device, "declared_enforcement": class,
+        "constraints_and_budget": assurance,
+        "taint_enforcement": assurance,
+        "lineage": "Provenance alone provides no security guarantee."
+    }))
+}
+
 /// Endpoint-owned explain used by the daemon's local API driver.
 async fn explain_endpoint(
     operation: OperationId,
@@ -1540,6 +1587,7 @@ async fn explain_endpoint(
         device_receipts.push(receipt_trace(receipt)?);
         let stage = match receipt.kind() {
             rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
+            rtk_proto::ReceiptKind::Validated => rtk_api::dto::TraceStage::Validated,
             rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
             rtk_proto::ReceiptKind::InjectedIntoContext => rtk_api::dto::TraceStage::Injected,
             rtk_proto::ReceiptKind::AcknowledgedByAgent
@@ -1693,7 +1741,7 @@ async fn explain_endpoint(
                 }
                 missing
             },
-            target: input.target,
+            target: input.target.clone(),
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
@@ -1714,6 +1762,37 @@ async fn explain_endpoint(
                 }
                 detail["sender_privacy"] =
                     Value::String(rtk_policy::SENDER_PRIVACY_STATEMENT.into());
+                if let Some(request) = request_target {
+                    let snapshot = endpoint
+                        .request_snapshot(message.space, request)
+                        .await
+                        .map_err(domain)?
+                        .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+                    let device = snapshot.claim.map(|claim| claim.0);
+                    detail["request"]["executor"] =
+                        enforcement_detail(endpoint, message.space, device).await?;
+                    match endpoint.inherited_constraints(message.space, request).await {
+                        Ok(constraints) => {
+                            detail["request"]["constraints"] =
+                                serde_json::json!(constraints.as_set())
+                        }
+                        Err(error) if error.outcome() == Outcome::DependencyMissing => {
+                            detail["request"]["constraints_unknown"] =
+                                serde_json::json!(Outcome::DependencyMissing);
+                        }
+                        Err(error) => return Err(domain(error)),
+                    }
+                    match endpoint.force_close_report(message.space, request).await {
+                        Ok(report) => detail["request"]["force_close"] = serde_json::json!(report),
+                        Err(error) if error.outcome() == Outcome::NotFound => {}
+                        Err(error) => return Err(domain(error)),
+                    }
+                }
+                if matches!(input.target, rtk_api::dto::ExplainTarget::Message(_)) {
+                    detail["sender_enforcement"] =
+                        enforcement_detail(endpoint, message.space, Some(trace.sender_device))
+                            .await?;
+                }
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
@@ -2871,6 +2950,7 @@ async fn preflight_other(
         action.thread = Some(request.thread);
         action.wake_requested = request.wake;
         let (audience, wake) = super::request::routing(request)?;
+        action.target = audience.sole_target();
         (
             ActionKind::Send(wake),
             Some(rtk_sdk::RequestPreviewInput {

@@ -41,6 +41,9 @@ pub enum TrustFloor {
 /// Authenticated source references and their inherited provenance (PRD §14.8).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageLineage {
+    /// RCE inherited constraints for a request from another space (§14.9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
+    pub parent_constraints: Vec<u8>,
     pub derived_from: std::collections::BTreeSet<MessageRef>,
     pub trust_floor: TrustFloor,
 }
@@ -91,6 +94,7 @@ impl SealedBody {
         SealedBody {
             legacy_encoding: false,
             lineage: MessageLineage {
+                parent_constraints: Vec::new(),
                 derived_from: Default::default(),
                 trust_floor: if matches!(payload, Payload::External(_)) {
                     TrustFloor::External
@@ -886,6 +890,7 @@ impl<'a> WireBodyRef<'a> {
         WireBodyRef {
             legacy: body.legacy_encoding
                 && !body.bridge_only
+                && body.lineage.parent_constraints.is_empty()
                 && body.lineage.derived_from.is_empty()
                 && body.lineage.trust_floor
                     == if matches!(body.payload, Payload::External(_)) {
@@ -962,6 +967,7 @@ impl WireBodyV1 {
         };
         let mut body = WireBody {
             lineage: MessageLineage {
+                parent_constraints: Vec::new(),
                 derived_from: Default::default(),
                 trust_floor,
             },

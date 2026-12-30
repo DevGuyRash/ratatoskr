@@ -722,6 +722,18 @@ async fn delivery_write_failure(case: DeliveryWriteFailure) {
     let reports = team.bob.endpoint.process_delivery(delivery).await.unwrap();
     assert_eq!(reports.len(), 1);
     assert!(reports[0].denial.is_none());
+    // Observe the original report before storage sorts equal timestamps by kind.
+    assert_eq!(
+        reports[0]
+            .receipts
+            .iter()
+            .map(|r| r.statement.kind())
+            .collect::<Vec<_>>(),
+        [
+            rtk_proto::ReceiptKind::DeliveredToEndpoint,
+            rtk_proto::ReceiptKind::Validated
+        ]
+    );
     assert_eq!(
         team.bob
             .endpoint

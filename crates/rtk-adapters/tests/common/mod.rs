@@ -92,6 +92,8 @@ pub fn dispatch_trusted(
         DeliveryAnnotation {
             wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space,
             seq: Seq(seq),

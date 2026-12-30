@@ -532,7 +532,7 @@ pub struct RequestDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<ClaimView>,
     pub status: RequestView,
-    /// Absent for a request to join, which is not a message (§13.9).
+    /// Absent before sequencing (§6.5) and for a request to join (§13.9).
     pub request: Option<ReadableMessage>,
     pub result: Option<ReadableMessage>,
 }

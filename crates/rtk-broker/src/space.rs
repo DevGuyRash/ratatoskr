@@ -3114,6 +3114,9 @@ where
             ));
         }
         let record = LogRecord::Message(MessageRecord {
+            proven_parent: proven_parent.map(|parent| (parent.digest, parent.hop_count)),
+            request_hop_limit: (header.kind == rtk_types::Kind::Request)
+                .then(|| self.request_hop_limit()),
             claim_exhausted: exhaustion.is_some(),
             header: message.header,
             mls: message.mls,
@@ -3672,6 +3675,10 @@ where
         Ok(())
     }
 
+    fn request_hop_limit(&self) -> u32 {
+        self.policy.max_hops.min(self.shared.limits.max_hops)
+    }
+
     /// Check a request's ancestry and hop count against the broker's request records (§6.4) and
     /// record it for its children. Cross-broker parents need signed ancestry receipts, which
     /// federation carries; a parent unknown here is refused.
@@ -3694,6 +3701,9 @@ where
         let parent = match header.parent_request {
             None => None,
             Some(parent) => match txn.get(StateTable::Registers, request_key(parent)).await? {
+                Some(_) if proven_parent.is_some() => {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
                 Some(bytes) => {
                     let record: RequestRecord = decode(&bytes)?;
                     Some(ParentAncestry {
@@ -3720,7 +3730,7 @@ where
                 now,
             )
             .is_ok();
-        let max_hops = self.policy.max_hops.min(self.shared.limits.max_hops);
+        let max_hops = self.request_hop_limit();
         validate_header_ancestry(header, parent, root_authorized, max_hops)?;
         // §19 restore must also find requests first claimed *after* the backup.
         // Generation zero records eligibility only. The coordinator allocates from one.
@@ -5514,9 +5524,14 @@ where
         let lease = self.fence().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
-        let sender = crate::reports::sender(&mut txn, &denial.message, false, None)
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
+        let sender = crate::reports::sender(
+            &mut txn,
+            &denial.message,
+            denial.outcome == Outcome::BurnedBeforeDelivery,
+            None,
+        )
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
         crate::reports::keep(&mut txn, sender, &[denial.clone().into()]).await?;
         txn.commit().await?;
         if let Some(owner) = self.roster.members.get(&sender) {

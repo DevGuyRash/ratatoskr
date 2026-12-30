@@ -720,17 +720,28 @@ fn check_request(
     boundary: Boundary,
 ) -> Result<()> {
     let header = &opened.header().statement;
-    let sequenced_at = opened.annotation().statement.delivered_at;
+    let annotation = &opened.annotation().statement;
+    let sequenced_at = annotation.delivered_at;
     if payload.deadline <= ctx.now {
         return Err(Outcome::TimedOut.into());
     }
     if payload.args.len() > rtk_policy_args_limit() {
         return Err(Outcome::Malformed.into());
     }
-    // Ancestry: a root needs `request:root`; a child names a parent this endpoint holds.
-    let parent = match header.parent_request {
-        None => None,
-        Some(parent) => Some(
+    // The child sequencer attests only the parent digest and depth it verified.
+    let inherited = &opened.body().lineage.parent_constraints;
+    let parent = match (header.parent_request, annotation.proven_parent) {
+        (Some(request), Some((digest, hop_count))) if !inherited.is_empty() => {
+            Some(rtk_delivery::ParentAncestry {
+                request,
+                digest,
+                hop_count,
+            })
+        }
+        (_, Some(_)) => return Err(Outcome::HeaderMismatch.into()),
+        (_, None) if !inherited.is_empty() => return Err(Outcome::HeaderMismatch.into()),
+        (None, None) => None,
+        (Some(parent), None) => Some(
             crate::safety::parent_ancestry(ctx, record.space, parent)?
                 .ok_or(Outcome::DependencyMissing)?,
         ),
@@ -738,7 +749,6 @@ fn check_request(
     let root_authorized = record
         .policy
         .holds_at(sender.principal, "request:root", ctx.now);
-    rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)?;
     crate::budget::check(
         ctx,
         record,
@@ -746,6 +756,14 @@ fn check_request(
         opened.annotation(),
         payload.deadline,
     )?;
+    let limit = annotation
+        .request_hop_limit
+        .unwrap_or(rtk_broker::config::DEFAULT_MAX_HOPS);
+    let limit = ctx
+        .tx
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, record.space.as_bytes())?
+        .map_or(limit, |policy| limit.min(policy.max_hops));
+    rtk_delivery::validate_header_ancestry(header, parent, root_authorized, limit)?;
     // The policy generation the sender acted under is newer than this endpoint's: the
     // decision would use a stale policy input, so it fails closed (§4.10 rule 141).
     if header.policy_generation > space::header_generation(ctx.tx, record)? {
@@ -756,9 +774,9 @@ fn check_request(
         record,
         header,
         sender,
-        &payload.op,
-        &payload.args,
+        (&payload.op, &payload.args),
         boundary,
+        inherited,
     )?;
     if payload.independently_reproducible_evidence {
         // Admission uses the actual parent envelope and original sequencing time, before
@@ -782,13 +800,14 @@ pub(crate) fn authority(
     record: &SpaceRecord,
     header: &rtk_proto::PublicHeader,
     sender: &DeviceCertificate,
-    op: &str,
-    args: &[u8],
+    (op, args): (&str, &[u8]),
     boundary: Boundary,
+    parent_constraints: &[u8],
 ) -> Result<()> {
     let operation = OperationRequest {
         space: Some(record.space),
         thread: Some(header.thread),
+        target: header.audience.sole_target(),
         wake_requested: header.wake_requested,
         budget: header.budget_claim.as_ref().map(|c| c.ledger.clone()),
         ..OperationRequest::new(op.to_owned(), args.to_vec())
@@ -802,6 +821,8 @@ pub(crate) fn authority(
         crate::safety::boundary(ctx, record.space, request)?;
         let inherited = if crate::request::load(ctx.tx, record.space, request)?.is_some() {
             crate::safety::constraints(ctx, record.space, request)?
+        } else if !parent_constraints.is_empty() {
+            rtk_codec::from_slice(parent_constraints)?
         } else if let Some(parent) = header.parent_request {
             crate::safety::boundary(ctx, record.space, parent)?;
             crate::safety::constraints(ctx, record.space, parent)?
@@ -1043,9 +1064,6 @@ pub(crate) fn operation_authority_constraints(
         inherited.attenuate(verification.constraints),
     ))
 }
-
-/// The hop limit for request lineage (§6.4; policy-defined, the PRD gives no number).
-pub(crate) const MAX_HOPS: u32 = 16;
 
 pub(crate) const fn rtk_policy_args_limit() -> usize {
     64 * 1024
@@ -2225,7 +2243,7 @@ fn header_only(
         {
             return Err(Outcome::NotAdmitted.into());
         }
-        crate::safety::record_header(ctx, header, annotation, sender)?;
+        crate::safety::record_header(ctx, header, annotation, sender, None)?;
     }
     let report = DeliveryReport {
         message,

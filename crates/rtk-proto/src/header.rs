@@ -183,6 +183,16 @@ pub enum Audience {
     /// An explicit subset of principals.
     Principals(BTreeSet<PrincipalId>),
 }
+
+impl Audience {
+    /// Only a single explicitly addressed principal establishes a unique request target (§6.4).
+    pub fn sole_target(&self) -> Option<PrincipalId> {
+        match self {
+            Self::Principals(ids) if ids.len() == 1 => ids.first().copied(),
+            _ => None,
+        }
+    }
+}
 /// A claim or request-state transition a message claims (§6.5, §6.6, §14.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

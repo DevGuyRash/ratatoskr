@@ -509,6 +509,9 @@ pub struct Limits {
     pub pool_per_sink: usize,
 }
 
+/// Default request ancestry limit for spaces and sequencers (§6.4).
+pub const DEFAULT_MAX_HOPS: u32 = 8;
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -527,7 +530,7 @@ impl Default for Limits {
             subscription_buffer: 256,
             catch_up_page: 128,
             retry_after_ms: 1_000,
-            max_hops: 8,
+            max_hops: crate::config::DEFAULT_MAX_HOPS,
             claim_lease_ms: rtk_proto::CLAIM_LEASE.as_millis(),
             long_poll_ms: 25_000,
             compute_threads: 0,

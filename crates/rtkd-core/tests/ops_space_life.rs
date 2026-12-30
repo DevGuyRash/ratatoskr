@@ -1879,7 +1879,7 @@ async fn a_member_that_was_away_learns_the_closure(closure: Closure) {
         held.is_some()
     })
     .await;
-    let target = held.unwrap().message;
+    let target = held.unwrap().message.unwrap();
     drop(life.api.remove(2));
     drop(life.f.members.remove(2));
 
@@ -2028,7 +2028,8 @@ async fn a_cut_parent_still_stops_its_claimed_child() {
         .await
         .unwrap()
         .unwrap()
-        .message;
+        .message
+        .unwrap();
     life.answer(parent, b"done").await;
     let owner = life.f.members[0].endpoint();
     for resolve in [false, true] {

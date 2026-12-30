@@ -96,6 +96,24 @@ async fn request_retries_survive_restart_and_never_create_a_second_request() {
         first,
         "an identical replay still returns the original request after its deadline"
     );
+    let reference = RequestRef {
+        space,
+        request: original.request,
+    };
+    let status = completed(daemon.call::<ops::RequestGet>(&reference).await).status;
+    assert_eq!(status.outcome, Some(Outcome::TimedOut));
+    let report = completed(
+        daemon
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Request(original.request),
+                diagram: false,
+            })
+            .await,
+    );
+    assert_eq!(
+        report.detail.unwrap()["request"]["final_outcome"],
+        "timed-out (state unknown)"
+    );
     daemon.stop();
     // The inbox excludes the sender's own requests. Reopen the stopped daemon's durable
     // history through the SDK to count the messages actually sequenced by its broker.

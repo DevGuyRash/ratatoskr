@@ -1301,6 +1301,77 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
     world.close([alice, bob]).await;
 }
 
+/// A child sent through its author's home session follows a parent at home into
+/// the partner space. Its recipient has never been admitted to the parent space (§6.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_request_follows_a_parent_on_the_home_broker() {
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let home = own_space(&world, &bob).await;
+    bob.client.refresh_authority().await.unwrap();
+    bob.client.follow_partners().await.unwrap();
+    let endpoint = &bob.member.endpoint;
+    let submit = async |space, parent| {
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let lifetime = rtk_types::DurationMs::from_mins(5);
+        let capability = endpoint
+            .request_capability(space, "send".into(), lifetime)
+            .await
+            .unwrap();
+        let (id, request) = endpoint
+            .request(rtk_sdk::RequestSpec {
+                space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability,
+                deadline: endpoint.now().saturating_add(lifetime),
+                parent,
+                audience: rtk_proto::Audience::ThreadSubscribers,
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+            })
+            .await
+            .unwrap();
+        bob.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        request
+    };
+    let parent = submit(home, None).await;
+    let limit = rtk_policy::Constraint::NoExternalEffects;
+    let restriction = endpoint
+        .add_request_constraints(home, parent, [limit.clone()].into())
+        .await
+        .unwrap();
+    bob.client
+        .wait_accepted(restriction, sdk::WAIT)
+        .await
+        .unwrap();
+    let child = submit(space, Some(parent)).await;
+    let recipient = &alice.member.endpoint;
+    sdk::eventually(recipient, || async {
+        recipient
+            .request_snapshot(space, child)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert!(
+        recipient
+            .inherited_constraints(space, child)
+            .await
+            .unwrap()
+            .as_set()
+            .contains(&limit)
+    );
+    let message = recipient.request_trace_message(child).await.unwrap();
+    recipient
+        .authorize_tool(message, "send".into(), Vec::new())
+        .await
+        .unwrap();
+    world.close([alice, bob]).await;
+}
+
 /// §3.6. Only the server sequencing the space can speak for its admission path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_independent_admission_needs_the_sequencers_statement() {
@@ -2671,6 +2742,8 @@ async fn a_secret_end_crosses_the_link_live_and_on_member_resume() {
         epoch: 1,
         franking_tag: rtk_crypto::FrankingTag([0; 32]),
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
         claim_exhausted: false,
     };
     for (key, body) in [

@@ -1289,6 +1289,8 @@ where
             DeliveryAnnotation {
                 wake_window: None,
                 readmitted: None,
+                proven_parent: None,
+                request_hop_limit: None,
                 claim_exhausted: false,
                 space,
                 seq,
@@ -2990,6 +2992,8 @@ where
                     }),
                 readmitted,
                 claim_exhausted,
+                proven_parent: None,
+                request_hop_limit: None,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,

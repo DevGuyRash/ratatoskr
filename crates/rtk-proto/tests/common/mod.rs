@@ -416,6 +416,8 @@ pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &
     let annotation = DeliveryAnnotation {
         wake_window: None,
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
         claim_exhausted: false,
         space: space(),
         seq: Seq(42),

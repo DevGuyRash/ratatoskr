@@ -415,7 +415,7 @@ async fn dispatch_consent_refusal_is_not_a_fenced_decline() {
     assert!(
         w.alice
             .endpoint
-            .inbox_entry(state.message)
+            .inbox_entry(state.message.unwrap())
             .await
             .unwrap()
             .is_none()

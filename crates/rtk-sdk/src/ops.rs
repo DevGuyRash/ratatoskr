@@ -169,8 +169,8 @@ pub struct RequestSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestSnapshot {
     pub space: SpaceId,
-    /// The message that carries the request.
-    pub message: MessageRef,
+    /// Absent until a sequencer has assigned the submission a position.
+    pub message: Option<MessageRef>,
     pub request: RequestId,
     pub thread: ThreadId,
     pub deadline: Timestamp,
@@ -1124,7 +1124,7 @@ pub(crate) fn apply_sequenced(
             }
             let held_request =
                 crate::request::require(ctx.tx, record.space, header.statement.request_id)?;
-            crate::safety::record_request(ctx, &held_request)?;
+            crate::safety::record_request(ctx, &held_request, &body.lineage.parent_constraints)?;
             crate::handling::enqueue(ctx, &held_request)?;
             if let Some(key) = &body.effect_key
                 && !history_only
@@ -2290,52 +2290,9 @@ impl Endpoint {
     ) -> Result<Option<RequestSnapshot>> {
         self.run_changed(move |ctx| {
             let Some(record) = crate::request::load(ctx.tx, space, request)? else {
-                return Ok(None);
+                return queued_request(ctx, space, request);
             };
-            let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
-            lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
-            crate::safety::retire(ctx, space, &lifecycle)?;
-            // While nobody has the request, an executor's refusal is what became of it.
-            let taken = record.claim.is_some_and(|claim| claim.expires() > ctx.now);
-            let open = !taken && record.result.is_none();
-            let last_generation = record.last_generation(ctx.tx)?;
-            let mut outcome = lifecycle.outcome_at(ctx.now);
-            if open && outcome == Some(Outcome::DurablyQueued) {
-                if record.claim.is_none() && last_generation != Generation(0) {
-                    outcome = Some(Outcome::DeclinedByExecutor);
-                }
-                if record.requester == ctx.principal()? {
-                    // An exhaustion report can arrive ahead of the signed declines.
-                    // Only the ordered history establishes closure and authorizes erasure.
-                    outcome = crate::client::denial(ctx, record.message())?
-                        .filter(|o| *o != Outcome::NoWillingExecutor)
-                        // Of those that came before somebody took it, only that of a device that was let
-                        // in again still counts: it asks whoever asked to do something.
-                        .filter(|o| {
-                            let returned =
-                                matches!(o, Outcome::EpochStale | Outcome::OutcomeUnknown { .. });
-                            record.claim.is_none() || returned
-                        })
-                        .or(outcome);
-                }
-            }
-            let outcome = outcome.map(|outcome| crate::request::became(ctx, &record, outcome));
-            Ok(Some(RequestSnapshot {
-                space: record.space,
-                message: record.message(),
-                request: record.request_id(),
-                thread: record.header.statement.thread,
-                deadline: record.deadline,
-                state: lifecycle.state(),
-                accepted: lifecycle.accepted(),
-                last_generation,
-                outcome,
-                result: record.result,
-                claim_expires_at: record.claim.map(|claim| claim.expires()),
-                claim: record
-                    .claim
-                    .map(|claim| (claim.device, claim.generation, claim.at)),
-            }))
+            snapshot(ctx, record, true).map(Some)
         })
         .await
     }
@@ -3717,6 +3674,146 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
     })
 }
 
+pub(crate) fn snapshot(
+    ctx: &Ctx<'_>,
+    record: crate::request::RequestRecord,
+    retire: bool,
+) -> Result<RequestSnapshot> {
+    let space = record.space;
+    let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
+    lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
+    if retire {
+        crate::safety::retire(ctx, space, &lifecycle)?;
+    }
+    // While nobody has the request, an executor's refusal is what became of it.
+    let taken = record.claim.is_some_and(|claim| claim.expires() > ctx.now);
+    let open = !taken && record.result.is_none();
+    let last_generation = record.last_generation(ctx.tx)?;
+    let mut outcome = lifecycle.outcome_at(ctx.now);
+    if open && outcome == Some(Outcome::DurablyQueued) {
+        if record.claim.is_none() && last_generation != Generation(0) {
+            outcome = Some(Outcome::DeclinedByExecutor);
+        }
+        if record.requester == ctx.principal()? {
+            // An exhaustion report can arrive ahead of the signed declines.
+            // Only the ordered history establishes closure and authorizes erasure.
+            outcome = crate::client::denial(ctx, record.message())?
+                .filter(|o| *o != Outcome::NoWillingExecutor)
+                // Of those that came before somebody took it, only that of a device that was let
+                // in again still counts: it asks whoever asked to do something.
+                .filter(|o| {
+                    let returned =
+                        matches!(o, Outcome::EpochStale | Outcome::OutcomeUnknown { .. });
+                    record.claim.is_none() || returned
+                })
+                .or(outcome);
+        }
+    }
+    let outcome = outcome.map(|outcome| crate::request::became(ctx, &record, outcome));
+    Ok(RequestSnapshot {
+        space: record.space,
+        message: Some(record.message()),
+        request: record.request_id(),
+        thread: record.header.statement.thread,
+        deadline: record.deadline,
+        state: lifecycle.state(),
+        accepted: lifecycle.accepted(),
+        last_generation,
+        outcome,
+        result: record.result,
+        claim_expires_at: record.claim.map(|claim| claim.expires()),
+        claim: record
+            .claim
+            .map(|claim| (claim.device, claim.generation, claim.at)),
+    })
+}
+
+const SUBMITTED: &str = "submitted-request";
+
+/// A durable submission has a deadline before it has a sequenced header (§6.5).
+pub(crate) fn queued_request(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<RequestSnapshot>> {
+    let Some((id, deadline)) = ctx
+        .tx
+        .get::<(OutboxId, Timestamp)>(SUBMITTED, &crate::request::key(space, request))?
+    else {
+        return Ok(None);
+    };
+    let entry =
+        outbox::load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("submitted request"))?;
+    let lifecycle =
+        rtk_delivery::RequestLifecycle::submit(request, Generation(1), entry.created_at, deadline)?;
+    let outcome = match outbox::status(ctx, id)? {
+        outbox::OutboxStatus::Failed(outcome)
+            if !matches!(outcome, Outcome::OutcomeUnknown { .. }) =>
+        {
+            Some(outcome)
+        }
+        _ if ctx.now >= deadline => lifecycle.outcome_at(ctx.now),
+        outbox::OutboxStatus::Held(outcome) | outbox::OutboxStatus::Failed(outcome) => {
+            Some(outcome)
+        }
+        _ => lifecycle.outcome_at(ctx.now),
+    };
+    Ok(Some(RequestSnapshot {
+        space,
+        request,
+        thread: entry.meta.thread,
+        deadline,
+        outcome,
+        message: None,
+        state: lifecycle.state(),
+        accepted: false,
+        result: None,
+        claim: None,
+        last_generation: Generation(0),
+        claim_expires_at: None,
+    }))
+}
+
+pub(crate) const FOREIGN_PARENT: &str = "outbox-parent-space";
+
+/// Same-space parents take precedence. A scoped delegate may not search other spaces.
+/// Resolve a remote request only from readable, authenticated history (§6.4).
+fn parent_record(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    parent: RequestId,
+) -> Result<crate::request::RequestRecord> {
+    if let Some(record) = crate::request::load(ctx.tx, space, parent)? {
+        return Ok(record);
+    }
+    let mut found = None;
+    if ctx.delegate.is_none() {
+        let me = ctx.principal()?;
+        for origin in crate::space::all(ctx.tx)? {
+            if origin.space == space
+                || !origin.policy.holds_at(me, "read", ctx.now)
+                || !origin.is_operational()
+                || crate::sequencer::id(ctx, origin.space)? == crate::sequencer::id(ctx, space)?
+            {
+                continue;
+            }
+            if let Some(held) = crate::request::load(ctx.tx, origin.space, parent)?
+                && !held.history_only
+                && found.replace(held).is_some()
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+        }
+    }
+    let held = found.ok_or(Outcome::DependencyMissing)?;
+    crate::sequencer::verify_item(ctx, &held.annotation)?;
+    crate::safety::boundary(ctx, held.space, parent)?;
+    if crate::safety::may_be_constrained(ctx, held.message())? {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(held)
+}
+
 pub(crate) fn queue_request(
     ctx: &mut Ctx<'_>,
     spec: RequestSpec,
@@ -3738,11 +3835,17 @@ pub(crate) fn queue_request(
     let request_id = requested_id
         .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
         .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
+    let mut foreign = None;
     let parent = match spec.parent {
         None => None,
         Some(parent) => {
-            let held = crate::request::load(ctx.tx, spec.space, parent)?
-                .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+            let held = parent_record(ctx, spec.space, parent)?;
+            if held.space != spec.space {
+                foreign = Some((
+                    held.space,
+                    crate::safety::constraints(ctx, held.space, parent)?,
+                ));
+            }
             // An agent that has a part done goes on with the whole.
             if crate::dispatch::is_agent(ctx)? && crate::safety::asked_before(ctx, held.message())?
             {
@@ -3774,6 +3877,9 @@ pub(crate) fn queue_request(
     // A request states nothing about derivatives, so what its author decided for the space holds.
     compose.derivative_policy = crate::derivation::standing_policy(ctx, spec.space)?;
     compose.budget_claim = budget;
+    if let Some((_, constraints)) = &foreign {
+        compose.parent_constraints = rtk_codec::to_vec(constraints)?;
+    }
     compose.audience = spec.audience;
     compose.wake = spec.wake;
     compose.wake_targets = spec.wake_targets;
@@ -3786,6 +3892,13 @@ pub(crate) fn queue_request(
         effect_key,
     });
     let id = outbox::queue(ctx, compose)?;
+    if let Some((origin, _)) = foreign {
+        ctx.tx.put(FOREIGN_PARENT, &id.0, &origin)?;
+    }
+    let key = crate::request::key(spec.space, request_id);
+    if !ctx.tx.exists(SUBMITTED, &key)? {
+        ctx.tx.put(SUBMITTED, &key, &(id, spec.deadline))?;
+    }
     Ok((id, request_id))
 }
 

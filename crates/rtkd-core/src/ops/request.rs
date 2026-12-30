@@ -145,10 +145,20 @@ pub(super) async fn dispatch(
                     .map_err(domain)?
             };
             let client = endpoint.sequencer().await?;
-            client
-                .wait_accepted(outbox, BROKER_WAIT)
-                .await
-                .map_err(domain)?;
+            let remaining = input.deadline.saturating_since(endpoint.endpoint().now());
+            let wait = if previous.is_some() {
+                BROKER_WAIT
+            } else {
+                BROKER_WAIT.min(Duration::from_millis(remaining.as_millis()))
+            };
+            if let Err(error) = client.wait_accepted(outbox, wait).await {
+                if error.outcome() == Outcome::DurablyQueued
+                    && endpoint.endpoint().now() >= input.deadline
+                {
+                    return Err(Error::refused(Outcome::TimedOut, "request deadline"));
+                }
+                return Err(domain(error));
+            }
             let mut snapshot = endpoint
                 .endpoint()
                 .request_snapshot(input.space, request_id)
@@ -185,7 +195,10 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            let request = Some(readable(&endpoint, snapshot.message).await?);
+            let request = match snapshot.message {
+                Some(message) => Some(readable(&endpoint, message).await?),
+                None => None,
+            };
             let result = match &snapshot.result {
                 Some((_, message)) => Some(readable(&endpoint, *message).await?),
                 None => None,
@@ -1028,7 +1041,7 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
     let result = snapshot.result.map(|(_, message)| message);
     let outcome = snapshot
         .outcome
-        .filter(|outcome| *outcome != Outcome::DurablyQueued);
+        .filter(|outcome| snapshot.message.is_none() || *outcome != Outcome::DurablyQueued);
     rtk_api::dto::RequestView {
         space: snapshot.space,
         request: snapshot.request,

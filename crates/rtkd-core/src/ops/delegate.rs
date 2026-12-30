@@ -325,7 +325,10 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             space(input.space)?;
             request_thread(live, input.request).await?;
             let snapshot = snapshot(live, input.request).await?;
-            let request = Some(readable(live, snapshot.message).await?);
+            let request = match snapshot.message {
+                Some(message) => Some(readable(live, message).await?),
+                None => None,
+            };
             let result = match &snapshot.result {
                 Some((_, message)) => Some(readable(live, *message).await?),
                 None => None,

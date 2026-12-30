@@ -206,7 +206,29 @@ impl DelegatedEndpoint {
         request: RequestId,
     ) -> Result<DelegateRequestInfo> {
         self.endpoint
-            .run(move |ctx| request_info(ctx, &crate::request::require(ctx.tx, space, request)?))
+            .run(move |ctx| {
+                if let Some(held) = crate::request::load(ctx.tx, space, request)? {
+                    return request_info(ctx, &held);
+                }
+                let pending =
+                    crate::ops::queued_request(ctx, space, request)?.ok_or(Outcome::NotFound)?;
+                require(
+                    ctx,
+                    &OperationRequest {
+                        space: Some(space),
+                        thread: Some(pending.thread),
+                        ..OperationRequest::new("progress.send", Vec::new())
+                    },
+                )?;
+                Ok(DelegateRequestInfo {
+                    thread: pending.thread,
+                    deadline: pending.deadline,
+                    last_generation: Generation(0),
+                    claim: None,
+                    claim_expires_at: None,
+                    result: None,
+                })
+            })
             .await
     }
     pub async fn send_text(

@@ -356,6 +356,8 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
         rtk_proto::DeliveryAnnotation {
             wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space,
             seq: rtk_types::Seq(1),
@@ -409,6 +411,8 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
             rtk_proto::DeliveryAnnotation {
                 wake_window: None,
                 readmitted: None,
+                proven_parent: None,
+                request_hop_limit: None,
                 claim_exhausted: false,
                 space,
                 seq,
@@ -445,7 +449,7 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
             .request_snapshot(space, request)
             .await
             .unwrap()
-            .is_some()
+            .is_some_and(|snapshot| snapshot.message.is_some())
         {
             let message = member
                 .endpoint
@@ -1543,7 +1547,28 @@ async fn durable_workflow_checks_claims_real_results_and_dependencies_after_rest
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
     let first = submit(&member, &client, space, None).await;
-    let second = submit(&member, &client, space, Some(first)).await;
+    let capability = member
+        .endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(30))
+        .await
+        .unwrap();
+    let (id, second) = member
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability: capability.clone(),
+            deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
+            parent: Some(first),
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
     let workflow = rtk_types::RequestId::from_bytes([91; 16]);
     let id = member
         .endpoint
@@ -1720,6 +1745,34 @@ async fn durable_workflow_checks_claims_real_results_and_dependencies_after_rest
         .await
         .unwrap();
     client.wait_accepted(id, WAIT).await.unwrap();
+    // Step two has never begun. Reclaim its expired lease so that only
+    // revocation, not fencing or a missing dependency, prevents execution.
+    runner
+        .claim(&client, space, second, Generation(2))
+        .await
+        .unwrap();
+    member
+        .endpoint
+        .revoke_grant(space, capability)
+        .await
+        .unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .coordinate(
+                space,
+                C::BeginStep {
+                    workflow,
+                    request: second,
+                    generation: Generation(2),
+                    resume: false,
+                }
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     let already_claimed = submit(&member, &client, space, None).await;
     runner
         .claim(&client, space, already_claimed, Generation(1))
@@ -1890,6 +1943,23 @@ async fn a_declared_causal_dependency_is_checked_again_at_the_tool_boundary() {
         .request_trace_message(request)
         .await
         .unwrap();
+    let unknown = rtk_types::MessageRef {
+        space: rtk_types::SpaceId::from_bytes([173; 16]),
+        ..source
+    };
+    assert_eq!(
+        member
+            .endpoint
+            .wait_for(
+                executing,
+                vec![unknown],
+                pki.now().saturating_add(DurationMs::from_mins(1))
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::DependencyMissing
+    );
     assert!(
         member
             .endpoint
@@ -2002,6 +2072,26 @@ async fn uncertain_workflow_effects_hold_compensation_until_journaled_reconcilia
     let next = submit(&member, &client, space, None).await;
     let undo = submit(&member, &client, space, None).await;
     let workflow = rtk_types::RequestId::from_bytes([95; 16]);
+    assert_eq!(
+        member
+            .endpoint
+            .coordinate(
+                space,
+                C::CreateWorkflow {
+                    workflow,
+                    steps: vec![WorkflowStep {
+                        request,
+                        effect_class: rtk_types::EffectClass::E3,
+                        compensation: None,
+                        dependencies: Default::default(),
+                    }],
+                }
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     apply_coordination(
         &member,
         &client,
@@ -2354,4 +2444,245 @@ async fn a_completed_result_cannot_finish_a_workflow_with_unresolved_e3_attempts
     assert_eq!(graph.state(request), Some(WorkflowStepState::Executing));
     assert_eq!(graph.state(next), Some(WorkflowStepState::Pending));
     client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_cleanup_is_reported_at_its_deadline_even_after_restart() {
+    use rtk_delivery::{CancellationState, CleanupStep, SafetyCommand, SafetyView};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let mut member = Member::enroll(&pki, 896, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let request = submit(&member, &client, space, None).await;
+    let step = rtk_types::RequestId::from_bytes([57; 16]);
+    let delay = DurationMs::from_secs(30);
+    let id = member
+        .endpoint
+        .safety_control(
+            space,
+            SafetyCommand::Cancel {
+                request,
+                cleanup: vec![CleanupStep {
+                    request: step,
+                    deadline: pki.now().saturating_add(delay),
+                    completed_at: None,
+                }],
+                reason: "end work".into(),
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    client.close().await;
+    member.reopen(&pki).await;
+    let read = async || {
+        let Some(SafetyView::Cancellation(view)) =
+            member.endpoint.cancellation(space, request).await.unwrap()
+        else {
+            panic!("expected a cancellation")
+        };
+        assert_eq!(view.state(), CancellationState::Stopped);
+        serde_json::to_value(view).unwrap()
+    };
+    assert!(read().await.get("overdue_cleanup").is_none());
+    assert_eq!(member.endpoint.settle_due_cleanup().await.unwrap(), 0);
+    clock.advance(delay);
+    assert_eq!(member.endpoint.settle_due_cleanup().await.unwrap(), 1);
+    assert_eq!(member.endpoint.settle_due_cleanup().await.unwrap(), 0);
+    assert_eq!(read().await["overdue_cleanup"], serde_json::json!([step]));
+}
+
+#[tokio::test]
+async fn unanswered_submission_keeps_its_original_deadline_across_restart() {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let mut member = Member::enroll(&pki, 896, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = member
+        .endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(30))
+        .await
+        .unwrap();
+    let (_, request) = member
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: member
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_secs(60)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    let status = member
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.outcome, Some(Outcome::DurablyQueued));
+    member.reopen(&pki).await;
+    clock.advance(DurationMs::from_secs(60));
+    let status = member
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.outcome, Some(Outcome::TimedOut));
+    assert!(!status.accepted);
+    assert!(status.result.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn target_restrictions_use_the_signed_request_audience_at_the_tool_gate() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let author = Member::enroll(&pki, 893, PrincipalKind::Human).await;
+    let member = Member::enroll(&pki, 1893, PrincipalKind::Human).await;
+    common::introduce(&author, &member).await;
+    let source_client = BrokerClient::start(author.endpoint.clone(), broker.connector());
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    source_client.connected(WAIT).await.unwrap();
+    client.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &author, &source_client, &member).await;
+    let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = author
+        .endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(30))
+        .await
+        .unwrap();
+    let (id, request) = author
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: author
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::Principals([member.principal].into()),
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    source_client.wait_accepted(id, WAIT).await.unwrap();
+    for target in [member.principal, author.principal] {
+        let constraint = rtk_policy::Constraint::Target(target);
+        let id = author
+            .endpoint
+            .add_request_constraints(space, request, [constraint.clone()].into())
+            .await
+            .unwrap();
+        source_client.wait_accepted(id, WAIT).await.unwrap();
+        common::eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .inherited_constraints(space, request)
+                .await
+                .is_ok_and(|c| c.as_set().contains(&constraint))
+        })
+        .await;
+        let message = member
+            .endpoint
+            .request_trace_message(request)
+            .await
+            .unwrap();
+        let decision = member
+            .endpoint
+            .authorize_tool(message, "send".into(), Vec::new())
+            .await;
+        if target == member.principal {
+            decision.unwrap();
+        } else {
+            assert_eq!(decision.unwrap_err().outcome(), Outcome::PolicyDenied);
+        }
+    }
+    client.close().await;
+    source_client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_recipient_checks_the_sequenced_request_hop_limit() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let author = Member::enroll(&pki, 893, PrincipalKind::Human).await;
+    let member = Member::enroll(&pki, 1893, PrincipalKind::Human).await;
+    common::introduce(&author, &member).await;
+    let source_client = BrokerClient::start(author.endpoint.clone(), broker.connector());
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    source_client.connected(WAIT).await.unwrap();
+    client.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &author, &source_client, &member).await;
+    let root = submit(&author, &source_client, space, None).await;
+    let child = submit(&author, &source_client, space, Some(root)).await;
+    common::eventually(&member.endpoint, || async {
+        member
+            .endpoint
+            .request_snapshot(space, child)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    client.close().await;
+    let cursor = member.endpoint.space_info(space).await.unwrap().cursor;
+    let grandchild = submit(&author, &source_client, space, Some(child)).await;
+    let mut rejected = false;
+    for mut delivery in broker.log(space).await {
+        if delivery.annotation.statement.seq <= cursor {
+            continue;
+        }
+        let target = delivery.header.statement.request_id == grandchild;
+        if target {
+            delivery.annotation.statement.request_hop_limit = Some(1);
+            delivery.annotation = broker.signs(delivery.annotation.statement);
+        }
+        let reports = member.endpoint.process_delivery(delivery).await.unwrap();
+        if target {
+            assert_eq!(
+                reports[0].denial.as_ref().unwrap().outcome,
+                Outcome::PolicyDenied
+            );
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected);
+    source_client.close().await;
 }

@@ -16,6 +16,7 @@ const CONSTRAINTS: &str = "request-constraints";
 const PENDING: &str = "native-pending-interrupt";
 const INTERRUPT: &str = "cooperative-interrupt";
 const UNKNOWN_CLEANUP: &str = "cancellation-unknown-cleanup";
+const CLEANUP_DUE: &str = "cleanup-due";
 const NODE: &str = "cancellation-request";
 const RETIRED: &str = "cancellation-request-retired";
 const CHILD: &str = "cancellation-child";
@@ -53,12 +54,18 @@ fn migrate_tree(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
                 NODE,
                 &key,
                 &(
-                    held.header.statement.parent_request,
+                    held.annotation
+                        .statement
+                        .local_parent(&held.header.statement),
                     Option::<rtk_delivery::Cancellation>::None,
                 ),
             )?;
         }
-        if let Some(parent) = held.header.statement.parent_request {
+        if let Some(parent) = held
+            .annotation
+            .statement
+            .local_parent(&held.header.statement)
+        {
             tx.put(
                 CHILD,
                 &[crate::request::key(space, parent), id.as_bytes().to_vec()].concat(),
@@ -75,13 +82,14 @@ fn node(tx: &crate::store::Tx<'_>, space: SpaceId, request: RequestId) -> Result
         return Ok(node);
     }
     let parent = if let Some(held) = crate::request::load(tx, space, request)? {
-        held.header.statement.parent_request
-    } else if let Some(reference) = tx.get::<MessageRef>(HEADER_INDEX, &key)? {
-        crate::receive::message(tx, space, reference.seq)?
-            .ok_or(Outcome::NotFound)?
-            .header
+        held.annotation
             .statement
-            .parent_request
+            .local_parent(&held.header.statement)
+    } else if let Some(reference) = tx.get::<MessageRef>(HEADER_INDEX, &key)? {
+        let held = crate::receive::message(tx, space, reference.seq)?.ok_or(Outcome::NotFound)?;
+        held.annotation
+            .statement
+            .local_parent(&held.header.statement)
     } else {
         return Err(Outcome::NotFound.into());
     };
@@ -103,33 +111,47 @@ fn node(tx: &crate::store::Tx<'_>, space: SpaceId, request: RequestId) -> Result
     }
     Ok((parent, None))
 }
-fn tree(
+fn single(ctx: &Ctx<'_>, space: SpaceId, id: RequestId) -> Result<CancellationTree> {
+    let (_, cancellation) = node(ctx.tx, space, id)?;
+    Ok(CancellationTree::from_rows(vec![(id, None, cancellation)])?)
+}
+
+/// Cancel dependent workflow steps and collect the requests to stop in this transaction.
+fn cancel_workflows(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
-    descendants: bool,
-) -> Result<CancellationTree> {
+) -> Result<(CancellationTree, std::collections::BTreeSet<RequestId>)> {
     let mut pending = vec![request];
     let mut rows = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let mut expanded = std::collections::BTreeSet::new();
     while let Some(id) = pending.pop() {
-        if rows.len() >= CancellationTree::MAX_REQUESTS || !seen.insert(id) {
+        if !seen.insert(id) {
+            continue;
+        }
+        if rows.len() >= CancellationTree::MAX_REQUESTS {
             return Err(Outcome::Malformed.into());
         }
-        let (parent, cancellation) = node(ctx.tx, space, id)?;
-        rows.push((id, if id == request { None } else { parent }, cancellation));
+        let (_, cancellation) = node(ctx.tx, space, id)?;
+        // The transient cancellation set can have several paths to a step.
+        // store_tree preserves the original parent of every persisted node.
+        rows.push((id, (id != request).then_some(request), cancellation));
         // A cut in shared closure evidence never releases a local executor
         // from the cancellation of an ancestor it knows (§14.4).
-        if descendants {
-            pending.extend(
-                ctx.tx
-                    .scan::<RequestId>(CHILD, &crate::request::key(space, id))?
-                    .into_iter()
-                    .map(|(_, child)| child),
-            );
+        if !expanded.contains(&id) {
+            let affected = crate::coordination::cancel_dependents(ctx, space, id)?;
+            expanded.extend(affected.iter().copied());
+            pending.extend(affected);
         }
+        pending.extend(
+            ctx.tx
+                .scan::<RequestId>(CHILD, &crate::request::key(space, id))?
+                .into_iter()
+                .map(|(_, child)| child),
+        );
     }
-    Ok(CancellationTree::from_rows(rows)?)
+    Ok((CancellationTree::from_rows(rows)?, expanded))
 }
 /// The requester signed a cancellation whose body is unavailable (§14.4).
 /// Keep the execution gate closed without reconstructing cleanup or reasons.
@@ -141,7 +163,7 @@ pub(crate) fn stop_known(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> R
     {
         return Ok(());
     }
-    let mut known = tree(ctx, space, request, true)?;
+    let (mut known, _) = cancel_workflows(ctx, space, request)?;
     if known.cancellation(request).is_none() {
         known.cancel(request, Ok(()))?;
         ctx.tx
@@ -187,7 +209,7 @@ pub(crate) fn released(
     if !ctx.tx.exists(NODE, &key)? && !ctx.tx.exists(RETIRED, &key)? {
         return Ok(());
     }
-    let mut known = tree(ctx, space, request, false)?;
+    let mut known = single(ctx, space, request)?;
     if let Some(cancel) = known.cancellation_mut(request)
         && crate::effect::unresolved_attempts(ctx, space, request)?.is_empty()
     {
@@ -227,7 +249,7 @@ pub(crate) fn retire(
     {
         return Ok(());
     }
-    let mut tree = tree(ctx, space, id, false)?;
+    let mut tree = single(ctx, space, id)?;
     if tree.retire(lifecycle).is_err() {
         return Ok(());
     }
@@ -244,19 +266,31 @@ pub(crate) fn retire(
 }
 
 const HEADER_INDEX: &str = "request-header-index";
-pub(crate) fn record_request(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<()> {
+pub(crate) fn record_request(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+    parent_constraints: &[u8],
+) -> Result<()> {
     if held.history_only {
         return Ok(());
     }
-    record_header(ctx, &held.header, &held.annotation, held.requester)
+    record_header(
+        ctx,
+        &held.header,
+        &held.annotation,
+        held.requester,
+        Some(parent_constraints),
+    )
 }
 pub(crate) fn record_header(
     ctx: &Ctx<'_>,
     header: &rtk_proto::SignedHeader,
     annotation: &rtk_proto::SignedAnnotation,
     requester: PrincipalId,
+    parent_constraints: Option<&[u8]>,
 ) -> Result<()> {
     let h = &header.statement;
+    let local_parent = annotation.statement.local_parent(h);
     migrate_tree(ctx.tx, h.space)?;
     let key = crate::request::key(h.space, h.request_id);
     let reference = annotation.statement.message_ref();
@@ -275,8 +309,8 @@ pub(crate) fn record_header(
     if ctx.tx.exists(CONSTRAINTS, &key)? {
         return Ok(());
     }
-    if let Some(parent) = h.parent_request {
-        tree(ctx, h.space, parent, false)?.check_boundary(parent)?;
+    if let Some(parent) = local_parent {
+        single(ctx, h.space, parent)?.check_boundary(parent)?;
     }
     if h.parent_request == Some(h.request_id) {
         return Err(Outcome::CasConflict.into());
@@ -284,9 +318,9 @@ pub(crate) fn record_header(
     ctx.tx.put(
         NODE,
         &key,
-        &(h.parent_request, Option::<rtk_delivery::Cancellation>::None),
+        &(local_parent, Option::<rtk_delivery::Cancellation>::None),
     )?;
-    if let Some(parent) = h.parent_request {
+    if let Some(parent) = local_parent {
         ctx.tx.put(
             CHILD,
             &[
@@ -303,8 +337,15 @@ pub(crate) fn record_header(
         .rules(requester)
         .map(|rules| rules.inherited.clone())
         .unwrap_or_default();
-    let parent = match h.parent_request {
+    let parent = match local_parent {
         Some(parent) => constraints(ctx, h.space, parent)?,
+        None if annotation.statement.proven_parent.is_some() => {
+            let Some(bytes) = parent_constraints else {
+                // Without the sealed restrictions no descendant can derive authority.
+                return Ok(());
+            };
+            rtk_codec::from_slice(bytes)?
+        }
         None => InheritedConstraints::default(),
     };
     let mut effective = parent.attenuate(own.as_set().iter().cloned());
@@ -344,6 +385,7 @@ pub(crate) fn header_record(
 }
 /// A request as whoever asked for it signed it, wherever this device keeps it.
 struct Asked {
+    local_parent: Option<RequestId>,
     message: MessageRef,
     header: rtk_proto::SignedHeader,
     requester: PrincipalId,
@@ -353,12 +395,20 @@ struct Asked {
 fn asked(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Asked>> {
     if let Some(held) = crate::request::load(ctx.tx, space, request)? {
         return Ok(Some(Asked {
+            local_parent: held
+                .annotation
+                .statement
+                .local_parent(&held.header.statement),
             message: held.message(),
             requester: held.requester,
             header: held.header,
         }));
     }
     Ok(header_record(ctx, space, request)?.map(|held| Asked {
+        local_parent: held
+            .annotation
+            .statement
+            .local_parent(&held.header.statement),
         message: held.reference(),
         requester: held.sender,
         header: held.header,
@@ -370,22 +420,29 @@ fn lineage(ctx: &Ctx<'_>, message: MessageRef) -> Result<(Vec<Asked>, bool)> {
     let mut known = Vec::new();
     let mut current =
         crate::receive::message(ctx.tx, message.space, message.seq)?.map(|held| Asked {
+            local_parent: held
+                .annotation
+                .statement
+                .local_parent(&held.header.statement),
             message: held.reference(),
             requester: held.sender,
             header: held.header,
         });
-    for _ in 0..=crate::receive::MAX_HOPS {
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
         let Some(held) = current else {
             return Ok((known, false));
         };
-        let parent = held.header.statement.parent_request;
+        if !seen.insert(held.header.statement.request_id) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let parent = held.local_parent;
         known.push(held);
         let Some(parent) = parent else {
             return Ok((known, true));
         };
         current = asked(ctx, message.space, parent)?;
     }
-    Ok((known, false))
 }
 pub(crate) fn parent_ancestry(
     ctx: &Ctx<'_>,
@@ -408,19 +465,27 @@ pub(crate) fn constraints(
 ) -> Result<InheritedConstraints> {
     let mut result = InheritedConstraints::default();
     let mut current = Some(request);
-    for _ in 0..=crate::receive::MAX_HOPS {
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
         let Some(id) = current else {
             return Ok(result);
         };
+        if !seen.insert(id) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let held = asked(ctx, space, id)?.ok_or(Outcome::DependencyMissing)?;
-        let own: InheritedConstraints = ctx
-            .tx
-            .get(CONSTRAINTS, &crate::request::key(space, id))?
-            .unwrap_or_default();
+        let own: Option<InheritedConstraints> =
+            ctx.tx.get(CONSTRAINTS, &crate::request::key(space, id))?;
+        if own.is_none()
+            && held.local_parent.is_none()
+            && held.header.statement.parent_request.is_some()
+        {
+            return Err(Outcome::DependencyMissing.into());
+        }
+        let own = own.unwrap_or_default();
         result = result.attenuate(own.as_set().iter().cloned());
-        current = held.header.statement.parent_request;
+        current = held.local_parent;
     }
-    Err(Outcome::PolicyDenied.into())
 }
 /// Whether somebody who asked for the request in `message`, or for one it comes from, may have narrowed
 /// it without this device having read that. Who asked for one that is not known here, nobody can say.
@@ -459,7 +524,7 @@ pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Res
             .tx
             .exists(HEADER_INDEX, &crate::request::key(space, request))?
     {
-        tree(ctx, space, request, false)?.check_boundary(request)?;
+        single(ctx, space, request)?.check_boundary(request)?;
     }
     Ok(())
 }
@@ -527,20 +592,14 @@ pub(crate) fn apply(
     at: Timestamp,
 ) -> Result<()> {
     let request = match &command {
-        Command::Cancel { request, .. }
-        | Command::AcknowledgeCancellation { request, .. }
+        Command::AcknowledgeCancellation { request, .. }
         | Command::Stopped { request, .. }
         | Command::Cleanup { request, .. }
         | Command::CleanedUp { request, .. } => Some(*request),
         _ => None,
     };
     let mut tree = match request {
-        Some(request) => tree(
-            ctx,
-            space,
-            request,
-            matches!(&command, Command::Cancel { .. }),
-        )?,
+        Some(request) => single(ctx, space, request)?,
         None => CancellationTree::default(),
     };
     match command {
@@ -559,11 +618,17 @@ pub(crate) fn apply(
             {
                 return Err(Outcome::Malformed.into());
             }
+            let workflow_steps;
+            (tree, workflow_steps) = cancel_workflows(ctx, space, request)?;
             if tree.cancellation(request).is_some() {
                 return Ok(());
             }
             let affected = tree.cancel(request, Ok(()))?;
             for step in cleanup {
+                let mut key = step.deadline.as_millis().to_be_bytes().to_vec();
+                key.extend(crate::request::key(space, request));
+                ctx.tx
+                    .put(CLEANUP_DUE, &key, &(step.deadline, space, request))?;
                 tree.add_cleanup(request, step)?;
             }
             for id in affected {
@@ -577,10 +642,9 @@ pub(crate) fn apply(
                 }
                 let cancellation = tree.cancellation_mut(id).ok_or(Outcome::NotFound)?;
                 stop_unclaimed(cancellation, at, true)?;
-                // For a requester's cancellation, request_close follows only
-                // the child edges shared by all members. An administrator's
-                // cancellation is local to holders of this sealed control.
-                if id != request && by_requester {
+                // request_close follows shared parent edges. Workflow steps
+                // have their own sealed cancellation independent of those edges.
+                if id != request && by_requester && !workflow_steps.contains(&id) {
                     continue;
                 }
                 let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
@@ -912,16 +976,46 @@ impl Endpoint {
         })
         .await
     }
+    /// Observe a bounded batch of cleanup deadlines, even without a worker response (§14.4).
+    pub async fn settle_due_cleanup(&self) -> Result<usize> {
+        let count = self
+            .run(|ctx| {
+                let mut count = 0;
+                for (key, (deadline, space, request)) in ctx
+                    .tx
+                    .scan_after::<(Timestamp, SpaceId, RequestId)>(CLEANUP_DUE, &[], None, 256)?
+                {
+                    if deadline > ctx.now {
+                        break;
+                    }
+                    let mut tree = single(ctx, space, request)?;
+                    if let Some(cancel) = tree.cancellation_mut(request) {
+                        cancel.observe_cleanup(ctx.now);
+                        store_tree(ctx, space, &tree)?;
+                    }
+                    ctx.tx.delete(CLEANUP_DUE, &key)?;
+                    count += 1;
+                }
+                Ok(count)
+            })
+            .await?;
+        if count > 0 {
+            self.notify();
+        }
+        Ok(count)
+    }
+
     pub async fn cancellation(
         &self,
         space: SpaceId,
         request: RequestId,
     ) -> Result<Option<SafetyView>> {
         self.run(move |ctx| {
-            let tree = tree(ctx, space, request, false)?;
+            let tree = single(ctx, space, request)?;
             let Some(mut cancellation) = tree.cancellation(request).cloned() else {
                 return Ok(None);
             };
+            cancellation.observe_cleanup(ctx.now);
             cancellation.local_generation = crate::monetary::generation_stop(ctx, space, request)?;
             Ok(Some(SafetyView::Cancellation(cancellation)))
         })
@@ -1024,7 +1118,7 @@ pub(crate) fn apply_force_close(
     {
         return Ok(());
     }
-    let mut tree = tree(ctx, space, report.request, true)?;
+    let (mut tree, _) = cancel_workflows(ctx, space, report.request)?;
     if tree.cancellation(report.request).is_none() {
         tree.cancel(report.request, Ok(()))?;
     }
@@ -1084,7 +1178,7 @@ impl Endpoint {
                 {
                     return Ok(prior);
                 }
-                let mut cancellation = tree(ctx, space, request, false)?
+                let mut cancellation = single(ctx, space, request)?
                     .cancellation(request)
                     .cloned()
                     .unwrap_or_else(|| rtk_delivery::Cancellation::new(request, Vec::new()));

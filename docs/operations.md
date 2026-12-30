@@ -783,6 +783,32 @@ To permit a particular unpriced model, create a controlled ledger with `BudgetMo
 
 Use `rtk --json explain budget LEDGER` with the same base64 ledger ID as `rtk run --budget`. The detail separates reservations, settled amounts, disputes and `self_reported_unverified`. That last total is a decimal string so even large reports retain every digit. An uncontrolled credential has no finite overshoot bound. Use `rtk explain request REQUEST` to see the space reservation and any local charges for that request. A space reservation alone says nothing about provider usage.
 
+## Limit a request to one principal
+
+Each child adds one hop. The sequencer signs the lower of the server and space limits. Recipients check it and any stricter current space limit before dispatch. The default is eight hops.
+
+For a child in a sealed partner space, supply the original `parent_request` ID. If it is absent there, the endpoint looks for one readable request at another sequencer. A scoped delegate cannot search other spaces. The child sequencer receives the parent’s signed header and sequencing receipt. The child’s readers receive verified ancestry and the constraints at submission. Later changes in a separate space do not travel with that receipt.
+
+Set `targets` to a single principal for a request with a matching target constraint. A subscriber audience or a list of multiple principals cannot establish one target. A wake names whom to notify and grants no authority.
+
+For `rtk wait-for`, an unknown space or message yields `dependency-missing`. A burned dependency yields `dependency-burned`. A recipient that refuses dispatch after validation reports the typed outcome to the sender. A pending dependency or quiet inbox alone causes no refusal.
+
+## Look up a request after a lost reply
+
+Use `rtk request get --args` with the same `space` and `request`. Before the sequencer answers, the status can be `durably-queued` and the request has no message reference. At its deadline a silent request reports `timed-out (state unknown)`. Use `rtk explain request` for the lifecycle and any uncertain effect. Check again for a late result. Retrying with the original idempotency key keeps the same request.
+
+The request explanation lists inherited constraints and the latest claiming device’s current declaration. X0 means advisory with no bound on constraints, budget or taint enforcement. An unknown declaration establishes no bound either. Message explanations show the sender’s declaration separately. Lineage records provenance and supplies no security guarantee.
+
+## Open a commitment from another client
+
+For a commit–reveal round, compute SHA-256 over two consecutive RCE byte strings. Write the byte length of the answer as minimal unsigned LEB128, the exact answer bytes, the single length byte `20` in hexadecimal and the 32 nonce bytes. The compatibility test `commit_reveal_and_floor_use_durable_machine_state` in `rtk-e2e/tests/delivery_coordination.rs` opens the answer `answer` using a nonce of 32 bytes each equal to 7.
+
+## Cancel a workflow step
+
+Use `rtk request cancel` on the step to stop it, its child requests and steps that depend on it. This also reaches steps submitted independently before you created the workflow. Compensation steps remain available for undoing work. Use `safety.get` for each affected request to distinguish a requested stop from a confirmed stop.
+
+A cleanup deadline does not prove that a worker stopped. Inspect `overdue_cleanup` in `safety.get` for unfinished step IDs. After a force-close, `rtk explain request` includes the outstanding steps, late completions and unknown attempts under `force_close`. The daemon checks deadlines even if the worker never reports. A late completion removes the step from that list and retains the actual completion time.
+
 ## Cancel a paid generation
 
 Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.

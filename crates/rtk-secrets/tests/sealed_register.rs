@@ -76,6 +76,8 @@ fn item(p: &Signed<SpendProposal>, broker: &SigningKey, seq: u64) -> Item {
         DeliveryAnnotation {
             wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space,
             seq: Seq(seq),
@@ -256,6 +258,8 @@ fn a_broker_notice_holds_its_position_and_cannot_hide_a_state_write() {
         rtk_proto::DeliveryAnnotation {
             wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space,
             seq: Seq(1),

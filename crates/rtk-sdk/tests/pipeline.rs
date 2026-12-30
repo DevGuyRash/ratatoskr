@@ -834,6 +834,27 @@ async fn a_message_burned_before_dispatch_is_never_injected() {
         .find(|entry| entry.message.seq == seq)
         .unwrap()
         .message;
+    let later = alice
+        .endpoint
+        .send_text(space, thread, "needs the first".into())
+        .await
+        .unwrap();
+    a.wait_accepted(later, WAIT).await.unwrap();
+    let dependent = alice.endpoint.sent_ref(later).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(dependent).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        bob.endpoint
+            .wait_for(
+                dependent,
+                vec![message],
+                pki.now().saturating_add(DurationMs::from_mins(5))
+            )
+            .await
+            .unwrap()
+    );
     // Validated and pending; the trigger fires before anyone dispatches it.
     clock.advance(DurationMs::from_mins(2));
     let refused = bob.endpoint.dispatch(message).await.unwrap_err();
@@ -843,6 +864,10 @@ async fn a_message_burned_before_dispatch_is_never_injected() {
     );
     let entry = bob.endpoint.inbox_entry(message).await.unwrap().unwrap();
     assert_eq!(entry.state, InboxState::BurnedBeforeDelivery);
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::BurnedBeforeDelivery)
+    })
+    .await;
     assert!(bob.endpoint.body(message).await.is_err());
     let history = bob.endpoint.history(space).await.unwrap();
     assert_eq!(
@@ -853,7 +878,18 @@ async fn a_message_burned_before_dispatch_is_never_injected() {
             .status,
         HistoryStatus::Burned
     );
-    let _ = pki;
+    assert_eq!(
+        bob.endpoint
+            .dispatch(dependent)
+            .await
+            .unwrap_err()
+            .to_string(),
+        Outcome::DependencyBurned.to_string()
+    );
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(dependent).await.unwrap() == Some(Outcome::DependencyBurned)
+    })
+    .await;
     a.close().await;
     b.close().await;
 }

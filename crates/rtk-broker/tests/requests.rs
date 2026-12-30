@@ -661,7 +661,8 @@ async fn ancestry(env: Env) {
     let mut grandchild = Spec::request(EffectClass::E1);
     grandchild.parent = Some((child.request, child_header.ancestry_digest, 1));
     let reply = send(&mut reader, space, &grandchild, b"grandchild").await;
-    open_or_refusal::<SendAccepted>(&reply).expect("hop 2 is within the limit");
+    let accepted = open_or_refusal::<SendAccepted>(&reply).expect("hop 2 is within the limit");
+    assert_eq!(accepted.annotation.statement.request_hop_limit, Some(2));
     let grandchild_header = header(&reader_id, space, &grandchild, b"grandchild").statement;
     let mut too_deep = Spec::request(EffectClass::E1);
     too_deep.parent = Some((grandchild.request, grandchild_header.ancestry_digest, 2));

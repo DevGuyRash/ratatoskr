@@ -270,7 +270,11 @@ impl BrokerSession {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
-                    _ = tick.tick() => {}
+                    _ = tick.tick() => {
+                        if let Err(error) = follow.settle_due_cleanup().await {
+                            tracing::debug!(outcome = %error.outcome(), "cleanup deadline check deferred");
+                        }
+                    }
                     result = changes.changed() => if result.is_err() { break; }
                 }
                 let Some(client) = worker.upgrade() else {

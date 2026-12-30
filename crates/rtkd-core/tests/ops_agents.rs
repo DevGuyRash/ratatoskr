@@ -496,7 +496,14 @@ echo end >> log"#,
             .await
             .unwrap()
             .iter()
-            .any(|receipt| receipt.kind() == ReceiptKind::AcknowledgedByAgent)
+            .map(|receipt| receipt.kind())
+            .eq([
+                ReceiptKind::DeliveredToEndpoint,
+                ReceiptKind::Validated,
+                ReceiptKind::DispatchAttempted,
+                ReceiptKind::InjectedIntoContext,
+                ReceiptKind::AcknowledgedByAgent,
+            ])
     })
     .await;
     let explained = w

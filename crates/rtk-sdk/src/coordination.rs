@@ -55,6 +55,24 @@ fn workflow(ctx: &Ctx<'_>, space: SpaceId, id: RequestId) -> Result<Workflow> {
         .get(WORKFLOW, &key(space, id))?
         .ok_or(SdkError::Outcome(Outcome::NotFound))
 }
+/// Follow the same graph for a request cancellation, a workflow control and
+/// a stop learned from a surviving signed header (§6.6, §14.4).
+pub(crate) fn cancel_dependents(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Vec<RequestId>> {
+    let Some(id) = ctx
+        .tx
+        .get::<RequestId>(STEP_WORKFLOW, &key(space, request))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut graph = workflow(ctx, space, id)?;
+    let affected = graph.cancel(request)?;
+    ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
+    Ok(affected)
+}
 fn owner(ctx: &Ctx<'_>, space: SpaceId, id: RequestId, principal: PrincipalId) -> Result<()> {
     let owner: PrincipalId = ctx
         .tx
@@ -184,6 +202,7 @@ pub(crate) fn apply(
             }
             for step in &steps {
                 let request = crate::request::require(ctx.tx, space, step.request)?;
+                crate::safety::boundary(ctx, space, step.request)?;
                 if request.requester != sender
                     || request.history_only
                     || request.header.statement.effect_class != Some(step.effect_class)
@@ -272,23 +291,25 @@ pub(crate) fn apply(
             request,
         } => {
             owner(ctx, space, id, sender)?;
-            let mut graph = workflow(ctx, space, id)?;
-            let affected = graph.cancel(request)?;
-            for request in affected {
-                crate::safety::apply(
-                    ctx,
-                    space,
-                    sender,
-                    device,
-                    rtk_delivery::SafetyCommand::Cancel {
-                        request,
-                        cleanup: Vec::new(),
-                        reason: "workflow cancellation".into(),
-                    },
-                    at,
-                )?;
+            if ctx
+                .tx
+                .get::<RequestId>(STEP_WORKFLOW, &key(space, request))?
+                != Some(id)
+            {
+                return Err(Outcome::NotFound.into());
             }
-            ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
+            crate::safety::apply(
+                ctx,
+                space,
+                sender,
+                device,
+                rtk_delivery::SafetyCommand::Cancel {
+                    request,
+                    cleanup: Vec::new(),
+                    reason: "workflow cancellation".into(),
+                },
+                at,
+            )?;
         }
         Command::Compensated {
             workflow: id,
@@ -513,7 +534,7 @@ impl Endpoint {
                 return Err(Outcome::DependencyMissing.into());
             }
             for reference in &dependencies {
-                crate::space::load(ctx.tx, reference.space)?;
+                crate::space::find(ctx.tx, reference.space)?.ok_or(Outcome::DependencyMissing)?;
                 if reference.seq.0 == 0
                     || *reference == message
                     || (reference.space == message.space && reference.seq >= message.seq)
