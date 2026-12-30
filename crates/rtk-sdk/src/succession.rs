@@ -382,8 +382,8 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let vote = ctx.tx.get::<SuccessionVote>(VOTE, space.as_bytes())?;
-            if let Some(vote) = &vote {
-                let decision = &vote.statement.decision;
+            if let Some(ballot) = &vote {
+                let decision = &ballot.statement.decision;
                 // Retain the durable one-vote constraint even when the former
                 // writer returned and advanced before installation. Never hand
                 // out that vote as permission to cut off the new end.
@@ -392,6 +392,20 @@ impl Endpoint {
                     .any(|m| m.installed.statement.0 == *decision)
                 {
                     crate::contradiction::require_consistent_broker(ctx, space)?;
+                    // A represented voter never receives the pair's history or
+                    // operator offer. Their durable ballot binds the checkpoint
+                    // in the bridge report verified by approve_represented.
+                    if let Some(report) = crate::pair_service::held(ctx.tx, decision)?
+                        && report.statement.statement == *decision
+                        && let Some((person, device, key)) =
+                            report.statement.plan.pair.and_then(|pair| pair.represented)
+                        && person == ctx.principal()?
+                        && device == ctx.inner.device
+                        && key == ctx.inner.keys().verifying_key()
+                        && space::find(ctx.tx, space)?.is_none()
+                    {
+                        return Ok(vote);
+                    }
                     let record = space::load(ctx.tx, space)?;
                     require_complete(ctx.tx, &record, decision.anchor.seq)?;
                     let approved = ctx
