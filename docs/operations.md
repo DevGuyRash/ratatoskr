@@ -587,6 +587,10 @@ A reviewed twin read requires two different authorization codes for the same sub
 
 If either response is lost, keep the original attempt. The custodian can return a completed pair or request closure of both issuer keys, retaining each confirmed closure across interruptions. A partial result never activates a pair. The issuer must answer for both keys before closure is complete.
 
+## Ending a shared credential
+
+Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.
+
 ## When an exchange ends without an answer
 
 An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows. After installation the daemon acknowledges the sealed answer so custody can discard its recovery copy. The attempt and its spent key remain on record. Losing that acknowledgement cannot redeem the code again.

@@ -788,10 +788,15 @@ pub async fn burn_by_daemon(party: &Party, message: MessageRef) {
         .await
         .reply;
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
+    assert!(
+        serde_json::to_string(&reply)
+            .unwrap()
+            .contains("rotate the credential at its source")
+    );
 }
 
 /// `rtk secret revoke` by `party`'s daemon.
-pub async fn revoke(party: &Party, handle: SecretHandleId) -> Reply<Committed> {
+pub async fn revoke(party: &Party, handle: SecretHandleId) -> Reply<SecretRevoked> {
     party
         .daemon
         .call::<ops::SecretRevoke>(&SecretRequest { handle })

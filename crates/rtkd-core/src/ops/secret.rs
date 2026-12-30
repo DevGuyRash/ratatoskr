@@ -2680,6 +2680,9 @@ use rtk_sdk::secret_driver::grant_facts;
 /// activated, even if the space's journal later refuses or is out of reach. Its commit publishes
 /// the end to every other device (§7.11), and only its position is reported as an end for
 /// everybody.
+// A creator may have no local ledger, and cannot rule out exposure elsewhere.
+pub(super) const END_ADVICE: &str = "Revoking or burning cannot undo disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.";
+
 async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result<Value> {
     let endpoint = context.endpoint()?;
     let write = crate::secret_state::lock(handle).await;
@@ -2740,6 +2743,7 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         ),
         None => here.to_owned(),
     };
+    let here = format!("{here} {END_ADVICE}");
     // The device that made it vouches for it until it hears of this.
     let unconfirmed = match made_elsewhere {
         Some(gift) if ending.published.is_ok() => {
@@ -2770,7 +2774,8 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
             }
             return crate::api::completed(
                 OperationId::SecretRevoke,
-                rtk_api::dto::Committed {
+                rtk_api::dto::SecretRevoked {
+                    advice: END_ADVICE.into(),
                     generation,
                     seq: rtk_types::Seq(position),
                 },

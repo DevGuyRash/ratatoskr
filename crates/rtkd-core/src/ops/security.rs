@@ -787,16 +787,12 @@ pub(super) async fn revocation_observations(
                     if used > 0 {
                         escaped.push(format!("{used} uses already performed with it here"));
                     }
-                    let contained = panel.handle.uses().iter().any(|entry| {
-                        entry.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
-                    });
-                    let echoed = panel.echoed;
-                    if contained || echoed {
+                    if !panel.advice.is_empty() {
                         rotate.push(*handle);
                     }
                 }
                 Err(error) => unknown.push(format!(
-                    "whether an agent could have read the secret ({}): rotate it at its source",
+                    "whether an agent could have read the secret ({}): rotate the credential at its source",
                     error.outcome()
                 )),
             }

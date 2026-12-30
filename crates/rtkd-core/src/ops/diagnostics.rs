@@ -474,7 +474,33 @@ async fn explain(
                 rtk_api::dto::ExplainTarget::SecretLedger { after, .. } => *after,
                 _ => 0,
             };
-            let panel = secret_page(context, *id, after).await?;
+            let Some(mut panel) = held_page(context, *id, after).await? else {
+                let gift = match crate::secret_state::load(&context.state_dir, *id) {
+                    Ok(record) if record.payload.is_some() => Some(record.gift()?),
+                    Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
+                    _ => endpoint
+                        .secret_given(*id)
+                        .await
+                        .map_err(domain)?
+                        .map(|entry| entry.gift),
+                }
+                .filter(|gift| gift.creator == runtime.principal())
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "secret metadata"))?;
+                let mut result = metadata_result(input.target.clone());
+                result.unknown.push(
+                    "No local use ledger. Ask the recipients about uses and disclosures.".into(),
+                );
+                result.detail = Some(serde_json::json!({
+                    "handle": id, "generation": gift.generation,
+                    "expires": gift.expires,
+                    "end": crate::secret_ends::note(context, &runtime, *id).await?.map(|note| note.text),
+                    "advice": super::secret::END_ADVICE
+                }));
+                return crate::api::completed(operation, result);
+            };
+            if panel.policy.creator == runtime.principal() && panel.advice.is_empty() {
+                panel.advice.push(super::secret::END_ADVICE.into());
+            }
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
                 serde_json::to_value(&panel).map_err(|_| Error::malformed("secret metadata"))?,
