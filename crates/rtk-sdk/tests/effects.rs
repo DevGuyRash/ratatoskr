@@ -8501,3 +8501,139 @@ async fn secret_effect_approval_and_settlement_postgres() {
     };
     Box::pin(secret_effect(pki, broker)).await;
 }
+
+#[derive(Clone, Copy)]
+enum OriginalCharge {
+    Found,
+    Missing,
+    Unknown,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_decision_about_the_open_attempt_cannot_duplicate_a_charge() {
+    recover_charge(OriginalCharge::Found).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_decision_about_the_open_attempt_changes_only_the_next_send() {
+    recover_charge(OriginalCharge::Missing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_decision_about_the_open_attempt_leaves_an_unanswered_lookup_open() {
+    recover_charge(OriginalCharge::Unknown).await;
+}
+
+/// §10.2. The executor stopped before recording the outcome. The signer of a journaled
+/// "not done" has no authority now, so the service must be asked about the original key.
+async fn recover_charge(original: OriginalCharge) {
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3191, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, KEEPS_KEYS).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob], &t.a, space, CHARGE_E2, 7).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    if matches!(original, OriginalCharge::Missing) {
+        fake.queue(Disposition::FailBefore(503));
+    }
+    stopped_at("executor.pb3", &bob, &t.b, (space, request), &system).await;
+    fake.set_lookup_outage(matches!(original, OriginalCharge::Unknown));
+    let first = bob
+        .journaled_attempt(space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    journal_absence(&t.carol, &t.broker, space, &first, 1, t.pki.now()).await;
+    t.b.synchronize_evidence(space).await.unwrap();
+    let outcome = bob.run(&t.b, space, request, &system).await;
+    let calls = fake.requests();
+    assert_eq!(fake.counts().performed, 1, "{outcome:?} {calls:?}");
+    let [Send(Some(sent)), Lookup(asked), rest @ ..] = calls.as_slice() else {
+        panic!("{outcome:?} {calls:?}");
+    };
+    assert_eq!(sent, asked, "{calls:?}");
+    match original {
+        OriginalCharge::Found => assert!(rest.is_empty()),
+        OriginalCharge::Missing => {
+            assert!(
+                matches!(rest, [Send(Some(next))] if next != sent),
+                "{calls:?}"
+            );
+        }
+        OriginalCharge::Unknown => {
+            assert!(rest.is_empty());
+            assert!(
+                matches!(outcome, Ok(EffectOutcome::OutcomeUnknown { .. })),
+                "{outcome:?}"
+            );
+            let inbox = t.bob.endpoint.unknown_effects(Some(space)).await.unwrap();
+            assert!(
+                inbox.effects.iter().any(|e| e.request == request),
+                "{inbox:?}"
+            );
+        }
+    }
+    if !matches!(original, OriginalCharge::Unknown) {
+        assert!(
+            matches!(outcome, Ok(EffectOutcome::Done { .. })),
+            "{outcome:?}"
+        );
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// §10.4. Neither first holder attempted its request. Replaying the space for another
+/// takeover must not turn that complete evidence into a gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_takeovers_in_one_space_see_the_complete_journal() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4186, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    let space = t.space;
+    let holders = [&t.bob, &t.carol];
+    let first = effect_request(&t.alice, &holders, &t.a, space, NOTIFY_E3, 11).await;
+    let second = effect_request(&t.alice, &holders, &t.a, space, NOTIFY_E3, 12).await;
+    for request in [first, second] {
+        bob.claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+    }
+    claims_expire(&t, 2).await;
+    for request in [first, second] {
+        carol
+            .claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+    }
+    let (one, two) = tokio::join!(
+        carol.run(&t.c, space, first, &system),
+        carol.run(&t.c, space, second, &system)
+    );
+    for outcome in [one, two] {
+        assert!(
+            matches!(outcome, Ok(EffectOutcome::Done { .. })),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(fake.counts().performed, 2);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}

@@ -654,7 +654,11 @@ async fn a_refused_repeat_keeps_the_original_notice_in_flight() {
     let mut s = Scenario::new(immediate(), true).await;
     s.fake = HttpsFake::with(
         &s.transport_ca,
-        Arc::new(|_, n| (if n == 1 { 503 } else { 422 }, Vec::new())),
+        Arc::new(|_, n| match n {
+            1 => (503, Vec::new()),
+            2 => (422, Vec::new()),
+            _ => (200, br#"{"ok":true,"ts":"next"}"#.to_vec()),
+        }),
     )
     .await;
     s.peer_says("the first post may have arrived").await;
@@ -666,11 +670,52 @@ async fn a_refused_repeat_keeps_the_original_notice_in_flight() {
         Some(rtk_types::Outcome::OutcomeUnknown { reason: None })
     );
     let flight = s.registration.flight().await.unwrap().unwrap();
+    let endpoint = &s.bob.endpoint;
+    let in_inbox = async || {
+        let open = endpoint.unknown_effects(Some(s.carrier)).await.unwrap();
+        open.effects.iter().any(|e| e.request == flight.request)
+    };
+    assert!(in_inbox().await, "missing after the refused repeat");
+    s.peer_says("waiting behind the first post").await;
     let later = s.sender(Arc::new(rtk_env::ManualClock::new(
         s.world.pki.now().saturating_add(DurationMs::from_mins(10)),
     )));
     let again = later.pass(&s.registration, &s.aliases).await.unwrap();
     assert!(!again.delivered);
-    assert_eq!(s.registration.flight().await.unwrap(), Some(flight));
+    assert_eq!(
+        s.registration.flight().await.unwrap().as_ref(),
+        Some(&flight)
+    );
     assert_eq!(s.fake.count(), 2);
+    assert!(in_inbox().await, "missing after resuming the flight");
+
+    // The earlier post arrived. Confirm separately because the last attempt was refused.
+    let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
+    let decision = runner
+        .reconcile(
+            &s.b,
+            s.carrier,
+            flight.request,
+            rtk_proto::Resolution::ConfirmedDone,
+            String::new(),
+        )
+        .await;
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = decision else {
+        panic!("{decision:?}");
+    };
+    runner
+        .reconcile_evidence_gap(&s.b, proposal, sdk::confirmed(&s.bob, proposal).await)
+        .await
+        .unwrap();
+    assert!(!in_inbox().await);
+    let settled = later.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(settled.delivered, "{settled:?}");
+    assert!(s.registration.flight().await.unwrap().is_none());
+    assert_eq!(s.fake.count(), 2);
+
+    let next = later.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(next.delivered, "{next:?}");
+    assert_eq!(s.fake.count(), 3);
+    assert_ne!(s.notices()[0]["locator"], s.notices()[2]["locator"]);
+    assert!(s.registration.pending().await.unwrap().is_empty());
 }
