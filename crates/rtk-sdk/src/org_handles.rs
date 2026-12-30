@@ -32,7 +32,7 @@ impl Endpoint {
             let given: Vec<Given> = ctx.tx.get(kind::SINGLETON, GIVEN)?.unwrap_or_default();
             Ok(given
                 .into_iter()
-                .map(|change| (change.principal, change.handle))
+                .filter_map(|change| Some((change.principal?, change.handle)))
                 .collect())
         })
         .await

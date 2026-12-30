@@ -1105,6 +1105,9 @@ fn reserved_names_stay_private_and_block_lookalikes_after_restart() {
     let unknown = resolve("unused@example.org");
     assert_eq!(unknown["outcome"], "target-unavailable");
     assert_eq!(resolve("carol@example.org"), unknown);
+    let roster = server.machine.done(&["org-root", "members"]);
+    assert_eq!(roster["items"].as_array().unwrap().len(), 2);
+    assert!(!roster.to_string().contains("carol@example.org"));
     service.stop();
     running.stop();
 }
@@ -1160,6 +1163,15 @@ fn only_a_member_can_opt_into_a_handle_forward() {
     server
         .machine
         .done(&["handle", "rename", "--args", &rename.to_string()]);
+    let roster = server.machine.done(&["org-root", "members"]);
+    assert!(
+        roster["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["principal"] == principal && row["name"] == "river@example.org"),
+        "{roster}"
+    );
     let query = json!({"handle":"river@example.org"}).to_string();
     peer.wait_for(&["handle", "resolve", "--args", &query], |answer| {
         (answer["principal"] == principal).then_some(())
