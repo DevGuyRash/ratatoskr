@@ -240,7 +240,13 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let away = tempfile::tempdir().unwrap();
     let (backup, heads) = (away.path().join("backup"), away.path().join("heads"));
     let to = ["--to", text(&backup)];
+    for file in ["partner-return.txt", "partner-gaps.txt"] {
+        std::fs::write(old.directory.join("broker").join(file), "previous return").unwrap();
+    }
     succeeds(&old.machine, "backup", &old.directory, &to);
+    for file in ["partner-return.txt", "partner-gaps.txt"] {
+        assert!(!backup.join("broker").join(file).exists());
+    }
     let earlier = store.fake.objects.lock().unwrap().clone();
 
     // Everything from here on is missing in the backup. Dave's removal is newer than the copy of
@@ -298,11 +304,15 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     assert!(put_back > 0, "something happened after the backup");
     let (resumed, said) = step(&machine, "resume", &directory, &gone_for_good);
     assert!(
-        !resumed && said.contains("do not show that nothing is missing"),
+        !resumed
+            && said.contains("do not show that nothing is missing")
+            && said.contains("retry `rtkd server resume --dir DIR --original-is-gone`")
+            && !said.contains("restore the backup again"),
         "{said}"
     );
     *store.fake.objects.lock().unwrap() = whole;
     let said = succeeds(&machine, "resume", &directory, &gone_for_good);
+    assert!(!said.contains("previous return"), "{said}");
     assert!(said.contains("Enrolled after the backup: 2."), "{said}");
     let new = Server {
         machine,
@@ -748,6 +758,17 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
         )),
         "{said}"
     );
+    let summary = std::fs::read_to_string(directory.join("broker/partner-return.txt")).unwrap();
+    let gaps = std::fs::read_to_string(directory.join("broker/partner-gaps.txt")).unwrap();
+    assert!(
+        said.contains(&summary) && summary.contains("additional entries"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Evidence gaps recorded during this return: 0"),
+        "{said}"
+    );
+    assert!(gaps.is_empty(), "no attempts were made: {gaps}");
     assert!(!store.fake.objects.lock().unwrap().is_empty());
     let restored = Server {
         machine,

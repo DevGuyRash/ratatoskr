@@ -82,6 +82,7 @@ pub struct StandingReads {
 #[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
+    independent: bool,
     fence: Option<(SpaceId, Arc<tokio::sync::Barrier>)>,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
     lookups: Arc<Mutex<Vec<Scope>>>,
@@ -113,6 +114,7 @@ impl<S> Counting<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
+            independent: false,
             fence: None,
             reads: Arc::default(),
             lookups: Arc::default(),
@@ -138,6 +140,14 @@ impl<S> Counting<S> {
             begin_waiters: Arc::default(),
             refused_fences: Arc::default(),
             begun_stall: Arc::default(),
+        }
+    }
+
+    /// Model independent placement over the test's local SQL databases.
+    pub fn independent(inner: S) -> Self {
+        Self {
+            independent: true,
+            ..Self::new(inner)
         }
     }
 
@@ -576,6 +586,10 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.ensure_space(space)
     }
 
+    fn generation(&self, space: SpaceId) -> impl Future<Output = StoreResult<Generation>> + Send {
+        self.inner.generation(space)
+    }
+
     async fn advance_generation(
         &self,
         space: SpaceId,
@@ -677,6 +691,13 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
 }
 
 impl<S: JournalApplier> JournalApplier for Counting<S> {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        self.inner.begin_gap_mark(space, key).await
+    }
     type ApplyTxn = S::ApplyTxn;
 
     async fn begin_apply(
@@ -810,6 +831,10 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
 }
 
 impl<S: JournalStore> JournalStore for Counting<S> {
+    async fn recovery(&self) -> StoreResult<Option<rtk_store::Recovery>> {
+        self.inner.recovery().await
+    }
+
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         {
             let mut remaining = self.scopes_before_failure.lock().unwrap();
@@ -919,6 +944,12 @@ impl<S: JournalStore> JournalStore for Counting<S> {
     }
 
     fn qualification(&self) -> Qualification {
-        self.inner.qualification()
+        if self.independent {
+            Qualification::Independent {
+                kind: IndependentKind::PostgresSynchronous,
+            }
+        } else {
+            self.inner.qualification()
+        }
     }
 }

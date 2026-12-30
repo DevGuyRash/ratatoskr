@@ -95,6 +95,15 @@ async fn an_inspection_reads_each_entry_a_bounded_number_of_times() {
     assert_eq!(health.head(), Some(head));
     let requests = state.requests.load(SeqCst) as u64;
     assert!(requests <= 2 * ENTRIES + 32, "{requests} requests");
+    for (bytes, count) in [(1, 1), (24, 3), (512, 64)] {
+        let page = restarted
+            .read_page(Scope::Deployment, 5, 64, bytes)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), count);
+        assert_eq!(page[0].position(), 5);
+        assert_eq!(page[count - 1].position(), 4 + count as u64);
+    }
     task.abort();
     let _ = task.await;
 }
@@ -390,6 +399,62 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
 }
 #[path = "common/qualified_journal.rs"]
 mod qualified;
+
+/// §19. A read after losing the return's acknowledgment must repair its lock
+/// and successor marker before another process relies on it.
+#[tokio::test]
+async fn an_interrupted_recovery_record_cannot_disappear_or_revert() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let open = || {
+        ObjectJournalStore::new_independent(
+            &endpoint,
+            client.clone(),
+            server::key(),
+            server::deployment(),
+            std::sync::Arc::new(rtk_env::SystemClock),
+        )
+    };
+    let journal = open().await.unwrap();
+    let mut record = rtk_store::Recovery {
+        id: rtk_store::RecoveryId([7; 16]),
+        target: rtk_store::RecoveryTarget {
+            log: [5; 32],
+            authority: vec![rtk_proto::JournalHead::genesis(Scope::Deployment)],
+            evidence: Vec::new(),
+        },
+        whole: false,
+    };
+    state.ignore_retention.store(true, SeqCst);
+    assert!(journal.save_recovery(&record).await.is_err());
+    assert!(journal.recovery().await.is_err());
+    state.ignore_retention.store(false, SeqCst);
+    let reopened = open().await.unwrap();
+    assert_eq!(reopened.recovery().await.unwrap().as_ref(), Some(&record));
+    let path = "/recovery/head";
+    let copying = state.objects.lock().unwrap().get(path).unwrap().clone();
+    state.lose_head_ack.store(true, SeqCst);
+    record.whole = true;
+    assert!(matches!(
+        reopened.save_recovery(&record).await,
+        Err(StoreError::CommitUnknown)
+    ));
+    let whole = open().await.unwrap();
+    assert_eq!(whole.recovery().await.unwrap(), Some(record));
+    state.objects.lock().unwrap().insert(path.into(), copying);
+    assert!(matches!(
+        journal.recovery().await,
+        Err(StoreError::Forged(_))
+    ));
+    state.objects.lock().unwrap().remove(path);
+    assert!(matches!(
+        journal.recovery().await,
+        Err(StoreError::Forged(_))
+    ));
+    task.abort();
+    let _ = task.await;
+}
 
 /// A lost answer does not leave the caller guessing: the store is asked, and a write that has not
 /// landed by then can never land.

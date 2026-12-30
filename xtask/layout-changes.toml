@@ -20,6 +20,7 @@
 "card.rs rtk-proto::Card.label: ConfidentialityLabel -> Option<ConfidentialityLabel> default skip_serializing_if=Option::is_none with=present" = "present reads and writes a declared ConfidentialityLabel directly, preserving the signed-card golden bytes."
 "lib.rs rtk-store-pg::Durability: removed type AsyncOnly nothing, SynchronousQuorum nothing" = "Re-exported from rtk-store with both released unit variants unchanged."
 "preflight.rs rtk-explain::EffectReport.declared: added EffectClass without a known default and omission pair" = "Serialize-only preview of a proposed action. The release never reads this report back."
+"monitor.rs rtk-kt::WitnessedJournalHead.kind: added JournalKind without a known default and omission pair" = "Unreleased journal checkpoints must be reissued. Their inclusion proof now commits to the journal kind, which cannot be inferred from the scope."
 "rotation.rs rtk-identity::DeviceKeyRotation.new_signature: added Signature without a known default and omission pair" = "Both device keys sign the principal-bound transition. Unreleased one-signature rotations carry no proof from the new device key."
 "rotation.rs rtk-identity::DeviceRotationBody.principal: added PrincipalId without a known default and omission pair" = "Both signatures cover the principal from the authenticated context of this rotation."
 "journal.rs rtk-identity::DeviceSetChange::Admitted.proof: added DeviceProof without a known default and omission pair" = "Journal readers need the admitted device's evidence to verify an immutable admission."

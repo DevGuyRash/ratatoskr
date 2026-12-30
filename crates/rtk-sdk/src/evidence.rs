@@ -359,6 +359,7 @@ impl Endpoint {
                     };
                     let trust = &log.kt;
                     rtk_kt::check_journal_mirror(
+                        rtk_kt::JournalKind::Evidence,
                         &witnessed,
                         &value.head,
                         &trust.witnesses,

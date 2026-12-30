@@ -186,6 +186,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         .unwrap();
     assert_eq!(head.journal_head.position, 1);
     rtk_kt::check_journal_mirror(
+        rtk_kt::JournalKind::Authority,
         head,
         &head.journal_head,
         &heads.policy,
@@ -223,8 +224,10 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
                 |row| row.get(0),
             )
             .unwrap();
-        let (tag, actual): (String, rtk_proto::JournalHead) = rtk_codec::from_slice(&leaf).unwrap();
+        let (tag, kind, actual): (String, rtk_kt::JournalKind, rtk_proto::JournalHead) =
+            rtk_codec::from_slice(&leaf).unwrap();
         assert_eq!(tag, "ratatoskr.kt.journal-head");
+        assert_eq!(kind, rtk_kt::JournalKind::Authority);
         assert_eq!(actual, expected);
     };
     let before = leaves();
@@ -359,6 +362,16 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         );
         let peer_key = FakePeer::key_below(site.id());
         let certificate = ca.issue("late.peers.test");
+        let good = witnessed(
+            &[rtk_proto::JournalHead::genesis(
+                rtk_proto::Scope::Deployment,
+            )],
+            &log_key(7),
+        );
+        let mut kt = peer_kt([other.id]);
+        for trust in kt.values_mut() {
+            trust.witnesses = good.policy.clone();
+        }
         let pin = Peer {
             key: peer_key.verifying_key(),
             name: "late.peers.test".into(),
@@ -366,7 +379,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
             roots: vec![ca.root()],
             orgs: [other.id].into(),
             handle_domains: Default::default(),
-            kt: peer_kt([other.id]),
+            kt,
         };
         let publisher = site
             .start(
@@ -458,6 +471,88 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
                 received,
                 rtk_codec::from_slice::<rtk_broker::WitnessedHeads>(&retained).unwrap()
             );
+            // Our own checkpoint is not pinned as this peer's. Both forms of
+            // refusal leave the same two directions usable.
+            for refused in [
+                PeerMessage::JournalHeads(Box::new(received.clone())),
+                PeerMessage::JournalPart {
+                    checkpoint: true,
+                    first: true,
+                    last: true,
+                    bytes: vec![255],
+                },
+            ] {
+                peer.send(&refused).await;
+                while !matches!(
+                    peer.recv(WAIT).await.unwrap(),
+                    PeerMessage::MirrorStatus {
+                        problem: Some(rtk_broker::mirror::Problem::Checkpoint),
+                        ..
+                    }
+                ) {}
+            }
+            let stream = received
+                .authority
+                .iter()
+                .find(|h| h.journal_head.position > 0)
+                .unwrap();
+            // Hold the consumer until the wire reader has processed the entire burst.
+            let held =
+                hold_checkpoint(&mut peer, PeerMessage::JournalHeads(Box::new(good.clone()))).await;
+            for _ in 0..4 {
+                peer.send(&PeerMessage::MirrorStatus {
+                    stored: 0,
+                    target: 1,
+                    problem: None,
+                })
+                .await;
+            }
+            peer.send(&PeerMessage::JournalNext {
+                request_id: 71,
+                evidence: false,
+                after: rtk_proto::JournalHead::genesis(stream.journal_head.scope),
+            })
+            .await;
+            wire_barrier(&mut peer).await;
+            drop(held);
+            while !matches!(
+                peer.recv(WAIT).await.unwrap(),
+                PeerMessage::JournalStored(_)
+            ) {}
+            loop {
+                if let PeerMessage::JournalPart {
+                    checkpoint: false,
+                    first: true,
+                    bytes,
+                    ..
+                } = peer.recv(WAIT).await.unwrap()
+                {
+                    assert!(bytes.starts_with(&71u64.to_be_bytes()) && bytes.len() > 8);
+                    break;
+                }
+            }
+            // No entry follows this hash. The publisher must answer the pull
+            // without claiming that any journal bytes were available.
+            let mut after = rtk_proto::JournalHead::genesis(stream.journal_head.scope);
+            after.hash = rtk_proto::EntryHash([37; 32]);
+            peer.send(&PeerMessage::JournalNext {
+                request_id: 72,
+                evidence: false,
+                after,
+            })
+            .await;
+            loop {
+                if let PeerMessage::JournalPart {
+                    checkpoint: false,
+                    first: true,
+                    last: true,
+                    bytes,
+                } = peer.recv(WAIT).await.unwrap()
+                {
+                    assert_eq!(bytes, 72u64.to_be_bytes());
+                    break;
+                }
+            }
             let peer_id = peer.id;
             drop(peer);
             tokio::time::timeout(WAIT, async {
@@ -672,7 +767,14 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
         b"retained metadata".to_vec(),
     )
     .unwrap();
-    let snapshot = witnessed(&[entry.head()], &log_key(7));
+    let second = rtk_proto::JournalEntry::after(
+        &rtk_proto::JournalHead::genesis(rtk_proto::Scope::Deployment),
+        rtk_types::Generation(1),
+        rtk_proto::DedupKey([195; 32]),
+        vec![2],
+    )
+    .unwrap();
+    let snapshot = witnessed(&[entry.head(), second.head()], &log_key(7));
     let mut kt = peer_kt([other.id]);
     // Fixture calls issue fresh declaration keys. Pin the exact declarations this publisher
     // uses; its checkpoint is signed by the same independently pinned witness note keys.
@@ -699,8 +801,29 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
         "{}.rce",
         data_encoding::HEXLOWER.encode(peer.id.as_bytes())
     ));
-    peer.send(&PeerMessage::JournalHeads(Box::new(snapshot.clone())))
-        .await;
+    // While verification holds the single bundle permit, a second assembled
+    // checkpoint cannot enter the queue. Locate is a barrier on the wire reader.
+    let bundle = rtk_codec::to_vec(&(
+        &snapshot,
+        Vec::<rtk_proto::Signed<rtk_broker::mirror::Succession>>::new(),
+    ))
+    .unwrap();
+    let offer = || PeerMessage::JournalPart {
+        checkpoint: true,
+        first: true,
+        last: true,
+        bytes: bundle.clone(),
+    };
+    let held = hold_checkpoint(&mut peer, offer()).await;
+    peer.send(&PeerMessage::JournalPart {
+        checkpoint: true,
+        first: true,
+        last: true,
+        bytes: vec![255],
+    })
+    .await;
+    wire_barrier(&mut peer).await;
+    drop(held);
     tokio::time::timeout(WAIT, async {
         while !path.is_file() {
             assert!(
@@ -712,6 +835,88 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     })
     .await
     .unwrap();
+    let first = loop {
+        if let PeerMessage::JournalNext {
+            request_id, after, ..
+        } = peer.recv(WAIT).await.unwrap()
+        {
+            assert_eq!(after.scope, scope);
+            break request_id;
+        }
+    };
+    peer.send(&PeerMessage::JournalPart {
+        checkpoint: false,
+        first: true,
+        last: true,
+        bytes: first.to_be_bytes().to_vec(),
+    })
+    .await;
+    let id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match peer.recv(WAIT).await.unwrap() {
+                PeerMessage::JournalNext {
+                    request_id, after, ..
+                } => {
+                    assert_eq!(after.scope, second.head().scope);
+                    break request_id;
+                }
+                PeerMessage::MirrorStatus {
+                    problem: Some(problem),
+                    ..
+                } => {
+                    assert_eq!(problem, rtk_broker::mirror::Problem::MissingEntry);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a missing page must not stall another scope");
+    // A stale answer must not consume the current request. Only the damaged
+    // response to the current request should be reported.
+    for tag in [id.wrapping_sub(1), id] {
+        // The requested page must survive even when a repeated checkpoint
+        // holds its permit until the wire reader has passed the page.
+        let held = if tag == id {
+            Some(hold_checkpoint(&mut peer, offer()).await)
+        } else {
+            None
+        };
+        peer.send(&PeerMessage::JournalPart {
+            checkpoint: false,
+            first: true,
+            last: true,
+            bytes: [&tag.to_be_bytes()[..], &[255]].concat(),
+        })
+        .await;
+        if let Some(held) = held {
+            wire_barrier(&mut peer).await;
+            drop(held);
+        } else {
+            peer.send(&PeerMessage::JournalHeads(Box::new(snapshot.clone())))
+                .await;
+            loop {
+                match peer.recv(WAIT).await.unwrap() {
+                    PeerMessage::JournalStored(_) => break,
+                    PeerMessage::MirrorStatus {
+                        problem: Some(problem),
+                        ..
+                    } => panic!("late answer: {problem:?}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    loop {
+        if let PeerMessage::MirrorStatus {
+            problem: Some(problem),
+            ..
+        } = peer.recv(WAIT).await.unwrap()
+        {
+            assert_eq!(problem, rtk_broker::mirror::Problem::Entry);
+            break;
+        }
+    }
     let retained = std::fs::read(&path).unwrap();
     assert_eq!(
         rtk_codec::from_slice::<rtk_broker::WitnessedHeads>(&retained).unwrap(),
@@ -724,11 +929,16 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     switched.origin = "another.example/reset-witness-history".into();
     let alternate = cosigned_log(
         &switched.origin,
-        &[rtk_kt::encode_journal_head(&entry.head()).unwrap()],
+        &[
+            rtk_kt::encode_journal_head(rtk_kt::JournalKind::Authority, &entry.head()).unwrap(),
+            rtk_kt::encode_journal_head(rtk_kt::JournalKind::Authority, &second.head()).unwrap(),
+        ],
         &log_key(7),
     );
-    switched.authority[0].checkpoint = alternate.note;
-    switched.authority[0].inclusion_proof = alternate.proofs[0].clone();
+    for (head, proof) in switched.authority.iter_mut().zip(alternate.proofs) {
+        head.checkpoint = alternate.note.clone();
+        head.inclusion_proof = proof;
+    }
     let mut substituted = snapshot.clone();
     substituted.authority[0].journal_head.hash = rtk_proto::EntryHash([195; 32]);
     let mut regressed = witnessed(&[rtk_proto::JournalHead::genesis(scope)], &log_key(7));
@@ -1357,12 +1567,16 @@ on_both! {
 /// §19, AT-JNL-9. A late partner receives both chains, resumes after losing the link
 /// and can verify the sealed entries without the owner's recovery key.
 async fn partner_journals(env: Env) {
-    journal_return(env, false).await;
+    Box::pin(journal_return(env, false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_partner_return_continues_while_another_partner_is_silent() {
-    journal_return(Env::new(Backend::Sqlite).await.unwrap(), true).await;
+    Box::pin(journal_return(
+        Env::new(Backend::Sqlite).await.unwrap(),
+        true,
+    ))
+    .await;
 }
 
 async fn journal_return(env: Env, large: bool) {
@@ -1500,6 +1714,22 @@ async fn journal_return(env: Env, large: bool) {
     use rtk_store::JournalStore;
     home.stores = Stores::named(&env, "restored").await;
     let mut partners = vec![remote.as_peer(&ca)];
+    let comparing = if large {
+        let org = Org::new(false);
+        let site = Site::other(&env, &ca, "checking.peers.test", org.id, "checking.example").await;
+        partners.push(site.as_peer(&ca));
+        let folder = env.path(&site.stores.state).join("peer-heads");
+        std::fs::create_dir_all(&folder).unwrap();
+        let owner = data_encoding::HEXLOWER.encode(home.id().as_bytes());
+        std::fs::write(
+            folder.join(format!("{owner}.rce")),
+            first_complete.as_ref().unwrap(),
+        )
+        .unwrap();
+        Some(site.start(&env, vec![source_pin.clone()], options()).await)
+    } else {
+        None
+    };
     let silent = if large {
         let third = Org::new(false);
         let site = Site::other(&env, &ca, "silent.peers.test", third.id, "silent.example").await;
@@ -1530,7 +1760,14 @@ async fn journal_return(env: Env, large: bool) {
         .start(&env, vec![source_pin.clone()], options())
         .await;
     if !large {
-        for step in ["prepared", "generation", "authority", "evidence", "filled"] {
+        for step in [
+            "prepared",
+            "fenced",
+            "generation",
+            "evidence",
+            "authority",
+            "filled",
+        ] {
             let result = tokio::process::Command::new(&standalone)
                 .env("RTK_FAILPOINTS", format!("mirror.{step}=error"))
                 .arg("--recover-journals")
@@ -1544,9 +1781,65 @@ async fn journal_return(env: Env, large: bool) {
                 String::from_utf8_lossy(&result.stderr).contains("interrupted partner restore"),
                 "{step}: {result:?}"
             );
+            if matches!(step, "prepared" | "filled") {
+                continue;
+            }
+            if step == "generation" {
+                // Model the same prefix fenced by another machine. The only
+                // head so far is the one just advanced before its first entry.
+                let set_holder = async |id: rtk_proto::BrokerId| {
+                    let bytes = id.as_bytes().to_vec();
+                    if let Some(pg) = &env.pg {
+                        let db = pg.cluster.connect(&home.stores.evidence).await;
+                        assert_eq!(
+                            db.execute("UPDATE journal_heads SET holder_id=$1", &[&bytes])
+                                .await
+                                .unwrap(),
+                            1
+                        );
+                    } else {
+                        let db =
+                            rusqlite::Connection::open(env.path(&home.stores.evidence)).unwrap();
+                        assert_eq!(
+                            db.execute("UPDATE journal_heads SET holder=?1", [bytes])
+                                .unwrap(),
+                            1
+                        );
+                    }
+                };
+                set_holder(remote.id()).await;
+                let refused = rtk_broker::mirror::recover(&config, Source::Partner(&remote.name))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    refused.contains("machine that began") && refused.contains("empty stores"),
+                    "{refused}"
+                );
+                set_holder(home.id()).await;
+            }
+            // Without the note, as in a fresh directory: the stores themselves say it.
+            std::fs::remove_file(config.state.dir.join("partner-recovery.rce")).unwrap();
+            let started = tokio::process::Command::new(&standalone)
+                .args(["--restore", "--parent-stdin"])
+                .arg(&config_path)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                !started.status.success()
+                    && String::from_utf8_lossy(&started.stderr)
+                        .contains("began to fill these journals"),
+                "{step}: {started:?}"
+            );
         }
     }
-    let result = tokio::process::Command::new(&standalone)
+    let mut recovery = tokio::process::Command::new(&standalone);
+    if large {
+        // Stall only verification of the other partner, beyond the write deadline.
+        recovery.env("RTK_FAILPOINTS", "mirror.comparing=sleep(13000)");
+    }
+    let result = recovery
         .arg("--recover-journals")
         .arg(&remote.name)
         .arg(&config_path)
@@ -1572,6 +1865,11 @@ async fn journal_return(env: Env, large: bool) {
     );
 
     async fn verify(db: impl JournalStore, heads: &[rtk_kt::WitnessedJournalHead]) {
+        assert_eq!(
+            db.head(rtk_proto::Scope::Deployment).await.unwrap(),
+            rtk_proto::JournalHead::genesis(rtk_proto::Scope::Deployment),
+            "a return changed journal history"
+        );
         for expected in heads {
             let end = expected.journal_head;
             assert_eq!(db.head(end.scope).await.unwrap(), end);
@@ -1611,7 +1909,12 @@ async fn journal_return(env: Env, large: bool) {
     holder.stop().await;
     if let Some(listener) = silent {
         assert!(tokio::time::timeout(WAIT, listener.accept()).await.is_ok());
-        assert!(String::from_utf8_lossy(&result.stdout).contains("silent.peers.test"));
+        let summary = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            summary.contains("silent.peers.test") && !summary.contains("checking.peers.test"),
+            "{summary}"
+        );
+        comparing.unwrap().stop().await;
         s1.shutdown().await.unwrap();
         s2.shutdown().await.unwrap();
         return;
@@ -1661,7 +1964,30 @@ async fn journal_return(env: Env, large: bool) {
             data_encoding::HEXLOWER.encode(home.id().as_bytes())
         ));
     // Stop between accepting a newer checkpoint and completing its entries.
-    std::fs::write(file.with_extension("complete"), first_complete.unwrap()).unwrap();
+    let complete = file.with_extension("complete");
+    let full = std::fs::read(&complete).unwrap();
+    std::fs::remove_file(&complete).unwrap();
+    let first = rtk_broker::mirror::status(&holder_config, &home.name).unwrap();
+    assert!(
+        !first.caught_up
+            && first.latest == counts
+            && first.to_string().contains("no complete copy")
+    );
+    std::fs::write(&complete, first_complete.unwrap()).unwrap();
+    let holder = remote
+        .start(&env, vec![source_pin.clone()], options())
+        .await;
+    let error = rtk_broker::mirror::recover(&config, Source::Partner(&remote.name))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("behind")
+            && error.contains(&format!("evidence={previous}"))
+            && error.contains(&remote.name),
+        "{error}"
+    );
+    holder.stop().await;
     let partial = independent.path().join("partial");
     let prefix = rtk_broker::mirror::export(&holder_config, &home.name, &partial).unwrap();
     assert!(prefix.verified[1] < counts[1]);
@@ -1683,7 +2009,7 @@ async fn journal_return(env: Env, large: bool) {
     changed.origin = "successor.example/journals".into();
     let leaves: Vec<_> = heads
         .iter()
-        .map(|h| rtk_kt::encode_journal_head(h).unwrap())
+        .map(|h| rtk_kt::encode_journal_head(rtk_kt::JournalKind::Authority, h).unwrap())
         .collect();
     let successor = cosigned_log(&changed.origin, &leaves, &log_key(7));
     for (h, proof) in changed.authority.iter_mut().zip(successor.proofs) {
@@ -1707,8 +2033,12 @@ async fn journal_return(env: Env, large: bool) {
     let error = rtk_broker::mirror::recover(&config, Source::File(&switched))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("behind"), "{error}");
+    assert!(
+        error.to_string().contains("different journal log"),
+        "{error}"
+    );
     std::fs::write(&latest_file, original).unwrap();
+    std::fs::write(&complete, full).unwrap();
     rusqlite::Connection::open(file)
         .unwrap()
         .execute("DELETE FROM entries WHERE pos=1", [])
@@ -1721,4 +2051,153 @@ async fn journal_return(env: Env, large: bool) {
     holder.stop().await;
     s1.shutdown().await.unwrap();
     s2.shutdown().await.unwrap();
+}
+
+/// §19. An owner that stops reading occupies only its own recovery slot, and
+/// loses that slot after a blocked write even if it keeps its socket open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_fetch_expires_and_does_not_block_a_different_owner() {
+    use common::peers::{FakePeer, PeerCa, Site};
+    use rtk_broker::federation::{Peer, PeerMessage};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "mirror.peers.test", env.org.id, "mirror.example");
+    let first = Org::new(false);
+    let second = Org::new(false);
+    let mut pins = Vec::new();
+    let mut clients = Vec::new();
+    let folder = env.path("state/peer-heads");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (org, name) in [
+        (first.id, "first.peers.test"),
+        (second.id, "second.peers.test"),
+    ] {
+        let key = FakePeer::key_below(site.id());
+        let scope = rtk_proto::Scope::Deployment;
+        let entry = rtk_proto::JournalEntry::after(
+            &rtk_proto::JournalHead::genesis(scope),
+            rtk_types::Generation(1),
+            rtk_proto::DedupKey([194; 32]),
+            vec![1],
+        )
+        .unwrap();
+        let snapshot = witnessed(&[entry.head()], &log_key(7));
+        let mut kt = peer_kt([org]);
+        for trust in kt.values_mut() {
+            trust.witnesses = snapshot.policy.clone();
+        }
+        let id = rtk_proto::BrokerId::from_key(&key.verifying_key());
+        pins.push(Peer {
+            key: key.verifying_key(),
+            name: name.into(),
+            address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+            roots: vec![ca.root()],
+            orgs: [org].into(),
+            handle_domains: Default::default(),
+            kt,
+        });
+        let file = folder.join(data_encoding::HEXLOWER.encode(id.as_bytes()));
+        for extension in ["rce", "complete"] {
+            std::fs::write(
+                file.with_extension(extension),
+                rtk_codec::to_vec(&snapshot).unwrap(),
+            )
+            .unwrap();
+        }
+        // Fetch serves opaque retained bytes. Make the first record larger than the socket buffers.
+        let db = rusqlite::Connection::open(file.with_extension("db")).unwrap();
+        db.execute_batch("CREATE TABLE entries(stream BLOB, pos INTEGER, sealed BLOB)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO entries VALUES(?,1,zeroblob(16777216))",
+            [rtk_codec::to_vec(&(false, scope)).unwrap()],
+        )
+        .unwrap();
+        clients.push((key, ca.issue(name)));
+    }
+    let holder = site
+        .start(
+            &env,
+            pins,
+            Start {
+                trust: Some(vec![
+                    env.org.anchor.clone(),
+                    first.anchor.clone(),
+                    second.anchor.clone(),
+                ]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let fetch = |index: usize| {
+        FakePeer::greet(
+            &site,
+            &ca,
+            &clients[index].1,
+            clients[index].0.clone(),
+            Some(4096),
+            true,
+        )
+    };
+    let mut stalled = fetch(0).await.unwrap();
+    while !matches!(
+        stalled.recv(WAIT).await.unwrap(),
+        PeerMessage::JournalCoverage(_)
+    ) {}
+    stalled.send(&PeerMessage::FetchEntries).await;
+    let began = tokio::time::Instant::now();
+    assert!(matches!(
+        stalled.recv(WAIT).await.unwrap(),
+        PeerMessage::JournalPart {
+            checkpoint: false,
+            ..
+        }
+    ));
+    assert!(fetch(0).await.is_none());
+    let mut independent = fetch(1).await.unwrap();
+    assert!(matches!(
+        independent.recv(WAIT).await.unwrap(),
+        PeerMessage::JournalPart {
+            checkpoint: true,
+            ..
+        }
+    ));
+    tokio::time::sleep_until(began + Duration::from_secs(8)).await;
+    assert!(fetch(0).await.is_none());
+    tokio::time::sleep_until(began + Duration::from_secs(14)).await;
+    assert!(fetch(0).await.is_some());
+    drop(stalled);
+    holder.stop().await;
+}
+
+async fn hold_checkpoint(
+    peer: &mut common::peers::FakePeer,
+    message: rtk_broker::federation::PeerMessage,
+) -> rtk_env::failpoints::Pause {
+    let id = data_encoding::HEXLOWER.encode(peer.id.as_bytes());
+    let held =
+        rtk_env::failpoints::pause(Box::leak(format!("mirror.verified.{id}").into_boxed_str()));
+    peer.send(&message).await;
+    tokio::time::timeout(WAIT, async {
+        while !held.entered() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    held
+}
+
+async fn wire_barrier(peer: &mut common::peers::FakePeer) {
+    use rtk_broker::federation::PeerMessage;
+    peer.send(&PeerMessage::Locate {
+        id: 769,
+        space: rtk_types::SpaceId::from_bytes(random16()),
+        path: vec![peer.id],
+    })
+    .await;
+    while !matches!(
+        peer.recv(WAIT).await.unwrap(),
+        PeerMessage::Located { id: 769, .. }
+    ) {}
 }

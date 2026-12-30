@@ -5593,7 +5593,9 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
         open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
     assert!(!revoked.deduplicated);
 
+    let request_id = 1u64;
     let next = PeerMessage::JournalNext {
+        request_id,
         evidence: false,
         after: rtk_proto::JournalHead::genesis(head.scope),
     };
@@ -5645,8 +5647,14 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
                     taken += 1;
                 }
             }
-            Some(PeerMessage::JournalPart { .. }) => {
+            Some(PeerMessage::JournalPart {
+                checkpoint: false,
+                first: true,
+                bytes,
+                ..
+            }) => {
                 assert!(revocation, "the revocation goes first");
+                assert!(bytes.starts_with(&request_id.to_be_bytes()) && bytes.len() > 8);
                 copy = true;
             }
             Some(_) => {}

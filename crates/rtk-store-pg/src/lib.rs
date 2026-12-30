@@ -437,6 +437,19 @@ impl PrimaryStore for PostgresPrimaryStore {
     async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
         PostgresPrimaryStore::ensure_space(self, space).await
     }
+    async fn generation(&self, space: SpaceId) -> StoreResult<Generation> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT generation FROM sequencer WHERE space_id=$1",
+                &[&space_bytes(space)],
+            )
+            .await
+            .map_err(pg_error)?
+            .map_or(Ok(Generation(0)), |row| {
+                i64_u64(row.get(0), "generation").map(Generation)
+            })
+    }
     async fn advance_generation(
         &self,
         space: SpaceId,
@@ -860,7 +873,7 @@ impl PostgresJournalStore {
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
             .map_err(journal_error)?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }
     async fn client(&self) -> StoreResult<Pooled> {
@@ -902,6 +915,66 @@ impl PostgresJournalStore {
 }
 
 impl JournalStore for PostgresJournalStore {
+    async fn recovery(&self) -> StoreResult<Option<rtk_store::Recovery>> {
+        self.client()
+            .await?
+            .query_opt("SELECT record FROM journal_recovery WHERE id=1", &[])
+            .await
+            .map_err(journal_error)?
+            .map(|row| {
+                rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0))
+                    .map_err(|e| StoreError::Invalid(e.to_string()))
+            })
+            .transpose()
+    }
+
+    async fn save_recovery(&self, record: &rtk_store::Recovery) -> StoreResult<()> {
+        let (next, previous) = record.transition()?;
+        let client = self.client().await?;
+        let changed = match previous {
+            None => {
+                client
+                    .execute(
+                        "INSERT INTO journal_recovery VALUES(1,$1) ON CONFLICT DO NOTHING",
+                        &[&next],
+                    )
+                    .await
+            }
+            Some(old) => {
+                client
+                    .execute(
+                        "UPDATE journal_recovery SET record=$1 WHERE id=1 AND record=$2",
+                        &[&next, &old],
+                    )
+                    .await
+            }
+        }
+        .map_err(journal_error)?;
+        if changed != 1 {
+            return Err(StoreError::Fenced);
+        }
+        Ok(())
+    }
+
+    async fn holder(&self, scope: Scope) -> StoreResult<Option<BrokerId>> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT holder_id FROM journal_heads WHERE scope=$1",
+                &[&scope_bytes(scope)?],
+            )
+            .await
+            .map_err(journal_error)?
+            .and_then(|row| row.get::<_, Option<Vec<u8>>>(0))
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map(BrokerId::from_bytes)
+                    .map_err(|_| StoreError::Invalid("journal holder length".into()))
+            })
+            .transpose()
+    }
+
     async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
         self.client()
             .await?
@@ -979,9 +1052,29 @@ impl JournalStore for PostgresJournalStore {
         position: u64,
         max: usize,
     ) -> StoreResult<Vec<JournalEntry>> {
+        self.read_page(scope, position, max, usize::MAX).await
+    }
+    async fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        bytes: usize,
+    ) -> StoreResult<Vec<JournalEntry>> {
         let client = self.client().await?;
         let limit = i64::try_from(max).unwrap_or(i64::MAX);
-        let rows = client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0) ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(journal_error)?;
+        let rows = if let Ok(bound) = i64::try_from(bytes) {
+            // Limit before transferring bytea values into the client.
+            client.query("WITH page AS (
+                SELECT position, generation, prev_hash, dedup_key, body, hash
+                FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0)
+                ORDER BY position LIMIT $3)
+                SELECT * FROM (SELECT *, sum(octet_length(body)) OVER (ORDER BY position) AS used FROM page) entries
+                WHERE position=GREATEST($2,1) OR used <= $4 ORDER BY position",
+                &[&scope_bytes(scope)?, &u64_i64(position,"storage integer")?, &limit, &bound]).await.map_err(journal_error)?
+        } else {
+            client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0) ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(journal_error)?
+        };
         rows.into_iter()
             .map(|row| row_to_entry(scope, row))
             .collect()
@@ -1183,7 +1276,43 @@ async fn journal_values(
         .collect()
 }
 
+async fn lock_progress(
+    client: &Pooled,
+    kind: JournalKind,
+    scope: Scope,
+) -> StoreResult<JournalHead> {
+    client
+        .execute(
+            "INSERT INTO journal_progress VALUES ($1,$2,0,0,$3) ON CONFLICT DO NOTHING",
+            &[
+                &kind.name(),
+                &scope_bytes(scope)?,
+                &EntryHash::GENESIS.0.as_slice(),
+            ],
+        )
+        .await
+        .map_err(pg_error)?;
+    let row=client.query_one("SELECT position,generation,hash FROM journal_progress WHERE kind=$1 AND scope=$2 FOR UPDATE", &[&kind.name(),&scope_bytes(scope)?]).await.map_err(pg_error)?;
+    progress_head(scope, row)
+}
+
 impl JournalApplier for PostgresPrimaryStore {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        let mut tx = self
+            .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
+            .await?;
+        let client = tx.client.as_mut().ok_or(StoreError::Fenced)?;
+        lock_progress(client, JournalKind::Evidence, Scope::Deployment).await?;
+        let completed = journal_values(client, JournalKind::Evidence, Scope::Deployment, &[key])
+            .await?
+            .pop()
+            .flatten();
+        Ok((tx, completed))
+    }
     type ApplyTxn = PgApplyTxn;
     async fn begin_apply(
         &self,
@@ -1210,19 +1339,7 @@ impl JournalApplier for PostgresPrimaryStore {
                 }
             }
         }
-        client
-            .execute(
-                "INSERT INTO journal_progress VALUES ($1,$2,0,0,$3) ON CONFLICT DO NOTHING",
-                &[
-                    &kind.name(),
-                    &scope_bytes(scope)?,
-                    &EntryHash::GENESIS.0.as_slice(),
-                ],
-            )
-            .await
-            .map_err(pg_error)?;
-        let row=client.query_one("SELECT position,generation,hash FROM journal_progress WHERE kind=$1 AND scope=$2 FOR UPDATE", &[&kind.name(),&scope_bytes(scope)?]).await.map_err(pg_error)?;
-        let head = progress_head(scope, row)?;
+        let head = lock_progress(&client, kind, scope).await?;
         if lease.is_some() {
             check_restore(&client, true).await?;
         }

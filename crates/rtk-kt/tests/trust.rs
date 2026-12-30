@@ -1964,12 +1964,13 @@ fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
         hash: EntryHash([9; 32]),
     };
     let (checkpoint, proof) = logged(
-        encode_journal_head(&head).unwrap(),
+        encode_journal_head(JournalKind::Authority, &head).unwrap(),
         "release.test/log",
         now(),
         &[1, 2],
     );
     let witnessed = WitnessedJournalHead {
+        kind: JournalKind::Authority,
         journal_head: head,
         checkpoint,
         kt_index: 0,
@@ -1983,6 +1984,7 @@ fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
     let read: WitnessedJournalHead = rtk_codec::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let check = |record: &WitnessedJournalHead, current: &JournalHead| {
         check_journal_mirror(
+            JournalKind::Authority,
             record,
             current,
             &witness_policy(),
@@ -1992,6 +1994,20 @@ fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
         )
     };
     check(&read, &head).unwrap();
+    let mut relabelled = read.clone();
+    relabelled.kind = JournalKind::Evidence;
+    assert!(
+        check_journal_mirror(
+            JournalKind::Evidence,
+            &relabelled,
+            &head,
+            &witness_policy(),
+            "release.test/log",
+            &log_key().public_key(),
+            now(),
+        )
+        .is_err()
+    );
     check(
         &read,
         &JournalHead {

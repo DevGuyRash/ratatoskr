@@ -7568,10 +7568,10 @@ fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
 
 /// Renewal ownership starts at acquisition, before the first fallible store
 /// operation, and moves to the actor only after initial evidence replay.
-struct SpaceLease<P, J> {
+pub(crate) struct SpaceLease<P, J> {
     shared: Arc<Shared<P, J>>,
     space: SpaceId,
-    lease: SequencerLease,
+    pub(crate) lease: SequencerLease,
 }
 
 impl<P, J> Drop for SpaceLease<P, J> {
@@ -7583,7 +7583,7 @@ impl<P, J> Drop for SpaceLease<P, J> {
 }
 
 /// Acquire `space`'s sequencer lease and advance every store's fence to it (§18.3, §19).
-async fn acquire_space_lease<P, J>(
+pub(crate) async fn acquire_space_lease<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
 ) -> BrokerResult<SpaceLease<P, J>>
@@ -7593,12 +7593,14 @@ where
 {
     let scope = Scope::Space(space);
     let journals = &shared.journals;
+    // The primary can know later leases than both journals, which a partner returned.
     let fenced = journals
         .authority
         .head(scope)
         .await?
         .generation
-        .max(journals.evidence.head(scope).await?.generation);
+        .max(journals.evidence.head(scope).await?.generation)
+        .max(journals.primary.generation(space).await?);
     let lease = shared.leases.acquire(scope, fenced).await?;
     let owned = SpaceLease {
         shared: shared.clone(),

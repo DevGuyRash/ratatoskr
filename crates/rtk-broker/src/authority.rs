@@ -52,11 +52,13 @@ where
     J: JournalStore + Clone + 'static,
 {
     let lease = shared.leases.acquire(scope, fenced).await?;
-    if scope == crate::kt::scope(&shared.keys)?
-        && let Err(error) = crate::tenure::note(&shared.state_directory, lease.generation)
-    {
+    let own_log = scope == crate::kt::scope(&shared.keys)?;
+    if own_log && let Err(error) = crate::tenure::note(&shared.state_directory, lease.generation) {
         shared.leases.release(scope);
         return Err(error);
+    }
+    if own_log {
+        crate::mirror::boundary("generation_file")?;
     }
     if let Err(error) = shared
         .journals
@@ -67,6 +69,12 @@ where
         // A lease the journal does not know would be fenced at every later append.
         shared.leases.release(scope);
         return Err(error.into());
+    }
+    if own_log {
+        tracing::info!(
+            generation = lease.generation.0,
+            "authority journal accepted this server's generation"
+        );
     }
     Ok(lease)
 }

@@ -295,7 +295,7 @@ fn witnessed_head(
     now: Timestamp,
 ) -> rtk_kt::WitnessedJournalHead {
     let mut tree = ct_merkle::mem_backed_tree::MemoryBackedTree::<sha2::Sha256, Vec<u8>>::new();
-    tree.push(rtk_kt::encode_journal_head(&head).unwrap());
+    tree.push(rtk_kt::encode_journal_head(rtk_kt::JournalKind::Authority, &head).unwrap());
     let mut root = [0; 32];
     root.copy_from_slice(tree.root().as_bytes());
     let mut checkpoint = rtk_kt::CheckpointNote::sign(
@@ -314,6 +314,7 @@ fn witnessed_head(
         checkpoint = checkpoint.with_signature(signature).unwrap();
     }
     rtk_kt::WitnessedJournalHead {
+        kind: rtk_kt::JournalKind::Authority,
         journal_head: head,
         checkpoint,
         kt_index: 0,

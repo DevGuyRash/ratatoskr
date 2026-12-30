@@ -32,8 +32,8 @@ impl Statement for EvidenceHead {
         StatementClass::new("ratatoskr.sdk.evidence-head", KeyClass::Broker)
     }
 }
-/// Asks whether a restore left a request `outcome-unknown: evidence-gap` (§19 step 4). The replay
-/// of the journal cannot say so: what it is about is missing from the journal.
+/// Asks whether a request is still marked (§19 step 4), including while
+/// an incomplete evidence journal prevents the broker recording its marks.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GapRequest {
     pub space: SpaceId,
@@ -62,7 +62,11 @@ pub fn evidence_event(
         }
         return Ok(Some(event));
     }
-    if crate::ping_hook::Evidence::from_entry(entry)?.is_some() {
+    // Restore marks advance the chain. The endpoint asks for the current
+    // decision through EVIDENCE_GAP, which also sees later reconciliation.
+    if crate::journal::gap_record(entry)?.is_some()
+        || crate::ping_hook::Evidence::from_entry(entry)?.is_some()
+    {
         return Ok(None);
     }
     let envelope: crate::e1::Envelope = crate::wire::decode(entry.body())?;

@@ -162,6 +162,15 @@ pub trait ApplyTxn: Send {
 
 pub trait JournalApplier: PrimaryStore {
     type ApplyTxn: ApplyTxn + 'static;
+    /// §19. Lock the space first, then the deployment's evidence progress through
+    /// commit. Read the completion key under that lock, before looking at claims.
+    fn begin_gap_mark(
+        &self,
+        _space: rtk_types::SpaceId,
+        _key: DedupKey,
+    ) -> impl Future<Output = StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)>> + Send {
+        async { Err(StoreError::Refused(rtk_types::Outcome::CapabilityAbsent)) }
+    }
     /// A live scope transaction. Commit callers supply a lease; replay takes the scope lock
     /// without impersonating the historical holder. Space transactions lock sequencer first.
     fn begin_apply(

@@ -1484,30 +1484,43 @@ pub fn witnessed(
     heads: &[rtk_proto::JournalHead],
     log_key: &rtk_kt::TransparencySigningKey,
 ) -> rtk_broker::WitnessedHeads {
+    witnessed_pair(heads, &[], log_key)
+}
+
+pub fn witnessed_pair(
+    authority: &[rtk_proto::JournalHead],
+    evidence: &[rtk_proto::JournalHead],
+    log_key: &rtk_kt::TransparencySigningKey,
+) -> rtk_broker::WitnessedHeads {
     let origin = "rtk.test/journal-heads";
-    let leaves: Vec<_> = heads
+    let heads = authority
         .iter()
-        .map(|head| rtk_kt::encode_journal_head(head).unwrap())
+        .map(|h| (rtk_kt::JournalKind::Authority, h))
+        .chain(evidence.iter().map(|h| (rtk_kt::JournalKind::Evidence, h)));
+    let leaves: Vec<_> = heads
+        .clone()
+        .map(|(kind, head)| rtk_kt::encode_journal_head(kind, head).unwrap())
         .collect();
     let log = cosigned_log(origin, &leaves, log_key);
+    let mut records: Vec<_> = heads
+        .zip(log.proofs)
+        .enumerate()
+        .map(
+            |(index, ((kind, head), inclusion_proof))| rtk_kt::WitnessedJournalHead {
+                kind,
+                journal_head: *head,
+                checkpoint: log.note.clone(),
+                kt_index: index as u64,
+                inclusion_proof,
+            },
+        )
+        .collect();
     rtk_broker::WitnessedHeads {
         policy: log.policy,
         origin: origin.into(),
         log_key: log_key.public_key(),
-        authority: heads
-            .iter()
-            .zip(log.proofs)
-            .enumerate()
-            .map(
-                |(index, (head, inclusion_proof))| rtk_kt::WitnessedJournalHead {
-                    journal_head: *head,
-                    checkpoint: log.note.clone(),
-                    kt_index: index as u64,
-                    inclusion_proof,
-                },
-            )
-            .collect(),
-        evidence: Vec::new(),
+        evidence: records.split_off(authority.len()),
+        authority: records,
     }
 }
 

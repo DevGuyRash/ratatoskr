@@ -22,6 +22,10 @@ on_both! {
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
+    a_return_journals_an_open_request_even_in_a_space_closed_by_a_gap => closed_return;
+    partner_marks_survive_a_narrower_inspection_and_replay_until_reconciled => partner_marks;
+    a_return_starts_when_the_primary_knows_later_leases_than_the_journals => later_leases;
+    a_gap_list_names_no_request_that_is_marked_no_more => settled_gaps;
     a_restore_over_local_journals_only_lets_members_read => local_restore;
     an_open_restore_stays_open_over_an_ordinary_restart => restore_stays_open;
     a_restored_broker_in_its_owners_daemon_lets_messages_flow => embedded_restore;
@@ -48,6 +52,487 @@ on_both! {
     a_server_that_another_replaced_leaves_the_key_transparency_log_usable => kt_two_servers;
     a_crash_between_a_key_transparency_record_and_the_log_is_completed => kt_crash;
     a_first_lease_the_journal_did_not_take_is_tried_again => first_lease_failed;
+}
+
+/// Use real SQL journals and primary locks. Only the placement in independent
+/// failure domains is simulated here. Local-only restore is tested separately.
+async fn start_recovery(env: &Env, stores: Stores, options: Start) -> TestBroker {
+    use counting::Counting;
+    if let Some(pg) = &env.pg {
+        let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 16))
+            .await
+            .unwrap();
+        let authority =
+            rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&stores.authority, 8), &primary)
+                .await
+                .unwrap();
+        let evidence =
+            rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&stores.evidence, 8), &primary)
+                .await
+                .unwrap();
+        env.run(
+            primary,
+            Counting::independent(authority),
+            Counting::independent(evidence),
+            options,
+            true,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+        .unwrap()
+    } else {
+        let primary = rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
+        let authority = rtk_store::SqliteJournalStore::open(env.path(&stores.authority)).unwrap();
+        let evidence = rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
+        env.run(
+            primary,
+            Counting::independent(authority),
+            Counting::independent(evidence),
+            options,
+            false,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+async fn filled(env: &Env, heads: &rtk_broker::WitnessedHeads) {
+    use rtk_store::{Recovery, RecoveryId, RecoveryTarget};
+    let mut record = Recovery {
+        id: RecoveryId(random16()),
+        target: RecoveryTarget {
+            log: rtk_crypto::sha256(
+                &rtk_codec::to_vec(&(&heads.origin, &heads.log_key, &heads.policy)).unwrap(),
+            ),
+            authority: heads.authority.iter().map(|h| h.journal_head).collect(),
+            evidence: heads.evidence.iter().map(|h| h.journal_head).collect(),
+        },
+        whole: false,
+    };
+    async fn publish(journal: impl rtk_store::JournalStore, record: &mut Recovery) {
+        journal.save_recovery(record).await.unwrap();
+        record.whole = true;
+        journal.save_recovery(record).await.unwrap();
+    }
+    if let Some(pg) = &env.pg {
+        let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
+            .await
+            .unwrap();
+        let evidence =
+            rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 2), &primary)
+                .await
+                .unwrap();
+        publish(evidence, &mut record).await;
+    } else {
+        publish(
+            rtk_store::SqliteJournalStore::open(env.path("evidence.db")).unwrap(),
+            &mut record,
+        )
+        .await;
+    }
+}
+
+/// §19 step 4. Start with a completed copy but an unreadable checkpoint.
+/// Repair it, repeat the return, then replay the journal into an older primary.
+async fn partner_marks(env: Env) {
+    use rtk_proto::{
+        AttemptAppend, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
+        EvidenceEvent, GapResolution, Proposal, ReconciliationCeremony, ReconciliationRecord,
+        Resolution, Signed,
+    };
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let scope = Scope::Space(space);
+    let closed = request_and_claim(&mut owner, space, EffectClass::E2).await;
+    let done = Spec::claim(closed, rtk_proto::StateChange::Complete, Generation(1));
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &owner.call(&message(&id, space, 1, &done, b"done")).await,
+    )
+    .unwrap();
+    let request = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    let attempted = attempt(&id, space, request, Generation(1), EffectClass::E3);
+    let ack = open_or_refusal::<AttemptAck>(&owner.call(&attempted).await).unwrap();
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+
+    let backup = older_primary(&env).await;
+    let head = env.journal_head(Db::Evidence, scope).await;
+    assert_eq!(head.position, 1);
+    let heads = witnessed_pair(&[], &[head], &log_key(7));
+    filled(&env, &heads).await;
+    let pending = env.path("state/partner-recovery.rce");
+    let note = rtk_codec::to_vec(&heads).unwrap();
+    std::fs::write(&pending, &note).unwrap();
+    let options = || Start {
+        witnessed: Some(heads.clone()),
+        ..Start::default()
+    };
+    let report = || std::fs::read_to_string(env.path("state/partner-gaps.txt")).unwrap();
+    env.execute(
+        Db::Evidence,
+        "UPDATE journal_heads SET position=0 WHERE scope=$1",
+        &[scope_bytes(scope)],
+    )
+    .await;
+    // Both the imported head and a later checkpoint see the same short journal.
+    let mut later = head;
+    later.generation = head.generation.next().unwrap();
+    // The helper reuses signing keys but issues new declarations. Keep
+    // the original pins for both sets of signatures.
+    let checkpoint = rtk_broker::WitnessedHeads {
+        policy: heads.policy.clone(),
+        ..witnessed_pair(&[], &[later], &log_key(7))
+    };
+    let failed = start_recovery(
+        &env,
+        Stores::main(&env),
+        Start {
+            witnessed: Some(checkpoint),
+            ..Start::default()
+        },
+    )
+    .await;
+    assert_ne!(failed.mode, ServingMode::Serving);
+    let behind = (
+        rtk_store::JournalKind::Evidence,
+        scope,
+        rtk_store::RestoreFailure::BehindWitness,
+    );
+    assert_eq!(
+        failed
+            .report
+            .failures
+            .iter()
+            .filter(|f| **f == behind)
+            .count(),
+        1
+    );
+    assert!(pending.exists());
+    assert!(report().contains(&closed.to_string()));
+    failed.stop().await;
+    env.execute(
+        Db::Evidence,
+        "UPDATE journal_heads SET position=1 WHERE scope=$1",
+        &[scope_bytes(scope)],
+    )
+    .await;
+
+    for _ in 0..2 {
+        std::fs::write(&pending, &note).unwrap();
+        let returned = start_recovery(&env, Stores::main(&env), options()).await;
+        assert_eq!(returned.mode, ServingMode::Serving);
+        assert!(!pending.exists());
+        assert_eq!(returned.report.evidence_gaps.len(), 2);
+        let saved = report();
+        for affected in [request, closed] {
+            assert!(
+                saved.contains(&format!("space={space} request={affected} ")),
+                "{saved}"
+            );
+        }
+        returned.stop().await;
+        assert_eq!(env.journal_head(Db::Evidence, scope).await.position, 2);
+    }
+
+    let gap = GapResolution {
+        space,
+        request,
+        attempt: Some(ack.attempt_id),
+        resolution: Resolution::ConfirmedDone,
+        previous: None,
+    };
+    let time = now();
+    let proposal = Proposal {
+        id: rtk_types::ProposalId::from_bytes(random16()),
+        class: CeremonyClass::AcknowledgeEvidenceGap,
+        principal: id.principal,
+        created_at: time,
+        expiry: time.saturating_add(rtk_types::DurationMs::from_hours(1)),
+        decision: Vec::new(),
+    };
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: CeremonyDecision::Confirm,
+            channel: CeremonyChannel::SeparateDevice,
+            device: id.device,
+            confirmed_at: time,
+            rendered: rtk_proto::rendered_digest(
+                &proposal,
+                &gap.render(proposal.id, proposal.expiry),
+            )
+            .unwrap(),
+        },
+        &id.key,
+    )
+    .unwrap();
+    let resolution = ReconciliationRecord {
+        attempt_id: ack.attempt_id,
+        request_id: request,
+        effect_id: rtk_crypto::effect_id(&space, &request, b"step-1"),
+        resolution: gap.resolution,
+        reconciler: id.device,
+        time,
+        next_attempt_epoch: None,
+        ceremony: Some(Box::new(ReconciliationCeremony {
+            posture: Some(vec![1].into()),
+            created_at: time,
+            expiry: proposal.expiry,
+            confirmation,
+            previous: None,
+        })),
+    };
+    let broker = env.start(options()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let event = EvidenceEvent::Reconciliation(Signed::sign(resolution, &id.key).unwrap());
+    let settled =
+        open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await).unwrap();
+    assert_eq!(settled.position, 3);
+    owner.close().await;
+    broker.stop().await;
+
+    // This whole primary predates both the return and the subsequent reconciliation.
+    let restored = start_recovery(&env, backup, options()).await;
+    let gaps = restored.report.evidence_gaps.clone();
+    restored.stop().await;
+    assert!(
+        !gaps.iter().any(|(_, gap)| gap.request_id == request),
+        "recreated a reconciled gap"
+    );
+    assert!(!report().contains(&request.to_string()));
+    assert_eq!(env.journal_head(Db::Evidence, scope).await.position, 3);
+
+    // A backup can predate even the claim mirrored in a partner's journal.
+    for sql in [
+        "DELETE FROM journal_state WHERE kind='evidence' AND scope=$1",
+        "DELETE FROM journal_progress WHERE kind='evidence' AND scope=$1",
+    ] {
+        env.execute(Db::Primary, sql, &[scope_bytes(scope)]).await;
+    }
+    env.execute(
+        Db::Primary,
+        "DELETE FROM claims WHERE key=$1",
+        &[SqlParam::Bytes(closed.as_bytes().to_vec())],
+    )
+    .await;
+    let replayed = env.start(options()).await;
+    assert_eq!(replayed.mode, ServingMode::Serving);
+    assert_eq!(
+        replayed.report.evidence_gaps,
+        vec![(space, rtk_store::EvidenceGap::new(closed))]
+    );
+    let mut owner = Client::connect(replayed.addr, &env.ca, &id).await;
+    use rtk_broker::endpoint_evidence::{
+        EVIDENCE_GAP, EvidencePage, GapRequest, SyncRequest, evidence_event,
+    };
+    let query = Signed::sign(
+        SyncRequest {
+            space,
+            nonce: [15; 32],
+            after: 1,
+        },
+        &id.key,
+    )
+    .unwrap();
+    let frame = owner.corr_frame(rtk_proto::Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.evidence".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&query).unwrap(),
+    });
+    let answer = owner.call_frame(frame).await;
+    let page: EvidencePage = rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert!(evidence_event(&page.entries[0]).unwrap().is_none());
+    assert!(matches!(
+        evidence_event(&page.entries[1]).unwrap(),
+        Some(EvidenceEvent::Reconciliation(_))
+    ));
+    for (request, marked) in [(closed, true), (request, false)] {
+        let query = Signed::sign(GapRequest { space, request }, &id.key).unwrap();
+        let frame = owner.corr_frame(rtk_proto::Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            op: EVIDENCE_GAP.into(),
+            corr: 0,
+            body: rtk_codec::to_vec(&query).unwrap(),
+        });
+        let answer = owner.call_frame(frame).await;
+        assert_eq!(rtk_codec::from_slice::<bool>(&answer.body).unwrap(), marked);
+    }
+    owner.close().await;
+    replayed.stop().await;
+}
+
+/// The restore closes a space during authority replay. Its open E3 still needs
+/// a durable evidence mark before the partner return can finish (§19).
+async fn closed_return(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let request = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+    let backup = older_primary(&env).await;
+
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let lost = send_text(&mut owner, space, 1, b"lost").await;
+    let gone = send_text(&mut owner, space, 1, b"deleted").await;
+    delete_message(&mut owner, &gone).await;
+    owner.close().await;
+    broker.stop().await;
+
+    let scope = Scope::Space(space);
+    let authority = env.journal_head(Db::Authority, scope).await;
+    let evidence = env.journal_head(Db::Evidence, scope).await;
+    let heads = witnessed_pair(&[authority], &[evidence], &log_key(7));
+    filled(&env, &heads).await;
+    let pending = env.path("state/partner-recovery.rce");
+    std::fs::write(&pending, rtk_codec::to_vec(&heads).unwrap()).unwrap();
+    for _ in 0..2 {
+        let options = Start {
+            witnessed: Some(heads.clone()),
+            ..Start::default()
+        };
+        let returned = start_recovery(&env, backup.clone(), options).await;
+        assert_eq!(returned.mode, ServingMode::Serving);
+        assert!(!pending.exists());
+        assert_eq!(
+            returned.report.closed_spaces,
+            [(space, lost.annotation.statement.message_ref().seq)]
+        );
+        assert_eq!(
+            returned.report.evidence_gaps,
+            [(space, rtk_store::EvidenceGap::new(request))]
+        );
+        returned.stop().await;
+        assert_eq!(
+            env.journal_head(Db::Evidence, scope).await.position,
+            evidence.position + 1
+        );
+    }
+}
+
+/// The backup was made after two more starts than the partner's copy knows. Nothing but messages
+/// happened in between, so no journal entry is missing.
+async fn later_leases(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let request = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+    let scope = Scope::Space(space);
+    let held = [
+        env.journal_head(Db::Authority, scope).await,
+        env.journal_head(Db::Evidence, scope).await,
+    ];
+    let send = async |addr, text: &[u8]| {
+        let mut owner = Client::connect(addr, &env.ca, &id).await;
+        let sent = open_or_refusal::<rtk_proto::SendAccepted>(
+            &owner
+                .call(&message(&id, space, 1, &Spec::text(), text))
+                .await,
+        );
+        owner.close().await;
+        sent.unwrap()
+    };
+    for text in [b"one", b"two"] {
+        let broker = env.start(Start::default()).await;
+        send(broker.addr, text).await;
+        broker.stop().await;
+    }
+    for (db, held) in [Db::Authority, Db::Evidence].into_iter().zip(held) {
+        let now = env.journal_head(db, scope).await;
+        assert_eq!((now.position, now.hash), (held.position, held.hash));
+        assert!(
+            now.generation.0 >= held.generation.0 + 2,
+            "{now:?} {held:?}"
+        );
+        let changed = env
+            .execute(
+                db,
+                "UPDATE journal_heads SET generation=$1 WHERE scope=$2",
+                &[SqlParam::Int(held.generation.0 as i64), scope_bytes(scope)],
+            )
+            .await;
+        assert_eq!(changed, 1);
+    }
+    let heads = witnessed_pair(&[held[0]], &[held[1]], &log_key(7));
+    let options = || Start {
+        witnessed: Some(heads.clone()),
+        ..Start::default()
+    };
+    std::fs::write(
+        env.path("state/partner-recovery.rce"),
+        rtk_codec::to_vec(&heads).unwrap(),
+    )
+    .unwrap();
+    filled(&env, &heads).await;
+    let local = env.start(options()).await;
+    assert_eq!(local.mode, ServingMode::FailClosed);
+    local.stop().await;
+    let returned = start_recovery(&env, Stores::main(&env), options()).await;
+    assert_eq!(returned.mode, ServingMode::Serving);
+    assert_eq!(
+        returned.report.evidence_gaps,
+        vec![(space, rtk_store::EvidenceGap::new(request))]
+    );
+    send(returned.addr, b"returned").await;
+    returned.stop().await;
+
+    // Another holder took the very generation that comes next by the journals alone.
+    let next = env
+        .journal_head(Db::Authority, scope)
+        .await
+        .generation
+        .max(env.journal_head(Db::Evidence, scope).await.generation)
+        .0
+        + 1;
+    let changed = env
+        .execute(
+            Db::Primary,
+            "UPDATE sequencer SET generation=$1,holder_id=$2 WHERE space_id=$3",
+            &[
+                SqlParam::Int(next as i64),
+                SqlParam::Bytes(vec![9; 32]),
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+            ],
+        )
+        .await;
+    assert_eq!(changed, 1);
+    let broker = env.start(options()).await;
+    let sent = send(broker.addr, b"after another holder").await;
+    assert!(sent.annotation.statement.generation.0 > next);
+    broker.stop().await;
+}
+
+/// Every mark is reconciled, and the list from the return is still there.
+async fn settled_gaps(env: Env) {
+    env.start(Start::default()).await.stop().await;
+    let list = env.path("state/partner-gaps.txt");
+    std::fs::write(&list, "evidence-gap space=s request=r outcome=o\n").unwrap();
+    let broker = env.start(Start::default()).await;
+    assert_eq!(broker.mode, ServingMode::Serving);
+    assert!(broker.report.evidence_gaps.is_empty());
+    broker.stop().await;
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "");
 }
 
 async fn older_layout(env: Env) {
@@ -507,8 +992,7 @@ async fn evidence_gap(env: Env) {
     )
     .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let mut anchors = witnessed(&[head], &log_key(7));
-    anchors.evidence = std::mem::take(&mut anchors.authority);
+    let anchors = witnessed_pair(&[], &[head], &log_key(7));
     let claimed = request_and_claim(&mut bob, space, EffectClass::E2).await;
     let e1 = request_and_claim(&mut bob, space, EffectClass::E1).await;
     alice.close().await;

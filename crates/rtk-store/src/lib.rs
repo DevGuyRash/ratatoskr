@@ -39,9 +39,10 @@ pub use primary_sqlite::{
     SpacePlacement, SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter,
 };
 pub use restore::{
-    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, closed_after_id,
-    decide_restore, evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
-    mark_witnessed_gaps, restore_refusal_from_record,
+    EvidenceGap, GapSource, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore,
+    apply_evidence_gaps, clear_evidence_gap, closed_after_id, decide_restore, evidence_gap_id,
+    evidence_gap_requests, evidence_marks, inspect_journal, mark_evidence_gaps, mark_locked_gaps,
+    restore_refusal_from_record,
 };
 pub use sqlite::inherit_progress;
 
@@ -204,6 +205,50 @@ impl StoreError {
 /// A shared result alias used by the storage interfaces.
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// §19. A fresh identifier for each verified import into new stores, even at identical heads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryId(pub [u8; 16]);
+
+/// Verified partner frontier. The log binds the origin, key and witness policy.
+/// Each list is ordered by scope and omits signatures, which can change on retry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryTarget {
+    pub log: [u8; 32],
+    pub authority: Vec<JournalHead>,
+    pub evidence: Vec<JournalHead>,
+}
+
+/// The only transitions in one destination are absent → copying → whole.
+/// The primary tracks completion separately, so a different backup can still need marks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    pub id: RecoveryId,
+    pub target: RecoveryTarget,
+    pub whole: bool,
+}
+
+impl Recovery {
+    /// Canonical SQL values for the new record and its only legal predecessor.
+    pub fn transition(&self) -> StoreResult<(Vec<u8>, Option<Vec<u8>>)> {
+        let encode =
+            |value: &Self| rtk_codec::to_vec(value).map_err(|e| StoreError::Invalid(e.to_string()));
+        let next = encode(self)?;
+        if next.len() > rtk_codec::Limits::DEFAULT.max_size {
+            return Err(StoreError::Invalid("recovery record too large".into()));
+        }
+        let previous = self
+            .whole
+            .then(|| {
+                encode(&Self {
+                    whole: false,
+                    ..self.clone()
+                })
+            })
+            .transpose()?;
+        Ok((next, previous))
+    }
+}
+
 /// Live recovery for an object journal (§19). The primary holds one pending
 /// position per journal and scope. This index is disposable on restore.
 pub trait ObjectJournalIndex: Send + Sync {
@@ -238,6 +283,18 @@ fn scope_page(
 /// Implementations must make `append_cas` durable before returning `Committed`. The caller can
 /// therefore use the returned append as the commit point and apply it to a derived primary.
 pub trait JournalStore: Send + Sync {
+    /// Read independently of the scope registry. An unsupported adapter cannot prove absence.
+    fn recovery(&self) -> impl Future<Output = StoreResult<Option<Recovery>>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
+    /// Compare against the sole legal predecessor, returning Fenced on a conflict.
+    fn save_recovery(&self, _record: &Recovery) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
+    /// Check a historical fence without advancing or creating it.
+    fn holder(&self, _scope: Scope) -> impl Future<Output = StoreResult<Option<BrokerId>>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
     /// Enumerates every recorded scope, including those created after a primary backup.
     fn scopes(&self) -> impl Future<Output = StoreResult<Vec<Scope>>> + Send;
     /// One page of scopes to compare with primary progress (§19). The cursor is
@@ -268,6 +325,17 @@ pub trait JournalStore: Send + Sync {
         position: u64,
         max: usize,
     ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send;
+    /// Read a prefix with at most `max` entries and `bytes` body bytes. An oversized
+    /// first entry is returned alone to allow progress.
+    fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        _bytes: usize,
+    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send {
+        self.read_from(scope, position, max.min(1))
+    }
     /// Finds a committed entry by its deduplication key before validating a retry.
     /// Persistent backends use their dedup index so a fresh key costs O(1) storage reads.
     /// The paged, O(journal length) fallback is for in-memory models only.
@@ -383,6 +451,9 @@ pub trait PrimaryStore: Send + Sync {
 
     /// Ensures a space's fence row exists.
     fn ensure_space(&self, space: SpaceId) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The last generation that fenced this space here, or zero. A new lease must start above it
+    /// even when no journal has seen it (§19).
+    fn generation(&self, space: SpaceId) -> impl Future<Output = StoreResult<Generation>> + Send;
     /// Advances the generation/holder under the same lock as sequencing.
     fn advance_generation(
         &self,

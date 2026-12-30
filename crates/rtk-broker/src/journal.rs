@@ -38,9 +38,9 @@ use rtk_store::{
     AppendOutcome, ApplyFuture, ApplyTxn, EvidenceGap, JournalApplier, JournalHealth, JournalKind,
     JournalStore, PrimaryStore, Qualification, RestoreDecision, RestoreFailure, SequencedTxn,
     SequencerLease, StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal,
-    mark_witnessed_gaps, replay_journal,
+    replay_journal,
 };
-use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BrokerError, BrokerResult};
@@ -316,9 +316,17 @@ impl WitnessedHeads {
         self.check_positions(Some(old), now)
     }
     fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
-        for (current, previous) in [
-            (&self.authority, old.map(|old| &old.authority)),
-            (&self.evidence, old.map(|old| &old.evidence)),
+        for (kind, current, previous) in [
+            (
+                rtk_kt::JournalKind::Authority,
+                &self.authority,
+                old.map(|old| &old.authority),
+            ),
+            (
+                rtk_kt::JournalKind::Evidence,
+                &self.evidence,
+                old.map(|old| &old.evidence),
+            ),
         ] {
             let mut by_scope = std::collections::BTreeMap::new();
             for head in current {
@@ -326,6 +334,7 @@ impl WitnessedHeads {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 rtk_kt::check_journal_mirror(
+                    kind,
                     head,
                     &head.journal_head,
                     &self.policy,
@@ -339,6 +348,7 @@ impl WitnessedHeads {
                     .get(&prior.journal_head.scope)
                     .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
                 rtk_kt::check_journal_mirror(
+                    kind,
                     prior,
                     &next.journal_head,
                     &self.policy,
@@ -358,15 +368,16 @@ impl WitnessedHeads {
         kind: JournalKind,
         now: Timestamp,
     ) -> std::collections::BTreeMap<Scope, Option<rtk_proto::JournalHead>> {
-        let heads = match kind {
-            JournalKind::Authority => &self.authority,
-            JournalKind::Evidence => &self.evidence,
+        let (kind, heads) = match kind {
+            JournalKind::Authority => (rtk_kt::JournalKind::Authority, &self.authority),
+            JournalKind::Evidence => (rtk_kt::JournalKind::Evidence, &self.evidence),
         };
         let mut verified_heads =
             std::collections::BTreeMap::<Scope, Option<rtk_proto::JournalHead>>::new();
         for witnessed in heads {
             let head = witnessed.journal_head;
             let verified = rtk_kt::check_journal_mirror(
+                kind,
                 witnessed,
                 &head,
                 &self.policy,
@@ -1214,35 +1225,65 @@ where
         &self,
         restored: bool,
         embedded: bool,
-        partner_return: bool,
+        recovery: &crate::partner_return::Start,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
-    ) -> BrokerResult<RestoreReport> {
+    ) -> BrokerResult<(RestoreReport, Option<Unjournaled>)> {
+        let partner_return = recovery.pending().is_some();
+        let restored = restored || partner_return;
         let registry = self.registry().await?;
-        let mut failures = Vec::new();
+        // Several checkpoints can expose the same fault in one scope.
+        let mut failures = BTreeSet::new();
         let mut healths = Vec::new();
+        if let Some(failure) = recovery.failure() {
+            failures.insert((JournalKind::Evidence, Scope::Deployment, failure.clone()));
+            healths.push((
+                JournalKind::Evidence,
+                JournalHealth::failed(failure.clone()),
+            ));
+        }
         let mut unwitnessed = Vec::new();
         // One verified head shows that the bundle is genuine. It was published as a whole, so
         // a scope it does not name did not exist then.
-        let anchored = witnessed.is_some_and(|witnessed| {
-            [JournalKind::Authority, JournalKind::Evidence]
-                .into_iter()
-                .any(|kind| witnessed.verified(kind, now).values().any(Option::is_some))
-        });
+        let anchored = partner_return
+            || witnessed.is_some_and(|witnessed| {
+                [JournalKind::Authority, JournalKind::Evidence]
+                    .into_iter()
+                    .any(|kind| witnessed.verified(kind, now).values().any(Option::is_some))
+            });
         // Whether the evidence of each scope inspected is complete.
         let mut evidence = std::collections::BTreeMap::new();
         let mut boundaries = std::collections::BTreeMap::new();
-        let mut spaces = BTreeSet::new();
+        let mut inspected_scopes = BTreeSet::new();
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
             let heads = witnessed.map(|w| w.verified(kind, now)).unwrap_or_default();
+            // Neither a stale note nor a later checkpoint supersedes an anchor
+            // at a different position. Check each on the actual chain.
+            let extra = recovery.heads(kind).iter().copied().chain(
+                recovery
+                    .note
+                    .iter()
+                    .flat_map(crate::mirror::streams)
+                    .filter(|(evidence, _)| *evidence == (kind == JournalKind::Evidence))
+                    .map(|(_, head)| head),
+            );
+            let mut anchors = BTreeMap::<Scope, Vec<rtk_proto::JournalHead>>::new();
+            for head in extra {
+                if heads.get(&head.scope) != Some(&Some(head)) {
+                    let list = anchors.entry(head.scope).or_default();
+                    if !list.contains(&head) {
+                        list.push(head);
+                    }
+                }
+            }
             // A restored independent journal needs independently retained completeness
             // evidence. An explicitly supplied but incomplete anchor bundle cannot silently
             // downgrade to the local-only exception of §5.1.
             let anchors_required = restored
                 && (witnessed.is_some() || journal.qualification() != Qualification::LocalOnly);
             if anchors_required && !anchored {
-                failures.push((kind, Scope::Deployment, RestoreFailure::BehindWitness));
+                failures.insert((kind, Scope::Deployment, RestoreFailure::BehindWitness));
                 healths.push((kind, JournalHealth::unavailable()));
             }
             // A scope with a witnessed head is inspected even when neither the journal nor
@@ -1252,24 +1293,39 @@ where
                 .filter(|(tag, _)| *tag == kind_tag(kind))
                 .map(|(_, scope)| *scope)
                 .chain(heads.keys().copied())
+                .chain(anchors.keys().copied())
                 .collect();
             match journal.scopes().await {
                 Ok(listed) => scopes.extend(listed),
                 Err(error) => {
                     let health = JournalHealth::unreadable(&error);
                     for failure in health.failures() {
-                        failures.push((kind, Scope::Deployment, failure.clone()));
+                        failures.insert((kind, Scope::Deployment, failure.clone()));
                     }
                     healths.push((kind, health));
+                    // Keep the registry and witnessed scopes for reporting even
+                    // when this inspection cannot enumerate the store itself.
+                    if kind == JournalKind::Evidence {
+                        evidence.extend(scopes.into_iter().map(|scope| (scope, false)));
+                    }
                     continue;
                 }
             }
-            spaces.extend(scopes.iter().copied());
+            inspected_scopes.extend(scopes.iter().copied());
             for scope in scopes {
+                let mut anchors_ok = true;
+                for &anchor in anchors.get(&scope).into_iter().flatten() {
+                    let health = inspect_journal(journal, scope, 0, Some(anchor)).await;
+                    anchors_ok &= health.complete();
+                    for failure in health.failures() {
+                        failures.insert((kind, scope, failure.clone()));
+                    }
+                    healths.push((kind, health));
+                }
                 let health = match heads.get(&scope) {
                     // Witness evidence that does not verify cannot show completeness.
                     Some(None) => {
-                        failures.push((kind, scope, RestoreFailure::BehindWitness));
+                        failures.insert((kind, scope, RestoreFailure::BehindWitness));
                         healths.push((kind, JournalHealth::unavailable()));
                         if kind == JournalKind::Evidence {
                             evidence.insert(scope, false);
@@ -1278,20 +1334,25 @@ where
                     }
                     Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
                     None => {
-                        if anchors_required {
+                        if anchors_required && !anchors.contains_key(&scope) {
                             unwitnessed.push((kind, scope));
                         }
                         self.repair_scope(kind, scope, None).await
                     }
                 };
                 for failure in health.failures() {
-                    failures.push((kind, scope, failure.clone()));
+                    failures.insert((kind, scope, failure.clone()));
                 }
                 if kind == JournalKind::Evidence {
-                    if let Some(position) = health.verified_witness() {
-                        boundaries.insert(scope, position);
+                    if anchors_ok {
+                        if partner_return && health.complete() {
+                            boundaries.insert(scope, recovery.frontier(scope));
+                        } else if !partner_return && let Some(position) = health.verified_witness()
+                        {
+                            boundaries.insert(scope, position);
+                        }
                     }
-                    evidence.insert(scope, health.complete());
+                    evidence.insert(scope, anchors_ok && health.complete());
                 }
                 healths.push((kind, health));
             }
@@ -1333,21 +1394,23 @@ where
         );
         if restored {
             if self.authority.qualification() == Qualification::LocalOnly {
-                failures.push((
+                failures.insert((
                     JournalKind::Authority,
                     Scope::Deployment,
                     RestoreFailure::LocalOnly,
                 ));
             }
             if self.evidence.qualification() == Qualification::LocalOnly {
-                failures.push((
+                failures.insert((
                     JournalKind::Evidence,
                     Scope::Deployment,
                     RestoreFailure::LocalOnly,
                 ));
             }
         }
-        let mode = if decision.evidence_gap_only() || embedded && decision.local_only() {
+        let mode = if !partner_return
+            && (decision.evidence_gap_only() || embedded && decision.local_only())
+        {
             ServingMode::EvidenceGap
         } else if matches!(decision, RestoreDecision::Serve) {
             ServingMode::Serving
@@ -1365,7 +1428,13 @@ where
                 .iter()
                 .any(|(kind, _)| *kind == JournalKind::Evidence),
         };
-        let mut evidence_gaps = Vec::new();
+        let mut spaces = BTreeSet::new();
+        for scope in evidence.keys() {
+            if let Scope::Space(space) = scope {
+                spaces.insert(*space);
+            }
+        }
+        recovery.boundary("scan")?;
         if evidence_incomplete || partner_return {
             // A space keeps its requests only where an independent journal shows its evidence
             // whole, and nothing is wrong with the journal as such.
@@ -1374,13 +1443,41 @@ where
                 && found.clone().next().is_some()
                 && found.all(|(_, scope, _)| *scope != Scope::Deployment)
                 && self.evidence.qualification() != Qualification::LocalOnly;
-            evidence_gaps = self
-                .mark_gaps(some_scopes_only.then_some(&evidence), &boundaries)
-                .await?;
+            spaces.extend(
+                self.mark_gaps(some_scopes_only.then_some(&evidence), &boundaries, recovery)
+                    .await?,
+            );
+        }
+        // Report the outstanding marks, including those replayed from another
+        // server and those made on an earlier, less complete inspection.
+        let mut evidence_gaps = Vec::new();
+        let mut pending = Unjournaled::new();
+        for space in spaces {
+            let position = if partner_return && mode == ServingMode::Serving {
+                self.primary
+                    .applied_head(JournalKind::Evidence, Scope::Space(space))
+                    .await?
+                    .position
+            } else {
+                0
+            };
+            for (request, source) in rtk_store::evidence_marks(&self.primary, space).await? {
+                evidence_gaps.push((space, EvidenceGap::new(request)));
+                if partner_return
+                    && mode == ServingMode::Serving
+                    && source == rtk_store::GapSource::Primary
+                {
+                    pending
+                        .entry(space)
+                        .or_insert_with(|| (position, Vec::new()))
+                        .1
+                        .push(request);
+                }
+            }
         }
         // Read back rather than collected: an earlier start may have closed them.
         let mut closed_spaces = Vec::new();
-        for scope in spaces {
+        for scope in inspected_scopes {
             let Scope::Space(space) = scope else { continue };
             let state = self.primary.read_register(space, space_state_key()).await?;
             if let Some(bytes) = state
@@ -1390,15 +1487,18 @@ where
             }
         }
         self.set_mode(mode);
-        Ok(RestoreReport {
-            mode,
-            closed_spaces,
-            failures,
-            evidence_gaps,
-            unwitnessed,
-            // `crate::kt::recover` decides, once the journals are repaired.
-            kt_complete: false,
-        })
+        Ok((
+            RestoreReport {
+                mode,
+                closed_spaces,
+                failures: failures.into_iter().collect(),
+                evidence_gaps,
+                unwitnessed,
+                // `crate::kt::recover` decides, once the journals are repaired.
+                kt_complete: false,
+            },
+            partner_return.then_some(pending),
+        ))
     }
 
     /// Burn order need not be send order. An intervening settlement may also
@@ -1573,11 +1673,11 @@ where
         &self,
         inspected: Option<&std::collections::BTreeMap<Scope, bool>>,
         boundaries: &std::collections::BTreeMap<Scope, u64>,
-    ) -> BrokerResult<Vec<(SpaceId, EvidenceGap)>> {
+        recovery: &crate::partner_return::Start,
+    ) -> BrokerResult<BTreeSet<SpaceId>> {
         let claims = self.primary.claims_since(Timestamp::UNIX_EPOCH).await?;
         let spaces: BTreeSet<_> = claims.into_iter().map(|(space, _)| space).collect();
-        let mut gaps = Vec::new();
-        for space in spaces {
+        for &space in &spaces {
             let scope = Scope::Space(space);
             let complete = match inspected.map(|inspected| inspected.get(&scope)) {
                 None => false,
@@ -1591,12 +1691,94 @@ where
             if complete {
                 continue;
             }
-            let marked =
-                mark_witnessed_gaps(&self.primary, space, boundaries.get(&scope).copied()).await?;
-            gaps.extend(marked.into_iter().map(|gap| (space, gap)));
+            recovery.boundary("enumerated")?;
+            // Register before even a primary-only mark, so an interrupted scan
+            // can find it again without depending on the claim still existing.
+            self.ensure_registered(JournalKind::Evidence, scope).await?;
+            recovery
+                .mark(
+                    &self.primary,
+                    &self.evidence,
+                    space,
+                    boundaries.get(&scope).copied(),
+                )
+                .await?;
         }
-        Ok(gaps)
+        Ok(spaces)
     }
+
+    /// The primary records completion only after every append and apply. On
+    /// restart replay promotes committed batches before choosing what remains.
+    pub(crate) async fn journal_gaps(
+        &self,
+        space: SpaceId,
+        lease: SequencerLease,
+        mut after: u64,
+        requests: &[RequestId],
+    ) -> BrokerResult<()> {
+        let scope = Scope::Space(space);
+        self.ensure_registered(JournalKind::Evidence, scope).await?;
+        // Use the position from before reading the marks. A concurrent
+        // reconciliation or another committed batch must invalidate this list.
+        for batch in requests.chunks(GAP_BATCH) {
+            let body = encode(&GapRecord {
+                after,
+                evidence_gaps: batch.to_vec(),
+            })?;
+            let key = state_key("restore-gaps", &body);
+            let outcome = rtk_store::commit_journal_first(
+                &self.primary,
+                &self.evidence,
+                JournalKind::Evidence,
+                lease,
+                (scope, key, body),
+                move |tx| {
+                    Box::pin(async move {
+                        if tx.head().position != after {
+                            return Err(StoreError::Fenced);
+                        }
+                        Ok(())
+                    })
+                },
+                &apply_evidence::<P::ApplyTxn>,
+            )
+            .await
+            .map_err(journal_error)?;
+            after = match outcome {
+                AppendOutcome::Committed(head) => head.position,
+                AppendOutcome::Deduplicated(entry) => entry.position(),
+            };
+        }
+        Ok(())
+    }
+}
+
+/// The marks of a return that only the primary has.
+pub(crate) type Unjournaled = BTreeMap<SpaceId, (u64, Vec<RequestId>)>;
+
+/// A broker-only evidence entry (§19 step 4). Its predecessor distinguishes
+/// a new gap after reconciliation from a retry of an interrupted append.
+#[derive(Serialize, Deserialize)]
+struct GapRecord {
+    after: u64,
+    evidence_gaps: Vec<RequestId>,
+}
+
+const GAP_BATCH: usize = 1024;
+
+pub(crate) fn gap_record(entry: &JournalEntry) -> BrokerResult<Option<Vec<RequestId>>> {
+    let Ok(record) = decode::<GapRecord>(entry.body()) else {
+        return Ok(None);
+    };
+    if record.after.checked_add(1) != Some(entry.position())
+        || !matches!(entry.scope(), Scope::Space(_))
+        || record.evidence_gaps.is_empty()
+        || record.evidence_gaps.len() > GAP_BATCH
+        || entry.dedup_key() != state_key("restore-gaps", entry.body())
+    {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    Ok(Some(record.evidence_gaps))
 }
 
 /// PRD §19 steps 3–4. A running node can inherit committed work without a
@@ -2782,6 +2964,9 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                 )
                 .await;
         }
+        if let Some(requests) = gap_record(entry).map_err(store_invalid)? {
+            return rtk_store::apply_evidence_gaps(tx, &requests).await;
+        }
         let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
         record_export(tx, entry, &event).await?;
         match &event {
@@ -2852,7 +3037,7 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                     store_encode(&record.resolution)?,
                 )
                 .await?;
-                tx.delete(evidence_gap_id(record.request_id)).await
+                rtk_store::clear_evidence_gap(tx, record.request_id).await
             }
             EvidenceEvent::ApprovalConsumption(consumption) => {
                 tx.put(

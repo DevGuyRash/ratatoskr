@@ -596,7 +596,12 @@ async fn resume(
     }
     let gaps = layout.broker().join(rtk_broker::mirror::GAP_REPORT);
     if gaps.try_exists()? {
-        print!("{}", std::fs::read_to_string(&gaps)?);
+        let list = std::fs::read_to_string(&gaps)?;
+        println!(
+            "Evidence gaps recorded during this return: {}",
+            list.lines().count()
+        );
+        print!("{list}");
     }
     if let Some([authority, evidence]) = resumed.recovered {
         println!(
