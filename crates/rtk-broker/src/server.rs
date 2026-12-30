@@ -1866,6 +1866,9 @@ where
         });
     }
     match answer {
+        Ok(LinkAnswer::NotAcceptable) => {
+            respond(StatusCode::NOT_ACCEPTABLE, "text/plain", Bytes::new())
+        }
         Ok(LinkAnswer::Served(answer)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
                 return not_found();

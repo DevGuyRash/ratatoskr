@@ -3341,10 +3341,11 @@ fn emit_native_open(
         emit_line(render(&value, true));
     } else {
         let mut stdout = io::stdout().lock();
-        let rendered = rtk_links::snapshot::Snapshot::is_snapshot(&opened.content)
-            .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
-            .flatten()
-            .map(|snapshot| render_snapshot(&snapshot));
+        let rendered = (opened.provenance.statement.view_kind
+            == Some(rtk_links::linkbox::ViewKind::Snapshot))
+        .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
+        .flatten()
+        .map(|snapshot| render_snapshot(&snapshot));
         let content = rendered.as_deref().unwrap_or(&opened.content);
         let _ = stdout.write_all(content);
         if !content.ends_with(b"\n") {

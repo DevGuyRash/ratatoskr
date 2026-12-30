@@ -446,6 +446,10 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     let opened = linkbox::decrypt(&boxed, &OpenUrl::parse(&url).unwrap().fragment, None).unwrap();
     let certificate = endpoint.identity().await.unwrap().certificate.statement;
     let opened = opened.verify(&certificate, prepared.link).unwrap();
+    assert_eq!(
+        opened.provenance.statement.view_kind,
+        Some(linkbox::ViewKind::Snapshot)
+    );
     let snapshot = Snapshot::decode(&opened.content).unwrap();
     assert_eq!(snapshot.messages.len(), 1);
     assert!(
@@ -521,10 +525,37 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
     assert_eq!(world.state(&made).await, State::Live);
     let boxed = world.fetch(&made.url, true).await.unwrap();
     let content = world.open(&made, &boxed, None).await.unwrap();
-    assert!(Snapshot::is_snapshot(&content));
+    assert_eq!(Snapshot::decode(&content).unwrap().messages.len(), 1);
     assert_eq!(world.state(&made).await, State::Consumed);
     let second = world.fetch(&made.url, true).await.unwrap_err();
     assert_eq!(second.outcome(), Outcome::NotFound);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_reader_can_open_a_snapshot_and_redeem_one_exactly_once() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    for mode in [
+        rtk_links::RetrievalMode::Repeatable,
+        rtk_links::RetrievalMode::Once,
+    ] {
+        let made = made(&world, LinkLevel::L1, mode, None).await;
+        let once = mode == rtk_links::RetrievalMode::Once;
+        let snapshot = endpoint
+            .open_snapshot(&made.url, None, once, &world.holder())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].message, made.message);
+        if once {
+            let error = endpoint
+                .open_snapshot(&made.url, None, true, &world.holder())
+                .await
+                .unwrap_err();
+            assert_eq!(error.outcome(), Outcome::NotFound);
+        }
+    }
     shutdown(world).await;
 }
 
@@ -590,7 +621,7 @@ async fn an_l2_link_opens_only_with_its_passphrase() {
         .open(&made, &boxed, Some("correct horse battery staple"))
         .await
         .unwrap();
-    assert!(Snapshot::is_snapshot(&content));
+    assert_eq!(Snapshot::decode(&content).unwrap().messages.len(), 1);
     // The passphrase is gone from the creator once the link is revoked.
     world
         .client

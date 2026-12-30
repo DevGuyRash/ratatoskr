@@ -353,9 +353,20 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         facts: impl std::future::Future<Output = Result<ActionFacts>>,
         broker: &BrokerSigner<'_>,
     ) -> Result<http::Response<Zeroizing<Vec<u8>>>> {
+        self.serve_matching(request, facts, broker, None).await
+    }
+
+    /// Check the requested representation under the same fence as the read and receipt.
+    pub async fn serve_matching(
+        &self,
+        request: ServeRequest<'_>,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
+        broker: &BrokerSigner<'_>,
+        required: Option<crate::linkbox::ViewKind>,
+    ) -> Result<http::Response<Zeroizing<Vec<u8>>>> {
         let result = uniform(async {
             let facts = facts.await?;
-            self.serve_inner(request, &facts, broker).await
+            self.serve_inner(request, &facts, broker, required).await
         })
         .await;
         match result {
@@ -368,6 +379,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         request: ServeRequest<'_>,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
+        required: Option<crate::linkbox::ViewKind>,
     ) -> Result<http::Response<Zeroizing<Vec<u8>>>> {
         if !facts.rate_allowed {
             return Err(Error::new(Outcome::Overloaded, "link rate limit"));
@@ -391,6 +403,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .ok_or_else(Error::hidden)?;
         let mut row: LinkRecord = decode(&bytes)?;
         row.check(facts, now)?;
+        if required.is_some() && required != row.view_kind {
+            return Ok(pages::response(406, "text/plain", Vec::new()));
+        }
         if (request.method == Method::Get && row.declaration.mode == RetrievalMode::Once)
             || row.declaration.level == LinkLevel::L0
         {

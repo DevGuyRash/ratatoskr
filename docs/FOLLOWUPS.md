@@ -539,7 +539,7 @@ Open:
 
 ## Links
 
-The daemon creates, lists, opens, revokes and explains handles (L0), snapshots and pastes (L1, L2), L3 links, drop boxes and shortened links.
+The daemon creates, lists, revokes and explains handles (L0), snapshots and pastes (L1, L2), L3 links, drop boxes and shortened links. Its message readers open snapshots. Use [the native CLI](../crates/rtk-cli/README.md) to read a paste.
 
 - **An enrollment link for an agent the organization manages** has no short command (PRD §4.2, §13.5). *By hand:* `rtk link create --org-ticket-bearer-file FILE --args`.
 - **Restoring the creator of an enrollment link** (PRD §13.8). The signed inventory shows open links but a restored creator lacks the original ticket and approval state. Recovery must reconcile these with the identity authority before resuming them.

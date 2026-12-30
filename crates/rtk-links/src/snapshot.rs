@@ -5,8 +5,7 @@
 //! each with the metadata a reader needs and the bytes of its attachments, and the references
 //! of the messages that were skipped because their authors restricted derivatives (the
 //! snapshot "says it skipped them"). A paste's box instead holds the pasted bytes unchanged, so
-//! an R2 reader with `age` gets exactly what was pasted; a reader tells the two apart by the
-//! magic line.
+//! an R2 reader with `age` gets exactly what was pasted; the creator signs the kind in the box's provenance.
 use crate::{Error, Result};
 use rtk_types::{MessageRef, Outcome, PrincipalId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -90,11 +89,6 @@ impl Snapshot {
             return Err(Error::new(Outcome::Overloaded, "snapshot size"));
         }
         Ok(bytes)
-    }
-
-    /// Whether `content` is snapshot content rather than raw pasted bytes.
-    pub fn is_snapshot(content: &[u8]) -> bool {
-        content.starts_with(MAGIC)
     }
 
     /// Decode bounded snapshot content; anything else is malformed.

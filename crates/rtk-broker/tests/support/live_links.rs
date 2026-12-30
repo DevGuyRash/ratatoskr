@@ -42,6 +42,7 @@ where
             created_at: declaration.created_at,
             source_label: rtk_types::ConfidentialityLabel::Sealed,
             level,
+            view_kind: None,
             content_digest: [0; 32],
         },
         b"a snapshot",

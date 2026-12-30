@@ -456,6 +456,8 @@ pub struct LinkResponse {
 pub enum LinkAnswer {
     /// What the link serves.
     Served(LinkResponse),
+    /// The live link cannot supply the requested representation. No read was counted.
+    NotAcceptable,
     /// The uniform not-found: an unknown, expired, revoked and already redeemed link are
     /// indistinguishable (§13.4).
     NotFound,

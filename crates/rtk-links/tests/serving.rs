@@ -292,10 +292,11 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         assert_eq!(missing.headers(), revoked.headers());
         assert_eq!(missing.body(), revoked.body());
     }
-    store
-        .create(row(4, LinkLevel::L1, RetrievalMode::Once).0, vec![1])
-        .await
-        .unwrap();
+    let mut paste = spec(4, LinkLevel::L1, LinkVerb::View);
+    paste.mode = Some(RetrievalMode::Once);
+    let (live, _) = activate(paste);
+    let paste = NewLink::view(live, cipher(), linkbox::ViewKind::Paste).unwrap();
+    store.create(paste, vec![1]).await.unwrap();
     for _ in 0..3 {
         let response = store
             .serve(request(4, Method::Get, 1), ready_facts(&f), &broker)
@@ -304,6 +305,24 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         assert_eq!(response.status(), 200);
         assert!(!response.body().starts_with(b"age-encryption.org"));
     }
+    for method in [Method::Get, Method::Post] {
+        let response = store
+            .serve_matching(
+                request(4, method, 1),
+                ready_facts(&f),
+                &broker,
+                Some(linkbox::ViewKind::Snapshot),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 406);
+        assert!(response.body().is_empty());
+    }
+    let untouched = store.inspect(id(4)).await.unwrap();
+    assert_eq!(untouched.redemptions(), 0);
+    assert_eq!(untouched.fetches(), 0);
+    assert!(untouched.ciphertext_present());
+    assert!(store.redemption_receipt(id(4), 1).await.unwrap().is_none());
     let bare_post = request(4, Method::Post, 1);
     let (a, b) = tokio::join!(
         store.serve(bare_post, ready_facts(&f), &broker),

@@ -85,6 +85,7 @@ pub async fn prepare<N: PasteNotes>(
         created_at: now,
         source_label: d.source_label,
         level: d.level,
+        view_kind: Some(linkbox::ViewKind::Paste),
         content_digest: [0; 32],
     };
     let (fragment, ciphertext) = compute
@@ -118,7 +119,7 @@ impl PasteDraft {
             PublicLinkUrl::new(self.fragment.origin().clone(), self.plan.declaration().link)?;
         let url = self.fragment.share(public.as_str())?;
         let live = self.plan.activate(ledger, key, now)?;
-        let row = NewLink::new(live, Some(self.ciphertext), None)?;
+        let row = NewLink::view(live, self.ciphertext, linkbox::ViewKind::Paste)?;
         Ok(CreatedPaste {
             message: self.message,
             row,

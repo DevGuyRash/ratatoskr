@@ -601,9 +601,12 @@ where
             compute: shared.journals.compute().clone(),
         };
         let ip = ip_class(request.client);
-        // A `POST` with a body redeems a ticket. The empty `POST` redeems a box, and fetches a
-        // ticket's without consuming it.
-        if request.post && !request.body.is_empty() {
+        let snapshot = request.accept.as_deref() == Some(rtk_links::client::SNAPSHOT_BOX);
+        // A nonempty POST other than the snapshot selector redeems a ticket.
+        if request.post
+            && !request.body.is_empty()
+            && !(snapshot && request.body.as_ref() == rtk_links::client::SNAPSHOT_BOX.as_bytes())
+        {
             return match row.declaration().verb {
                 rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll => {
                     let submission = rtk_links::tickets::TicketSubmission::decode(&request.body)
@@ -623,7 +626,7 @@ where
         }
         let facts = facts(&shared, row.declaration()).await?;
         let response = store
-            .serve(
+            .serve_matching(
                 ServeRequest {
                     link,
                     method: if request.post {
@@ -637,9 +640,13 @@ where
                 },
                 async { Ok(facts) },
                 &signer,
+                snapshot.then_some(rtk_links::linkbox::ViewKind::Snapshot),
             )
             .await
             .map_err(|e| BrokerError::from_outcome(&e))?;
+        if response.status() == http::StatusCode::NOT_ACCEPTABLE {
+            return Ok(LinkAnswer::NotAcceptable);
+        }
         if response.status() != http::StatusCode::OK {
             return Ok(LinkAnswer::NotFound);
         }
