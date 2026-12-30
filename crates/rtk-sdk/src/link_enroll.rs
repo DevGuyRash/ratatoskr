@@ -158,6 +158,8 @@ struct UseAsked {
     /// The org's ticket is handed over with the use itself.
     #[serde(with = "serde_bytes")]
     reply: Option<Vec<u8>>,
+    /// The creator's authority signs once. A hosted authority signs at redemption instead.
+    status: Option<Signed<rtk_identity::PrincipalStatus>>,
     /// The broker said yes.
     taken: bool,
 }
@@ -853,7 +855,10 @@ fn ask_enrollment(
         ctx.now,
     )
     .map_err(mapped)?;
-    ask_use(ctx, held, &grant, None)?;
+    let status =
+        rtk_identity::PrincipalStatus::enrolled_by_link(ticket.org, redemption.principal, ctx.now);
+    let status = Signed::sign(status, authority)?;
+    ask_use(ctx, held, &grant, None, Some(status))?;
     Ok(true)
 }
 
@@ -878,7 +883,7 @@ fn ask_handover(ctx: &mut Ctx<'_>, link: LinkId) -> Result<()> {
     )
     .map_err(mapped)?;
     let reply = rtk_codec::to_vec(&Answer::Handover(sealed))?;
-    ask_use(ctx, held, &grant, Some(reply))
+    ask_use(ctx, held, &grant, Some(reply), None)
 }
 
 /// The approved redeemer of `link`, unless the use was asked for already.
@@ -894,7 +899,11 @@ fn ask_use(
     mut held: Waiting,
     grant: &rtk_links::ticket::TicketGrant,
     reply: Option<Vec<u8>>,
+    status: Option<Signed<rtk_identity::PrincipalStatus>>,
 ) -> Result<()> {
+    if !grant.probationary {
+        return Err(Outcome::NotAdmitted.into());
+    }
     let consume = grant
         .consumption_request(ctx.inner.device, held.turn, ctx.inner.keys().signing())
         .map_err(mapped)?
@@ -903,6 +912,7 @@ fn ask_use(
         at: ctx.now,
         consume,
         reply,
+        status,
         taken: false,
     });
     let link = held.declaration.link;
@@ -1037,6 +1047,16 @@ impl BrokerClient {
                     _ => return Err(error),
                 },
             };
+        }
+        // Only a consumed ticket may put a principal on probation. A lost acknowledgement
+        // repeats the identical signed version before the credential can be issued.
+        if used && let Some(status) = asked.status {
+            let _: rtk_broker::wire::AuthorityAck = self
+                .request(
+                    &rtk_broker::wire::PrincipalStatusSubmit { status },
+                    std::time::Duration::from_secs(20),
+                )
+                .await?;
         }
         let (consume, taken) = (asked.consume, asked.taken);
         self.endpoint

@@ -141,6 +141,8 @@ pub type Expelled = (
 pub struct DeviceCodeReply {
     pub body: zeroize::Zeroizing<Vec<u8>>,
     pub admission: Option<Listing>,
+    /// Commit a link enrollment before releasing its credential (§13.5).
+    pub status: Option<rtk_proto::Signed<crate::wire::PrincipalStatus>>,
     /// The answer rests on this principal's identity journal, and the authority has not read it to
     /// its present end: hand it over ([`DeviceCodeService::follow`]) and ask again.
     pub unread: Option<rtk_types::PrincipalId>,
@@ -456,6 +458,8 @@ pub struct LinkResponse {
 pub enum LinkAnswer {
     /// What the link serves.
     Served(LinkResponse),
+    /// A repeatable object with non-consuming instructions (§13.8).
+    Object(LinkResponse, http::HeaderValue),
     /// The live link cannot supply the requested representation. No read was counted.
     NotAcceptable,
     /// The uniform not-found: an unknown, expired, revoked and already redeemed link are

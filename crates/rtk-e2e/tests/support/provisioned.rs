@@ -290,7 +290,7 @@ async fn deployment(
     moderator: Option<usize>,
     enrollment: &(EnrollAs, bool),
 ) -> (Vec<Daemon>, Process, String) {
-    deployment_with_faults(env, configs, introduced, moderator, enrollment, None, None).await
+    deployment_with_faults(env, configs, introduced, moderator, enrollment, (None, ""), None).await
 }
 
 pub async fn restricted_team(
@@ -304,7 +304,7 @@ pub async fn restricted_team(
         true,
         None,
         &(EnrollAs::Agent, true),
-        Some(faults),
+        (Some(faults), ""),
         None,
     )
     .await
@@ -330,8 +330,21 @@ pub async fn journal_team(
         !enroll_device,
         None,
         &(EnrollAs::Agent, !enroll_device),
-        None,
+        (None, ""),
         Some(configure),
+    )
+    .await
+}
+
+pub async fn strangers_with_rates(env: &Env, rates: &str) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &[""],
+        false,
+        None,
+        &(EnrollAs::Agent, true),
+        (None, rates),
+        None,
     )
     .await
 }
@@ -342,7 +355,7 @@ async fn deployment_with_faults(
     introduced: bool,
     moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
-    faults: Option<&str>,
+    (faults, broker_extra): (Option<&str>, &str),
     journal: Option<&(dyn Fn(&Path) + Sync)>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
@@ -396,7 +409,7 @@ async fn deployment_with_faults(
     if journal.is_some() {
         anchors.push(&env.org.anchor);
     }
-    let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &anchors, "");
+    let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &anchors, broker_extra);
     if let Some(configure) = journal {
         configure(&broker_config);
     }

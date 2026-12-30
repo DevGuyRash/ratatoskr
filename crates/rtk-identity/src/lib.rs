@@ -82,9 +82,9 @@ pub use enrollment::{
     EnrollmentAuthentication, EnrollmentClaim, EnrollmentMode, EnrollmentProof, EnrollmentTicket,
     EnrollmentTicketId, EnrollmentToken, FIRST_DEVICE_AUTHENTICATION, FirstDeviceAuthentication,
     FirstDeviceCeremony, HumanEnrollmentPlan, LinkApproval, LinkEvidence, LinkInvitation,
-    LinkOffer, RecoveryAdmission, RecoveryProof, RecoveryRequest, RecoverySignerBinding,
-    TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT, TicketClaim, TicketGrant, TicketIssuer,
-    TicketPresentation, link_comparison, link_transcript, prepare_human_enrollment,
+    LinkOffer, PrincipalStatus, RecoveryAdmission, RecoveryProof, RecoveryRequest,
+    RecoverySignerBinding, TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT, TicketClaim, TicketGrant,
+    TicketIssuer, TicketPresentation, link_comparison, link_transcript, prepare_human_enrollment,
     validate_device_link, verify_link_offer,
 };
 pub use error::{AdmissionCheck, IdentityError};

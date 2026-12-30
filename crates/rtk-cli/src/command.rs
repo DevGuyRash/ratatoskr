@@ -3348,9 +3348,9 @@ fn emit_native_open(
         .flatten()
         .map(|snapshot| render_snapshot(&snapshot));
         let content = rendered.as_deref().unwrap_or(&opened.content);
-        let _ = stdout.write_all(content);
-        if !content.ends_with(b"\n") {
-            let _ = stdout.write_all(b"\n");
+        if let Err(error) = stdout.write_all(content).and_then(|()| stdout.flush()) {
+            eprintln!("Cannot write opened content: {error}");
+            return rtk_api::outcomes::exit_code(&Outcome::Failed) as i32;
         }
     }
     0

@@ -413,7 +413,15 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
         let header = view["authorization"].as_str().unwrap();
         let once = view["mode"] == "once";
         assert!(!curl.get(path).1.contains("The archive opens tomorrow"));
-        let fetch = || curl.run(path, Some(header), once.then_some(""));
+        let fetch = || {
+            let (status, body, guide) = curl.run_with(path, Some(header), once.then_some(""), None);
+            if once {
+                assert!(guide.is_empty());
+            } else {
+                assert!(guide.contains("L3 view repeatable") && guide.contains("Authorization"));
+            }
+            (status, body)
+        };
         let (status, body) = fetch();
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("The archive opens tomorrow"));

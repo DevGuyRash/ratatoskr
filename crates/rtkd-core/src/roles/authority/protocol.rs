@@ -163,6 +163,7 @@ pub enum AuthorityResponse {
     Enrolled(Box<EnrollmentResult>),
     DeviceCodeResult(Option<Box<EnrollmentResult>>),
     DeviceCodeAdmission {
+        status: Option<Box<Signed<rtk_identity::PrincipalStatus>>>,
         result: Box<EnrollmentResult>,
         authority: Box<rtk_identity::IdentityAuthorityKeyCertificate>,
         proof: Box<rtk_sdk::KtProof>,

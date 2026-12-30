@@ -954,31 +954,7 @@ pub enum RemovalGround {
     RecoveryCode,
 }
 
-/// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
-/// An enrollment-link issuer records `probationary = true` before releasing the credential;
-/// only a later authority-signed version may end that probation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrincipalStatus {
-    /// The principal whose enrollment this describes.
-    pub principal: PrincipalId,
-    /// Its issuing org.
-    pub org: OrgId,
-    /// Monotonically increasing status version, starting at one.
-    pub version: u64,
-    /// Whether principal-level probation is in force.
-    pub probationary: bool,
-    /// Authority issuance time.
-    pub issued_at: Timestamp,
-}
-
-impl rtk_proto::Statement for PrincipalStatus {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.broker.principal-status",
-            rtk_crypto::KeyClass::IdentityAuthority,
-        )
-    }
-}
+pub use rtk_identity::PrincipalStatus;
 
 /// Authority-signed enrollment status, transportable through any authenticated session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

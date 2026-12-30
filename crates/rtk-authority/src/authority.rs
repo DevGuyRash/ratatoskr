@@ -866,6 +866,36 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         proof: EnrollmentProof,
         certificate: Option<Signed<DeviceCertificate>>,
     ) -> Result<EnrollmentResult> {
+        self.enroll_ticket(id, token, proof, certificate, false)
+            .await
+    }
+
+    /// Redeem an org-managed ticket handed over by an enrollment link (§13.5).
+    pub async fn enroll_by_link(
+        &self,
+        token: EnrollmentToken,
+        proof: EnrollmentProof,
+    ) -> Result<EnrollmentResult> {
+        self.enroll_ticket(proof.ticket, token, proof, None, true)
+            .await
+    }
+
+    /// The original signed decision, including on a retry after a lost enrollment reply.
+    pub async fn link_status(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Option<Signed<rtk_identity::PrincipalStatus>>> {
+        self.db.read(key("link-status", &principal)?).await
+    }
+
+    async fn enroll_ticket(
+        &self,
+        id: EnrollmentTicketId,
+        token: EnrollmentToken,
+        proof: EnrollmentProof,
+        certificate: Option<Signed<DeviceCertificate>>,
+        by_link: bool,
+    ) -> Result<EnrollmentResult> {
         let mut presented: TicketRecord = self
             .db
             .read(key("ticket", &id)?)
@@ -936,6 +966,21 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let result = self
             .record_enrollment(&record.plan, certificate, record.ticket.id, None, &mut tx)
             .await?;
+        if by_link {
+            let credential = &result.credential.statement;
+            let status = self
+                .sign(rtk_identity::PrincipalStatus::enrolled_by_link(
+                    credential.org,
+                    credential.principal_id,
+                    credential.issued_at,
+                ))
+                .await?;
+            tx.changes.push(
+                self.db
+                    .change(key("link-status", &credential.principal_id)?, &status)
+                    .await?,
+            );
+        }
         tx.changes
             .push(self.db.change(key("ticket", &id)?, &record).await?);
         self.commit_kt(tx).await?;

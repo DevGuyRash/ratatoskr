@@ -273,8 +273,9 @@ impl GatewayStore {
             if issued >= read.expiry || read.expiry <= clock.now() {
                 return Err(Error::hidden());
             }
-            Ok(pages::response(
-                200,
+            Ok(pages::object(
+                request.method,
+                self.row.declaration(),
                 "text/plain; charset=utf-8",
                 read.body.to_vec(),
             ))

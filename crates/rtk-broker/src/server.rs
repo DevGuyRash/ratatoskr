@@ -1224,6 +1224,7 @@ where
     };
     let inner = public_read(server, inner, conn.ip, true).await;
     let status = inner.status();
+    let guide = inner.headers().get(rtk_net::fetch::LINK_GUIDE).cloned();
     let Ok(body) =
         http_body_util::Limited::new(inner.into_body(), rtk_net::oblivious::MAX_RESPONSE_BYTES)
             .collect()
@@ -1235,7 +1236,7 @@ where
     let Ok(encoded) = shared
         .journals
         .compute()
-        .submit(move || response.encapsulate(status, &body))
+        .submit(move || response.encapsulate_with_link_guide(status, &body, guide.as_ref()))
     else {
         return unanswered();
     };
@@ -1570,6 +1571,16 @@ where
             Err(error) => return enrollment_failure(error),
         },
     };
+    if let Some(status) = reply.status
+        && let Err(error) = crate::authority::principal_status(
+            shared,
+            &server.sessions,
+            crate::wire::PrincipalStatusSubmit { status },
+        )
+        .await
+    {
+        return enrollment_failure(error);
+    }
     if let Some(listing) = reply.admission {
         match crate::kt::list(shared, listing).await {
             Ok(()) => {}
@@ -1865,17 +1876,24 @@ where
             () = shared.cancel.cancelled() => LinkAnswer::Served(meanwhile),
         });
     }
+    let guide = match &answer {
+        Ok(LinkAnswer::Object(_, guide)) => Some(guide.clone()),
+        _ => None,
+    };
     match answer {
         Ok(LinkAnswer::NotAcceptable) => {
             respond(StatusCode::NOT_ACCEPTABLE, "text/plain", Bytes::new())
         }
-        Ok(LinkAnswer::Served(answer)) => {
+        Ok(LinkAnswer::Served(answer) | LinkAnswer::Object(answer, _)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
                 return not_found();
             };
             let mut response = respond(StatusCode::OK, "application/octet-stream", answer.body);
             let headers = response.headers_mut();
             headers.insert(header::CONTENT_TYPE, content_type);
+            if let Some(guide) = guide {
+                headers.insert(rtk_net::fetch::LINK_GUIDE, guide);
+            }
             headers.insert(
                 header::REFERRER_POLICY,
                 HeaderValue::from_static("no-referrer"),

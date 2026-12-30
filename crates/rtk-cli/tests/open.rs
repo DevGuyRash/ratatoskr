@@ -514,10 +514,7 @@ async fn native_open_scenario(oblivious: bool) {
                 .await
                 .unwrap();
             assert!(output.status.success());
-            assert_eq!(
-                output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout),
-                pasted
-            );
+            assert_eq!(output.stdout, pasted);
             continue;
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));

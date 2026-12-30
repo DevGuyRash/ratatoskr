@@ -167,7 +167,6 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
     {
         return Ok((AuthorityResponse::Unread(principal), None));
     }
-    let mut redeemed = None;
     let request = match step {
         Step::Human(claim) => {
             if secret.is_some() {
@@ -179,15 +178,31 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             let result = service
                 .enroll_first_device(*claim, rendering, verifier()?)
                 .await?;
-            return admission(service, result).await;
+            return admission(service, result, None).await;
         }
         Step::Redeem(principal, proof) => {
-            redeemed = Some((principal, proof.device, proof.device_key));
-            AuthorityRequest::Enroll {
-                ticket: proof.ticket,
-                proof: *proof,
-                certificate: None,
-            }
+            let device = (proof.device, proof.device_key);
+            let token = super::bearer(secret)?.token()?;
+            let result = match service.enroll_by_link(token, *proof).await {
+                Ok(result) => result,
+                // A lost answer spends the ticket. Only replay the original admission and
+                // its signed status, never create probation from a caller's device claim.
+                Err(error) => {
+                    let Ok(record) = service.principal(principal).await else {
+                        return Err(error.into());
+                    };
+                    let certificate = &record.enrollment.certificate.statement;
+                    if (certificate.device, certificate.device_key) != device {
+                        return Err(error.into());
+                    }
+                    record.enrollment
+                }
+            };
+            let status = service
+                .link_status(result.credential.statement.principal_id)
+                .await?
+                .ok_or_else(|| AuthorityFailure::of(Outcome::NotAdmitted))?;
+            return admission(service, result, Some(status)).await;
         }
         Step::Declare(standing, custodian) => {
             return declare(
@@ -245,41 +260,20 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             certificate: Some(*certificate),
         },
     };
-    let redeems = redeemed.is_some();
-    let answered = dispatch(
+    let (response, secret) = dispatch(
         service,
         sessions,
         RequesterKey::from_bytes(*peer),
         request,
         secret,
     )
-    .await;
-    let (response, secret) = match (answered, redeemed) {
-        (Ok(answer), _) => answer,
-        // A device that lost the answer asks again, and the ticket is used up. What it gets is
-        // what the log shows of it anyway.
-        (Err(error), Some((principal, device, key))) => {
-            let Ok(record) = service.principal(principal).await else {
-                return Err(error.into());
-            };
-            let certificate = &record.enrollment.certificate.statement;
-            if (certificate.device, certificate.device_key) != (device, key) {
-                return Err(error.into());
-            }
-            (
-                AuthorityResponse::Enrolled(Box::new(record.enrollment)),
-                None,
-            )
-        }
-        (Err(error), None) => return Err(error.into()),
-    };
+    .await?;
     let result = match response {
         AuthorityResponse::DeviceCodeResult(Some(result)) => result,
-        AuthorityResponse::Enrolled(result) if redeems => result,
         // Whoever approved a device code hears that it is done, and takes on no identity.
         response => return Ok((response, secret)),
     };
-    admission(service, *result).await
+    admission(service, *result, None).await
 }
 
 fn verifier() -> Result<crate::identity::PasskeyVerifier, AuthorityFailure> {
@@ -292,6 +286,7 @@ fn verifier() -> Result<crate::identity::PasskeyVerifier, AuthorityFailure> {
 async fn admission<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     result: rtk_authority::EnrollmentResult,
+    status: Option<Signed<rtk_identity::PrincipalStatus>>,
 ) -> Result<(AuthorityResponse, Option<Secret>), AuthorityFailure> {
     let result = Box::new(result);
     // The archived approval survives restarts and can outlive the device's membership.
@@ -325,6 +320,7 @@ async fn admission<P: JournalApplier, J: JournalStore>(
     Ok((
         AuthorityResponse::DeviceCodeAdmission {
             result,
+            status: status.map(Box::new),
             recoveries: announcements(&record),
             authority: Box::new(record.authority_certificate),
             proof: Box::new(rtk_sdk::KtProof {

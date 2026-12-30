@@ -319,22 +319,27 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
             request.extend_from_slice(&body);
             let body = self.call(request).await?;
             let mut unread = None;
+            let mut status = None;
             let admission =
                 match protocol::unframe(&body).map_err(|e| BrokerError::from_outcome(&e))? {
                     (
                         protocol::Reply::Completed(AuthorityResponse::DeviceCodeAdmission {
+                            status: signed,
                             result,
                             authority,
                             proof,
                             recoveries,
                         }),
                         None,
-                    ) => Some(Listing {
-                        authority: *authority,
-                        device: result.certificate.statement.device,
-                        entry: proof.lookup.entry,
-                        recoveries,
-                    }),
+                    ) => {
+                        status = signed.map(|value| *value);
+                        Some(Listing {
+                            authority: *authority,
+                            device: result.certificate.statement.device,
+                            entry: proof.lookup.entry,
+                            recoveries,
+                        })
+                    }
                     (
                         protocol::Reply::Completed(AuthorityResponse::MemberDeclared {
                             posture,
@@ -386,6 +391,7 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
             Ok(DeviceCodeReply {
                 body,
                 admission,
+                status,
                 unread,
             })
         })
