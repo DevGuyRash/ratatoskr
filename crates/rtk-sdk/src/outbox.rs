@@ -2644,9 +2644,9 @@ fn sendable<T>(
     session: Option<&Reading>,
     mut select: impl FnMut(&mut Ctx<'_>, SpaceId, OutboxId) -> Result<Option<T>>,
 ) -> Result<Vec<(T, SendMessage)>> {
-    if crate::recovery_evidence::require_ready(ctx).is_err()
-        || crate::contradiction::device_lost(ctx.tx)?
-    {
+    // Device loss holds every route. Startup comparison is per space below,
+    // so an installed successor can proceed while home is unavailable.
+    if crate::contradiction::device_lost(ctx.tx)? {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
