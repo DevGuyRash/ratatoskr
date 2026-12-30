@@ -536,6 +536,57 @@ async fn realigned_rights(env: Env) {
     let mut cleared = muted.with_departures(&Default::default());
     cleared.generation = initial.generation;
     assert_eq!(cleared, initial);
+
+    // The editor may restore a withheld wake only up to its own deadline.
+    // Even a valid extension cannot erase a future limit (§11.3, §12.2).
+    let deadline = now().saturating_add(DurationMs::from_mins(10));
+    let mut limited = quiet.clone();
+    limited.generation = muted.generation.next().unwrap();
+    limited.expires.insert(
+        editor_id.principal,
+        [(right("wake:normal"), deadline)].into(),
+    );
+    let mut cap = rtk_broker::policy::WakeLimits::default();
+    cap.direct.maximum = Some(1);
+    limited.wake_limits.insert(
+        subject_id.principal,
+        [(now().saturating_add(DurationMs::from_mins(1)), cap)].into(),
+    );
+    open_or_refusal::<AuthorityAck>(&owner.call(&change(&limited)).await).unwrap();
+    let mut restored = next(&limited, Departure::default());
+    restored.expires = limited.expires;
+    restored.wake_limits = limited.wake_limits;
+    assert_eq!(
+        refused(&editor.call(&change(&restored)).await),
+        Outcome::PolicyDenied
+    );
+    restored.expires.insert(
+        subject_id.principal,
+        [(
+            right("wake:normal"),
+            now().saturating_add(DurationMs::from_mins(5)),
+        )]
+        .into(),
+    );
+    open_or_refusal::<AuthorityAck>(&editor.call(&change(&restored)).await).unwrap();
+    restored.generation = restored.generation.next().unwrap();
+    let mut permanent = restored.clone();
+    permanent.expires.remove(&subject_id.principal);
+    assert_eq!(
+        refused(&editor.call(&change(&permanent)).await),
+        Outcome::PolicyDenied
+    );
+    restored.expires.insert(
+        subject_id.principal,
+        [(right("wake:normal"), deadline)].into(),
+    );
+    let mut uncapped = restored.clone();
+    uncapped.wake_limits.clear();
+    assert_eq!(
+        refused(&editor.call(&change(&uncapped)).await),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<AuthorityAck>(&editor.call(&change(&restored)).await).unwrap();
     for client in [owner, editor, subject] {
         client.close().await;
     }
