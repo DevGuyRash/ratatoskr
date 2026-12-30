@@ -179,6 +179,7 @@ pub async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
 pub async fn join_group(owner: &Daemon, who: &Daemon, space: rtk_types::SpaceId) {
     use rtk_api::dto::{JoinDecisionRequest, JoinRequest, Reply, RequestRef};
     let ask = JoinRequest {
+        accept_disclosure: false,
         space: Some(space),
         link: None,
         note: "joining the team".into(),

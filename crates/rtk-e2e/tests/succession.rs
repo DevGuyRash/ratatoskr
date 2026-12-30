@@ -690,6 +690,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
         panic!("the stored text");
     };
     let annotation = rtk_proto::DeliveryAnnotation {
+        readmitted: None,
         space,
         seq,
         generation: row.generation,
@@ -2446,6 +2447,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     )));
     let late = rtk_proto::Signed::sign(
         rtk_proto::DeliveryAnnotation {
+            readmitted: None,
             space,
             seq: Seq(tip.0 + 1),
             generation: Generation(999),
@@ -2492,7 +2494,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let next = a.client.wait_accepted(sent, sdk::WAIT).await.unwrap();
     tokio::time::timeout(sdk::WAIT, async {
         while !push.pings().iter().any(|ping| {
-            ping.device == b.member.device
+            ping.device == (b.member.principal, b.member.device)
                 && ping.broker == second.broker_id()
                 && ping.platform == platform
         }) {
