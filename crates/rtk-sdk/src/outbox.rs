@@ -278,7 +278,7 @@ pub(crate) enum EntryState {
     },
     Accepted {
         seq: Seq,
-        annotation: SignedAnnotation,
+        annotation: Box<SignedAnnotation>,
         header: SignedHeader,
     },
     Failed(Outcome),

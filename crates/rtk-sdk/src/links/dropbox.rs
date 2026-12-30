@@ -809,7 +809,7 @@ impl BrokerClient {
                             link: taking.link,
                             task: id,
                             header,
-                            annotation,
+                            annotation: *annotation,
                         },
                     )
                     .await;

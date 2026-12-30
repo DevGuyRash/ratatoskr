@@ -2612,7 +2612,7 @@ pub(crate) fn accept_entry(
     }
     entry.state = EntryState::Accepted {
         seq: statement.seq,
-        annotation: annotation.clone(),
+        annotation: Box::new(annotation.clone()),
         header: header.clone(),
     };
     outbox::store(ctx.tx, &entry)?;
