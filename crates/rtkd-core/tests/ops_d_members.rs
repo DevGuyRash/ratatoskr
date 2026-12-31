@@ -4277,6 +4277,59 @@ async fn installed_organization_templates_are_shown_previewed_and_rechecked() {
     partner.create.name = "Partner group".into();
     let from_partner = completed(socket.call::<ops::TemplateApply>(&partner).await);
     assert!(from_partner.template_policy.unwrap().webhooks_allowed);
+    // §18.6: after the organization's root rotated, a template under the earlier one no longer
+    // stands. It leaves the list without hiding what still does.
+    let mut under = TemplateDocument::builtin(SpaceTemplate::Team);
+    under.publisher = TemplatePublisher::Org(team.pki.org);
+    under.custom_id = Some("template.earlier-root".into());
+    let earlier = under.clone().sign(&team.pki.root).unwrap();
+    let new_root =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::OrgRoot);
+    under.custom_id = Some("template.present-root".into());
+    let present = under.sign(&new_root).unwrap();
+    install(&[earlier, present]);
+    let names = async || {
+        let request = PageRequest {
+            space: None,
+            cursor: None,
+            limit: 20,
+        };
+        completed(socket.call::<ops::TemplateList>(&request).await)
+            .items
+            .into_iter()
+            .map(|template| template.id.to_string())
+            .filter(|id| id.ends_with("-root"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names().await, ["template.earlier-root"]);
+    let now = team.pki.now();
+    let certificate = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+        team.pki.org,
+        team.pki.authority.verifying_key(),
+        team.pki.authority_cert.issued_at,
+        now.saturating_add(DurationMs::from_days(30)),
+        &new_root,
+    )
+    .unwrap();
+    let mut rotation = rtk_identity::SignedOrgRootRotation::sign(
+        rtk_identity::OrgRootRotation {
+            org: team.pki.org,
+            old_root: team.pki.root.verifying_key(),
+            new_root: new_root.verifying_key(),
+            generation: 1,
+            issued_at: now,
+            agreed_by: team.pki.signers(),
+            signers: team.pki.signers(),
+            authorities: vec![certificate],
+        },
+        &team.pki.root,
+        &new_root,
+    )
+    .unwrap();
+    rotation.add_signer(&team.pki.authority).unwrap();
+    let statement = rtk_sdk::OrgRootStatement::Rotation { rotation };
+    assert!(team.alice.endpoint.relay_org_root(statement).await.unwrap());
+    assert_eq!(names().await, ["template.present-root"]);
     socket.close().await;
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
