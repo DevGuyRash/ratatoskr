@@ -302,6 +302,27 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
     {
         return Ok(false);
     }
+    verify_material_signature(
+        key,
+        signature,
+        class,
+        value,
+        binding.and_then(|b| b.openpgp_certificate.as_deref()),
+        verifier,
+    )
+}
+
+/// Caller has established the role and liveness of this exact key.
+pub(crate) fn verify_material_signature<T: serde::Serialize>(
+    key: &KeyMaterial,
+    signature: &ControllerSignature,
+    class: rtk_crypto::StatementClass,
+    value: &T,
+    certificate: Option<&str>,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
+) -> Result<bool, IdentityError> {
+    #[cfg(not(feature = "openpgp"))]
+    let _ = certificate;
     match (key, signature) {
         (
             KeyMaterial::Ed25519(key)
@@ -334,8 +355,7 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
             },
             ControllerSignature::OpenPgp(bytes),
         ) => {
-            let Some(armored) = binding.and_then(|binding| binding.openpgp_certificate.as_ref())
-            else {
+            let Some(armored) = certificate else {
                 return Err(IdentityError::PolicyInputStale);
             };
             let cert = crate::OpenPgpCert::from_armored(armored)

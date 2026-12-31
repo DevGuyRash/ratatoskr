@@ -266,7 +266,7 @@ impl Endpoint {
         name: &str,
         principal: PrincipalId,
         allow_retired: bool,
-    ) -> Result<rtk_proto::PrincipalCredential> {
+    ) -> Result<SuccessorIdentity> {
         let handle = normalize_handle(name)?;
         let (org, source) = match self.partner_of_domain(handle.org.clone()).await? {
             Some(pair) => pair,
@@ -297,12 +297,54 @@ impl Endpoint {
                     if b.handle == handle.as_str() && b.principal == principal && (allow_retired || b.status == rtk_kt::HandleStatus::Active))) {
                 return Err(Outcome::PolicyDenied.into());
             }
-            Ok(rtk_proto::PrincipalCredential {
+            Ok(SuccessorIdentity {
+                roles: entry.attributes.iter().filter_map(|a| match a {
+                    rtk_kt::KtAttribute::ExternalKeyRole(binding) if binding.role == rtk_proto::BindingRole::Controller.kt_name() => Some(binding.clone()),
+                    _ => None,
+                }).collect(),
+                size: proof.lookup.head.size,
+                credential: rtk_proto::PrincipalCredential {
                 handle: Some(handle.as_str()),
                 controller_set: entry.controller_set.clone(),
                 ..credential.clone()
-            })
+            }})
         }).await
+    }
+}
+
+/// Current controller set and role records read together from one verified principal lookup.
+pub struct SuccessorIdentity {
+    pub credential: rtk_proto::PrincipalCredential,
+    roles: Vec<rtk_kt::ExternalKeyRoleBinding>,
+    size: u64,
+}
+
+impl Endpoint {
+    pub fn successor_complete(
+        &self,
+        proof: &rtk_identity::SignedSuccessorAttestation,
+        from: &SuccessorIdentity,
+        to: &SuccessorIdentity,
+    ) -> Result<bool> {
+        let now = self.now();
+        Ok(proof.complete_at_heads(
+            &from.credential,
+            &to.credential,
+            now,
+            |principal, id| {
+                let side = if principal == from.credential.principal_id {
+                    from
+                } else {
+                    to
+                };
+                side.roles.iter().any(|role| {
+                    role.key_fingerprint == id.as_bytes()
+                        && role.expires_at.is_some()
+                        && rtk_kt::verify_role_binding(role, side.size, now).is_ok()
+                })
+            },
+            self.inner.webauthn(),
+        )?)
     }
 }
 

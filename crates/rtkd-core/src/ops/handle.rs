@@ -298,6 +298,7 @@ async fn successor(
         .successor_identity(&kt, state, &input.to, input.to_principal, false)
         .await
         .map_err(domain)?;
+    let (old, new) = (&from.credential, &to.credential);
     let proof = input
         .proof
         .take()
@@ -306,10 +307,10 @@ async fn successor(
         .map_err(domain)?;
     let statement = SuccessorAttestation {
         from_principal: input.from_principal,
-        from_org: from.org,
+        from_org: old.org,
         from_handle: input.from.clone(),
         to_principal: input.to_principal,
-        to_org: to.org,
+        to_org: new.org,
         to_handle: input.to.clone(),
         issued_at: proof
             .as_ref()
@@ -320,7 +321,7 @@ async fn successor(
     if proof
         .as_ref()
         .is_some_and(|proof| proof.statement != statement)
-        || from.org == to.org
+        || old.org == new.org
         || input.from_principal == input.to_principal
         || statement.issued_at > now
         || input.expiry <= now
@@ -337,48 +338,38 @@ async fn successor(
     }
     let mut signed = proof.unwrap_or(SignedSuccessorAttestation {
         statement,
+        certificates: Default::default(),
         from_signatures: Vec::new(),
         to_signatures: Vec::new(),
     });
     if input.action == SuccessorAction::Sign {
         let set = endpoint.controller_set().await.map_err(domain)?;
-        let key = runtime
-            .controller_for(&set)?
-            .ok_or_else(|| Error::denied("controller required"))?;
-        if runtime.principal() == input.from_principal && from.controller_set.as_ref() == Some(&set)
-        {
-            signed.from_signatures =
-                SignedSuccessorAttestation::sign_ed25519(signed.statement.clone(), &[&key], &[])
-                    .map_err(domain)?
-                    .from_signatures;
-        } else if runtime.principal() == input.to_principal
-            && to.controller_set.as_ref() == Some(&set)
-        {
-            signed.to_signatures =
-                SignedSuccessorAttestation::sign_ed25519(signed.statement.clone(), &[], &[&key])
-                    .map_err(domain)?
-                    .to_signatures;
-        } else {
+        if ![old, new].iter().any(|p| {
+            p.principal_id == runtime.principal() && p.controller_set.as_ref() == Some(&set)
+        }) {
             return Err(Error::denied("only a named controller may sign"));
         }
+        runtime.sign_successor(&set, &mut signed)?;
     }
-    let verified = !signed.from_signatures.is_empty() && !signed.to_signatures.is_empty();
-    if verified || input.action != SuccessorAction::Sign {
-        signed
-            .verify_credentials(
-                &from,
-                &to,
-                &[],
-                &[],
-                now,
-                now,
-                rtk_types::defaults::KT_MAX_STALENESS,
-                None,
-            )
-            .map_err(domain)?;
+    let verified = endpoint
+        .successor_complete(&signed, &from, &to)
+        .map_err(domain)?;
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Admission,
+        "successor controller thresholds checked",
+        verified
+    );
+    if !verified
+        && matches!(
+            input.action,
+            SuccessorAction::Verify | SuccessorAction::Publish
+        )
+    {
+        return Err(Error::denied("both controller thresholds required"));
     }
     if input.action == SuccessorAction::Publish {
-        let controllers = from
+        let controllers = old
             .controller_set
             .as_ref()
             .ok_or_else(|| Error::denied("controller required"))?;
@@ -387,7 +378,7 @@ async fn successor(
     let status = if verified {
         "Verified successor statement"
     } else {
-        "Awaiting the other controller"
+        "Awaiting controller signatures"
     };
     let statement = format!(
         "{status}: {} ({}) to {} ({}). No authority or membership transfers.",

@@ -215,7 +215,7 @@ mod link_refusal;
 pub mod links;
 mod org_handles;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
-pub use org_handles::HandleChange;
+pub use org_handles::{HandleChange, SuccessorIdentity};
 pub mod local_broker;
 mod local_delegate;
 mod mention;

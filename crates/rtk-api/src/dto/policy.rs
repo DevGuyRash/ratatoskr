@@ -234,6 +234,7 @@ pub struct ExtensionRuntimeEvidence {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum SuccessorAction {
+    Prepare,
     Sign,
     Verify,
     Publish,

@@ -37133,6 +37133,7 @@
       "SuccessorAction": {
         "description": "§25 F4. Sign at either endpoint, verify the two signatures, or publish at the old issuer.",
         "enum": [
+          "prepare",
           "sign",
           "verify",
           "publish"
