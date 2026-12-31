@@ -658,6 +658,9 @@ pub struct SpendReview {
     pub through: Seq,
     pub remaining: Option<u64>,
     pub unknown: Vec<Seq>,
+    /// Local use records only. A binding identifies work for reconciliation,
+    /// never whether that work completed.
+    pub attempts: Vec<(Seq, rtk_types::AttemptId)>,
 }
 
 /// Calls on the use socket (the gate only).

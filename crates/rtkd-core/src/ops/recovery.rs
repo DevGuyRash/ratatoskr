@@ -548,7 +548,8 @@ async fn recover(
             };
             let text = serde_json::json!({"source":space, "destination":plan.destination, "through":review.through,
                 "remaining_at_anchor":review.remaining, "outcome_unknown":review.unknown,
-                "guidance":"Review each excluded reservation with its executor. No use was authorized or refunded."}).to_string();
+                "reservation_attempts":review.attempts,
+                "guidance":"The balance belongs to the retired space and cannot be spent here. No use was refunded. Match each listed position and attempt to the signed work report. Reconcile it as an unknown outside call. A position without a local attempt stays unknown. Do not repeat it."}).to_string();
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
