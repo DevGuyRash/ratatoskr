@@ -350,6 +350,19 @@ pub(crate) fn controller_required(ctx: &Ctx<'_>, request: &ApprovalRequest) -> R
     Ok(managed(&facts))
 }
 
+/// How long a decision of this principal's controllers may take to come into force, and to be carried
+/// out then: one key's signature waits out the objection window of the principal's own credential,
+/// which its org may have made longer than the shipped one (§3.9, §12.9).
+pub(crate) fn settling_time(ctx: &Ctx<'_>) -> Result<rtk_types::DurationMs> {
+    let facts = facts::load(ctx.tx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?;
+    Ok(facts
+        .credential
+        .statement
+        .objection_windows
+        .at(ctx.now)
+        .saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME))
+}
+
 /// Journal replay checks distinct current controller signatures, use threshold and vetoes.
 /// Never infer approval from the number of keys enrolled or the number of devices that answered.
 fn authorization(

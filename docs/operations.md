@@ -1237,7 +1237,7 @@ A value outside the limit, or a bound that a deployment cannot set, stops the st
 - `argon2id-memory` and `argon2id-passes` are the cost of what this `rtkd` wraps under a passphrase, in backups and links: 256 MiB and 3 passes, from 64 MiB and 3 up to 1 GiB and 8, for nobody opens what costs more.
 - `passphrase-entropy` is the strength of the passphrases that `rtk` generates for links and pastes: 96 bits, written `96bits`, from 80 up to 256. A caller that may not read the configuration gets 256.
 
-A custodian is held to the bounds in its own network file, `custodian-network.rce`, in the field `bounds` with durations in milliseconds: `gate-minted-authority-lifetime`, `orp-monitor-cadence` (from 2 minutes up), `residual-security-margin` (`M`), `n-try`, `n-import` and `kt-max-staleness`, for the devices it takes an authority's word on. The margin stands from the first secret on: a custodian that holds any does not start under another one.
+A custodian is held to the bounds in its own network file, `custodian-network.rce`, in the field `bounds` with durations in milliseconds: `gate-minted-authority-lifetime`, `orp-monitor-cadence` (from 2 minutes up), `residual-security-margin` (`M`), `n-try`, `n-import`, `kt-max-staleness`, for the devices it takes an authority's word on, and `consent-freshness`, for the consent of somebody it relays a secret to. A deployment that lengthens `consent-freshness` states it in both places, or the custodian still asks for consent from the last hour. The margin stands from the first secret on: a custodian that holds any does not start under another one.
 
 The server has a `[bounds]` section of its own in `broker.toml`. It takes `kt-max-staleness`, for the logs of partners' organizations, and `dedup-retention`, for the webhooks it takes in for members.
 
@@ -1245,8 +1245,7 @@ The server has a `[bounds]` section of its own in `broker.toml`. It takes `kt-ma
 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.
 
-- **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. A space cannot move to another server either.
-- **People on the servers of two organizations cannot share a space.**
+- **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. The people of a space can appoint a replacement server by vote, before or after such a loss: `rtk space successors --help`.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
 
 ### Join requests

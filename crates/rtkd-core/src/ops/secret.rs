@@ -3386,8 +3386,7 @@ async fn reveal(
             record.disclosure.revealed_at = None;
             // Whoever holds one controller key can carry it out after the objection window (§12.9).
             let lasts = match record.policy.reveal {
-                Reveal::Controller => rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
-                    .saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME),
+                Reveal::Controller => endpoint.endpoint().settling_time().await.map_err(domain)?,
                 _ => rtk_types::DurationMs::from_mins(15),
             };
             rtk_proto::Proposal {

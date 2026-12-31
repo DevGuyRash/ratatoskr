@@ -733,8 +733,9 @@ impl DaemonConfig {
             if *parameter == Param::BackupRetention {
                 continue;
             }
-            // The age of a log's head counts here as well as in the custodian.
-            let elsewhere = *parameter != Param::KtMaxStaleness
+            // The age of a log's head and of a recipient's consent count here as well as in the
+            // custodian.
+            let elsewhere = !matches!(parameter, Param::KtMaxStaleness | Param::ConsentFreshness)
                 && rtk_types::CUSTODIAN_BOUNDS.contains(parameter);
             if elsewhere || !rtk_types::SecurityBounds::is_setting(*parameter) {
                 note!(

@@ -13,7 +13,7 @@ use biscuit_auth::{
     Authorizer, AuthorizerBuilder, AuthorizerLimits, Biscuit, PrivateKey, PublicKey,
 };
 use rtk_crypto::Rng;
-use rtk_types::{EffectClass, Generation, Param, Timestamp, WakeLevel, defaults};
+use rtk_types::{DurationMs, EffectClass, Generation, Param, Timestamp, WakeLevel, defaults};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -594,6 +594,35 @@ pub fn verify_capability(
     revoked: &[Vec<u8>],
     revocation_as_of: Timestamp,
 ) -> Result<TokenVerification, PolicyError> {
+    verify_capability_within(
+        registry,
+        token,
+        root,
+        now,
+        operation,
+        audience,
+        holder,
+        revoked,
+        revocation_as_of,
+        defaults::REVOCATION_FEED_FRESHNESS,
+    )
+}
+
+/// [`verify_capability`] where `freshness` says how old the revocations may be: what the
+/// deployment, or the use policy of a secret, chose within the bound of §3.9.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_capability_within(
+    registry: &OperationRegistry,
+    token: &CapabilityToken,
+    root: CapabilityRoot,
+    now: Timestamp,
+    operation: &OperationRequest,
+    audience: &str,
+    holder: [u8; 32],
+    revoked: &[Vec<u8>],
+    revocation_as_of: Timestamp,
+    freshness: DurationMs,
+) -> Result<TokenVerification, PolicyError> {
     Right::new(operation.op.as_str()).map_err(|_| PolicyError::InvalidOperation)?;
     let descriptor = registry.resolve(&operation.op);
     let required = operation.required_rights(&descriptor)?;
@@ -605,7 +634,7 @@ pub fn verify_capability(
     {
         return Err(PolicyError::TokenRevoked);
     }
-    if !revocation_as_of.is_fresh(now, defaults::REVOCATION_FEED_FRESHNESS) {
+    if !revocation_as_of.is_fresh(now, freshness) {
         return Err(PolicyError::PolicyInputStale);
     }
     let mut params = HashMap::new();

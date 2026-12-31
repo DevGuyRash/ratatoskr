@@ -211,7 +211,7 @@ pub const DATED_AHEAD: &str = "the clock of the machine that asks is a little ah
 pub enum Withheld {
     /// The recovery is not in the journal yet, so the time to object has not begun.
     #[error(
-        "The recovery that brought this device is not announced yet. Until it is, and for 72 hours after that, no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend."
+        "The recovery that brought this device is not announced yet. Until it is, and until the time to object to it is over after that (72 hours unless your organization chose another), no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend."
     )]
     Unannounced,
     /// The time to object is over then.

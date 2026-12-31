@@ -2952,7 +2952,8 @@ impl Endpoint {
     /// the exact operation, arguments and resolved scope. An operation whose registry entry
     /// requires a human decision gets `ceremony-required` with the proposal a conforming
     /// ceremony client completes (§20.1); see [`approve_with_ceremony`](Self::approve_with_ceremony).
-    /// The answer goes to whoever the question was put to, or without one as
+    /// Where this principal's controllers have to sign, `expiry` is put off by the time their
+    /// objection window may take. The answer goes to whoever the question was put to, or without one as
     /// [`request_approval`](Self::request_approval) does.
     pub async fn approve(
         &self,
@@ -2966,6 +2967,11 @@ impl Endpoint {
             let controllers = !human
                 && decision == ApprovalDecision::Approve
                 && crate::approval::controller_required(ctx, &request)?;
+            let expiry = if controllers {
+                expiry.saturating_add(crate::approval::settling_time(ctx)?)
+            } else {
+                expiry
+            };
             let approval = approval_statement(ctx, &request, decision, expiry)?;
             let resumed = if controllers {
                 crate::approval::pending_decision(ctx, &approval, &audience)?

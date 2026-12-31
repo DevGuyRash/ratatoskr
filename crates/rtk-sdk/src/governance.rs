@@ -701,6 +701,12 @@ impl Endpoint {
             .await
     }
 
+    /// How long a decision one of this principal's controllers signs now can take to come into force
+    /// and be carried out: the objection window of its credential, and two days (§3.9, §12.9).
+    pub async fn settling_time(&self) -> Result<rtk_types::DurationMs> {
+        self.run(|ctx| crate::approval::settling_time(ctx)).await
+    }
+
     /// Read the controller set in force, as the principal's identity journal changed it.
     pub async fn controller_set(&self) -> Result<ControllerSet> {
         self.run(|ctx| current_controller_set(ctx)).await
