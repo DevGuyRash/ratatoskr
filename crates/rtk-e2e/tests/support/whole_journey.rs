@@ -22,7 +22,7 @@ const UNKEYED: &str = "test.net.dispatch";
 // PB1 and PB2 precede the external action, so neither supplies the restore precondition.
 // PB3 and PB4 distinguish an unfinished attempt from a recorded outcome. PB5 also
 // exercises a tolerated duplicate after a lost answer, before the restore. In the unsynced
-// cases nobody restored anything: the broker's volume acknowledged writes and lost them (§15.4).
+// cases nobody restored anything: the database's volume acknowledged writes and lost them (§15.4).
 macro_rules! cases {
     ($($name:ident, $backend:ident, $pb:literal $(, $loss:ident)?);+ $(;)?) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -58,8 +58,8 @@ cases! {
 enum Loss {
     /// Its operator restored a backup, and says so.
     Restore,
-    /// Its volume lost everything since the last write that truly reached the disk. It
-    /// starts again as after any other crash: nothing tells it.
+    /// Its database's volume lost everything since the last write that truly reached the disk.
+    /// It starts again as after any other crash: nothing tells it.
     Unsynced,
 }
 
@@ -323,7 +323,10 @@ async fn journey(backend: Backend, pb: u8, loss: Loss) {
             .wait_for_heads(space, phone.principal, u64::try_from(prior).unwrap())
             .await;
         drop(broker);
-        storage::restore(&env, &backup);
+        match loss {
+            Loss::Restore => storage::restore(&env, &backup),
+            Loss::Unsynced => storage::lose_writes(&env, &backup),
+        }
         let complete = journals.evidence(space);
         if lost {
             journals.replace_evidence(earlier);
