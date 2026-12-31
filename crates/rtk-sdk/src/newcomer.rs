@@ -496,7 +496,9 @@ pub(crate) fn epoch_started(
         adds,
         removes.iter().map(|removed| removed.device),
     )?;
-    missed::epoch_started(ctx.tx, space)?;
+    if !ctx.tx.exists(crate::space_management::RENEWAL, &crate::store::seq_key(space, seq))? {
+        missed::epoch_started(ctx.tx, space)?;
+    }
     if !adds.is_empty() && own.is_none() {
         missed::Page::snapshot(ctx.tx, space)?.reference(ctx.tx, space)?;
     }
@@ -556,20 +558,35 @@ pub(crate) fn epoch_started(
     {
         ctx.tx.delete(DOUBT, space.as_bytes())?;
     }
-    crate::governance::follow_roster(&mut record.policy, &group.members, removes, at);
     space::store(ctx.tx, &record)?;
-    crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
-    crate::permission::follow_roster(ctx, space, own, &group.members, removes, at)?;
-    crate::space_management::drop_abandoned(ctx, space, &group.members)?;
-    crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
+    follow_epoch(ctx, space, (seq, at), own, &group.members, removes, group.epoch)?;
+    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)
+}
+
+/// Replay only the state consequences of a verified self-update. Its roster and
+/// policy did not change. The MLS ratchet and verification history stay ahead.
+pub(crate) fn renewed_again(ctx: &mut Ctx<'_>, space: SpaceId, seq: Seq, at: Timestamp, epoch: u64) -> Result<()> {
+    let roster = space::roster(ctx, space)?;
+    #[cfg(feature = "calls")]
+    crate::calls::commit_applied(ctx, space, epoch, at, &[], &[])?;
+    rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "replaying space state across a key refresh", space, seq, epoch);
+    follow_epoch(ctx, space, (seq, at), None, &roster, &[], epoch)
+}
+
+fn follow_epoch(ctx: &mut Ctx<'_>, space: SpaceId, (seq, at): (Seq, Timestamp), own: Option<crate::OutboxId>, roster: &[DeviceCertificate], removes: &[DeviceCertificate], epoch:u64) -> Result<()> {
+    let mut record = space::load(ctx.tx, space)?;
+    crate::governance::follow_roster(&mut record.policy, roster, removes, at);
+    space::store(ctx.tx, &record)?;
+    crate::bridge_approval::follow(ctx, space, roster, (seq, at))?;
+    crate::permission::follow_roster(ctx, space, own, roster, removes, at)?;
+    crate::space_management::drop_abandoned(ctx, space, roster)?;
+    crate::space_management::drop_left(ctx.tx, space, roster, removes)?;
     crate::request_close::epoch(ctx.tx, space, at)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
-    view.starts.insert(group.epoch, digest);
-    view.starts
-        .retain(|epoch, _| epoch.saturating_add(EPOCHS) > group.epoch);
-    ctx.tx.put(VIEW, space.as_bytes(), &view)?;
-    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)
+    view.starts.insert(epoch, digest);
+    view.starts.retain(|start, _| start.saturating_add(EPOCHS) > epoch);
+    ctx.tx.put(VIEW, space.as_bytes(), &view)
 }
 
 fn handoff_key(

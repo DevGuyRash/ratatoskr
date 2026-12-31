@@ -23,7 +23,7 @@
 //! * **Only the content ends it.** The signed header commits to it, so a copy proves itself, whoever
 //!   hands it over. Nobody's word does, nor silence, nor time, nor that all say they lack it too.
 //! * **A copy takes effect in its place.** The state from before the first gap is kept, and what was
-//!   sequenced since is judged again after it. That works until a commit follows.
+//!   sequenced since is judged again after it. Only a verified key refresh can be crossed.
 //! * **Otherwise the device comes back.** It takes the members' whole state by a readmission with a
 //!   fresh leaf ([`crate::rejoin`]). It asks for one after such a commit, once nobody may hold a copy
 //!   any more, and after [`UNTIL`], and it stops only when the commit that lets it in is sequenced.
@@ -1539,7 +1539,7 @@ pub(crate) fn given(
 }
 
 /// Judge the controls of the space's state at `positions` once more, in their order and at their
-/// times, on the state as it is now. No commit lies among them. One that this device read and could not
+/// times, on the state as it is now. Only verified renewals may lie among them. One that this device read and could not
 /// judge before is a gap no longer if it can now. Of one that it still lacks it is asked again whether
 /// its sender could restrict others there ([`settle`]). What became of `requests` follows each position.
 fn judge_again(
@@ -1569,6 +1569,10 @@ fn judge_position(ctx: &mut Ctx<'_>, space: SpaceId, position: u64) -> Result<()
         if gap.takes_away && gap.restricts {
             share(ctx.tx, &record, Seq(position))?;
         }
+    }
+    if held.status == MessageStatus::Commit && ctx.tx.exists(crate::space_management::RENEWAL, &key)? {
+        let annotation = &held.annotation.statement;
+        return crate::newcomer::renewed_again(ctx, space, Seq(position), annotation.delivered_at, annotation.epoch.saturating_add(1));
     }
     if held.header.statement.kind != Kind::Control
         || matches!(held.status, MessageStatus::Commit | MessageStatus::Burned)

@@ -6772,6 +6772,14 @@ async fn a_harmless_gap_of_the_state_is_closed_and_stops_no_newcomer() {
             t.caught_up(&[&t.alice, &t.bob]).await;
             let early = t.alice.endpoint.rejoin_request(t.space, t.bob.principal);
             early.await.map(drop).unwrap_err();
+        } else {
+            let alice = &t.alice.endpoint;
+            let info = alice.space_info(t.space).await.unwrap();
+            let (_, message) = says(&t, (&t.alice, &t.a), info.main_thread).await;
+            alice.burn_local(message).await.unwrap();
+            eventually(alice, || async {
+                alice.space_info(t.space).await.unwrap().epoch > info.epoch
+            }).await;
         }
         t.ask(&[(&t.alice, &t.a)]).await;
         if overtaken {
