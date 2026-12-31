@@ -478,12 +478,25 @@ impl Endpoint {
             return Ok(None);
         };
         let (space, request) = (request.space, request.request_id);
+        // A step says itself what it uses: the arguments of its request name the run.
+        let step = self
+            .inner
+            .step_receipts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&attempt_id)
+            .cloned();
         self.run(move |ctx| {
             let missing = || SdkError::Outcome(Outcome::JournalUnavailable);
-            let journaled =
-                crate::effect::receipt_of(ctx, space, request, attempt_id)?.ok_or_else(missing)?;
+            let (journaled, args) = match step {
+                Some(step) => (step.journaled, step.args),
+                None => (
+                    crate::effect::receipt_of(ctx, space, request, attempt_id)?
+                        .ok_or_else(missing)?,
+                    crate::request::args(ctx.tx, space, request)?,
+                ),
+            };
             let held = crate::request::load(ctx.tx, space, request)?.ok_or_else(missing)?;
-            let args = crate::request::args(ctx.tx, space, request)?;
             let key = crate::request::effect_key(ctx.tx, space, request)?;
             let approvals = crate::approval::held_for(
                 ctx,

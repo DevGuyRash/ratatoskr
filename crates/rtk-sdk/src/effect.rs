@@ -57,6 +57,7 @@ use crate::store::kind;
 
 pub(crate) mod replay;
 mod settlement;
+pub(crate) mod steps;
 pub(crate) use settlement::EXTENSION_TARGET_CONTROL;
 pub(crate) mod source;
 pub use settlement::Shown;
@@ -616,6 +617,7 @@ fn attempt_round(
     machine: &mut EffectMachine,
     for_attempt: Option<AttemptId>,
 ) -> Result<u64> {
+    let effect = machine.effect();
     // A decision can arrive both with its receipt and on a later replay,
     // after the signer lost authority. It advanced the key exactly once.
     let prefix = log_key(space, request);
@@ -628,7 +630,10 @@ fn attempt_round(
     );
     let mut epochs = Vec::new();
     for (_, record) in records {
-        if record.statement.resolution != Resolution::ConfirmedNotDone {
+        // A decision about one step says nothing of another.
+        if record.statement.resolution != Resolution::ConfirmedNotDone
+            || record.statement.effect_id != effect
+        {
             continue;
         }
         let device = record.statement.reconciler;
@@ -780,6 +785,7 @@ pub(crate) fn local_attempt_event(
 }
 
 /// The journal's receipt for one attempt of this device, and what its commitment was made with.
+#[derive(Clone)]
 pub(crate) struct JournaledAttempt {
     pub event: AttemptEvent,
     pub position: u64,
@@ -1229,6 +1235,10 @@ impl EffectRunner {
     /// history-only import), its burn state under the retention gate, the automation pause, the
     /// claim fence and lease, the deadline, the restore and regression state.
     async fn checks(&self, held: &RequestRecord, log: &AttemptLog) -> Result<EffectChecks> {
+        self.checks_of(held, log.evidence_gap).await
+    }
+
+    async fn checks_of(&self, held: &RequestRecord, gap: bool) -> Result<EffectChecks> {
         let message = held.message();
         let request_id = held.request_id();
         let decided = self
@@ -1283,7 +1293,7 @@ impl EffectRunner {
             claim_generation: claim.generation,
             lease_expires: claim.expires(),
             deadline: held.deadline,
-            evidence_complete: !resync && !log.evidence_gap,
+            evidence_complete: !resync && !gap,
             broker_regressed: self.endpoint.broker_regressed(),
         })
     }
@@ -2355,6 +2365,7 @@ impl EffectRunner {
                 records.push(record);
             }
         }
+        records.extend(steps::attempts(ctx, space, request)?);
         let mut positions = Vec::with_capacity(records.len());
         for record in records {
             let position = ctx.tx.get::<Seq>(
@@ -2603,9 +2614,10 @@ impl EffectRunner {
                 .and_then(|log| log.record),
         );
         self.endpoint
-            .run(move |ctx| {
-                Ok(latest_of(ctx, space, request, &prior)?
-                    .map(|record| record.statement.attempt_id))
+            .run(move |ctx| match latest_of(ctx, space, request, &prior)? {
+                Some(record) => Ok(Some(record.statement.attempt_id)),
+                // A request carried out in steps has none of its own.
+                None => steps::open(ctx, space, request),
             })
             .await
     }
@@ -2625,11 +2637,19 @@ impl EffectRunner {
     ) -> Result<()> {
         let held = self.request_record(space, request).await?;
         let me = self.endpoint.device();
+        let attempt_id = attempt.unwrap_or(NO_ATTEMPT);
         let effect = self
             .endpoint
-            .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
+            .run(move |ctx| {
+                let step = steps::attempts(ctx, space, request)?
+                    .into_iter()
+                    .find(|record| record.statement.attempt_id == attempt_id);
+                match step {
+                    Some(record) => Ok(record.statement.effect_id),
+                    None => crate::outbound::effect_id(ctx.tx, space, request),
+                }
+            })
             .await?;
-        let attempt_id = attempt.unwrap_or(NO_ATTEMPT);
         // The machine checks the record against the effect it resolves.
         let descriptor = self.endpoint.inner.registry.resolve(&held.op);
         let settings = self.endpoint.operational_defaults().await?;
@@ -2904,6 +2924,7 @@ fn contradicts(
         earlier.attempt_id == attempt
             || earlier.attempt_id == NO_ATTEMPT
             || earlier.resolution != Resolution::ConfirmedNotDone
+                && !steps::is_step(space, request, earlier.attempt_id, earlier.effect_id)
     }))
 }
 
@@ -2995,7 +3016,13 @@ pub(crate) fn apply_reconciliation(
     }
     let decision = &record.statement;
     if crate::request::load(ctx.tx, space, decision.request_id)?.is_some()
-        && decision.effect_id != crate::outbound::effect_id(ctx.tx, space, decision.request_id)?
+        && !steps::belongs(
+            ctx,
+            space,
+            decision.request_id,
+            decision.attempt_id,
+            decision.effect_id,
+        )?
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -3039,12 +3066,19 @@ pub(crate) fn apply_reconciliation(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::coordination::reconciled(
-        ctx,
+    if !steps::is_step(
         space,
-        record.statement.request_id,
-        record.statement.resolution,
-    )?;
+        decision.request_id,
+        decision.attempt_id,
+        decision.effect_id,
+    ) {
+        crate::coordination::reconciled(
+            ctx,
+            space,
+            record.statement.request_id,
+            record.statement.resolution,
+        )?;
+    }
     replay::changed(ctx.tx, space, decision.request_id);
     ctx.tx.put(kind::RECONCILIATION, &storage, record)?;
     crate::label_state::record_event(ctx, space, &EvidenceEvent::Reconciliation(record.clone()))
@@ -3069,7 +3103,13 @@ pub(crate) fn receive_attempt_copy(
 ) -> Result<()> {
     let record = &attempt.statement;
     if record.executor != sender
-        || record.effect_id != crate::outbound::effect_id(ctx.tx, space, record.request_id)?
+        || !steps::belongs(
+            ctx,
+            space,
+            record.request_id,
+            record.attempt_id,
+            record.effect_id,
+        )?
     {
         return Ok(());
     }
@@ -4834,6 +4874,12 @@ impl Endpoint {
                 let of_effect = records
                     .iter()
                     .filter(|record| record.statement.effect_id == effect);
+                // No step takes the place of another, so each is a question of its own.
+                let steps = records.iter().filter(|record| {
+                    let attempt = &record.statement;
+                    held.op == "secret.use"
+                        && steps::is_step(id, *request, attempt.attempt_id, attempt.effect_id)
+                });
                 let gap = replayed && missing_attempt(ctx, id, *request, effect)?;
                 let mut ordered = Vec::new();
                 let mut candidates = Vec::new();
@@ -4855,6 +4901,7 @@ impl Endpoint {
                     }
                 }
                 candidates.extend(latest_of(ctx, id, *request, ordered)?);
+                candidates.extend(steps);
                 let settled = resolutions(ctx, id, *request)?;
                 for candidate in candidates {
                     let attempt = &candidate.statement;
@@ -5175,6 +5222,11 @@ fn attempts_of(
             }
         }
     }
+    attempts.extend(
+        steps::attempts(ctx, space, request)?
+            .iter()
+            .map(|record| record.statement.attempt_id),
+    );
     attempts.extend(
         local
             .filter(|log| log.record_acked)

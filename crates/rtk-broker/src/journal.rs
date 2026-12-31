@@ -2965,7 +2965,7 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
     // Whoever decided had not seen a later attempt. That one may have used the same outside key,
     // which this decision would change for everybody who looks for it (§10.2).
     let latest = tx
-        .get(state_key("latest-attempt", record.request_id.as_bytes()))
+        .get(state_key("latest-attempt", record.effect_id.as_bytes()))
         .await?;
     // A decision naming no attempt is stale as soon as the first one lands.
     // A named attempt may itself be missing after a restore (§19).
@@ -2998,7 +2998,7 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
         || tx
             .get(state_key(
                 "reconciliation-ended",
-                record.request_id.as_bytes(),
+                record.effect_id.as_bytes(),
             ))
             .await?
             .is_some()
@@ -3088,7 +3088,7 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                 )
                 .await?;
                 tx.put(
-                    state_key("latest-attempt", record.request_id.as_bytes()),
+                    state_key("latest-attempt", record.effect_id.as_bytes()),
                     record.attempt_id.as_bytes().to_vec(),
                 )
                 .await
@@ -3117,7 +3117,7 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                     || record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
                 {
                     tx.put(
-                        state_key("reconciliation-ended", record.request_id.as_bytes()),
+                        state_key("reconciliation-ended", record.effect_id.as_bytes()),
                         Vec::new(),
                     )
                     .await?;

@@ -186,6 +186,18 @@ pub async fn approved(
     Ok(ready)
 }
 
+/// Whether every use in `space` needs an approval of its own (§6.9), and with it a request of its own.
+pub async fn asks_approval(endpoint: &Endpoint, space: SpaceId) -> Result<bool> {
+    endpoint
+        .run(move |ctx| {
+            Ok(crate::space::load(ctx.tx, space)?
+                .policy
+                .policy
+                .approvals_on_e3)
+        })
+        .await
+}
+
 /// Having lost contact with a running journal is never permission for a fresh call.
 pub async fn begun(runner: &crate::EffectRunner, space: SpaceId, request: RequestId) -> bool {
     !matches!(

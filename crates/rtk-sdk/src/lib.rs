@@ -352,6 +352,7 @@ pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
+pub use effect::steps::{Step, Steps, Unsettled};
 pub use effect::{
     CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
     EffectRunner, EffectStanding, EffectTarget, ExternalDeclaration, ExternalResponse,
