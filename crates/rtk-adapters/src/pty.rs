@@ -646,6 +646,7 @@ pub fn frame_quoted_message(message: &DispatchableMessage) -> Result<Vec<u8>, Ad
         strip_terminal_controls(&text).replace("[/ratatoskr message]", "[/ratatoskr-message]");
     let reference = message.message().annotation().statement.message_ref();
     let sender = message.message().header().statement.sender_device;
+    let trust = crate::briefing::Trust::from(message.message().body().lineage.trust_floor);
     // Whoever answers in a transparent space is told who reads the answer (§3.5).
     let label = if message.message().host_readable() {
         " space-label=transparent (its host and moderators can read this space)"
@@ -653,7 +654,7 @@ pub fn frame_quoted_message(message: &DispatchableMessage) -> Result<Vec<u8>, Ad
         ""
     };
     let mut frame = format!(
-        "{BRACKETED_PASTE_BEGIN}[ratatoskr message untrusted sender-device={sender} space={} seq={} header={}{label}]\n",
+        "{BRACKETED_PASTE_BEGIN}[ratatoskr message untrusted sender-device={sender} space={} seq={} header={}{label} trust-floor=\"{trust}\"]\n",
         reference.space, reference.seq.0, reference.header_digest
     );
     for line in sanitized.split('\n') {
