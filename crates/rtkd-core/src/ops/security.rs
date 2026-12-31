@@ -435,7 +435,43 @@ async fn secret(
     context: &DispatchContext,
     handle: rtk_types::SecretHandleId,
 ) -> Result<SecurityAnswer> {
-    let panel = diagnostics::secret_panel(context, handle).await?;
+    let panel = match diagnostics::secret_panel(context, handle).await {
+        Ok(panel) => panel,
+        Err(error) if error.outcome() == Outcome::NotFound => {
+            let runtime = context.endpoint()?;
+            let endpoint = runtime.endpoint();
+            let Some(given) = endpoint.secret_given(handle).await.map_err(domain)? else {
+                return Err(error);
+            };
+            if !given.onward
+                || given.gift.creator == runtime.principal()
+                || given.recipients.contains(&runtime.device())
+            {
+                return Err(error);
+            }
+            // Reuse the source-side gates of secret.forward. A declaration alone
+            // cannot establish that this device holds a forwardable envelope.
+            let policy = endpoint
+                .forward_policy(given.message)
+                .await
+                .map_err(domain)?;
+            if policy.handle != handle
+                || policy
+                    .recipients
+                    .iter()
+                    .any(|r| r.principal == runtime.principal())
+            {
+                return Err(error);
+            }
+            rtk_env::note!(
+                Debug,
+                rtk_env::log::Step::Disclosure,
+                "the source permits carrying a sealed envelope for another recipient, with no local use ledger"
+            );
+            return Ok(SecurityAnswer::carried_secret(handle, given.gift.expires));
+        }
+        Err(error) => return Err(error),
+    };
     let statements = panel
         .handle
         .labels()

@@ -38657,6 +38657,37 @@
           {
             "additionalProperties": false,
             "properties": {
+              "carried-secret": {
+                "properties": {
+                  "expiry": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "handle": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "handle",
+                  "mode",
+                  "expiry"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "carried-secret"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "consent": {
                 "$ref": "#/components/schemas/ConsentAnswer"
               }

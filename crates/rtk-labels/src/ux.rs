@@ -891,6 +891,13 @@ pub enum TypedAnswer {
     Disclosure(DisclosureAnswer),
     Link(LinkAnswer),
     Secret(SecretAnswer),
+    CarriedSecret {
+        #[schemars(with = "String")]
+        handle: SecretHandleId,
+        mode: String,
+        #[schemars(with = "u64")]
+        expiry: Timestamp,
+    },
     Consent(ConsentAnswer),
     ConsentSelfLoosening {
         #[schemars(with = "Option<String>")]
@@ -1101,6 +1108,15 @@ impl SecurityAnswer {
         );
         Self::new(QuestionId::Ux7, TypedAnswer::Link(answer), text)
     }
+    /// S1 (§7.11). This carrier has no local use path or ledger for the envelope.
+    pub fn carried_secret(handle: SecretHandleId, expiry: Timestamp) -> Self {
+        Self::new(
+            QuestionId::Ux8,
+            TypedAnswer::CarriedSecret { handle, mode: "S1".into(), expiry },
+            format!("S1 carry. This agent can carry the sealed envelope until {}. It cannot open it or use the secret through this envelope.", when(expiry)),
+        ).without(["the recipient's custody, uses, leakage budget and recorded echoes".to_owned()])
+    }
+
     pub fn secret(answer: SecretAnswer) -> Self {
         let mut text = if answer.revoked {
             "Revoked: no new use of it is allowed.\n".to_owned()
