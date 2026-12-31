@@ -98,6 +98,7 @@ pub mod model;
 mod named;
 mod net;
 pub mod pair;
+mod server_keys;
 pub use model::ModelReservation;
 pub mod protocol;
 mod remote_config;

@@ -224,13 +224,12 @@ pub(crate) fn proof(
     let Some(claim) = &h.budget_claim else {
         return Ok(None);
     };
-    let key = crate::sequencer::key(ctx, h.space)?;
     if let Some(proof) = ctx
         .tx
         .get::<Signed<BudgetReservation>>(RESERVED, &crate::request::key(h.space, h.request_id))?
     {
         proof
-            .verify(&key)
+            .verify(&crate::sequencer::kept_key(ctx, h.space, &proof)?)
             .map_err(|_| crate::store::corrupt("budget reservation"))?;
         if proof.statement.policy_generation
             != crate::space::load(ctx.tx, h.space)?.policy.generation
@@ -246,7 +245,7 @@ pub(crate) fn proof(
         return Ok(None);
     };
     let receipt = annotation
-        .verify(&key)
+        .verify(&crate::sequencer::key_of(ctx, annotation)?)
         .map_err(|_| crate::store::corrupt("budget annotation"))?;
     if receipt.space != h.space || receipt.header_digest != signed.digest()? {
         return Err(crate::store::corrupt("budget header"));

@@ -63,6 +63,10 @@ pub struct BrokerChallenge {
     pub selection: CapabilitySelection,
     /// When the challenge was issued.
     pub issued_at: Timestamp,
+    /// The signed changes of the broker's keys, for a device that still pins an older one (§7.6).
+    /// They prove themselves, so a device reads them before it can check this challenge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
+    pub key_changes: Vec<u8>,
 }
 
 impl Statement for BrokerChallenge {

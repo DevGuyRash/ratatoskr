@@ -242,11 +242,7 @@ pub(crate) fn apply_notice(
         .get::<rtk_broker::wire::NoticeDeliver>(NOTICE, &key)?
     {
         old.annotation
-            .verify(&crate::sequencer::key_at(
-                ctx,
-                annotation.space,
-                annotation.seq,
-            )?)
+            .verify(&crate::sequencer::key_of(ctx, &old.annotation)?)
             .map_err(|_| crate::store::corrupt("broker notice"))?;
         if old
             .notice
@@ -331,11 +327,7 @@ pub(crate) fn apply_notice(
                     {
                         parked
                             .annotation
-                            .verify(&crate::sequencer::key_at(
-                                ctx,
-                                parked.annotation.statement.space,
-                                parked.annotation.statement.seq,
-                            )?)
+                            .verify(&crate::sequencer::key_of(ctx, &parked.annotation)?)
                             .map_err(|_| crate::store::corrupt("pending broker notice"))?;
                         if parked
                             .notice
@@ -428,11 +420,7 @@ fn apply_notice_payload(
 ) -> Result<()> {
     notice
         .annotation
-        .verify(&crate::sequencer::key_at(
-            ctx,
-            notice.annotation.statement.space,
-            notice.annotation.statement.seq,
-        )?)
+        .verify(&crate::sequencer::key_of(ctx, &notice.annotation)?)
         .map_err(|_| crate::store::corrupt("broker notice payload"))?;
     if notice
         .notice

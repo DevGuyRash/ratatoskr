@@ -594,7 +594,12 @@ const TAG_CHECK: &str = "report-tag-check";
 fn authenticated(
     ctx: &Ctx<'_>,
     packet: &EncryptedReport,
-) -> Result<(FrankedReport, PrincipalId, [u8; 32])> {
+) -> Result<(
+    FrankedReport,
+    PrincipalId,
+    [u8; 32],
+    rtk_crypto::VerifyingKey,
+)> {
     let report = open(ctx, packet)?;
     let header = report.header();
     let device = header.statement.sender_device;
@@ -610,46 +615,29 @@ fn authenticated(
         },
     )]
     .into();
-    let sequencer = crate::sequencer::key_at(
-        ctx,
-        header.statement.space,
-        report.annotation().statement.seq,
-    )?;
+    let sequencer = crate::sequencer::key_of(ctx, report.annotation())?;
     rtk_retention::report::verify_signed_report(&report, &roster, &sequencer)?;
     let digest = rtk_crypto::sha256(&rtk_codec::to_vec(report.annotation())?);
-    Ok((report, sender, digest))
-}
-
-/// The key of the server that stamped a delivery, and whether another server serves the space now.
-/// Only the server that made the MAC can check it. Once that one is gone, its signature over the
-/// same MAC, header and position remains, which [`authenticated`] checks (§9.4, §18.4).
-fn stamped(
-    ctx: &Ctx<'_>,
-    annotation: &rtk_proto::SignedAnnotation,
-) -> Result<(rtk_crypto::VerifyingKey, bool)> {
-    let item = &annotation.statement;
-    let maker = crate::sequencer::key_at(ctx, item.space, item.seq)?;
-    Ok((
-        maker,
-        maker != crate::succession::retention_key(ctx, item.space)?,
-    ))
+    // A rotation preserves the franking key. A different server appointed by
+    // the members must rely on the former server's verified signature (§9.4, §18.4).
+    let maker = crate::server_keys::newest(ctx.tx, sequencer)?;
+    Ok((report, sender, digest, maker))
 }
 
 /// Only show verified content with a signed check of this exact annotation, including its MAC.
 pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<VerifiedMessage> {
-    let (report, sender, digest) = authenticated(ctx, packet)?;
+    let (report, sender, digest, maker) = authenticated(ctx, packet)?;
     let check = ctx
         .tx
         .get::<Signed<rtk_broker::report_tag::Check>>(TAG_CHECK, &digest)?;
-    let (maker, gone) = stamped(ctx, report.annotation())?;
     match check {
         Some(check) => {
-            let checked = check.verify(&maker)?;
+            let checked = check.verify(&crate::server_keys::of_kept(ctx.tx, maker, &check)?)?;
             if checked.annotation_digest != digest || !checked.valid {
                 return Err(Outcome::SignatureInvalid.into());
             }
         }
-        None if gone => {}
+        None if maker != crate::succession::retention_key(ctx, packet.source.space)? => {}
         None => return Err(Outcome::PolicyInputStale.into()),
     }
     let header = report.header();
@@ -954,12 +942,12 @@ impl crate::BrokerClient {
                     if packet.source.space != report.space {
                         return Err(Outcome::TargetMismatch.into());
                     }
-                    let Ok((opened, _, digest)) =
+                    let Ok((opened, _, digest, maker)) =
                         crate::receive::verdict(authenticated(ctx, packet))?
                     else {
                         continue;
                     };
-                    if stamped(ctx, opened.annotation())?.1 {
+                    if maker != crate::succession::retention_key(ctx, report.space)? {
                         rtk_env::log::note!(
                             Info,
                             rtk_env::log::Step::Client,

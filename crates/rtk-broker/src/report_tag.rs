@@ -47,7 +47,14 @@ where
     {
         return Err(BrokerError::not_found());
     }
-    let checked = query.check(&shared.keys.verifying_key(), shared.keys.franking())?;
+    let keys = shared.keys.clone();
+    let state = shared.state_directory.clone();
+    let annotation = query.annotation.clone();
+    let signer = crate::space::run_compute(shared, move || {
+        crate::cut::Cut::signer(&state, &keys, &annotation)
+    })
+    .await?;
+    let checked = query.check(&signer, shared.keys.franking())?;
     let checked = Signed::sign(checked, shared.keys.signing())?;
     Ok(Frame {
         body: rtk_codec::to_vec(&checked)?,

@@ -917,7 +917,7 @@ fn revalidate_at(
     };
     let opened = open(
         unopened,
-        &crate::sequencer::key_at(ctx, message.space, message.seq)?,
+        &crate::sequencer::key_of(ctx, &held.annotation)?,
         &sender.device_key,
         &aad,
         &plaintext,

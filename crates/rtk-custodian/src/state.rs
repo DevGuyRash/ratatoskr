@@ -50,6 +50,9 @@ pub(crate) struct Meta {
     /// The spaces that left this organization's server for a successor.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub followed: crate::follow::Spaces,
+    /// The signed changes of the servers' keys that this custodian followed (§7.6).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub server_keys: Vec<rtk_broker::ServerKeyRotation>,
 }
 impl<'de> Deserialize<'de> for Meta {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -71,6 +74,8 @@ impl<'de> Deserialize<'de> for Meta {
             #[serde(default)]
             followed: compat::Newer<crate::follow::Spaces>,
             #[serde(default)]
+            server_keys: compat::Newer<Vec<rtk_broker::ServerKeyRotation>>,
+            #[serde(default)]
             log_head: compat::Newer<Option<(u64, [u8; 32])>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
@@ -84,6 +89,7 @@ impl<'de> Deserialize<'de> for Meta {
             partner_heads: fields.partner_heads.0,
             rotated_roots: fields.rotated_roots.0,
             followed: fields.followed.0,
+            server_keys: fields.server_keys.0,
         })
     }
 }
@@ -679,6 +685,7 @@ impl State {
                 partner_heads: Default::default(),
                 rotated_roots: Default::default(),
                 followed: Default::default(),
+                server_keys: Default::default(),
                 certifier: None,
             },
             registry: LineageRegistry::default(),

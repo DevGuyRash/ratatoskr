@@ -313,6 +313,7 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .feed_query(handle, true)
             .await
             .unwrap_or_else(refused),
+        GateCall::FollowKeys(news) => custodian.follow_keys(&news).await.unwrap_or_else(refused),
         GateCall::Follow { space, moves } => {
             custodian.follow(space, moves).await.unwrap_or_else(refused)
         }

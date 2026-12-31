@@ -365,7 +365,7 @@ fn broker_fork(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
         if left.statement.space != space {
             return Err(crate::store::corrupt("sequence conflict space"));
         }
-        let sequencer = crate::sequencer::key_at(ctx, space, left.statement.seq)?;
+        let sequencer = crate::sequencer::key_of(ctx, &left)?;
         let evidence = rtk_kt::ContradictionEvidence::broker_sequences(&left, &right, &sequencer)
             .map_err(|_| crate::store::corrupt("sequence conflict"))?;
         return Ok(Some(Fork {
@@ -375,12 +375,8 @@ fn broker_fork(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
         }));
     }
     let (earlier, later) = (left, right);
-    let broker = crate::sequencer::key_at(ctx, space, later.statement.seq)?;
-    let earlier = earlier.verify(&crate::sequencer::key_at(
-        ctx,
-        space,
-        earlier.statement.seq,
-    )?);
+    let broker = crate::sequencer::key_of(ctx, &later)?;
+    let earlier = earlier.verify(&crate::sequencer::key_of(ctx, &earlier)?);
     let later = later.verify(&broker);
     let (Ok(earlier), Ok(later)) = (earlier, later) else {
         return Err(crate::store::corrupt("misdated item"));

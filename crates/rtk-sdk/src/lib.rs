@@ -48,6 +48,7 @@
 
 #[cfg(feature = "calls")]
 pub mod calls;
+mod server_keys;
 
 pub mod public_fetch;
 mod push;

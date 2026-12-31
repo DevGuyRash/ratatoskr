@@ -4219,7 +4219,10 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         }),
         _ => None,
     };
-    let sequencer = crate::sequencer::key_at(ctx, target.space, target.seq)?;
+    let sequencer = match &target_held {
+        Some(held) => crate::sequencer::key_of(ctx, &held.annotation)?,
+        None => crate::sequencer::key(ctx, target.space)?,
+    };
     let relaxed = match (&target_held, &target_body) {
         (Some(source), Some(body)) => {
             let author = crate::reshare::decides(body, source.sender)?;
