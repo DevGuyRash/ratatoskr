@@ -692,7 +692,12 @@ impl ControllerHandover {
         state.controller_set.as_ref() == Some(set)
             && !state.contested()
             && state.contested_recovery().is_none()
-            && state.pending().next().is_none()
+            && !state.pending().any(|record| {
+                matches!(
+                    record.statement.statement.body,
+                    rtk_proto::ControllerStatementBody::ControllerChange { .. }
+                )
+            })
     }
 
     fn threshold(&self, statement: &crate::RecoveryKeyRotation) -> Result<(), IdentityError> {
