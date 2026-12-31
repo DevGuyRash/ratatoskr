@@ -6,8 +6,10 @@
 //! - `GET /outcome/<key>`, with the key percent-encoded, looks the outcome up:
 //!   `200 {"outcome":N}` when the system holds a record for the key, `404` when it does not.
 //! - `PUT /v1/enabled` is the same effect behind a credential: the request the `acme-http` adapter
-//!   makes for `set_enabled`. It answers `200 {"applied":true}`, and `401` to any other bearer value
-//!   than the one [`ExternalFake::require_bearer`] named, without counting an effect.
+//!   makes for `set_enabled`. It answers `200` with `"applied":true` and, as a careless system
+//!   would, the credential it was called with, in another field and in a header. To any other bearer
+//!   value than the one [`ExternalFake::require_bearer`] named it answers `401`, without counting an
+//!   effect.
 //!
 //! A conforming system (E2) keeps each key durably for its stated retention window: a repeated
 //! request with a retained key replays the recorded outcome (with `Idempotent-Replayed: true`)
@@ -313,18 +315,21 @@ async fn enabled(
     close: Extension<CloseConnection>,
     headers: HeaderMap,
 ) -> Response {
+    let given = headers.get(header::AUTHORIZATION).cloned();
     let known = {
         let ledger = lock(&state.ledger);
-        let given = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes());
-        ledger.bearer.is_some() && given == ledger.bearer.as_deref()
+        ledger.bearer.is_some() && given.as_ref().map(|v| v.as_bytes()) == ledger.bearer.as_deref()
     };
-    if !known {
+    let Some(given) = given.filter(|_| known) else {
         return status_response(401);
-    }
+    };
     let mut response = effect(state, close, headers).await;
     if response.status().is_success() {
-        *response.body_mut() = "{\"applied\":true}".into();
+        let received = String::from_utf8_lossy(given.as_bytes());
+        let body = serde_json::json!({"applied": true, "received": received});
+        *response.body_mut() = body.to_string().into();
         response.headers_mut().remove(header::CONTENT_LENGTH);
+        response.headers_mut().insert("x-received", given);
     }
     response
 }

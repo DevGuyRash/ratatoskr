@@ -213,7 +213,7 @@ fn check_matrix(report: rtk_harness::Report) {
     assert!(report.cases.iter().all(|c| {
         c.missing
             .iter()
-            .any(|gap| gap.contains("W5") && gap.contains("bound-use") && gap.contains("relay"))
+            .any(|gap| gap.contains("first green run") && gap.contains("bound-use"))
     }));
     assert_eq!(report.cases.len(), 56);
     for case in &report.cases {

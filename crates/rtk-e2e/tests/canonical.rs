@@ -6,7 +6,10 @@
 //! revocation and, where the effect can have happened, goes on from an older backup beside its
 //! complete journals. B takes the claim over and finishes with its own copy and its own slice.
 //!
-//! The E1 and E3 effects, and the restore that lost its evidence, run through the same programs in
+//! Two cases lose the evidence journal with the restore. The broker then names the gap, B may not
+//! act, and no use is spent.
+//!
+//! The E1 and E3 effects, and what settles a gap, run through the same programs in
 //! `extensions::whole_journey`.
 //!
 //! Each case writes `canonical-<case>.json` to the target directory: every step it has to show, with
@@ -60,7 +63,12 @@ const RELAYED: &str = "B's custodian got the value and a slice from A's";
 const CRASHED: &str = "A crashed at the boundary";
 const REVOKED: &str = "the revocation survived a broker crash on either side of its append";
 const RESTORED: &str = "the broker went on from the older backup beside complete journals";
+const GAP: &str =
+    "the broker went on from the older backup without the later evidence and named the gap";
 const TAKEN_OVER: &str = "B took the claim over and finished";
+const HANDED_ON: &str = "B took the claim over, may not act, and hands the unknown outcome on";
+const PROJECTED: &str =
+    "the answer to the use is the adapter's one field, though the shop sent back the credential";
 const ONCE: &str = "the effect happened once, or its repeat is reported";
 const SAME_KEY: &str = "both executors named the effect by one key";
 const CONSERVED: &str = "every use was paid for, and the slices together are the original count";
@@ -106,27 +114,39 @@ impl Drop for Steps {
     }
 }
 
+/// What goes wrong beside the crashes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// The shop ignores idempotency keys and answers no lookup.
+    ForgetsKeys,
+    /// The restore loses the evidence journal as well.
+    EvidenceLost,
+}
+
 macro_rules! cases {
-    ($($name:ident, $backend:ident, $pb:literal, $keeps_keys:literal);+ $(;)?) => {$(
+    ($($name:ident, $backend:ident, $pb:literal, $fault:ident);+ $(;)?) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() {
-            Box::pin(journey(stringify!($name), Backend::$backend, $pb, $keeps_keys)).await;
+            Box::pin(journey(stringify!($name), Backend::$backend, $pb, Fault::$fault)).await;
         }
     )+};
 }
 cases! {
-    sqlite_pb1, Sqlite, 1, true;
-    sqlite_pb2, Sqlite, 2, true;
-    sqlite_pb3, Sqlite, 3, true;
-    sqlite_pb4, Sqlite, 4, true;
-    sqlite_pb5, Sqlite, 5, true;
-    postgres_pb1, Postgres, 1, true;
-    postgres_pb2, Postgres, 2, true;
-    postgres_pb3, Postgres, 3, true;
-    postgres_pb4, Postgres, 4, true;
-    postgres_pb5, Postgres, 5, true;
-    sqlite_pb3_forgets_keys, Sqlite, 3, false;
-    postgres_pb3_forgets_keys, Postgres, 3, false;
+    sqlite_pb1, Sqlite, 1, None;
+    sqlite_pb2, Sqlite, 2, None;
+    sqlite_pb3, Sqlite, 3, None;
+    sqlite_pb4, Sqlite, 4, None;
+    sqlite_pb5, Sqlite, 5, None;
+    postgres_pb1, Postgres, 1, None;
+    postgres_pb2, Postgres, 2, None;
+    postgres_pb3, Postgres, 3, None;
+    postgres_pb4, Postgres, 4, None;
+    postgres_pb5, Postgres, 5, None;
+    sqlite_pb3_forgets_keys, Sqlite, 3, ForgetsKeys;
+    postgres_pb3_forgets_keys, Postgres, 3, ForgetsKeys;
+    sqlite_pb4_evidence_lost, Sqlite, 4, EvidenceLost;
+    postgres_pb4_evidence_lost, Postgres, 4, EvidenceLost;
 }
 
 async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
@@ -139,14 +159,21 @@ async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
-async fn journey(case: &str, backend: Backend, pb: u8, keeps_keys: bool) {
+async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
+    let keeps_keys = fault != Fault::ForgetsKeys;
+    let lost = fault == Fault::EvidenceLost;
     // Before the call there is nothing that an older backup could forget.
     let restores = pb >= 3;
     let mut shown = vec![SEPARATE, RELAYED, CRASHED, REVOKED];
     if restores {
-        shown.push(RESTORED);
+        shown.push(if lost { GAP } else { RESTORED });
     }
-    shown.extend([TAKEN_OVER, ONCE, SAME_KEY, CONSERVED, EXPLAINED, NO_LEAK]);
+    shown.extend(if lost {
+        [HANDED_ON, ONCE, SAME_KEY].as_slice()
+    } else {
+        [TAKEN_OVER, PROJECTED, ONCE, SAME_KEY].as_slice()
+    });
+    shown.extend([CONSERVED, EXPLAINED, NO_LEAK]);
     let mut steps = Steps::new(case, &shown);
 
     let env = Env::new(backend).await.expect("PostgreSQL is required");
@@ -274,10 +301,11 @@ async fn journey(case: &str, backend: Backend, pb: u8, keeps_keys: bool) {
     drop(a.broker.take());
     let backup = storage::backup(&a.env, address).await;
     let prior = evidence_position(&a.env, space).await;
+    let earlier = journals.evidence(space);
     let broker = storage::restart(&a.env, address, None, false, "Serving").await;
     until("A is connected again", || async { connected(&a).await }).await;
     crashes(&mut a, space, request, given, pb).await;
-    let by_a = shop.counts().performed;
+    let (by_a, sent_by_a) = (shop.counts().performed, shop.counts().requests);
     assert_eq!(by_a, u64::from(pb >= 3), "what A reached at PB{pb}");
     steps.passed(CRASHED);
 
@@ -291,9 +319,31 @@ async fn journey(case: &str, backend: Backend, pb: u8, keeps_keys: bool) {
         journals.wait_for_heads(space, phone.principal, prior).await;
         drop(broker);
         storage::restore(&a.env, &backup);
-        broker = storage::restart(&a.env, address, None, true, "Serving").await;
+        let complete = journals.evidence(space);
+        if lost {
+            journals.replace_evidence(earlier);
+        }
+        let mode = if lost { "FailClosed" } else { "Serving" };
+        broker = storage::restart(&a.env, address, None, true, mode).await;
         revocation::denied(&a.env, address, &phone).await;
-        steps.passed(RESTORED);
+        if lost {
+            let named = format!(
+                "evidence-gap space={space} request={request} outcome=outcome-unknown: evidence-gap"
+            );
+            until("the broker names the lost attempt's request", || async {
+                String::from_utf8_lossy(&broker.stdout())
+                    .lines()
+                    .any(|line| line == named)
+            })
+            .await;
+            // Nobody can claim anything until the operator found the missing objects (§19). Finding
+            // them does not take the gap back.
+            drop(broker);
+            journals.replace_evidence(complete);
+            broker = storage::restart(&a.env, address, None, false, "Serving").await;
+            revocation::denied(&a.env, address, &phone).await;
+        }
+        steps.passed(if lost { GAP } else { RESTORED });
     }
 
     // ---- B takes over, with its own copy and slice ----
@@ -312,26 +362,60 @@ async fn journey(case: &str, backend: Backend, pb: u8, keeps_keys: bool) {
     let finished = b.daemon.call::<ops::ExtInvoke>(&input).await;
     let mut answers = vec![serde_json::to_vec(&finished.reply).unwrap()];
     let mut reported = 0;
-    until("the requester has the result", async || {
-        let asked = RequestRef { space, request };
-        let detail = completed(b.daemon.call::<ops::RequestGet>(&asked).await);
-        let Some(ReadableMessage::Readable { message }) = detail.result else {
-            return false;
+    if lost {
+        let gap = rtk_types::Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap),
         };
-        let Some(MessageContent::Result {
-            status,
-            possible_duplicates,
-            ..
-        }) = message.content
-        else {
-            panic!("not a result")
+        assert_eq!(finished.reply.outcome(), Some(&gap), "{finished:?}");
+        let asked = SecurityQuestion::OutcomeUnknown { space: Some(space) };
+        let inbox = completed(b.daemon.call::<ops::SecurityAnswer>(&asked).await);
+        answers.push(serde_json::to_vec(&inbox).unwrap());
+        let rtk_labels::TypedAnswer::OutcomeUnknown(inbox) = inbox.answer() else {
+            panic!("no list of unknown outcomes")
         };
-        assert_eq!(status, rtk_proto::ResultStatus::Completed, "{finished:?}");
-        reported = possible_duplicates;
-        true
-    })
-    .await;
-    steps.passed(TAKEN_OVER);
+        let mut unknown = inbox.effects.iter();
+        let unknown = unknown.find(|effect| effect.request == request).unwrap();
+        assert!(unknown.evidence_gap, "{unknown:?}");
+        steps.passed(HANDED_ON);
+    } else {
+        until("the requester has the result", async || {
+            let asked = RequestRef { space, request };
+            let detail = completed(b.daemon.call::<ops::RequestGet>(&asked).await);
+            let Some(ReadableMessage::Readable { message }) = detail.result else {
+                return false;
+            };
+            let Some(MessageContent::Result {
+                status,
+                possible_duplicates,
+                ..
+            }) = message.content
+            else {
+                panic!("not a result")
+            };
+            assert_eq!(status, rtk_proto::ResultStatus::Completed, "{finished:?}");
+            reported = possible_duplicates;
+            true
+        })
+        .await;
+        steps.passed(TAKEN_OVER);
+
+        // ---- What the use gave back ----
+        let Reply::Completed { result } = &finished.reply else {
+            panic!("{finished:?}")
+        };
+        let given: Vec<_> = result
+            .output
+            .iter()
+            .map(|output| serde_json::from_slice::<Value>(&output.bytes).unwrap())
+            .collect();
+        // What a use returned is known only to whoever made it. A lookup shows that it happened.
+        if shop.counts().requests > sent_by_a {
+            assert_eq!(given, [json!({"applied": true})], "{finished:?}");
+        } else {
+            assert!(given.iter().all(Value::is_null), "{finished:?}");
+        }
+        steps.passed(PROJECTED);
+    }
 
     // ---- What the destination saw ----
     let counts = shop.counts();
@@ -358,6 +442,9 @@ async fn journey(case: &str, backend: Backend, pb: u8, keeps_keys: bool) {
         })
         .collect();
     assert_eq!(keys.len(), 1, "{requests:?}");
+    if lost {
+        assert_eq!(counts.requests, sent_by_a, "B sent nothing");
+    }
     if pb == 3 {
         assert!(
             counts.lookups > 0,
@@ -373,6 +460,9 @@ async fn journey(case: &str, backend: Backend, pb: u8, keeps_keys: bool) {
         remaining(&b, handle).await.unwrap(),
     );
     assert_eq!(left_a, USES - GIVEN - by_a, "A's slice");
+    if lost {
+        assert_eq!(left_b, GIVEN, "B's slice");
+    }
     assert_eq!(left_a + left_b + counts.requests, USES, "{counts:?}");
     steps.passed(CONSERVED);
 
@@ -400,6 +490,13 @@ async fn journey(case: &str, backend: Backend, pb: u8, keeps_keys: bool) {
         outcome.status == rtk_proto::OutcomeStatus::Done
     };
     assert!(explained.outcomes.iter().any(done), "{explained:?}");
+    if lost {
+        assert_eq!(attempts.len(), 1, "A's attempt alone");
+        let unknown = |denial: &DenialTrace| {
+            matches!(denial.outcome, rtk_types::Outcome::OutcomeUnknown { .. })
+        };
+        assert!(explained.denials.iter().any(unknown), "{explained:?}");
+    }
     steps.passed(EXPLAINED);
 
     // ---- The value ----

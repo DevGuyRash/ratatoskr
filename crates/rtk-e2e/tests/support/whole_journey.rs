@@ -568,6 +568,110 @@ async fn journey(backend: Backend, pb: u8, loss: Loss) {
         before.detail.unwrap()["request"]["possible_duplicates"],
         counts.duplicates
     );
+    if pb == 1 {
+        let attempts = explain(&b, ExplainTarget::Request(request)).await.attempts;
+        let [attempt] = attempts.as_slice() else {
+            panic!("B's one attempt: {attempts:?}")
+        };
+        let record = attempt.record.decode().unwrap();
+        drop(b.daemon.process.take());
+        arguments_stay_unknown(&b, record, &journals.evidence(space)).await;
+    }
+}
+
+/// PRD §10.3, §21.3. The operator holds the journal, knows the operation and its destination and has
+/// a short list of what the argument can be. Without the key that only the members hold, no entry
+/// of the list fits the commitment better than another. With the key the same check finds it.
+async fn arguments_stay_unknown(
+    b: &Endpoint,
+    record: rtk_proto::AttemptRecord,
+    journal: &storage::Evidence,
+) {
+    let state = b.daemon.state.path();
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let endpoint = runtime.endpoint();
+    let cell_key = endpoint.device_key();
+    let asked = rtk_proto::UseRequest {
+        handle: rtk_types::SecretHandleId::from_bytes([0; 16]),
+        use_name: String::new(),
+        parameters: Vec::new(),
+        space: b.space,
+        request_id: record.request_id,
+        effect: rtk_proto::UseEffect::Journaled {
+            class: rtk_proto::ExternalClass::E3,
+            attempt_id: record.attempt_id,
+            ext_key: rtk_proto::ExtKey([0; 32]),
+            claim_generation: None,
+        },
+        clause: String::new(),
+        nonce: [0; 32],
+        cell_key,
+        attestation: Vec::new(),
+        on_behalf_of: None,
+    };
+    let sequencer = endpoint.sequencer_key(b.space).await.unwrap();
+    let mut proof = endpoint.attempt_proof(&asked).await.unwrap().unwrap();
+    let guesses = ["choose-the-pink-crate", "choose-the-grey-crate", ARGUMENT].map(|guess| {
+        let at = proof.opening.args.windows(ARGUMENT.len());
+        let at = at.into_iter().position(|part| part == ARGUMENT.as_bytes());
+        let mut args = proof.opening.args.clone();
+        let at = at.expect("the argument as the request carries it");
+        args[at..at + guess.len()].copy_from_slice(guess.as_bytes());
+        args
+    });
+    // Who holds the key tells the one that was meant from the others.
+    let fits = guesses.each_ref().map(|args| {
+        proof.opening.args.clone_from(args);
+        proof.verify(&sequencer, &cell_key).is_ok()
+    });
+    assert_eq!(fits, [false, false, true]);
+
+    // Whatever stands in the journal, in any position, is tried as the key, and so is what
+    // everybody knows.
+    let target = rtk_proto::custody::bound_target(&proof.opening.target, None).into_owned();
+    let mut keys: std::collections::BTreeSet<[u8; 32]> = [
+        [0; 32],
+        rtk_crypto::sha256(b.space.as_bytes()),
+        rtk_crypto::sha256(record.request_id.as_bytes()),
+        rtk_crypto::sha256(record.attempt_id.as_bytes()),
+    ]
+    .into();
+    for object in journal.objects() {
+        assert!(
+            !object
+                .windows(ARGUMENT.len())
+                .any(|part| part == ARGUMENT.as_bytes())
+        );
+        keys.extend(
+            object
+                .windows(32)
+                .map(|part| <[u8; 32]>::try_from(part).unwrap()),
+        );
+    }
+    assert!(keys.len() > 1000, "the journal was read");
+    for args in &guesses {
+        let plain = (
+            proof.opening.op.as_str(),
+            args.as_slice(),
+            target.as_str(),
+            &record.effect_id.as_bytes()[..],
+        );
+        let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&plain).unwrap());
+        assert_ne!(digest, record.args_commitment.0, "no key at all");
+        for key in &keys {
+            let tried = rtk_crypto::args_commitment(
+                &rtk_crypto::EffectKey::from_bytes(*key),
+                &proof.opening.op,
+                args.as_slice(),
+                target.as_str(),
+                &record.effect_id,
+            )
+            .unwrap();
+            assert_ne!(tried, record.args_commitment.0, "the journal holds the key");
+        }
+    }
 }
 
 fn operations(
