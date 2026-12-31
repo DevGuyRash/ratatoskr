@@ -327,8 +327,9 @@ pub enum Command {
     Explain(ExplainArgs),
     /// Answer one security question of PRD §20 from the endpoint's real state.
     Security(SecurityArgs),
-    /// Try an action against the rules without doing it.
-    Preflight(JsonArgs),
+    /// Try an action against the rules without doing it: who would receive it, what it would
+    /// disclose and what forbids it.
+    Preflight(PreflightArgs),
     /// Run scenarios of the test harness.
     Rehearse(RehearseArgs),
     /// What members of shared spaces see of declared availability.
@@ -860,10 +861,52 @@ pub struct SendArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct PreflightArgs {
+    #[command(subcommand)]
+    pub action: Option<PreflightCommand>,
+    /// The whole request as JSON instead, or @FILE. See --schema for the full shape.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+/// An action, given exactly as the command that does it takes it. Nothing is uploaded.
+#[derive(Subcommand, Debug)]
+pub enum PreflightCommand {
+    /// What `rtk send` with these options would do.
+    Send(Box<SendArgs>),
+    /// What `rtk link create` with these options would do.
+    Link(Box<LinkCreateArgs>),
+    /// What `rtk webhook register` with these arguments would do.
+    Webhook(JsonArgs),
+    /// What `rtk bridge attach` with these arguments would do.
+    Bridge(JsonArgs),
+    /// What `rtk notify add` with these arguments would do.
+    Notify(JsonArgs),
+    /// Who could receive a secret with this metadata (`rtk secret put`), and for which uses. Its
+    /// value is not asked for.
+    Secret(JsonArgs),
+    /// What `rtk secret use` with these arguments would do.
+    SecretUse(JsonArgs),
+    /// What `rtk budget apply` with these arguments would do.
+    Budget(JsonArgs),
+    /// What `rtk request submit` with these arguments would do.
+    Request(JsonArgs),
+    /// What `rtk space create` with these arguments would do.
+    Space(JsonArgs),
+    /// What `rtk template apply` with these arguments would do.
+    Template(JsonArgs),
+}
+
+#[derive(Args, Debug)]
 pub struct ExplainArgs {
+    /// request, message, wake, budget, revocation, device, controller, key, link, webhook, bridge,
+    /// notify, secret, locator, join-request, consent, disclosure or bound. For a space ask
+    /// `rtk security`.
     pub target: Option<String>,
-    /// For a budget, use the same ledger ID as run --budget. For secret history,
-    /// use HANDLE@SEQUENCE with detail.observed.ledger_next.
+    /// The ID of the target, as the command that made or listed it printed it. For a budget, use
+    /// the same ledger ID as run --budget. For secret history, use HANDLE@SEQUENCE with
+    /// detail.observed.ledger_next.
     pub id: Option<String>,
     #[arg(long)]
     pub diagram: bool,
@@ -983,7 +1026,8 @@ pub struct SpaceCreateArgs {
     #[arg(long, default_value = "team", conflicts_with = "args")]
     pub template: String,
     /// Let members hold administrative rights although nothing keeps their agents from their
-    /// controller keys, as on one machine. Everybody reads that before joining.
+    /// controller keys, as on one machine. The space's label and every invitation say so. A person
+    /// reads it before joining. An agent whose standing rule accepts the invitation joins without.
     #[arg(long, conflicts_with = "args")]
     pub without_separation: bool,
     /// Keep all messages in the main thread with space-wide retention.
@@ -1199,9 +1243,10 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
-    /// Refuse somebody from now on, for one agent and on this device: introductions, invitations,
-    /// requests, secrets and wakes. Messages in a space you share still arrive. Your other agents
-    /// (`--agent NAME`) and devices each need their own block.
+    /// Refuse somebody from now on: introductions, invitations, requests, secrets and wakes. Messages
+    /// in a space you share still arrive. It also holds on your other devices once they are online,
+    /// and the answer says if one does not hear of it. Each other agent (`--agent NAME`) needs a
+    /// block of its own.
     Block { principal: rtk_types::PrincipalId },
     /// After removing a private copy ban, release its publication for this thread.
     /// Repeat with the printed code. Other publications still apply.
@@ -2134,36 +2179,59 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
 pub enum DaemonCommand {
     /// Keep this installation's daemon running for all its agents until interrupted.
     Run,
+    #[command(about = OperationId::DaemonStart.spec().description)]
     Start(DaemonArgs),
+    #[command(about = OperationId::DaemonStop.spec().description)]
     Stop(DaemonArgs),
+    #[command(about = OperationId::DaemonStatus.spec().description)]
     Status(JsonArgs),
 }
 
 #[derive(Subcommand)]
 pub enum LinkCommand {
+    #[command(about = OperationId::LinkCreate.spec().description)]
     Create(LinkCreateArgs),
+    #[command(about = OperationId::LinkGet.spec().description)]
     Get(crate::invite_link::LinkArgs),
+    #[command(about = OperationId::LinkList.spec().description)]
     List(JsonArgs),
+    #[command(about = OperationId::LinkOpen.spec().description)]
     Open(OpenArgs),
+    #[command(about = OperationId::LinkRedeem.spec().description)]
     Redeem(JsonArgs),
+    #[command(about = OperationId::LinkPost.spec().description)]
     Post(LinkPostArgs),
+    #[command(about = OperationId::LinkRevoke.spec().description)]
     Revoke(crate::invite_link::RevokeArgs),
 }
 
 #[derive(Subcommand, Debug)]
 pub enum SecretCommand {
+    #[command(about = OperationId::SecretPut.spec().description)]
     Put(SecretPutArgs),
+    #[command(about = OperationId::SecretList.spec().description, visible_alias = "ls")]
     List(JsonArgs),
+    #[command(about = OperationId::SecretGet.spec().description)]
     Get(JsonArgs),
+    #[command(about = OperationId::SecretUse.spec().description)]
     Use(JsonArgs),
+    #[command(about = OperationId::SecretRelay.spec().description)]
     Relay(JsonArgs),
+    #[command(about = OperationId::SecretForward.spec().description)]
     Forward(JsonArgs),
+    #[command(about = OperationId::SecretReserve.spec().description)]
     Reserve(JsonArgs),
+    #[command(about = OperationId::SecretPolicy.spec().description)]
     Policy(JsonArgs),
+    #[command(about = OperationId::SecretRetire.spec().description)]
     Retire(JsonArgs),
+    #[command(about = OperationId::SecretRevoke.spec().description)]
     Revoke(JsonArgs),
+    #[command(about = OperationId::SecretReveal.spec().description)]
     Reveal(JsonArgs),
+    #[command(about = OperationId::SecretBackup.spec().description)]
     Backup(JsonArgs),
+    #[command(about = OperationId::SecretRestore.spec().description)]
     Restore(SecretRestoreArgs),
 }
 
@@ -2524,6 +2592,40 @@ fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
     }
 }
 
+/// `rtk preflight ACTION`: the request that the action's own command makes, asked about instead of
+/// done.
+fn preflight_invocation(args: &PreflightArgs) -> Result<Invocation, SurfaceError> {
+    use PreflightCommand as Action;
+    let action = match &args.action {
+        None if args.args.is_none() => return Err(SurfaceError::Malformed),
+        None => {
+            let args = args.args.clone();
+            return generic(OperationId::Preflight, &JsonArgs { args });
+        }
+        Some(Action::Send(args)) => send_invocation(args)?,
+        Some(Action::Link(args)) => link_create_invocation(args)?,
+        Some(Action::Webhook(args)) => generic(OperationId::WebhookRegister, args)?,
+        Some(Action::Bridge(args)) => generic(OperationId::BridgeAttach, args)?,
+        Some(Action::Notify(args)) => generic(OperationId::NotifyAdd, args)?,
+        Some(Action::Secret(args)) => generic(OperationId::SecretPut, args)?,
+        Some(Action::SecretUse(args)) => generic(OperationId::SecretUse, args)?,
+        Some(Action::Budget(args)) => generic(OperationId::BudgetApply, args)?,
+        Some(Action::Request(args)) => generic(OperationId::RequestSubmit, args)?,
+        Some(Action::Space(args)) => generic(OperationId::SpaceCreate, args)?,
+        Some(Action::Template(args)) => generic(OperationId::TemplateApply, args)?,
+    };
+    let arguments: Value =
+        serde_json::from_slice(&action.arguments).map_err(|_| SurfaceError::Malformed)?;
+    let request = serde_json::json!({
+        "action": { "operation": action.operation.as_str(), "arguments": arguments },
+        "cached_only": false,
+    });
+    Ok(Invocation::new(
+        OperationId::Preflight,
+        request.to_string().into_bytes(),
+    ))
+}
+
 fn explain_invocation(args: &ExplainArgs) -> Result<Invocation, SurfaceError> {
     if let Some(raw) = args.args.as_deref() {
         if args.target.is_some() || args.id.is_some() || args.diagram {
@@ -2842,6 +2944,16 @@ const PASTE_LIMIT: usize = 700 * 1024;
 
 /// `rtk link create [--passphrase] --args …`: a passphrase is generated here, handed to the
 /// daemon as a private transfer, and printed once after the link exists.
+/// The secret of an organization's ticket, which travels as a private transfer.
+pub(crate) fn org_ticket_bearer(
+    path: &Path,
+) -> Result<(rtk_api::dto::TransferId, crate::transfer::Upload), SurfaceError> {
+    let id = crate::transfer::transfer_id();
+    let bearer = read_secret_value_with_capacity(Some(path), Some(32))?;
+    let source = crate::transfer::Source::Bytes(Zeroizing::new(bearer.to_vec()));
+    Ok((id, crate::transfer::Upload { id, source }))
+}
+
 fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceError> {
     let mut object: serde_json::Map<String, Value> =
         serde_json::from_slice(&json_arguments(args.args.as_deref())?)
@@ -2872,12 +2984,8 @@ fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceEr
             .and_then(|enroll| enroll.get_mut("org_ticket"))
             .and_then(Value::as_object_mut)
             .ok_or(SurfaceError::Malformed)?;
-        let id = crate::transfer::transfer_id();
-        let bearer = read_secret_value_with_capacity(Some(path.as_path()), Some(32))?;
-        uploads.push(crate::transfer::Upload {
-            id,
-            source: crate::transfer::Source::Bytes(Zeroizing::new(bearer.to_vec())),
-        });
+        let (id, upload) = org_ticket_bearer(path)?;
+        uploads.push(upload);
         ticket.insert(
             "bearer_transfer".into(),
             serde_json::to_value(id).map_err(|_| SurfaceError::Malformed)?,
@@ -4042,7 +4150,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
         Command::Explain(args) => explain_invocation(&args).map(Some),
         Command::Security(args) => security_invocation(&args).map(Some),
-        Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
+        Command::Preflight(args) => preflight_invocation(&args).map(Some),
         Command::Availability { command } => generic(operation, command.request().1).map(Some),
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => match command {
@@ -4851,54 +4959,32 @@ fn emit_line(value: impl AsRef<str>) {
     let _ = writeln!(stdout, "{}", value.as_ref());
 }
 
+const SEE_SCHEMA: &str =
+    "Run this command with --schema instead of --args to see types and variants.";
+
 fn malformed_arguments(operation: OperationId, bytes: &[u8]) -> String {
-    let help = expected_arguments(operation);
-    match operation.spec().invalid_argument_path(bytes) {
-        Some(path) => format!("Check the argument at {path:?} (JSON Pointer). {help}"),
-        None => help,
+    // What is wrong with the action to try says more than that the request around it is.
+    if operation == OperationId::Preflight
+        && let Ok(request) = serde_json::from_slice::<Value>(bytes)
+        && let Some(action) = request["action"]["operation"]
+            .as_str()
+            .and_then(|name| rtk_api::operation(name).ok())
+    {
+        let arguments = request["action"]["arguments"].to_string();
+        if action.invalid_argument_path(arguments.as_bytes()).is_some() {
+            let help = action.argument_help(arguments.as_bytes());
+            return format!("{help} {SEE_SCHEMA}");
+        }
     }
+    format!("{} {SEE_SCHEMA}", operation.spec().argument_help(bytes))
 }
 
-/// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
+/// What `--args` of an operation takes, for somebody whose arguments were refused here already.
 fn expected_arguments(operation: OperationId) -> String {
     if operation == OperationId::SpaceSuccession {
         return "Give the conversation ID. For --offer ask the operator for a file from rtk operator succession --space. For --vote ask each person for their JSON from rtk space successors.".into();
     }
-    let schema = operation.spec().request_schema();
-    let required: Vec<&str> = schema["required"]
-        .as_array()
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let list = |names: Vec<&str>| {
-        names
-            .iter()
-            .map(|name| format!("`{name}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut text = "the arguments do not fit this command".to_owned();
-    if let Some(properties) = schema["properties"].as_object() {
-        let optional = properties
-            .keys()
-            .map(String::as_str)
-            .filter(|name| !required.contains(name))
-            .collect::<Vec<_>>();
-        if !required.is_empty() {
-            text += &format!(": `--args` is a JSON object with {}", list(required));
-        }
-        if !optional.is_empty() {
-            text += &format!("; it may also have {}", list(optional));
-        }
-    }
-    text.push_str(match operation {
-        OperationId::RequestSubmit => ". deadline must be Unix milliseconds (integer), targets an array of principal IDs and args a JSON value for the registered operation",
-        OperationId::Result => ". result.request must be a request ID, result.status a result variant such as \"completed\", result.output JSON and generation the integer returned by claim",
-        OperationId::Claim | OperationId::ClaimRenew | OperationId::ClaimRelease => ". lease must be milliseconds (integer), generation an integer or null",
-        OperationId::Inbox | OperationId::InboxWatch => ". page.limit must be an integer from 1 to 256, wait milliseconds, mentioned and replied_to booleans",
-        _ => "",
-    });
-    text.push_str(". Run this command with --schema instead of --args to see types and variants.");
-    text
+    format!("{} {SEE_SCHEMA}", operation.spec().expected_arguments())
 }
 
 async fn await_with_daemon_shutdown<T>(
@@ -4920,42 +5006,139 @@ async fn await_with_daemon_shutdown<T>(
     }
 }
 
-fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
-    let grammar = Cli::command();
+/// The commands that `args` name, from the first to the last, by their own names.
+fn command_path(grammar: &clap::Command, args: &[std::ffi::OsString]) -> Vec<String> {
     let mut words = args.iter().skip(1).filter_map(|arg| arg.to_str());
-    let mut current = &grammar;
-    let mut command_path = Vec::new();
+    let mut current = grammar;
+    let mut path = Vec::new();
     while let Some(word) = words.next() {
-        if matches!(word, "--socket" | "--state-dir" | "--timeout-seconds") {
-            let _ = words.next();
+        if let Some(option) = word.strip_prefix("--") {
+            let takes_value = grammar
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some(option) && arg.get_action().takes_values());
+            if takes_value {
+                let _ = words.next();
+            }
             continue;
         }
-        if let Some(subcommand) = current.get_subcommands().find(|sub| sub.get_name() == word) {
-            command_path.push(word);
+        if let Some(subcommand) = current.find_subcommand(word) {
+            path.push(subcommand.get_name().to_owned());
             current = subcommand;
             if !current.has_subcommands() {
                 break;
             }
         }
     }
+    path
+}
+
+/// The operation that a command which does not parse was meant to be, if it is one.
+fn meant_operation(args: &[std::ffi::OsString]) -> Option<OperationId> {
+    let path = command_path(&Cli::command(), args);
+    let path: Vec<_> = path.iter().map(String::as_str).collect();
     // Parse the command path without invalid arguments so aliases use the same catalogue entry.
-    if let Ok(cli) = Cli::try_parse_from(std::iter::once("rtk").chain(command_path.iter().copied()))
+    if let Ok(cli) = Cli::try_parse_from(std::iter::once("rtk").chain(path.iter().copied()))
         && !matches!(
             cli.command,
             Command::Completion(_) | Command::Open(_) | Command::Link { .. }
         )
     {
-        return operation_hint(&cli.command);
+        return (!is_local(&cli.command)).then(|| operation_hint(&cli.command));
     }
-    let operation = match command_path.as_slice() {
+    let operation = match path.as_slice() {
         ["send"] => "message.send".to_owned(),
         ["open"] | ["link", "open"] if args.iter().any(|arg| arg == "--redeem") => {
             "link.redeem".to_owned()
         }
         ["open"] => "link.open".to_owned(),
-        _ => command_path.join("."),
+        ["backup", "list" | "change" | "remove"] => "backup.manage".to_owned(),
+        _ => path.join("."),
     };
-    rtk_api::operation(&operation).map_or(OperationId::Up, |spec| spec.id)
+    rtk_api::operation(&operation).ok().map(|spec| spec.id)
+}
+
+/// Commands that act on this machine without a request to the daemon. Their errors can borrow an
+/// operation's name, but its arguments would describe something else.
+fn is_local(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Completion(_)
+            | Command::Connect(_)
+            | Command::Operator { .. }
+            | Command::Ext {
+                command: ExtCommand::Provision(_)
+            }
+            | Command::Daemon {
+                command: DaemonCommand::Run
+            }
+    )
+}
+
+/// How the command that `args` name is typed: its usage, and what goes into each of its places.
+/// None for one that takes nothing but `--args`.
+fn typed_form(args: &[std::ffi::OsString]) -> Option<String> {
+    let mut grammar = Cli::command();
+    grammar.build();
+    let path = command_path(&grammar, args);
+    let mut command = &mut grammar;
+    for word in &path {
+        command = command.find_subcommand_mut(word)?;
+    }
+    let choices: Vec<_> = command
+        .get_subcommands()
+        .filter(|sub| sub.get_name() != "help" && !sub.is_hide_set())
+        .map(|sub| sub.get_name().to_owned())
+        .collect();
+    let own = command.get_arguments().any(|arg| {
+        !arg.is_global_set() && !matches!(arg.get_id().as_str(), "args" | "help" | "version")
+    });
+    if !own && choices.is_empty() {
+        return None;
+    }
+    let usage = command.render_usage().to_string();
+    let mut said = vec![format!(
+        "{}.",
+        usage.split_whitespace().collect::<Vec<_>>().join(" ")
+    )];
+    if !choices.is_empty() {
+        said.push(format!("Commands: {}.", choices.join(", ")));
+    }
+    for place in command.get_positionals() {
+        if let Some(help) = place.get_help() {
+            let name = place.get_id().as_str().to_uppercase();
+            let help = help.to_string();
+            let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            said.push(format!("{name}: {}.", help.trim_end_matches('.')));
+        }
+    }
+    said.push("--help lists every option.".into());
+    Some(said.join(" "))
+}
+
+/// What to type instead of a command that nothing could be made of: how it is typed, and what its
+/// `--args` take where they are one request.
+fn instead(operation: Option<OperationId>, args: &[std::ffi::OsString]) -> String {
+    [typed_form(args), operation.map(expected_arguments)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The parser's own words about what is wrong, on one line and without the usage it adds.
+fn parser_says(error: &clap::Error) -> String {
+    if error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        return "The command is not complete.".into();
+    }
+    let text = error.to_string();
+    let end = ["\n\nUsage:", "\n\nFor more information"]
+        .iter()
+        .filter_map(|end| text.find(end))
+        .min()
+        .unwrap_or(text.len());
+    let text = text[..end].trim_start_matches("error: ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{}.", text.trim_end_matches('.'))
 }
 
 /// Hand `secret` to the custodian that the daemon's completed answer to `secret.put` or
@@ -5334,8 +5517,8 @@ where
 {
     let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
     let json_requested = args.iter().any(|arg| arg == "--json");
-    let hint = operation_hint_from_args(&args);
-    let cli = match Cli::try_parse_from(args) {
+    let schema_requested = args.iter().any(|arg| arg == "--schema");
+    let cli = match Cli::try_parse_from(args.iter()) {
         Ok(cli) => cli,
         Err(error) => {
             if matches!(
@@ -5349,13 +5532,22 @@ where
                 }
                 return code;
             }
+            let meant = meant_operation(&args);
+            // Whoever asks what a command takes does not have to know it first.
+            if let Some(operation) = meant
+                && schema_requested
+                && error.kind() == clap::error::ErrorKind::MissingRequiredArgument
+            {
+                emit_line(operation.spec().request_schema().to_string());
+                return 0;
+            }
             if json_requested {
-                // A command that nobody knows has no arguments to name.
-                let why = match hint {
-                    OperationId::Up => error.kind().to_string(),
-                    _ => expected_arguments(hint),
-                };
-                let value = reported(hint, Outcome::Malformed, Some(&why));
+                let why = format!("{} {}", parser_says(&error), instead(meant, &args));
+                let value = reported(
+                    meant.unwrap_or(OperationId::Up),
+                    Outcome::Malformed,
+                    Some(why.trim_end()),
+                );
                 emit_line(render(&value, true));
                 return response_exit_code(&value);
             }
@@ -5365,20 +5557,7 @@ where
         }
     };
     if cli.schema {
-        // Local commands have no API request. Their error reporting can borrow an
-        // operation ID, but its schema would describe an unrelated request.
-        if matches!(
-            &cli.command,
-            Command::Completion(_)
-                | Command::Connect(_)
-                | Command::Operator { .. }
-                | Command::Ext {
-                    command: ExtCommand::Provision(_)
-                }
-                | Command::Daemon {
-                    command: DaemonCommand::Run
-                }
-        ) {
+        if is_local(&cli.command) {
             eprintln!("This command has no API argument schema. Use --help for its options.");
             return 2;
         }
@@ -5763,7 +5942,7 @@ where
         Ok(None) => return 0,
         Err((operation, error)) => {
             let why = match error {
-                SurfaceError::Malformed => expected_arguments(operation),
+                SurfaceError::Malformed => instead(Some(operation), &args),
                 _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&why));
