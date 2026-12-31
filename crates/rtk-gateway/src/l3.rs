@@ -76,7 +76,15 @@ impl Gateway {
         method: &Method,
         headers: &HeaderMap,
         body: Incoming,
+        peer: std::net::IpAddr,
     ) -> Result<Response<crate::server::Body>> {
+        // What the link's view tells its creator about its readers (§13.8): the network class of
+        // whoever connected here, which is the proxy's where the operator runs one.
+        let ip = if rtk_sdk::services::net::is_public_address(peer.to_canonical()) {
+            IpClass::Public
+        } else {
+            IpClass::Private
+        };
         if self.custodian.conformance().await.is_err() {
             return Ok(told(503, "busy", None));
         }
@@ -106,7 +114,7 @@ impl Gateway {
                         .get(http::header::AUTHORIZATION)
                         .and_then(|h| h.to_str().ok()),
                     gateway: None,
-                    ip: IpClass::Public,
+                    ip,
                 };
                 // Without the link's credential nobody has a body read, or learns more than how to use
                 // a link that is there.
@@ -288,7 +296,7 @@ fn not_taken(outcome: Outcome, key: &str) -> Result<Response<crate::server::Body
 }
 
 /// The most content of one deposit: its ciphertext has to fit one broker frame.
-const MAX_CONTENT: usize = 690 * 1024;
+pub(crate) const MAX_CONTENT: usize = 690 * 1024;
 
 /// What a poster is told when its deposit was not taken yet. With `key`, the same request may be
 /// made again without leaving anything twice.

@@ -86,8 +86,19 @@ fn destinations<'a>(
     for delegate in delegates {
         // This is the credential and read path that the gateway manages. The delegate's own
         // services are declared beside it, where they are known.
+        // The members read this name before they agree. It says what was fixed when the delegate was
+        // registered. The state of an examination changes, and a new name would ask them again.
+        let holder = if delegate.signature_key.is_some() {
+            "signs its requests"
+        } else {
+            "bearer credential, whoever holds it is this delegate"
+        };
+        let tool = delegate
+            .assistant
+            .as_ref()
+            .map_or("no examined tool", |assistant| assistant.name());
         values.push(destination(
-            format!("delegate {}", delegate.principal),
+            format!("delegate {} ({holder}; {tool})", delegate.principal),
             DestinationKind::Delegate {
                 class: DelegateClass::Gd,
             },

@@ -1,8 +1,8 @@
 //! PRD §§4.8 and 17.2. Prevalidated local grants or RFC 7662 introspection.
 //! Only the intersection with the operator's tool allowlist reaches private IPC.
-use http::{HeaderMap, Method, StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 use rtk_env::{Clock, SystemClock};
-use rtk_net::{Destination, HttpRequest, Limits, Network, SendProgress};
+use rtk_net::introspection::{Introspection, bearer};
 use rtk_types::Timestamp;
 use serde_json::Value;
 use std::{collections::BTreeSet, io, sync::Arc, time::Duration};
@@ -39,7 +39,7 @@ impl Scope {
         let Some((issuer, token)) = &self.renewal else {
             return Ok(self.clone());
         };
-        let (tools, expires) = issuer.check(token, &self.tools).await?;
+        let (tools, expires) = granted(issuer, token, &self.tools).await?;
         Ok(Arc::new(Self {
             tools,
             expires: Some(self.expires.unwrap_or(expires).min(expires)),
@@ -75,14 +75,6 @@ enum Mode {
     OAuth(Arc<Introspection>),
 }
 
-struct Introspection {
-    issuer: String,
-    resource: Url,
-    endpoint: Destination,
-    credential: Zeroizing<String>,
-    network: Network,
-}
-
 fn tools(names: Vec<String>) -> io::Result<BTreeSet<String>> {
     if names
         .iter()
@@ -91,24 +83,6 @@ fn tools(names: Vec<String>) -> io::Result<BTreeSet<String>> {
         return Err(io::Error::other("unknown MCP tool in the OAuth grant"));
     }
     Ok(names.into_iter().collect())
-}
-
-fn valid_url(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.has_host()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none()
-}
-
-fn bearer(value: &str) -> Option<&str> {
-    let (scheme, token) = value.split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("Bearer")
-        && !token.is_empty()
-        && token.len() <= 8192
-        && token.bytes().all(|b| b.is_ascii_graphic()))
-    .then_some(token)
 }
 
 pub(super) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
@@ -163,56 +137,32 @@ impl Access {
         allowed: Vec<String>,
         ca: &[Vec<u8>],
     ) -> io::Result<Self> {
-        // Issuer identifiers compare as exact strings, including any trailing slash.
-        if !Url::parse(&issuer).is_ok_and(|url| valid_url(&url))
-            || !valid_url(&introspection)
-            || !valid_url(&resource)
-            || resource.path() != "/mcp"
-        {
-            return Err(io::Error::other(
-                "OAuth requires HTTPS issuer, introspection and /mcp resource URLs",
-            ));
+        if allowed.is_empty() {
+            return Err(io::Error::other("OAuth requires a tool allowlist"));
         }
-        if credential.is_empty()
-            || header::HeaderValue::from_str(&credential).is_err()
-            || allowed.is_empty()
-        {
-            return Err(io::Error::other(
-                "OAuth requires an introspection credential and tool allowlist",
-            ));
-        }
-        let endpoint = Destination::parse(introspection.as_str()).map_err(io::Error::other)?;
-        let mut internal = vec![];
-        if !ca.is_empty()
-            && let Some(ip) = introspection
-                .host_str()
-                .and_then(|s| s.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
-            && !rtk_net::is_public_address(ip)
-        {
-            internal.push((introspection.origin().ascii_serialization(), vec![ip]));
-        }
-        let network = Network::https(
-            &[introspection.into()],
+        let auth = Introspection::new(
+            issuer,
+            resource,
+            introspection,
+            credential,
             ca,
-            &internal,
             Arc::new(SystemClock),
         )
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
+            io::Error::other(
+                "OAuth requires HTTPS issuer, introspection and /mcp resource URLs, and an introspection credential",
+            )
+        })?;
         Ok(Self {
             tools: tools(allowed)?,
-            mode: Mode::OAuth(Arc::new(Introspection {
-                issuer,
-                resource,
-                endpoint,
-                credential,
-                network,
-            })),
+            mode: Mode::OAuth(Arc::new(auth)),
         })
     }
 
     pub(super) fn remote(&self) -> Option<(&Url, &str)> {
         match &self.mode {
-            Mode::OAuth(auth) => Some((&auth.resource, &auth.issuer)),
+            Mode::OAuth(auth) => Some((auth.resource(), auth.issuer())),
             Mode::Local { .. } => None,
         }
     }
@@ -245,7 +195,7 @@ impl Access {
                 (self.tools.clone(), *expires, None)
             }
             Mode::OAuth(auth) => {
-                let (selected, expires) = auth.check(token, &self.tools).await?;
+                let (selected, expires) = granted(auth, token, &self.tools).await?;
                 (
                     selected,
                     Some(expires),
@@ -265,120 +215,16 @@ impl Access {
     }
 }
 
-impl Introspection {
-    async fn check(
-        &self,
-        token: &str,
-        allowed: &BTreeSet<String>,
-    ) -> Result<(BTreeSet<String>, Timestamp), StatusCode> {
-        let form = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("token", token)
-            .append_pair("token_type_hint", "access_token")
-            .finish();
-        let mut request = HttpRequest::new(
-            Method::POST,
-            self.endpoint.clone(),
-            Zeroizing::new(form.into_bytes()),
-        );
-        let mut authorization = header::HeaderValue::from_str(&self.credential)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        authorization.set_sensitive(true);
-        request.headers.insert(header::AUTHORIZATION, authorization);
-        request.headers.insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-        request.headers.insert(
-            header::ACCEPT,
-            header::HeaderValue::from_static("application/json"),
-        );
-        let limits = Limits {
-            request_bytes: 32 * 1024,
-            response_bytes: 64 * 1024,
-            ..Default::default()
-        };
-        let response = self
-            .network
-            .send(request, limits, SendProgress::default())
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if response.status != StatusCode::OK {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        check_claims(
-            &response.body,
-            &self.issuer,
-            self.resource.as_str(),
-            allowed,
-            SystemClock.now(),
-        )
-    }
-}
-
-fn check_claims(
-    body: &[u8],
-    issuer: &str,
-    expected: &str,
+/// The tools a token is good for here: those its issuer named and this server allows.
+async fn granted(
+    issuer: &Introspection,
+    token: &str,
     allowed: &BTreeSet<String>,
-    now: Timestamp,
 ) -> Result<(BTreeSet<String>, Timestamp), StatusCode> {
-    let claims: Value =
-        serde_json::from_slice(body).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let audience = &claims["aud"];
-    if claims["active"] != true
-        || claims["iss"].as_str() != Some(issuer)
-        || !(audience.as_str() == Some(expected)
-            || audience
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(expected))))
-        || claims
-            .get("nbf")
-            .is_some_and(|v| v.as_u64().is_none_or(|s| s > now.as_millis() / 1000))
-        || claims
-            .get("token_type")
-            .is_some_and(|v| !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("bearer")))
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let expires = claims["exp"]
-        .as_u64()
-        .and_then(|s| s.checked_mul(1000))
-        .map(Timestamp::from_millis)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if expires <= now {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let scopes = claims["scope"].as_str().ok_or(StatusCode::FORBIDDEN)?;
-    let tools = scopes
-        .split_ascii_whitespace()
-        .filter(|s| allowed.contains(*s))
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
+    let grant = issuer.check(token).await?;
+    let tools = &grant.scopes & allowed;
     if tools.is_empty() {
         return Err(StatusCode::FORBIDDEN);
     }
-    Ok((tools, expires))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    proptest! {
-        #[test]
-        fn introspection_never_adds_an_ungranted_tool_or_accepts_an_expired_grant(
-            body in proptest::collection::vec(any::<u8>(),0..2048),
-            expiry in any::<u64>(), active in any::<bool>(), allowed in any::<bool>(),
-        ) {
-            let permitted = BTreeSet::from(["daemon_status".to_owned()]);
-            let now = Timestamp::from_millis(10_000);
-            let _=check_claims(&body,"issuer","aud",&permitted,now);
-            let claims=serde_json::json!({"active":active, "iss":"issuer","aud":["aud"],"exp":expiry,
-                "scope":if allowed {"daemon_status other"} else {"other"}});
-            let result=check_claims(claims.to_string().as_bytes(),"issuer","aud",&permitted,now);
-            prop_assert_eq!(result.is_ok(),active && allowed && expiry>10 && expiry <= u64::MAX/1000);
-            if let Ok((tools,_))=result { prop_assert_eq!(tools,permitted); }
-        }
-    }
+    Ok((tools, grant.expires))
 }

@@ -4,11 +4,40 @@ use rtk_sdk::services::types::{DurationMs, EnforcementClass, Outcome, ReachClass
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Assistant {
     Grokbot,
     Muse,
     Dots,
+    ClaudeConnector,
+    ChatgptConnector,
+    OpenapiActions,
+    N8nHttp,
+}
+impl Assistant {
+    /// Everything this gateway may be told about: the three assistants of §25 A1, then the R1
+    /// candidates of §25 E2 in the order in which they are examined.
+    pub const ALL: [Self; 7] = [
+        Self::Grokbot,
+        Self::Muse,
+        Self::Dots,
+        Self::ClaudeConnector,
+        Self::ChatgptConnector,
+        Self::OpenapiActions,
+        Self::N8nHttp,
+    ];
+    /// The name it goes by in addresses, records and what members read.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Grokbot => "grokbot",
+            Self::Muse => "muse",
+            Self::Dots => "dots",
+            Self::ClaudeConnector => "claude-connector",
+            Self::ChatgptConnector => "chatgpt-connector",
+            Self::OpenapiActions => "openapi-actions",
+            Self::N8nHttp => "n8n-http",
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -23,14 +52,35 @@ pub enum Examination<T> {
         evidence: String,
     },
 }
+/// A listing of a hosted tool lapses this long after its last pass (§25 E2).
+pub const LISTING_LIFETIME: DurationMs = DurationMs::from_days(30);
+
 impl<T: std::fmt::Display> Examination<T> {
-    pub fn display(&self) -> String {
+    /// The status as it stands at `now`. A pass that counts no longer says so beside its date:
+    /// read later, "R1" with an old date looks like something this gateway still relies on.
+    pub fn display(&self, now: Timestamp) -> String {
         match self {
             Self::Unexamined => "not yet examined".into(),
             Self::NotShown { at } => format!("not shown ({})", date(*at)),
-            Self::Passed { class, at, .. } => format!("{class} ({})", date(*at)),
+            Self::Passed { class, at, .. } if counts(*at, now) => {
+                format!("{class} ({})", date(*at))
+            }
+            Self::Passed { class, at, .. } if *at > now => {
+                format!(
+                    "{class} ({}), dated in the future, does not count",
+                    date(*at)
+                )
+            }
+            Self::Passed { class, at, .. } => format!(
+                "{class} ({}), lapsed {}, does not count until it passes again",
+                date(*at),
+                date(at.saturating_add(LISTING_LIFETIME))
+            ),
         }
     }
+}
+fn counts(passed: Timestamp, now: Timestamp) -> bool {
+    passed <= now && now.saturating_since(passed) < LISTING_LIFETIME
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Classification {
@@ -105,9 +155,20 @@ impl Classification {
         }
         Ok(())
     }
+    /// What an operator or a member is told of the tool's reach at `now`, demotion included.
+    pub fn status(&self, now: Timestamp) -> String {
+        match self.demoted_at {
+            Some(at) if !self.permits_delegate(now) => format!(
+                "back to R0 since {} after a contract violation (earlier: {})",
+                date(at),
+                self.reach.display(now)
+            ),
+            _ => self.reach.display(now),
+        }
+    }
     pub fn permits_delegate(&self, now: Timestamp) -> bool {
         self.demoted_at.is_none()
-            && matches!(self.reach, Examination::Passed { class, at, .. } if class>=ReachClass::R1 && at<=now && now.saturating_since(at)<DurationMs::from_days(30))
+            && matches!(self.reach, Examination::Passed { class, at, .. } if class>=ReachClass::R1 && counts(at,now))
     }
     pub fn demote(&mut self, at: Timestamp) {
         self.demoted_at = Some(at);

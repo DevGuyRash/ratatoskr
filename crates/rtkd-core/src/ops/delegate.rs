@@ -173,6 +173,7 @@ fn view(
         started: delegate.class == DelegateClass::D1,
         isolation: crate::platform::delegate_isolation(delegate.class).into(),
         isolation_unavailable: live.and_then(|live| live.isolation_unavailable.clone()),
+        proof: None,
         exit: finished.as_ref().and_then(|finished| finished.exit),
         output: finished.map(|finished| finished.output),
     }

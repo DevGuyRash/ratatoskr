@@ -3,14 +3,14 @@ use rtk_sdk::services::types::{HasOutcome, Outcome};
 #[error("{outcome}: {reason}")]
 pub struct Error {
     pub outcome: Outcome,
-    pub reason: &'static str,
+    pub reason: std::borrow::Cow<'static, str>,
     pub proposal: Option<rtk_sdk::services::types::ProposalId>,
 }
 impl Error {
-    pub fn new(outcome: Outcome, reason: &'static str) -> Self {
+    pub fn new(outcome: Outcome, reason: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Self {
             outcome,
-            reason,
+            reason: reason.into(),
             proposal: None,
         }
     }

@@ -267,10 +267,30 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
             &json!([{"name": "Example model API", "operator": "Example AI"}]),
         )
         .unwrap();
+    // The operator reads for each delegate that a copy of its credential is as good as the delegate.
+    let status = gateway.call("gateway.status", &json!({}));
+    assert_eq!(status["details"].as_array().unwrap().len(), 2, "{status}");
+    for delegate in status["details"].as_array().unwrap() {
+        assert_eq!(delegate["proof"]["signs_requests"], false, "{status}");
+        assert_eq!(delegate["proof"]["tool"], Value::Null, "{status}");
+    }
     let ended = gateway.call("delegate.revoke", &json!({"principal": agent}));
     assert_eq!(ended["state"], "revoked", "{ended}");
     let refused = curl.operation("message.read", &authorization, &json!({"message": task}));
     assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    // The delegate that is left may only read. Whoever asks for work now is told that nobody here
+    // carries it out, and not that somebody declined.
+    let unclaimed = organization.request(space, work);
+    until("the requester learns that nobody here can claim", || {
+        let explained = organization.operation(
+            "explain",
+            &json!({"target": {"kind": "request", "id": unclaimed}, "diagram": false}),
+        );
+        explained["denials"]
+            .to_string()
+            .contains("capability-absent")
+    })
+    .await;
     assert_eq!(
         curl.operation("message.read", &other, &json!({"message": task}))["status"],
         "completed"
@@ -435,6 +455,18 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
         } else {
             assert_eq!(again, (status, body));
         }
+    }
+    // §13.8: the creator reads where the readers were, and these read from this machine.
+    for view in &views {
+        let explained = organization.operation(
+            "explain",
+            &json!({"target": {"kind": "link", "id": view["link"]}, "diagram": false}),
+        );
+        assert_eq!(
+            explained["registration"]["coarse_ip_classes"],
+            json!(["private"]),
+            "{explained}"
+        );
     }
     // Without the credential, or with another, there is no drop box here.
     let wrong = format!("Bearer {}", "A".repeat(22));

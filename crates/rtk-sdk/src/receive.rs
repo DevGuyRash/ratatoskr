@@ -585,6 +585,9 @@ fn apply_consent(
             )
             .map_err(at_step(5))?;
             if !result.is_allow() {
+                if crate::extension::withdrawn(ctx.tx, &payload.op).map_err(Rejection::Local)? {
+                    return Err(Rejection::Step(5, Outcome::CapabilityAbsent));
+                }
                 crate::request::record_refusal_rule(
                     ctx,
                     opened.annotation().statement.message_ref(),
