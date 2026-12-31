@@ -24,7 +24,7 @@ struct ApiState {
     /// The idempotency key the credential was issued under.
     issued_under: std::sync::Mutex<Option<String>>,
     revoked: AtomicUsize,
-    /// The `max_tokens` of every chat completion asked for, in order.
+    /// The `max_completion_tokens` of every chat completion asked for, in order.
     completions: std::sync::Mutex<Vec<u64>>,
     usage_reference: std::sync::Mutex<Option<[u8; 32]>>,
     /// While set, an accepted chat completion's answer waits until the test releases it.
@@ -114,7 +114,7 @@ impl CredentialApi {
     pub fn refused(&self) -> usize {
         self.state.refused.load(Ordering::SeqCst)
     }
-    /// The output limit (`max_tokens`) of every chat completion the provider was asked for.
+    /// The output limit (`max_completion_tokens`) of every chat completion the provider was asked for.
     pub fn completions(&self) -> Vec<u64> {
         self.state
             .completions
@@ -164,7 +164,7 @@ impl CredentialApi {
 
 /// Prompt tokens every chat completion reports.
 pub const PROMPT_TOKENS: u64 = 12;
-/// Completion tokens a chat completion reports, at most its `max_tokens`.
+/// Completion tokens a chat completion reports, at most its `max_completion_tokens`.
 pub const COMPLETION_TOKENS: u64 = 5;
 
 /// An OpenAI-style completion, optionally suspended between a delta and final usage.
@@ -177,7 +177,7 @@ async fn chat_completion(
     use futures::StreamExt;
     let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let answer = acme(&state, &headers, || {
-        let Some(limit) = request["max_tokens"].as_u64() else {
+        let Some(limit) = request["max_completion_tokens"].as_u64() else {
             return (StatusCode::BAD_REQUEST, "{}".into());
         };
         *state
@@ -202,7 +202,7 @@ async fn chat_completion(
         if request["stream_options"]["include_usage"] != true {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        let output = request["max_tokens"]
+        let output = request["max_completion_tokens"]
             .as_u64()
             .unwrap()
             .min(COMPLETION_TOKENS);

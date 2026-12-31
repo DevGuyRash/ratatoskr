@@ -962,7 +962,16 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
                     assert_eq!(seen.path,"/v1/messages");
                 }
                 let request:serde_json::Value=serde_json::from_slice(&seen.body).unwrap();
-                assert_eq!(request["max_tokens"],12);
+                // OpenAI's reasoning models refuse `max_tokens`, and its account may be set to
+                // another tier than the one the price table states.
+                let limits = if provider == "openai" {
+                    assert_eq!(request["service_tier"], "default");
+                    ["max_completion_tokens", "max_tokens"]
+                } else {
+                    ["max_tokens", "max_completion_tokens"]
+                };
+                assert_eq!(request[limits[0]], 12);
+                assert!(request[limits[1]].is_null());
                 assert_eq!(request["stream"],stream);
                 assert_eq!(request["messages"],json!([{"role":"user","content":"Say hello"}]));
                 if stream {
@@ -974,6 +983,10 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
                     } else {
                         [
                             json!({"type":"message_start", "message":{"usage":{"input_tokens":7}}}),
+                            json!({"type":"content_block_start", "content_block":{"type":"thinking","thinking":""}}),
+                            json!({"type":"content_block_delta", "delta":{"type":"thinking_delta","thinking":"unsaid"}}),
+                            json!({"type":"content_block_delta", "delta":{"type":"signature_delta","signature":"c2ln"}}),
+                            json!({"type":"content_block_stop"}),
                             json!({"type":"content_block_start", "content_block":{"type":"text","text":"Hello"}}),
                             json!({"type":"content_block_delta", "delta":{"type":"text_delta","text":"\nworld"}}),
                             json!({"type":"content_block_stop"}),
@@ -984,7 +997,7 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
                     return Reply::Raw(200, vec![("content-type","text/event-stream".into())],body.into_bytes());
                 }
                 if provider=="openai" {Reply::Json(200,json!({"choices":[{"message":{"content":"Hello\nworld"}}],"usage":{"prompt_tokens":7,"completion_tokens":9},"ignored":key}))}
-                else {Reply::Json(200,json!({"content":[{"type":"text","text":"Hello\nworld"}],"usage":{"input_tokens":7,"output_tokens":9},"ignored":key}))}
+                else {Reply::Json(200,json!({"content":[{"type":"thinking","thinking":"unsaid","signature":"c2ln"},{"type":"redacted_thinking","data":"c2ln"},{"type":"text","text":"Hello\nworld"}],"usage":{"input_tokens":7,"output_tokens":9},"ignored":key}))}
             }
         }).await;
         let mut config = env.config();

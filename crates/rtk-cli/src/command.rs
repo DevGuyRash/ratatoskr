@@ -455,7 +455,7 @@ pub enum Command {
         #[command(subcommand)]
         command: ReminderCommand,
     },
-    /// Pause a space, a thread or an agent, and resume it.
+    /// Pause new work in a space, of members or of a role there, or stop work that runs, and lift it again.
     #[command(args_conflicts_with_subcommands = true)]
     Andon {
         #[command(flatten)]

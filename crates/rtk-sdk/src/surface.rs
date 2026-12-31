@@ -852,9 +852,9 @@ fn controlled(control: ControlPayload) -> Result<Content> {
                 };
                 ControlView::Andon {
                     scope: match scope {
-                        crate::AndonScope::Space => rtk_proto::AndonScope::Space,
+                        crate::AndonScope::Space => rtk_api::dto::AndonScope::Space,
                         crate::AndonScope::Principal(principal) => {
-                            rtk_proto::AndonScope::Principal(principal)
+                            rtk_api::dto::AndonScope::Principal(principal)
                         }
                     },
                     control,

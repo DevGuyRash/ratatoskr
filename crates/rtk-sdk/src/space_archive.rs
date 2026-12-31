@@ -536,6 +536,98 @@ fn each_entry(
     }
 }
 
+/// What an entry holds, unless its time is over or it was taken out of the archive.
+fn open(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    archive: ArchiveId,
+    epoch: &AeadKey,
+    entry: &ArchivedCiphertext,
+) -> Result<Option<ArchivedMessage>> {
+    let message = entry.annotation.statement.message_ref();
+    let header = &entry.header.statement;
+    if entry.expires <= ctx.now
+        || tightened(record, message.seq, header)
+        || crate::facts::withdrawn(ctx, record.space, message.seq)?
+    {
+        return Ok(None);
+    }
+    let bytes = archive::entry_bytes(archive, epoch, entry)?;
+    let body = crate::store::stored_body(&bytes)?;
+    Ok(Some(ArchivedMessage {
+        message,
+        sender: crate::facts::principal_of(ctx.tx, header.sender_device)?
+            .ok_or_else(|| crate::store::missing("archived author"))?,
+        on_behalf_of: crate::delegate::writer(ctx, header)?,
+        thread: header.thread,
+        kind: header.kind.clone(),
+        at: entry.annotation.statement.delivered_at,
+        host_readable: crate::transparent::travels(record, &header.kind)?,
+        body: crate::SealedBodyView::of(&body, None, None),
+    }))
+}
+
+/// This device's archive of the space with the key that opens it, where this person may read it.
+fn readable(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<(ArchiveId, AeadKey)>> {
+    let archive = archive_id(record.space)?;
+    if policy(record).is_none()
+        || !record.policy.holds_at(ctx.principal()?, "read", ctx.now)
+        || epoch_number(ctx, archive)?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((archive, archive::epoch_key(ctx.tx, archive)?)))
+}
+
+/// The archived message at `seq`, if this person can read it here.
+pub(crate) fn held(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    seq: Seq,
+) -> Result<Option<ArchivedMessage>> {
+    let Some((archive, epoch)) = readable(ctx, record)? else {
+        return Ok(None);
+    };
+    match ctx
+        .tx
+        .get::<ArchivedCiphertext>(ENTRY, &entry_after(archive, record.space, seq))?
+    {
+        Some(entry) => open(ctx, record, archive, &epoch, &entry),
+        None => Ok(None),
+    }
+}
+
+/// The archived message and its author's archived edits of it, oldest first (§6.10). An edit may
+/// name any earlier version.
+pub(crate) fn versions(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    first: MessageRef,
+    author: PrincipalId,
+) -> Result<Vec<MessageRef>> {
+    let mut versions = vec![first];
+    let Some((archive, epoch)) = readable(ctx, record)? else {
+        return Ok(versions);
+    };
+    let from = entry_after(archive, record.space, first.seq);
+    each_entry(ctx, archive, Some(from), |ctx, _, entry| {
+        let header = &entry.header.statement;
+        if header.kind == Kind::Text
+            && crate::facts::principal_of(ctx.tx, header.sender_device)? == Some(author)
+            && let Some(edit) = open(ctx, record, archive, &epoch, &entry)?
+            && let Payload::Text(rtk_proto::TextPayload {
+                supersedes: Some(target),
+                ..
+            }) = &edit.body.payload
+            && versions.contains(target)
+        {
+            versions.push(edit.message);
+        }
+        Ok(true)
+    })?;
+    Ok(versions)
+}
+
 /// The key just before an entry at `after`, for a walk that starts behind it.
 fn entry_after(archive: ArchiveId, space: SpaceId, after: Seq) -> Vec<u8> {
     [archive.0.to_vec(), seq_key(space, after)].concat()
@@ -1349,30 +1441,21 @@ impl Endpoint {
                 if messages.len() == limit {
                     return Ok(false);
                 }
-                let message = entry.annotation.statement.message_ref();
-                if entry.expires <= ctx.now
-                    || tightened(&record, message.seq, &entry.header.statement)
-                    || crate::facts::withdrawn(ctx, space, message.seq)?
-                {
-                    return Ok(true);
-                }
-                let header = &entry.header.statement;
-                let bytes = archive::entry_bytes(archive, &epoch, &entry)?;
-                let body = crate::store::stored_body(&bytes)?;
-                messages.push(ArchivedMessage {
-                    message,
-                    sender: crate::facts::principal_of(ctx.tx, header.sender_device)?
-                        .ok_or_else(|| crate::store::missing("archived author"))?,
-                    on_behalf_of: crate::delegate::writer(ctx, header)?,
-                    thread: header.thread,
-                    kind: header.kind.clone(),
-                    at: entry.annotation.statement.delivered_at,
-                    host_readable: crate::transparent::travels(&record, &header.kind)?,
-                    body: crate::SealedBodyView::of(&body, None, None),
-                });
+                messages.extend(open(ctx, &record, archive, &epoch, &entry)?);
                 Ok(true)
             })?;
             Ok(messages)
+        })
+        .await
+    }
+
+    /// One archived message, as [`Self::archived_messages`] shows it.
+    pub async fn archived_message(&self, message: MessageRef) -> Result<ArchivedMessage> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, message.space)?;
+            held(ctx, &record, message.seq)?
+                .filter(|held| held.message == message)
+                .ok_or_else(|| Outcome::NotFound.into())
         })
         .await
     }

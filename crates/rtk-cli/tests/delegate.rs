@@ -492,16 +492,71 @@ async fn an_unconfined_delegate_proves_its_key_and_loses_everything_when_revoked
     );
 }
 
+/// Whether a sandboxed `sleep MARKER` runs on this machine.
+fn sleeps(marker: &str) -> bool {
+    std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        std::fs::read(entry.path().join("cmdline"))
+            .is_ok_and(|line| line == format!("/program\0{marker}\0").as_bytes())
+    })
+}
+async fn until(what: &str, holds: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !holds() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(what);
+}
+
+/// PRD §14.5: a program that the daemon started ends with the work of its space, though it asks
+/// nothing that a gate could refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_of_execution_ends_a_confined_program() {
+    let mut parent = Parent::start().await;
+    // Nobody can stop work in the notes to oneself.
+    let team = SpaceCreateRequest {
+        name: "team".into(),
+        template: "template.team".parse().unwrap(),
+        ..support::solo()
+    };
+    parent.space = completed(parent.daemon.call::<ops::SpaceCreate>(&team).await).space;
+    parent.shared = completed(
+        parent
+            .daemon
+            .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                default_burn: None,
+                space: parent.space,
+                title: "shared".into(),
+                retention: None,
+            })
+            .await,
+    )
+    .thread;
+    let marker = format!("{}", 2_000_000 + std::process::id());
+    let view = parent
+        .create(&["read"], "10m", &["/usr/bin/sleep", &marker])
+        .await;
+    assert_eq!(view.class, DelegateClass::D1);
+    until("the program runs", || sleeps(&marker)).await;
+    let request = serde_json::json!({
+        "space": parent.space, "scope": "space", "control": "stop-execution", "raised": true
+    })
+    .to_string();
+    let (raised, _) = parent.rtk(&["andon", "--args", &request]).await;
+    assert_eq!(outcome(&raised), "durably-queued", "{raised}");
+    until("the stop ends the program", || !sleeps(&marker)).await;
+    assert_eq!(
+        parent.listed(view.principal).await.state,
+        DelegateState::WorkStopped
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_confined_program_ends_at_its_expiry_and_when_it_is_revoked() {
     let parent = Parent::start().await;
     let marker = format!("{}", 1_000_000 + std::process::id());
-    let running = || {
-        std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
-            std::fs::read(entry.path().join("cmdline"))
-                .is_ok_and(|line| line == format!("/program\0{marker}\0").as_bytes())
-        })
-    };
+    let running = || sleeps(&marker);
     for (expires, revoke) in [("3s", false), ("10m", true)] {
         let view = parent
             .create(&["read"], expires, &["/usr/bin/sleep", &marker])

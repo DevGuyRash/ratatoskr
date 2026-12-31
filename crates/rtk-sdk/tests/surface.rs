@@ -639,7 +639,7 @@ async fn an_alarm_is_shown_by_what_it_did_and_not_by_rights_that_changed_since()
     };
     let raised = Some(MessageContent::Control {
         control: ControlView::Andon {
-            scope: rtk_proto::AndonScope::Space,
+            scope: rtk_api::dto::AndonScope::Space,
             control: rtk_proto::AndonControl::StopExecution,
             raised: true,
         },

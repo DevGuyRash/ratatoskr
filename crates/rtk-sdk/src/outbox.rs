@@ -1088,6 +1088,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::admission_key::KEY_CONTROL,
                     crate::admission_key::REQUESTS_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
+                    crate::ops::EARLIER_LOCATOR_KEYS_CONTROL,
                     crate::space_close::CONTROL,
                     crate::missed::QUESTION_CONTROL,
                     crate::missed::COPY_CONTROL,
@@ -1147,6 +1148,7 @@ pub(crate) fn check_mechanisms(
     let locator_control = match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) => {
             name == crate::ops::LOCATOR_KEY_CONTROL
+                || name == crate::ops::EARLIER_LOCATOR_KEYS_CONTROL
                 || crate::request_lifecycle::control_cites_locator(name, body)
         }
         _ => false,

@@ -1,10 +1,6 @@
 use super::*;
 use rand_core::RngCore;
 
-fn governance_refused(operation: OperationId, outcome: Outcome) -> Result<Value> {
-    crate::api::reported(operation, outcome, None, None)
-}
-
 fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStatementBody) -> bool {
     use rtk_proto::ControllerStatementBody;
     matches!(
@@ -162,33 +158,64 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::Andon, Request::Andon(input)) => {
-            let scope = match input.scope {
-                rtk_proto::AndonScope::Space => rtk_sdk::AndonScope::Space,
-                rtk_proto::AndonScope::Principal(principal) => {
-                    rtk_sdk::AndonScope::Principal(principal)
+            use rtk_api::dto::AndonTarget;
+            let (role, target) = match input.scope {
+                AndonTarget::Space => (false, rtk_sdk::AndonTarget::Space),
+                AndonTarget::Principal(principal) => {
+                    (false, rtk_sdk::AndonTarget::Principals([principal].into()))
                 }
-                rtk_proto::AndonScope::Thread(_) => {
-                    return governance_refused(operation, Outcome::TargetUnavailable);
+                AndonTarget::Principals(principals) if principals.len() > 256 => {
+                    return Err(Error::malformed("an andon names at most 256 members"));
                 }
+                AndonTarget::Principals(principals) => (
+                    false,
+                    rtk_sdk::AndonTarget::Principals(principals.into_iter().collect()),
+                ),
+                AndonTarget::Role(role) => (true, rtk_sdk::AndonTarget::Role(role)),
             };
             // The two controls are independent: the message names only the addressed control,
             // and every member merges it into what it holds in sequence order. Computing the
             // new record here from what this endpoint has applied so far would let a control
             // issued before the previous one is applied overwrite it at every member.
-            endpoint
+            let sent = endpoint
                 .endpoint()
-                .andon(input.space, scope, input.control, input.raised)
+                .andon_for(input.space, target, input.control, input.raised)
                 .await
                 .map_err(domain)?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            let reason = match (role, input.raised) {
+                (false, _) => "It holds once `andon.list` shows it.",
+                (true, true) => {
+                    "It holds these members, who have the role now. Whoever gets the role later is not held; `andon.list` names them."
+                }
+                (true, false) => "It is lifted for the members named here and for nobody else.",
+            };
+            crate::api::done_but(
+                operation,
+                rtk_api::dto::AndonSent {
+                    scopes: sent.into_iter().map(andon_scope).collect(),
+                },
+                reason,
+            )
         }
         (OperationId::AndonList, Request::AndonList(input)) => crate::api::completed(
             operation,
             rtk_api::dto::AndonsInForce {
                 andons: andons(endpoint.endpoint(), input.space).await?,
+                joined_later: endpoint
+                    .endpoint()
+                    .andons_joined_later(input.space)
+                    .await
+                    .map_err(domain)?
+                    .into_iter()
+                    .map(|later| rtk_api::dto::AndonJoinedLater {
+                        role: later.role,
+                        control: later.control,
+                        principals: later.principals.into_iter().collect(),
+                    })
+                    .collect(),
             },
         ),
         (OperationId::Interrupt, Request::Interrupt(input)) => {
@@ -1612,18 +1639,20 @@ pub(super) async fn andons(
     Ok(andon_views(endpoint.andons(space).await.map_err(domain)?))
 }
 
+fn andon_scope(scope: rtk_sdk::AndonScope) -> rtk_api::dto::AndonScope {
+    match scope {
+        rtk_sdk::AndonScope::Space => rtk_api::dto::AndonScope::Space,
+        rtk_sdk::AndonScope::Principal(principal) => rtk_api::dto::AndonScope::Principal(principal),
+    }
+}
+
 pub(super) fn andon_views(
     andons: Vec<(rtk_sdk::AndonScope, rtk_sdk::Andon)>,
 ) -> Vec<rtk_api::dto::AndonView> {
     andons
         .into_iter()
         .map(|(scope, andon)| rtk_api::dto::AndonView {
-            scope: match scope {
-                rtk_sdk::AndonScope::Space => rtk_proto::AndonScope::Space,
-                rtk_sdk::AndonScope::Principal(principal) => {
-                    rtk_proto::AndonScope::Principal(principal)
-                }
-            },
+            scope: andon_scope(scope),
             pause_dispatch: andon.pause_dispatch,
             stop_execution: andon.stop_execution,
         })

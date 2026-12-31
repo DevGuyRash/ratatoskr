@@ -327,7 +327,7 @@ mod wss;
 pub use admission_key::{
     AdmissionPublicKey, AdmissionReceiver, EncryptedJoinRequest, JoinRequestData,
 };
-pub use andon::{Andon, AndonScope};
+pub use andon::{Andon, AndonScope, AndonTarget, JoinedLater};
 pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };

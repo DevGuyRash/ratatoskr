@@ -2080,10 +2080,10 @@ async fn existing_peer(seed: u64, enforcement: bool) {
     b.close().await;
 }
 
-/// §7.5: a device declares that it keeps plaintext on its disk for as long as a declared recipient
-/// does, and after the last of them only if it says so for a reason of its own.
+/// §7.5: every device keeps the messages it opened in its own database, and says so to the members,
+/// whatever its caller writes and whichever recipients come and go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_last_recipient_that_keeps_plaintext_takes_that_declaration_with_it() {
+async fn a_device_always_declares_that_it_keeps_plaintext_on_its_disk() {
     use rtk_labels::inventory::DestinationKind;
     let _serial = SERIAL.lock().await;
     let pki = common::system_pki();
@@ -2096,15 +2096,6 @@ async fn the_last_recipient_that_keeps_plaintext_takes_that_declaration_with_it(
         .unwrap();
     let client = BrokerClient::start(sdk.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
-    let item = |name: &str, kind| {
-        let mut item = destination(name);
-        item.kind = kind;
-        item.id = item.expected_id().unwrap();
-        item
-    };
-    let extension = item("an extension", DestinationKind::PlaintextExtension);
-    let other = item("another extension", DestinationKind::PlaintextExtension);
-    let origin = item("https://api.example", DestinationKind::FetchService);
     let declared = async |edit: rtk_sdk::OutboxId| {
         let seq = client.wait_accepted(edit, WAIT).await.unwrap();
         eventually(sdk, || async {
@@ -2118,35 +2109,18 @@ async fn the_last_recipient_that_keeps_plaintext_takes_that_declaration_with_it(
             .find(|(_, d)| d.statement.device == alice.device)
             .unwrap();
         assert_eq!(*at, seq);
-        // A development build writes contents to its log whatever is declared.
-        signed.statement.persists_plaintext_to_disk && !rtk_env::log::DEVELOPMENT
+        signed.statement.persists_plaintext_to_disk
     };
-    let edit = async |removed: &[&Destination], added: &[&Destination], persisting| {
-        let edit = sdk
-            .update_egress_destinations(
-                space,
-                removed.iter().map(|d| d.id).collect(),
-                added.iter().map(|&d| d.clone()).collect(),
-                persisting,
-            )
-            .await
-            .unwrap();
-        declared(edit).await
-    };
-    let keeps = !rtk_env::log::DEVELOPMENT;
-    assert_eq!(
-        edit(&[], &[&extension, &origin], Some(extension.id)).await,
-        keeps
-    );
-    assert_eq!(edit(&[], &[&other], Some(other.id)).await, keeps);
-    assert_eq!(edit(&[&extension], &[], None).await, keeps, "one is left");
-    assert!(!edit(&[&other], &[], None).await, "neither is left");
-
-    // What this device says of itself is not an extension's to take back.
-    let own = declaration(&alice, space, vec![origin.clone()]).await;
-    assert!(own.persists_plaintext_to_disk);
+    let mut origin = destination("https://api.example");
+    origin.kind = DestinationKind::FetchService;
+    origin.id = origin.expected_id().unwrap();
+    let mut own = declaration(&alice, space, vec![origin.clone()]).await;
+    own.persists_plaintext_to_disk = false;
     let own = sdk.publish_egress_declaration(own, None).await.unwrap();
-    assert_eq!(declared(own).await, keeps);
-    assert_eq!(edit(&[], &[&extension], Some(extension.id)).await, keeps);
-    assert_eq!(edit(&[&extension], &[], None).await, keeps);
+    assert!(declared(own).await, "a caller cannot deny it");
+    let gone = sdk
+        .update_egress_destinations(space, vec![origin.id], vec![], None)
+        .await
+        .unwrap();
+    assert!(declared(gone).await, "no recipient's end takes it back");
 }

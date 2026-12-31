@@ -34090,7 +34090,7 @@
   },
   {
     "name": "andon",
-    "description": "Pause, resume or force-close a scope with canonical control data.",
+    "description": "Pause new work or stop work that runs, or lift that again, in a space, of several members or of whoever holds a role now.",
     "inputSchema": {
       "$defs": {
         "AndonControl": {
@@ -34102,7 +34102,7 @@
         },
         "AndonRequest": {
           "additionalProperties": false,
-          "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
+          "description": "Pause new work or stop work that runs, or lift that again, for everybody named or nobody.",
           "properties": {
             "control": {
               "$ref": "#/$defs/AndonControl"
@@ -34111,7 +34111,7 @@
               "type": "boolean"
             },
             "scope": {
-              "$ref": "#/$defs/AndonScope"
+              "$ref": "#/$defs/AndonTarget"
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -34125,28 +34125,17 @@
           ],
           "type": "object"
         },
-        "AndonScope": {
+        "AndonTarget": {
+          "description": "Whom one andon command names. It holds single members: whoever gets the role later is not held.",
           "oneOf": [
             {
-              "enum": [
-                "space"
-              ],
+              "const": "space",
+              "description": "The whole space, whoever joins it later included.",
               "type": "string"
             },
             {
               "additionalProperties": false,
-              "properties": {
-                "thread": {
-                  "$ref": "#/$defs/ThreadId"
-                }
-              },
-              "required": [
-                "thread"
-              ],
-              "type": "object"
-            },
-            {
-              "additionalProperties": false,
+              "description": "One member.",
               "properties": {
                 "principal": {
                   "$ref": "#/$defs/PrincipalId"
@@ -34154,6 +34143,35 @@
               },
               "required": [
                 "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Several members, 256 at most.",
+              "properties": {
+                "principals": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "principals"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Whoever holds this named role now.",
+              "properties": {
+                "role": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "role"
               ],
               "type": "object"
             }
@@ -34166,16 +34184,12 @@
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
-        },
-        "ThreadId": {
-          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.andon/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
+      "description": "Pause new work or stop work that runs, or lift that again, for everybody named or nobody.",
       "properties": {
         "control": {
           "$ref": "#/$defs/AndonControl"
@@ -34184,7 +34198,7 @@
           "type": "boolean"
         },
         "scope": {
-          "$ref": "#/$defs/AndonScope"
+          "$ref": "#/$defs/AndonTarget"
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -34204,7 +34218,7 @@
   },
   {
     "name": "andon_list",
-    "description": "List the andons in force in a space, with each scope's raised controls.",
+    "description": "List the andons in force in a space, with each scope's raised controls, and who got a stopped role later and is not held.",
     "inputSchema": {
       "$defs": {
         "SpaceId": {
