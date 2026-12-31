@@ -810,7 +810,11 @@ fn render(
         list(
             &mut text,
             "woken at most at",
-            policy.wake_ceiling.iter().map(ToString::to_string).collect(),
+            policy
+                .wake_ceiling
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         );
     }
     match &shown.review {
