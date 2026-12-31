@@ -1401,10 +1401,7 @@ impl Inner {
             if committed {
                 self.regressed
                     .store(hold, std::sync::atomic::Ordering::Release);
-            } else if matches!(
-                &result,
-                Err(SdkError::Store(rtk_store::StoreError::CommitUnknown))
-            ) {
+            } else if matches!(&result, Err(SdkError::Store(e)) if e.may_have_committed()) {
                 self.regressed
                     .store(true, std::sync::atomic::Ordering::Release);
             }
@@ -1419,10 +1416,7 @@ impl Inner {
         if committed && let Some(state) = startup_change.get() {
             *self.startup.lock().unwrap_or_else(PoisonError::into_inner) = state;
         } else if startup_change.get().is_some()
-            && matches!(
-                &result,
-                Err(SdkError::Store(rtk_store::StoreError::CommitUnknown))
-            )
+            && matches!(&result, Err(SdkError::Store(e)) if e.may_have_committed())
         {
             // A lost commit reply cannot authorize using a possibly restored ratchet. A new
             // authenticated startup comparison recovers the durable state.

@@ -2221,6 +2221,7 @@ fn journal_error(error: StoreError) -> BrokerError {
         StoreError::Invalid(_)
         | StoreError::Newer(_)
         | StoreError::Forged(_)
+        | StoreError::Medium { sent: false, .. }
         | StoreError::Backend(_) => BrokerError::refused(Outcome::JournalUnavailable),
         other => BrokerError::from(other),
     }

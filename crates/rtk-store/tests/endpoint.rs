@@ -206,3 +206,63 @@ fn inspection_rejects_and_rolls_back_even_a_successful_write() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+/// §2 P8. Who runs the program can repair the disk, and only if the answer names it.
+#[test]
+fn a_fault_of_the_disk_is_named_and_says_what_became_of_the_change() {
+    use rtk_store::Medium;
+    use rtk_types::{HasOutcome, Outcome};
+
+    let store = EndpointStore::in_memory().unwrap();
+    let put = |bytes: i64| {
+        store.with_txn(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO endpoint_kv VALUES (x'01', zeroblob(?1))",
+                [bytes],
+            )
+            .map_err(StoreError::from_sqlite)?;
+            Ok(())
+        })
+    };
+    store
+        .with_txn(|tx| {
+            tx.query_row("PRAGMA max_page_count = 1", [], |_| Ok(()))
+                .map_err(StoreError::from_sqlite)
+        })
+        .unwrap();
+    let full = put(1 << 20).unwrap_err();
+    assert!(
+        matches!(
+            full,
+            StoreError::Medium {
+                fault: Medium::Full,
+                sent: false
+            }
+        ),
+        "{full:?}"
+    );
+    assert_eq!(full.outcome(), Outcome::Failed);
+    let said = full.explanation().unwrap();
+    assert!(said.contains("disk") && said.contains("full") && said.contains("Nothing was changed"));
+    let unsure = StoreError::Medium {
+        fault: Medium::Full,
+        sent: true,
+    };
+    assert_eq!(unsure.outcome(), Outcome::OutcomeUnknown { reason: None });
+    assert!(unsure.may_have_committed());
+
+    let room = tempfile::tempdir().unwrap();
+    let path = room.path().join("endpoint.db");
+    std::fs::write(&path, [7u8; 8192]).unwrap();
+    let damaged = EndpointStore::open(&path).map(|_| ()).unwrap_err();
+    assert!(
+        matches!(
+            damaged,
+            StoreError::Medium {
+                fault: Medium::Damaged,
+                ..
+            }
+        ),
+        "{damaged:?}"
+    );
+}

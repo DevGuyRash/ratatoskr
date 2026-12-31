@@ -609,13 +609,13 @@ fn decode_entry(
     Ok(entry)
 }
 
-fn sqlite_error(_: rusqlite::Error) -> StoreError {
-    StoreError::Unavailable
+fn sqlite_error(error: rusqlite::Error) -> StoreError {
+    journal_failure(crate::sqlite::error(error))
 }
 
 fn journal_failure(error: StoreError) -> StoreError {
     match error {
-        StoreError::Backend(_) => StoreError::Unavailable,
+        StoreError::Backend(_) | StoreError::Medium { .. } => StoreError::Unavailable,
         other => other,
     }
 }

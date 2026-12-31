@@ -312,7 +312,7 @@ impl From<rtk_env::FailpointError> for SdkError {
 
 impl From<rusqlite::Error> for SdkError {
     fn from(error: rusqlite::Error) -> Self {
-        SdkError::Store(rtk_store::StoreError::Backend(error.to_string()))
+        SdkError::Store(rtk_store::StoreError::from_sqlite(error))
     }
 }
 

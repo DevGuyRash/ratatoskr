@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::{Scope, StoreError, StoreResult};
+use crate::{Medium, Scope, StoreError, StoreResult};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
 
@@ -570,9 +570,10 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>, progress: Opti
                 }
                 true
             });
-            let Some(Ok(tx)) =
-                ready.then(|| db.transaction_with_behavior(TransactionBehavior::Immediate))
-            else {
+            let Some(Ok(tx)) = ready.then(|| {
+                db.transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(error)
+            }) else {
                 for queue in queues.values_mut() {
                     for work in queue.drain(..) {
                         (work.abort)();
@@ -652,7 +653,7 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>, progress: Opti
                 if !healthy || rtk_env::failpoint!("sqlite.before_group_commit").is_err() {
                     drop(tx); // No COMMIT was sent.
                     CommitStatus::RolledBack
-                } else if tx.commit().is_err() {
+                } else if tx.commit().map_err(error).is_err() {
                     CommitStatus::Unknown
                 } else {
                     unpublished =
@@ -681,8 +682,49 @@ fn enqueue(
     }
     queues.entry(work.scope).or_default().push_back(work);
 }
+/// The error of a statement. A fault of the disk is also written into the log here: who runs the
+/// program has to hear of it, and most callers answer somebody who cannot repair it.
 pub(crate) fn error(error: rusqlite::Error) -> StoreError {
-    StoreError::Backend(error.to_string())
+    match medium(&error) {
+        Some(fault) => StoreError::Medium { fault, sent: false },
+        None => StoreError::Backend(error.to_string()),
+    }
+}
+
+/// The disk's part in `error`, if it has one.
+fn medium(error: &rusqlite::Error) -> Option<Medium> {
+    use rtk_env::log::Step;
+    use rusqlite::ErrorCode;
+    // The extended code: which operation of the file system failed.
+    let code = error.sqlite_error().map_or(0, |e| e.extended_code.get());
+    let fault = match error.sqlite_error_code()? {
+        ErrorCode::DiskFull => {
+            rtk_env::note!(Error, Step::Storage, "the disk or quota of a database is full", code);
+            Medium::Full
+        }
+        ErrorCode::ReadOnly => {
+            rtk_env::note!(Error, Step::Storage, "a database cannot be written", code);
+            Medium::ReadOnly
+        }
+        ErrorCode::SystemIoFailure => {
+            rtk_env::note!(Error, Step::Storage, "the disk of a database reported a fault", code);
+            Medium::Failing
+        }
+        ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => {
+            rtk_env::note!(Error, Step::Storage, "a database file is damaged", code);
+            Medium::Damaged
+        }
+        _ => return None,
+    };
+    Some(fault)
+}
+
+/// The error of a COMMIT that was sent.
+pub(crate) fn commit_error(error: rusqlite::Error) -> StoreError {
+    match medium(&error) {
+        Some(fault) => StoreError::Medium { fault, sent: true },
+        None => StoreError::CommitUnknown,
+    }
 }
 
 #[cfg(test)]
