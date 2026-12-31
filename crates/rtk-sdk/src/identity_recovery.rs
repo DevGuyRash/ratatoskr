@@ -154,9 +154,19 @@ fn checked(
             .void_codes
             .contains(&signer)
         || crate::first_code::contradicted(ctx, facts)?
-        || crate::first_code::displaced(ctx, facts.principal())?
     {
         return Err(Outcome::NotAdmitted.into());
+    }
+    if crate::first_code::displaced(ctx, facts.principal())? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "recovery waits for the owner to check an unexpected first code"
+        );
+        return Err(SdkError::RecoveryStep {
+            outcome: Outcome::NotAdmitted,
+            reason: "The first recovery code in the identity journal differs from the one made here. Read the device alerts and compare the key with your paper code on a trusted computer. Only if it matches, use `rtk device accept-alerts` and confirm on your separate device. If it differs or no device can confirm, ask your organization to issue a new identity and verify it with your contacts.",
+        });
     }
     if let Some(controllers) = &admission.controllers {
         controllers.named_by(&signer)?;

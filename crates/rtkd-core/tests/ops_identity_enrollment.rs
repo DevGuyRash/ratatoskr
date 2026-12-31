@@ -1451,11 +1451,12 @@ async fn a_daemon_lets_nobody_in_with_a_code_that_came_before_its_own() {
     let refused = a.call::<ops::Enroll>(&admit).await;
     assert!(
         matches!(
-            refused.reply,
+            &refused.reply,
             Reply::Reported {
                 outcome: Outcome::NotAdmitted,
+                reason: Some(reason),
                 ..
-            }
+            } if reason.contains("accept-alerts") && reason.contains("new identity")
         ),
         "{refused:?}"
     );

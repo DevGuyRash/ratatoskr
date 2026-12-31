@@ -1586,6 +1586,53 @@ async fn a_first_code_that_somebody_else_made_is_shown_to_the_person() {
     assert!(journaled.unwrap());
 }
 
+/// A rotation can name the locally generated public key again. That does
+/// not mean the owner has accepted the first signer in this history (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_back_to_the_local_key_does_not_clear_the_first_code_alert() {
+    let mut met = Met::new([9_601]).await;
+    let (key, since) = met.first_device();
+    let local = with_code(&mut met.alice).await;
+    let foreign = other_code(9_602);
+    met.bind(&foreign, &key, since).await;
+    let endpoint = &met.alice.endpoint;
+    endpoint.sync_identity(&met.a).await.unwrap();
+    let rotation = RecoveryKeyRotation {
+        backup_key: None,
+        principal: met.alice.principal,
+        new_key: local.verifying_key(),
+        rotated_at: met
+            .pki
+            .now()
+            .max(since.saturating_add(DurationMs::from_millis(1))),
+        old_key: Some(foreign.verifying_key()),
+    };
+    met.submit(IdentityRecord::DeviceSet(
+        DeviceSetChange::RecoveryRotated {
+            device_signature: key
+                .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            rotation: signed(rotation, &foreign),
+            signer: key.verifying_key(),
+        },
+    ))
+    .await;
+    endpoint.sync_identity(&met.a).await.unwrap();
+    assert_eq!(
+        endpoint.recovery_signer().await.unwrap(),
+        Some(local.verifying_key())
+    );
+    assert!(endpoint.foreign_first_code().await.unwrap().is_some());
+    assert!(endpoint.unsaved_recovery_code().await.unwrap().is_none());
+    assert!(endpoint.prepare_recovery_handoff().await.unwrap().is_none());
+    assert!(
+        !endpoint
+            .replace_unreleased_code(&met.a, other_code(9_603).verifying_key(), None)
+            .await
+            .unwrap()
+    );
+}
+
 /// §4.6: somebody recovers with the code of theirs that Alice's journal goes by, while her computer
 /// keeps the one it made. The others take the device on. She sees the recovery all the same, and her
 /// objection counts for them.
