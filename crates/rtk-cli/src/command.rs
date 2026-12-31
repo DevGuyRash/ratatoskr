@@ -1145,7 +1145,8 @@ pub struct OpenArgs {
     pub passphrase_stdin: bool,
 }
 
-#[derive(Args, Debug)]
+// Without `Debug`: the URL has the drop box's key (§17.5).
+#[derive(Args)]
 pub struct LinkPostArgs {
     /// The drop box's URL with its key. The deposit is read from stdin and sealed here to the
     /// box's receiver, so a secret reaches the receiver's custodian and nobody before it.
