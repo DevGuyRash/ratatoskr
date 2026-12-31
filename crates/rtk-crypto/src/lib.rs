@@ -119,6 +119,49 @@ pub use stream::{
 pub use webauthn::{PasskeyOptions, PasskeyRegistration, WebAuthnRelyingParty};
 pub use x25519::{X25519Public, X25519Secret};
 
+/// PKCS#1 public key used for OIDC (§4.2, RFC 7518 §6.3.1).
+#[cfg(feature = "oidc")]
+#[derive(der::Sequence)]
+struct OidcKey<'a> {
+    modulus: der::asn1::UintRef<'a>,
+    exponent: der::asn1::UintRef<'a>,
+}
+
+/// Read the unsigned RSA components of an operator's RS256 public key.
+#[cfg(feature = "oidc")]
+pub fn oidc_key_parts(key: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
+    use der::Decode;
+    let public = OidcKey::from_der(key).map_err(|_| CryptoError::InvalidKey)?;
+    let n = public.modulus.as_bytes();
+    let e = public.exponent.as_bytes();
+    if !(256..=1024).contains(&n.len())
+        || (n.len() == 256 && n[0] < 128)
+        || !n.last().is_some_and(|b| b & 1 == 1)
+        || !(1..=5).contains(&e.len())
+        || e == [1]
+        || !e.last().is_some_and(|b| b & 1 == 1)
+    {
+        return Err(CryptoError::InvalidKey);
+    }
+    Ok((n, e))
+}
+
+/// Encode the minimal unsigned integers of an OIDC JWK for the RS256 verifier.
+#[cfg(feature = "oidc")]
+pub fn oidc_public_key(n: &[u8], e: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    use der::Encode;
+    let key = OidcKey {
+        modulus: der::asn1::UintRef::new(n).map_err(|_| CryptoError::InvalidKey)?,
+        exponent: der::asn1::UintRef::new(e).map_err(|_| CryptoError::InvalidKey)?,
+    }
+    .to_der()
+    .map_err(|_| CryptoError::InvalidKey)?;
+    if oidc_key_parts(&key)? != (n, e) {
+        return Err(CryptoError::InvalidKey);
+    }
+    Ok(key)
+}
+
 /// Verify the RS256 signing input of an OIDC ID token (PRD §4.2) with the
 /// provider's pinned PKCS#1 DER public key and the TLS provider's verifier.
 #[cfg(feature = "oidc")]

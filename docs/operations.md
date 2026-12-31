@@ -290,7 +290,7 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --oidc
 
 Open the printed address in a browser on that computer. Check that you recognize your organization's sign-in page before entering anything. Never forward this URL. Return to the terminal, read which keys you are about to make, confirm, then use the local passkey page as described above. Write down the recovery code. Sign-in creates a new identity each time you enroll a first device. For a second device or a lost one, use linking or recovery.
 
-An agent on another computer connected to the same organization can start this for you through the daemon's `enroll` operation. This requires a connection file on that computer and is unavailable on the operator’s own installation. The agent receives a signed `handover`, instructions and the same privacy notice you see before the address. Save just the handover in a file named `start` on your own connected computer and add `--handover start` to the command above. You still sign in and confirm there. The agent never needs the URL, a code or your passkey.
+An agent on the operator’s installation or another computer connected to the same organization can start this through the daemon's `enroll` operation. The installation needs the server connection file. The agent receives a signed `handover`, instructions and the same privacy notice you see before the address. Save just the handover in a file named `start` on your own connected computer and add `--handover start` to the command above. You still sign in and confirm there. The agent never needs the URL, a code or your passkey.
 
 ```sh
 rtk --start-daemon enroll --args '{"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}'
@@ -300,7 +300,7 @@ Each start lasts ten minutes and works once. Restarting the operator daemon inva
 
 **Operator setup.** Register a dedicated public native client for authorization code flow with S256 PKCE, an IPv4 loopback redirect `http://127.0.0.1:PORT/oidc` with a dynamically assigned port, and RS256 ID tokens. The provider must honor `prompt=login` and `max_age=0` and include `auth_time` in the token. The authority checks that both authentication and token issuance occurred since this enrollment started, allowing 60 seconds of clock skew. The same tolerance applies to a future `nbf`. Expiration is strict. Restrict access to eligible members at the provider. Everyone who can sign in for this client can enroll, including someone expelled from Ratatoskr if you leave them eligible. Remove access there before expelling them here. Changing provider access alone leaves existing devices enrolled.
 
-Put the following public settings in `operator/oidc.json` inside the server directory, readable by the operator daemon. Use the exact issuer and HTTPS endpoints from the provider, without queries or fragments. Replace the example key with the provider's signing public key in base64 PKCS#1 DER form. Update it on rotation. Removing the file disables new sign-ins. The daemon reads it on each request.
+Put the following public settings in `operator/oidc.json` inside the server directory, readable by the operator daemon. Use the exact issuer and HTTPS endpoints from the provider, without queries or fragments. Set `jwks_uri` from the provider’s metadata. The authority reads the current signing keys over HTTPS on each finish. For a private provider put its route and CA in the operator’s `oidc-route.json` using the same format as the token route below. Alternatively replace `jwks_uri` with `rs256` containing a single base64 PKCS#1 DER public key and update it manually on rotation. Invalid settings return `malformed`. Removing the file disables new sign-ins. The daemon reads it on each request.
 
 ```json
 {
@@ -308,7 +308,7 @@ Put the following public settings in `operator/oidc.json` inside the server dire
   "authorization_endpoint": "https://login.example.org/authorize",
   "token_endpoint": "https://login.example.org/token",
   "client_id": "members",
-  "rs256": "REPLACE_WITH_PUBLIC_KEY"
+  "jwks_uri": "https://login.example.org/keys"
 }
 ```
 

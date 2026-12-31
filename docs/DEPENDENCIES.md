@@ -383,7 +383,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 ### `der`
 
 - **Version · license:** 0.7.10 · `Apache-2.0 OR MIT` (existing lockfile version, beneath the `elliptic-curve` family).
-- **Why:** the decoding traits `cms` and `x509-cert` are written in, and the RSA modulus size check of the §4.11 allowed list. The 0.7 line is the one those crates use.
+- **Why:** the decoding traits `cms` and `x509-cert` are written in, and the RSA modulus size check of the §4.11 allowed list. The 0.7 line is the one those crates use. The OIDC feature also uses it to convert RSA JWK public components into PKCS#1 for the existing verifier.
 - **Alternatives considered:** `x509-parser` (already adopted for certificates in `rtk-net`, but reads no CMS).
 - **Attack surface:** as `cms`; `#![forbid(unsafe_code)]`; RustCrypto organization.
 - **Features:** `default-features = false`; `alloc`, `derive`, `oid`, `std`.

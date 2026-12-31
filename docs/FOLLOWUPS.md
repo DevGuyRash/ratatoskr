@@ -186,7 +186,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 - **A founder with an offline root** (§4.1) needs that machine and its [removable key directory](operations.md#keep-a-founders-root-offline) for the annual online key change. Commands for replacing the root itself or signing partner lists still require a locally held root. Earlier backups can still contain the original private key. A server keeps the last 32 authority certificates, including the current one, to recognize returning devices.
 
-- **Organization sign-in** (PRD §4.2). An agent on the operator's own installation cannot start a handover. A malformed `oidc.json` looks like an absent file and gives the operator no diagnostic. Only one provider signing key is accepted, so rotation can interrupt sign-ins until the operator updates the file.
 
 - **A founded broker cannot replace its own signing and log keys.** Giving the organization another root does not replace the broker keys kept on the same machine.
 - **Backups past one frame** (`MAX_ENCRYPTED_BACKUP` in `rtk-authority`). A backup at the authority crosses the local connection in one piece, so 960 KiB is the limit. More needs an upload in chunks. The authority retires each old journal key on replacement or removal. Snapshots that include the old key can still open the record. The passkey change journey uses a software authenticator. PIN, touch and swapping physical keys remain to be checked.

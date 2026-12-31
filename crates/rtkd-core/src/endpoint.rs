@@ -1445,6 +1445,24 @@ impl EndpointRuntime {
     pub(crate) fn enrolls_as(&self) -> &EnrollAs {
         &self.enrolls_as
     }
+    /// Only for requesting a public sign-in handover. An operator or one of
+    /// its agents can use the installation's route without enrolling itself.
+    pub(crate) fn sign_in_route(&self) -> Result<Self> {
+        let mut runtime = self.clone();
+        if runtime.enrollment.is_none() {
+            let provision = load_remote_provision(&self.route_dir)?
+                .ok_or_else(|| Error::absent("organization sign-in needs a server connection"))?;
+            if provision.broker != self.agent_trust()?.broker || provision.anchor.root != self.root
+            {
+                return Err(Error::denied(
+                    "sign-in server does not match installation trust",
+                ));
+            }
+            runtime.enrollment = Some(Arc::new(provision));
+        }
+        Ok(runtime)
+    }
+
     pub(crate) fn enrollment(&self) -> Result<&RemoteBrokerProvision> {
         self.enrollment.as_deref().ok_or_else(|| {
             Error::refused(
