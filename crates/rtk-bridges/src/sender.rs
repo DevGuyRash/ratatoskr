@@ -592,6 +592,7 @@ impl<T: PlatformTransport> Sender<T> {
             self.carrier,
             flight.request,
             flight.source,
+            crate::outbound::Part::Copy,
         )
         .await;
         if matches!(settled, Err(Error(Outcome::DurablyQueued))) {

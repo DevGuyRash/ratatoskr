@@ -941,6 +941,11 @@ impl<T: PlatformTransport> Bridge<T> {
             self.carrier,
             flight.request,
             flight.message,
+            if flight.deletion {
+                crate::outbound::Part::Deletion
+            } else {
+                crate::outbound::Part::Copy
+            },
         )
         .await?
         else {

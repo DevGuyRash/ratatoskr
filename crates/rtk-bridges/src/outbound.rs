@@ -252,6 +252,17 @@ impl Phone {
         matches!(self, Self::Reject { .. } | Self::Hangup { .. })
     }
 }
+/// Which effect about a message this is (PRD §10.3, §10.6). The copy of a message, the request to
+/// delete it, the bridge's own statement about it and each command to a telephone are effects of
+/// their own. Under one identity, a decision about the first would be refused as soon as the next
+/// was attempted.
+#[derive(Clone, Copy)]
+pub(crate) enum Part<'a> {
+    Copy,
+    Deletion,
+    Statement,
+    Phone(&'a Phone),
+}
 /// The Discord channel a message was posted in, where it is not the attachment's first.
 pub(crate) fn posted_in(
     registration: rtk_types::RegistrationId,
@@ -531,20 +542,29 @@ impl Delivery {
     /// The message reference inside the SDK's outbound identity: the message itself, or a
     /// digest-derived reference in the carrier space, which must contain the identity's space.
     fn identity(&self) -> MessageRef {
-        Self::carried_identity(self.message, self.request_space())
+        let part = match &self.body {
+            Body::Delete { .. } => Part::Deletion,
+            Body::Direct { .. } => Part::Statement,
+            Body::Phone(phone) => Part::Phone(phone),
+            Body::Notice(_) | Body::Post { .. } | Body::Mms { .. } | Body::Mail(_) => Part::Copy,
+        };
+        Self::carried_identity(self.message, part, self.request_space())
     }
 
-    fn carried_identity(message: MessageRef, carrier: SpaceId) -> MessageRef {
-        if message.space == carrier {
-            message
-        } else {
-            MessageRef {
-                space: carrier,
-                seq: rtk_types::Seq(0),
-                header_digest: rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(
-                    &rtk_codec::to_vec(&("rtk-bridges.carried", message)).unwrap_or_default(),
-                )),
-            }
+    fn carried_identity(message: MessageRef, part: Part<'_>, carrier: SpaceId) -> MessageRef {
+        let named = match part {
+            Part::Copy if message.space == carrier => return message,
+            Part::Copy => rtk_codec::to_vec(&("rtk-bridges.carried", message)),
+            Part::Deletion => rtk_codec::to_vec(&("rtk-bridges.deletion", message)),
+            Part::Statement => rtk_codec::to_vec(&("rtk-bridges.statement", message)),
+            Part::Phone(phone) => rtk_codec::to_vec(&("rtk-bridges.phone", message, phone)),
+        };
+        MessageRef {
+            space: carrier,
+            seq: rtk_types::Seq(0),
+            header_digest: rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(
+                &named.unwrap_or_default(),
+            )),
         }
     }
 
@@ -557,6 +577,7 @@ impl Delivery {
         carrier: SpaceId,
         request: RequestId,
         source: MessageRef,
+        part: Part<'_>,
     ) -> Result<Option<rtk_sdk::EffectStanding>> {
         let config = registration.config();
         if source.space != config.space {
@@ -565,7 +586,7 @@ impl Delivery {
         let event = rtk_sdk::OutboundEvent {
             registration: config.id,
             generation: config.generation,
-            message: Self::carried_identity(source, carrier),
+            message: Self::carried_identity(source, part, carrier),
         };
         let settled = runner
             .settled_outbound(client, event, request)

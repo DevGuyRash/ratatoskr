@@ -928,6 +928,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     self.carrier,
                     request,
                     about,
+                    crate::outbound::Part::Statement,
                 )
                 .await?
                 {

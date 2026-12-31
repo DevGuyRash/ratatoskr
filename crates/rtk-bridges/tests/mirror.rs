@@ -312,6 +312,34 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     s.opts_in(&s.alice, &s.a).await;
     let message = s.says(&s.alice, &s.a, "short-lived thought").await;
     assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
+    // §10.6: the copy, its deletion and the bridge's own words about the message are three effects.
+    // Under one identity a decision about the first is refused once the next was attempted.
+    {
+        use rtk_bridges::outbound::Delivery;
+        let request = rtk_types::RequestId::from_bytes([9; 16]);
+        let now = rtk_env::Clock::now(&clock);
+        let config = registration.config();
+        let copy =
+            rtk_delivery::outbound_event_id(config.id, message, request, config.generation).unwrap();
+        let deletion = Delivery::burn_delete(&registration, message, now)
+            .await
+            .unwrap()
+            .event_id(request)
+            .unwrap();
+        let words = Delivery::direct(&registration, message, "U1", "about it", now)
+            .unwrap()
+            .event_id(request)
+            .unwrap();
+        assert_eq!(BTreeSet::from([copy, deletion, words]).len(), 3);
+        let again = Delivery::burn_delete(&registration, message, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            again.event_id(rtk_types::RequestId::from_bytes([10; 16])),
+            Ok(deletion),
+            "a repeated deletion is the same effect"
+        );
+    }
     let request = s.alice.endpoint.request_burn(message).await.unwrap();
     s.a.burn(request).await.unwrap();
     sdk::eventually(&s.member.endpoint, || async {
