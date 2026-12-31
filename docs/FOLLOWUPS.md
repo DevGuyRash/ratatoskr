@@ -180,7 +180,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A start reads both journals from their first entry,** one object at a time, because an entry's key names its hash. Tens of thousands of entries make every start slow. Listing the bucket would allow parallel reads.
 - **A missing key log and an unavailable journal together** can still prevent admission. The broker needs the current device list to rule out a removal. It retries the missing history a second after each failed rebuild. A verified local copy needs no further object read after the broker takes its generation.
 - **Fewer disk syncs** (`feat/w2-firstuse-syncs`) are written and not merged. On a fast disk they brought nothing: `rtk up` 1365 against 1369 ms, `rtk send` 24 against 25. Nobody measured a slow disk.
-- **After a restore the audit log skips new messages** until their numbers pass those it had recorded.
 - **The duration of a witness cycle at thousands of scopes** has not been measured on a live object store. The broker checks up to 16 heads concurrently and shares the results with audit collection. Each head and its rollback check still require separate object reads. A slow cycle can exceed a minute.
 - **Moving a space between databases** was shown through crashes, not through a restore.
 - **Attachments whose uploader is gone.** The device that uploaded one deletes it at the broker when its message burns, or a member with `burn` does. If neither comes back, the ciphertext stays, because the broker cannot tell which message it belongs to.

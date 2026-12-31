@@ -48,6 +48,7 @@ on_both! {
     an_entry_that_no_reader_can_read_is_not_journaled => unreadable;
     an_unavailable_journal_refuses_e2_e3_and_allows_cursor_reads => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
+    the_audit_log_goes_on_with_the_new_messages_of_a_restored_primary => audit_after_restore;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
     a_forged_key_transparency_record_is_refused_and_admits_nobody => kt_record_forged;
     a_log_restored_with_its_own_journal_is_not_served_as_the_current_one => kt_restored_locally;
@@ -2719,6 +2720,61 @@ async fn restore_stays_open(env: Env) {
         assert_eq!(process.mode, "FailClosed", "started with {restored}");
         process.stop().await;
     }
+}
+
+/// The audit log lies apart from the primary and is not put back with it (§9.3, §19). The restored
+/// primary gives new messages the numbers that lost ones had, and each of them is still recorded.
+async fn audit_after_restore(env: Env) {
+    use rtk_retention::audit::{AuditKind, AuditLog, AuditSubject};
+    let alice = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let space = create_space(&mut client).await;
+    let scope = Scope::Space(space);
+    let kept = send_text(&mut client, space, 0, b"in the backup").await;
+    broker.running.audit_records(scope).await.unwrap();
+    client.close().await;
+    broker.stop().await;
+    let older = older_primary(&env).await;
+
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let mut lost = Vec::new();
+    for body in [b"lost one", b"lost two"] {
+        lost.push(send_text(&mut client, space, 0, body).await);
+    }
+    let recorded = broker.running.audit_records(scope).await.unwrap();
+    client.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&older, env.seed, Start::default(), None)
+        .await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let new = send_text(&mut client, space, 0, b"after the restore").await;
+    assert_eq!(
+        new.annotation.statement.seq, lost[0].annotation.statement.seq,
+        "the restored primary gives the number again"
+    );
+    let records = broker.running.audit_records(scope).await.unwrap();
+    assert!(records.starts_with(&recorded), "nothing recorded changes");
+    let mut chain = AuditLog::new(scope);
+    let sent: Vec<_> = records
+        .into_iter()
+        .map(|record| chain.apply(&record, &broker.key).unwrap())
+        .filter_map(|event| match (event.kind, event.subject) {
+            (AuditKind::Sent, AuditSubject::Message(target)) => Some(target.seq),
+            _ => None,
+        })
+        .collect();
+    let seq = |accepted: &rtk_proto::SendAccepted| accepted.annotation.statement.seq;
+    // Once each, whether they are still there or not, and the new one behind them.
+    assert!(
+        sent.ends_with(&[seq(&kept), seq(&lost[0]), seq(&lost[1]), seq(&new)]),
+        "{sent:?}"
+    );
+    client.close().await;
+    broker.stop().await;
 }
 
 /// The KT log is no more than a projection of its journaled publications (§19): an older copy of

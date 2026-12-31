@@ -477,6 +477,49 @@ where
     .await
 }
 
+/// How far one scope was collected: the next journal entry, message and observation.
+type Collected = [u64; 3];
+
+/// Where this broker keeps [`Collected`] for `scope` in the primary, beside what it collects.
+fn collected_key(broker: rtk_proto::BrokerId, scope: Scope) -> BrokerResult<rtk_proto::DedupKey> {
+    Ok(crate::wire::state_key(
+        "audit-collected",
+        &crate::wire::encode(&(broker, scope))?,
+    ))
+}
+
+/// How far each of `heads`' scopes was collected, as the primary knows it. The audit database lies
+/// apart from the primary (§9.3) and can be further than one that was put back from a backup, and
+/// that one numbers new messages from where the backup ends. So a collection goes on from the
+/// earlier of the two. What it meets again has the source that it had.
+async fn collected<P, J>(
+    shared: &crate::context::Shared<P, J>,
+    heads: &[JournalHead],
+) -> BrokerResult<std::collections::BTreeMap<Scope, Collected>>
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    let mut found = std::collections::BTreeMap::new();
+    for batch in heads.chunks(1_000) {
+        let keys = batch
+            .iter()
+            .map(|head| collected_key(shared.broker_id(), head.scope))
+            .collect::<BrokerResult<Vec<_>>>()?;
+        let values = shared
+            .journals
+            .primary
+            .states(rtk_store::JournalKind::Authority, Scope::Deployment, &keys)
+            .await?;
+        for (head, value) in batch.iter().zip(values) {
+            if let Some(bytes) = value {
+                found.insert(head.scope, crate::wire::decode(&bytes)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Replayable source collector: journal/message identities survive restart, and a burn proof
 /// supplies the retained header if the ciphertext disappeared before the next collection.
 pub(crate) async fn collect<P, J>(
@@ -489,14 +532,18 @@ where
     use rtk_retention::audit::{AuditKind as K, AuditSubject as S};
     // Shutdown can discard a page in preparation, but waits for a submitted commit.
     let heads = crate::witnessing::heads(shared, &shared.journals.authority).await?;
+    let known = collected(shared, &heads).await?;
     for head in &heads {
         let scope = head.scope;
         shared.check_running()?;
+        let before = known.get(&scope).copied().unwrap_or([1; 3]);
+        let mut reached = before;
         let audit = shared.audit.clone();
         let mut from = crate::space::run_compute(shared, move || {
             audit.collection_cursor(scope, Stream::Authority)
         })
-        .await?;
+        .await?
+        .min(before[0]);
         // Stop at the captured head. An idle scope needs no second remote
         // lookup, and an active one cannot keep extending the cycle.
         while from <= head.position {
@@ -555,7 +602,7 @@ where
                             events.push(SourceEvent {
                                 source: rtk_proto::tagged_digest(
                                     "ratatoskr.audit.sent",
-                                    &(notice.space, notice.seq),
+                                    &proof.1.statement.message_ref(),
                                 )?,
                                 event: AuditEvent {
                                     kind: K::Sent,
@@ -709,13 +756,15 @@ where
             }
             commit_page(shared, scope, events, Stream::Authority, from).await?;
         }
+        reached[0] = from;
         if let Scope::Space(space) = scope {
             let audit = shared.audit.clone();
             let mut from = rtk_types::Seq(
                 crate::space::run_compute(shared, move || {
                     audit.collection_cursor(scope, Stream::Messages)
                 })
-                .await?,
+                .await?
+                .min(before[1]),
             );
             loop {
                 shared.check_running()?;
@@ -745,10 +794,7 @@ where
                             header_digest: message.digest()?,
                         };
                         events.push(SourceEvent {
-                            source: rtk_proto::tagged_digest(
-                                "ratatoskr.audit.sent",
-                                &(space, item.seq),
-                            )?,
+                            source: rtk_proto::tagged_digest("ratatoskr.audit.sent", &target)?,
                             event: AuditEvent {
                                 kind: K::Sent,
                                 subject: S::Message(target),
@@ -778,11 +824,13 @@ where
                 }
                 commit_page(shared, scope, events, Stream::Messages, from.0).await?;
             }
+            reached[1] = from.0;
             let audit = shared.audit.clone();
             let mut next = crate::space::run_compute(shared, move || {
                 audit.collection_cursor(scope, Stream::Observations)
             })
-            .await?;
+            .await?
+            .min(before[2]);
             loop {
                 let mut events = Vec::new();
                 for _ in 0..128 {
@@ -805,6 +853,21 @@ where
                 }
                 commit_page(shared, scope, events, Stream::Observations, next).await?;
             }
+            reached[2] = next;
+        }
+        if reached != before {
+            use rtk_store::ApplyTxn;
+            let mut tx = shared
+                .journals
+                .primary
+                .begin_apply(rtk_store::JournalKind::Authority, Scope::Deployment, None)
+                .await?;
+            tx.put(
+                collected_key(shared.broker_id(), scope)?,
+                crate::wire::encode(&reached)?,
+            )
+            .await?;
+            tx.commit().await?;
         }
     }
     Ok(heads)
