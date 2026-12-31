@@ -276,7 +276,7 @@ pub(super) async fn run(
         )?)
     };
     let (link, code) = ids
-        .challenge(incoming.account.clone(), p(1), now, rng)
+        .challenge(incoming.account.clone(), Default::default(), p(1), now, rng)
         .await?;
     ids.confirm_link(
         link.id,

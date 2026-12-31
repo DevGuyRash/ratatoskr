@@ -620,6 +620,8 @@ impl<T: PlatformTransport> Bridge<T> {
             let ended = self.endpoint.end_invitations(space, invitee).await;
             ended.map_err(mapped)?;
         }
+        rtk_env::failpoint!("bridge.pair.given_up")
+            .map_err(|_| Error(Outcome::JournalUnavailable))?;
         self.pair_unreachable(pair).await
     }
 
