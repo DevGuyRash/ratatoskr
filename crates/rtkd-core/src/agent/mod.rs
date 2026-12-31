@@ -33,6 +33,7 @@ use rtk_adapters::activation::{
 };
 use rtk_adapters::briefing::{Occasion, RUN_LIMIT};
 use rtk_api::dto;
+#[cfg(unix)]
 use rtk_env::log::{Step, note};
 use rtk_sdk::{ActivationEnd, WokenMessage};
 use rtk_types::{
