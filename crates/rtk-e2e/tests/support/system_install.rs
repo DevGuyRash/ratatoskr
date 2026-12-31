@@ -1547,12 +1547,41 @@ async fn custody(world: &World, report: &mut Report) {
     );
     use_once();
 
-    // Lose the custodian, including its keys. Keep the service stopped until adoption.
+    // Only the administrator ends the custodian, and only with the word for it (§7.7). A new one
+    // starts empty and with keys of its own. The service it works for waits until adoption.
     let unit = "rtkd-custodian.service";
-    systemctl(&["stop", "rtkd-run.service", unit]);
-    fs::remove_dir_all(Service::Endpoint.custodian_state().join("custodian")).unwrap();
-    systemctl(&["reset-failed", unit, "rtkd-run.service"]);
-    systemctl(&["start", unit]);
+    let renew = |user, more: &[&str]| {
+        run(as_user(user, "/opt/ratatoskr/rtkd")
+            .args(["recovery", "new-custodian", "--service", "endpoint"])
+            .args(more))
+    };
+    assert!(
+        renew(OPERATOR, &["--discard-secrets"])
+            .2
+            .contains("policy-denied")
+    );
+    let old = pid(unit);
+    let named = |answer: &str| {
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        let secrets = answer["secrets"].as_array().unwrap();
+        assert!(
+            secrets.iter().any(|held| held["handle"] == json!(handle)),
+            "{answer}"
+        );
+    };
+    let (status, answer, error) = renew(0, &[]);
+    assert!(status.success(), "{error}");
+    named(&answer);
+    assert_eq!(pid(unit), old);
+    use_once();
+    systemctl(&["stop", "rtkd-run.service"]);
+    let (status, answer, error) = renew(0, &["--discard-secrets"]);
+    assert!(status.success(), "{error}");
+    named(&answer);
+    eventually("a new custodian", || {
+        let now = pid(unit);
+        (now != old && now != "0").then_some(()).ok_or(now)
+    });
     fs::write(key, [0; 32]).unwrap();
     let (status, _, error) = restore(0);
     assert!(

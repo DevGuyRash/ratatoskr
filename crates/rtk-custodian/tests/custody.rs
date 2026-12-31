@@ -2188,6 +2188,51 @@ async fn a_custodian_stopped_for_a_restore_takes_no_secret_until_it_resumes() {
     );
 }
 
+/// §7.7: a custodian that must not go on ends with everything in it, and names it. Unlike a restore
+/// this also ends one that holds a secret or halted before. Nothing is taken after it.
+#[tokio::test]
+async fn a_custodian_that_makes_room_for_another_names_what_it_held() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let value = bearer();
+    let imported = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        None,
+        env.now(),
+    );
+    let context = creator.context();
+    let put = || {
+        custodian.put(
+            &context,
+            creator.request(&imported, IngestOrigin::Import, key, value.len(), env.now()),
+            Zeroizing::new(value.clone()),
+        )
+    };
+    assert!(custodian.held().await.is_empty());
+    assert!(matches!(
+        put().await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let held = custodian.held().await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].handle, imported.handle);
+    assert_eq!(held[0].creator, imported.creator);
+    // Naming it ended nothing: the custodian still answers for itself.
+    assert_eq!(custodian.halted().await, None);
+    assert_eq!(custodian.stop_for_successor().await, held);
+    assert_eq!(
+        put().await,
+        IngestAnswer::Refused(Outcome::TargetUnavailable)
+    );
+    // One that halted still says what ends with it.
+    assert_eq!(custodian.stop_for_successor().await, held);
+}
+
 /// SEC-7.11-BACKUP (§7.9 "Endpoint backups", §7.11 "Backups"): a custody backup holds the keys
 /// and the held secrets, sealed to the recovery key, on opt-in only; a secret with a partitioned
 /// budget slice is never in it. A new custodian on another host that adopts it is the same

@@ -243,6 +243,20 @@ enum RecoveryStep {
         #[arg(long)]
         key_file: PathBuf,
     },
+    /// Have a custodian with new keys take the place of one that signed two uses of the same
+    /// place, or whose state somebody else has (PRD §7.7). Its secrets end with it. Without
+    /// `--discard-secrets` this only shows them.
+    NewCustodian {
+        /// The state directory of a user installation. Stop its daemon first.
+        #[arg(long, required_unless_present = "service")]
+        state_dir: Option<PathBuf>,
+        /// An installed service, as administrator. Leave it running.
+        #[arg(long, conflicts_with = "state_dir")]
+        service: Option<String>,
+        /// End the old custodian and every secret in it.
+        #[arg(long)]
+        discard_secrets: bool,
+    },
     /// Type the code to unwrap the key of one backup, which `rtk backup restore --key-file` or
     /// `rtk secret restore --key-file` takes. It is the code that was in force when the backup was
     /// made, and it may have been replaced since.
@@ -1480,6 +1494,11 @@ fn execute(cli: Cli) -> Result<()> {
                     )
                     .await
                 }
+                RecoveryStep::NewCustodian {
+                    state_dir,
+                    service,
+                    discard_secrets,
+                } => new_custodian(state_dir, service, discard_secrets).await,
                 RecoveryStep::OpenBackup { backup, key_file } => {
                     rtkd_core::recovery::open_backup(&backup, &key_file).await
                 }
@@ -2521,6 +2540,34 @@ fn install(args: InstallArgs) -> Result<()> {
         "system service installation on this platform",
     ))
 }
+#[cfg(any(unix, windows))]
+async fn new_custodian(
+    state_dir: Option<PathBuf>,
+    service: Option<String>,
+    discard: bool,
+) -> Result<()> {
+    if let Some(state) = state_dir {
+        return rtkd_core::custody::succeed(&state, discard).await;
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    if let Some(service) = service {
+        return rtkd_core::custody::succeed_installed(Service::parse(&service)?, discard).await;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
+    let _ = service;
+    Err(Error::absent("installed services on this system"))
+}
+
 #[cfg(feature = "remote-custodian")]
 async fn remote_custodian(step: RemoteStep) -> Result<()> {
     use rtkd_core::custody::remote_host;

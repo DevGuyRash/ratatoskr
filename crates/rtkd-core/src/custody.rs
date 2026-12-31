@@ -39,6 +39,7 @@ mod service;
     windows
 ))]
 pub(crate) use administration::{pin_recovery, restore_installed};
+mod successor;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -53,6 +54,14 @@ pub use service::gateway_service;
     windows
 ))]
 pub use service::{ServicePeer, run_service};
+pub use successor::succeed;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+pub use successor::succeed_installed;
 #[cfg(feature = "remote-custodian")]
 pub mod remote_host;
 use std::{
@@ -314,7 +323,14 @@ impl Restores {
             custodian.resume_without_restore().await;
             return IngestAnswer::Refused(error.outcome());
         }
-        // The answer goes out before the custodian restarts and adopts the restored identity.
+        self.restart_soon();
+        IngestAnswer::Restored {
+            custodian: restored.custodian(),
+        }
+    }
+
+    /// Restart the custodian once the answer to this request went out.
+    fn restart_soon(&self) {
         let restart = self.restart.clone();
         self.sessions.spawn(async move {
             tokio::select! {
@@ -323,9 +339,6 @@ impl Restores {
             }
             restart.cancel();
         });
-        IngestAnswer::Restored {
-            custodian: restored.custodian(),
-        }
     }
 }
 
@@ -1987,6 +2000,15 @@ struct Opened {
 /// Open the custodian whose state is in `state`. `conformance` states what this installation's
 /// construction earns, given the digest of the running executable. `installed` is the T-CELL of a
 /// system install. `restart` ends the role, for a restore the next start adopts.
+/// The store of the custodian in `directory`: its own file, or the database it was given.
+fn store_of(provision: Option<&NetworkProvision>, directory: &Path) -> Result<StoreConfig> {
+    Ok(provision
+        .map(NetworkProvision::store)
+        .transpose()?
+        .flatten()
+        .unwrap_or_else(|| StoreConfig::Sqlite(directory.join("custodian.db"))))
+}
+
 async fn open_role(
     state: &Path,
     installed: Option<CellBackend>,
@@ -1996,6 +2018,8 @@ async fn open_role(
 ) -> Result<Opened> {
     let provision = network_provision(state)?;
     let directory = state.join("custodian");
+    let store = store_of(provision.as_ref(), &directory)?;
+    successor::begin(&store, &directory).await?;
     let compute = pool()?;
     let store_directory = directory.clone();
     // An installed custodian's account on Windows has its own data protection (§17.5).
@@ -2025,12 +2049,6 @@ async fn open_role(
             rtk_net::tls::TrustRoots::Public,
         ),
     };
-    let store = provision
-        .as_ref()
-        .map(NetworkProvision::store)
-        .transpose()?
-        .flatten()
-        .unwrap_or_else(|| StoreConfig::Sqlite(directory.join("custodian.db")));
     let conformance = conformance(build_digest);
     let replaceable = installed.is_none();
     let custodian = open_custodian(
