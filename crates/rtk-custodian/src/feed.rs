@@ -173,18 +173,28 @@ impl Custodian {
         key: VerifyingKey,
         history: &[rtk_broker::ServerKeyRotation],
     ) -> Result<()> {
+        self.follow_history(key, history).await?;
+        self.pin_feed(key)
+    }
+
+    /// Take the signed changes that lead to `key`, this organization's server or a partner's, from
+    /// a file or list that the installation trusts. At process setup only.
+    pub async fn follow_history(
+        &self,
+        key: VerifyingKey,
+        history: &[rtk_broker::ServerKeyRotation],
+    ) -> Result<()> {
         if history.is_empty() {
-            return self.pin_feed(key);
+            return Ok(());
         }
-        let history = history.to_vec();
-        let steps = history.clone();
+        let steps = history.to_vec();
+        let history = steps.clone();
         self.compute(move || {
             rtk_broker::ServerKeyRotation::predecessors(key, None, history.iter())
         })
         .await?
         .map_err(|_| Error::new(Outcome::SignatureInvalid, "server rotation history"))?;
-        self.adopt_keys(&steps).await?;
-        self.pin_feed(key)
+        self.adopt_keys(&steps).await
     }
 
     /// Pin at process setup only. There is no gate request for changing trust.

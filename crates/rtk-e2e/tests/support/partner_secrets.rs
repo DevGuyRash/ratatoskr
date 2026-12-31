@@ -170,15 +170,23 @@ async fn journey(carry: bool) {
         .b_pki
         .connection(world.bobs().addr, world.env.ca.cert_der().to_vec());
     let [other_list, list] = world.partners();
-    assert!(rtkd_core::partners::pin_custodian(&holder, &home.broker, other_list).is_err());
+    assert!(
+        rtkd_core::partners::pin_custodian(&holder, &home.broker, other_list)
+            .await
+            .is_err()
+    );
     let unsigned_change = Signed::sign(list.statement.clone(), &world.a_pki.root).unwrap();
-    assert!(rtkd_core::partners::pin_custodian(&holder, &home.broker, unsigned_change).is_err());
+    assert!(
+        rtkd_core::partners::pin_custodian(&holder, &home.broker, unsigned_change)
+            .await
+            .is_err()
+    );
     // Its list is dated an hour ahead when it starts. The right one, installed meanwhile, counts.
     let mut ahead = list.statement.clone();
     ahead.issued_at = rtk_env::Clock::now(&rtk_env::SystemClock)
         .saturating_add(rtk_types::DurationMs::from_mins(65));
     let ahead = Signed::sign(ahead, &world.b_pki.root).unwrap();
-    let refused = rtkd_core::partners::pin_custodian(&holder, &home.broker, ahead.clone());
+    let refused = rtkd_core::partners::pin_custodian(&holder, &home.broker, ahead.clone()).await;
     assert_eq!(
         refused.unwrap_err().outcome(),
         rtk_types::Outcome::PolicyInputStale

@@ -361,13 +361,20 @@ pub(crate) fn verify_custodian_list(
 
 /// Install the host's broker and the partner list signed under its
 /// independent root. The list is replaced only on a fresh start.
-pub fn pin_custodian(
+pub async fn pin_custodian(
     custodian: &rtk_custodian::Custodian,
     home: &crate::endpoint::RemoteBrokerProvision,
     list: Signed<PartnerList>,
 ) -> Result<()> {
     verify_custodian_list(home, &list)?;
     custodian.pin_feed(home.broker).map_err(domain)?;
+    // What was accepted from a partner's server under an earlier key goes on.
+    for partner in &list.statement.partners {
+        custodian
+            .follow_history(partner.broker.broker, &partner.broker.server_rotations)
+            .await
+            .map_err(domain)?;
+    }
     let pins = list
         .statement
         .partners
@@ -408,7 +415,7 @@ pub async fn pin_at_start(
     let refused = |error: Error| {
         tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations does not count: this custodian serves nobody of another organization. Have the operator sign it again with `rtkd org-root partners`, install it and restart");
     };
-    match pin_custodian(custodian, home, list) {
+    match pin_custodian(custodian, home, list).await {
         Ok(()) => return Ok(()),
         Err(error) if error.outcome() == Outcome::PolicyInputStale && ahead => {}
         Err(error) => {
@@ -423,12 +430,12 @@ pub async fn pin_at_start(
             () = stop.cancelled() => return,
             list = once_dated(installed, now) => list,
         };
-        match list.map(|list| pin_custodian(&custodian, &home, list)) {
-            None => {}
-            Some(Ok(())) => {
+        let Some(list) = list else { return };
+        match pin_custodian(&custodian, &home, list).await {
+            Ok(()) => {
                 tracing::info!(target: "rtk_service", "the installed list of partner organizations counts now");
             }
-            Some(Err(error)) => refused(error),
+            Err(error) => refused(error),
         }
     });
     Ok(())

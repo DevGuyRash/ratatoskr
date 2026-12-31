@@ -107,7 +107,7 @@ pub(crate) fn led_to(tx: &Tx<'_>, key: VerifyingKey) -> Result<Vec<KeyChange>> {
 
 /// Take `steps`, which [`KeyNews::follow`] or [`rtk_broker::KeyLine::since`] checked.
 /// Whether any of them was new.
-fn take(tx: &Tx<'_>, steps: &[ServerKeyRotation]) -> Result<bool> {
+pub(crate) fn take(tx: &Tx<'_>, steps: &[ServerKeyRotation]) -> Result<bool> {
     let mut any = false;
     for step in steps {
         let change = step.verified();
