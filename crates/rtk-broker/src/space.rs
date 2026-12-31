@@ -5473,8 +5473,7 @@ where
                 change,
                 withdrawn,
             };
-            self.journal_membership(lease, state, &journaled, &record)
-                .await
+            self.journal_membership(lease, state, &journaled).await
         } else {
             txn.commit().await.map(drop).map_err(|error| {
                 let unknown = matches!(error, rtk_store::StoreError::CommitUnknown);
@@ -5517,21 +5516,11 @@ where
         lease: SequencerLease,
         state: SpaceState,
         accepted: &crate::membership::Record,
-        record: &LogRecord,
     ) -> Result<(), (bool, BrokerError)> {
         let event = rtk_proto::AuthorityEvent::Membership {
             space: self.space,
             record: encode(accepted).map_err(|error| (false, error))?,
         };
-        let LogRecord::Commit(commit) = record else {
-            return Err((false, BrokerError::refused(Outcome::Malformed)));
-        };
-        let added: Vec<_> = commit
-            .adds
-            .iter()
-            .map(|added| (added.statement.principal, added.statement.device))
-            .collect();
-        let primary = self.shared.journals.primary.clone();
         self.shared
             .journals
             .commit_authority(lease, &event, move |tx| {
@@ -5543,25 +5532,6 @@ where
                     let held = held.as_deref().map(decode::<SpaceState>).transpose();
                     if held.map_err(crate::journal::store_invalid)? != Some(state) {
                         return Err(StoreError::Refused(Outcome::PolicyInputStale));
-                    }
-                    if !added.is_empty()
-                        && tx
-                            .get_sequenced(StateTable::Registers, crate::closure::key())
-                            .await?
-                            .is_some()
-                    {
-                        return Err(StoreError::Refused(Outcome::PolicyInputStale));
-                    }
-                    // Removed by their principal since the commit was judged.
-                    for (principal, device) in added {
-                        let scope = rtk_proto::Scope::Principal(principal);
-                        let key = [crate::journal::removed_device_key(device)];
-                        let removed = primary
-                            .states(rtk_store::JournalKind::Authority, scope, &key)
-                            .await?;
-                        if removed.iter().any(Option::is_some) {
-                            return Err(StoreError::Refused(Outcome::NotAdmitted));
-                        }
                     }
                     Ok(())
                 })
