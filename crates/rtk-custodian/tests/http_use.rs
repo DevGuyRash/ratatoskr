@@ -5000,7 +5000,7 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
         let mut wrong = judged.proven();
         let UseEffect::Journaled {
             claim_generation, ..
-        } = &mut wrong.passport.statement
+        } = &mut wrong.passport.statement.effect
         else {
             unreachable!()
         };
