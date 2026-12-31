@@ -277,6 +277,13 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
         alice.endpoint.space_info(space).await.unwrap().label,
         ConfidentialityLabel::HostConfidential
     );
+    // Neither does the server get to go back behind its own word because the witnesses are not
+    // that far yet (§7.6).
+    let mut behind = pki.feeds(1_000).statement;
+    behind.kt_head.as_mut().unwrap().tree_size = 999;
+    let behind = rtk_proto::Signed::sign(behind, &pki.broker).unwrap();
+    let refused = alice.endpoint.apply_feeds(behind).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     let inventory_space = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)

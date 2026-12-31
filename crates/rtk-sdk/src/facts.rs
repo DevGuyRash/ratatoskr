@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 pub use rtk_identity::RecoveryBinding;
 use rtk_identity::{
     CommitterAdmission, DeviceSet, DeviceSetChange, IdentityAuthorityKeyCertificate,
@@ -1099,6 +1100,9 @@ pub(crate) struct Marks {
     pub kt_witnesses: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed: Vec<([u8; 32], Timestamp)>,
+    /// The furthest head the broker itself stated. `kt` can be behind it, because witnesses follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kt_stated: Option<KtTreeHead>,
 }
 
 /// The highest sequencer generation seen in a verified annotation of `space`: generations
@@ -1901,12 +1905,21 @@ fn apply_heads(
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     if let Some(kt) = feeds.kt_head {
-        if let Some(old) = marks.kt
-            && (kt.tree_size < old.tree_size
-                || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash))
-        {
+        let goes_back = |old: KtTreeHead| {
+            kt.tree_size < old.tree_size
+                || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash)
+        };
+        if marks.kt.is_some_and(goes_back) || marks.kt_stated.is_some_and(goes_back) {
+            note!(
+                Refused,
+                Step::Journal,
+                "the server's log of keys went back behind a head it had stated",
+                stated = marks.kt_stated.map_or(0, |old| old.tree_size),
+                now = kt.tree_size
+            );
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
+        marks.kt_stated = Some(kt);
         // The broker alone states this head. It does not take the place of one that independent
         // witnesses cosigned while that one counts: the label of a space rests on them (§7.6), and
         // it would fall at every regular read of these feeds.
