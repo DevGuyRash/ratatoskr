@@ -1,4 +1,4 @@
-//! §22.3 SRC-01..SRC-31 and §24 T10. The register checks adoption boundaries and names
+//! §22.3 SRC-01..SRC-32 and §24 T10. The register checks adoption boundaries and names
 //! missing implementations honestly. It is not a substitute for an independent review.
 use crate::inventory::Metadata;
 use serde::Deserialize;
@@ -37,7 +37,7 @@ pub fn check(root: &Path, register: &Register, metadata: &Metadata) -> Result<Ve
             .id
             .strip_prefix("SRC-")
             .and_then(|n| n.parse::<usize>().ok());
-        let Some(number @ 1..=31) = number else {
+        let Some(number @ 1..=32) = number else {
             problems.push(format!("unknown SRC id {}", row.id));
             continue;
         };
@@ -54,7 +54,7 @@ pub fn check(root: &Path, register: &Register, metadata: &Metadata) -> Result<Ve
         }
         let review_required = matches!(
             number,
-            3 | 4 | 5 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 17 | 18 | 19 | 21 | 22 | 25 | 26
+            3 | 4 | 5 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 17 | 18 | 19 | 21 | 22 | 25 | 26 | 32
         );
         let expected_review = if review_required {
             "unreviewed"
@@ -106,7 +106,7 @@ pub fn check(root: &Path, register: &Register, metadata: &Metadata) -> Result<Ve
             }
         }
     }
-    for number in 1..=31 {
+    for number in 1..=32 {
         if !seen.contains(&number) {
             problems.push(format!("missing SRC-{number:02}"));
         }

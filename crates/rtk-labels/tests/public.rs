@@ -1230,11 +1230,16 @@ fn evidence_requires_real_status_set_and_bound_unavailable_wins() {
 #[test]
 fn evidence_claims_require_signature_and_running_build_context() {
     let mut manifest = EvidenceManifest::new([4; 32], "sqlite");
-    assert!(
+    // §23.3: whatever §3.6 or §12.7 calls enforced or verified is inside, so a new capability has
+    // to be placed on one side or the other.
+    assert_eq!(
         manifest
             .outside_security_relevant_set
             .iter()
-            .any(|id| id.as_str() == "template.team")
+            .map(|id| id.as_str())
+            .filter(|id| !id.starts_with("interop."))
+            .collect::<Vec<_>>(),
+        ["cli.json.inbox", "template.team"]
     );
     assert!(
         manifest

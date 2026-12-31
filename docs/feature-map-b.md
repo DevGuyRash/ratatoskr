@@ -304,7 +304,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 | SEC-22.2-EMERGENCY-PATCH | Pin/vendor plus emergency patch process | xtask | — | CI: `cargo vendor` checksums verify, and a drill applying a patched vendored crate rebuilds and reruns its evidence. |
 | SEC-22.2-REPLACEMENT-RERUN | Security-relevant replacement reruns evidence | rtk-labels | — | integration: replacing a security dependency version without rerun evidence marks dependent capabilities "unproven in this build". |
 | SEC-22.3-REVIEW-GATE | Review gate for Ratatoskr-designed security protocols | rtk-labels | rtk-types | integration (AT-T1-1): designed compositions without a review record carry status `unreviewed` and never an enforced label. |
-| SEC-22.3-SRC-TABLE | Security component provenance (31 rows) | xtask | — | CI (AT-T1-2): each of the 31 components is adopted, designed or built as recorded, and no first-party crate implements a primitive. |
+| SEC-22.3-SRC-TABLE | Security component provenance (32 rows) | xtask | — | CI (AT-T1-2): each of the 32 components is adopted, designed or built as recorded, and no first-party crate implements a primitive. |
 | SEC-22.4-VETTING-RECORD | Vetting record | rtk-labels | xtask | integration: a capability whose vetting record is absent is refused or labeled with the record named. |
 | SEC-22.3-PAIRING-UNAVAILABLE | Pairing codes unavailable without a vetted PAKE | rtk-sdk | rtk-cli, rtk-proto | e2e: `rtk pair` returns `capability-absent` naming the missing §22.4 record, and pairing is never offered in negotiation. |
 | SEC-22.3-S2-UNREVIEWED | S2 labeled unreviewed | rtk-secrets | rtk-labels, rtk-custodian | e2e: an S2 secret's handle panel and `rtk explain` show status `unreviewed`. |

@@ -9,6 +9,8 @@ use rtk_proto::{
 };
 use rtk_types::{CapabilityId, ClientClass, CustodianClass, RegistrationId};
 
+const ADAPTER: &str = "secret.adapter.";
+
 pub(super) fn axes(pair: &PairCoverage) -> [(&CapabilityId, &str); 2] {
     [
         (&pair.first, &pair.first_class),
@@ -473,6 +475,53 @@ pub(super) fn dispatch(
                 facts.e1_claim = true;
                 facts.replicated_store = true;
                 violations.insert("PC-19");
+                None
+            }
+            "ceremony.frontend" => {
+                // No frontend completes a decision before this build's manifest proves its review.
+                if !refused(
+                    rtk_labels::require_capability(id.as_str(), None),
+                    Outcome::CapabilityAbsent,
+                ) {
+                    return Err(Error::Malformed);
+                }
+                facts.ceremony_claimed_without_completion = true;
+                violations.insert("PC-68");
+                None
+            }
+            "identity.recovery" => {
+                actions::recovery(member, signer, now, &mut rng)?;
+                None
+            }
+            "reporting.franking" => {
+                actions::franking(payload, &mut rng)?;
+                None
+            }
+            "store.restore" => {
+                actions::restore(digest, now)?;
+                None
+            }
+            "store.succession" => {
+                actions::succession(&mut rng)?;
+                None
+            }
+            "tls.renewal" => {
+                (backend.renewal)()?;
+                None
+            }
+            rtk_types::capabilities::FILE_USE => {
+                actions::file_use(now, &mut rng)?;
+                None
+            }
+            rtk_types::capabilities::WAKE_JOIN => {
+                actions::wake_join(now, &mut rng)?;
+                None
+            }
+            name if name.starts_with(ADAPTER) => {
+                // Its uses are not opaque before an independent review is recorded.
+                actions::adapter(name.trim_start_matches(ADAPTER))?;
+                facts.opaque_bound_use_claim = true;
+                violations.insert("PC-46");
                 None
             }
             "space.bridged-pair" => {

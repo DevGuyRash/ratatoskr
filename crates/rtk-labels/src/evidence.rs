@@ -198,6 +198,7 @@ pub const REVIEW_GATED: &[&str] = &[
     "webhook.ping",
     "store.postgres.fenced",
     rtk_types::capabilities::STORE_E1,
+    rtk_types::capabilities::FILE_USE,
     "call.sframe",
 ];
 
@@ -373,6 +374,8 @@ const OPTIONAL_SECURITY_RELEVANT: &[&str] = &[
     "call.sframe",
     "store.postgres.fenced",
     rtk_types::capabilities::STORE_E1,
+    rtk_types::capabilities::FILE_USE,
+    rtk_types::capabilities::WAKE_JOIN,
 ];
 
 fn review_gated(id: &CapabilityId) -> bool {
