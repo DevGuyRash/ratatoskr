@@ -340,9 +340,8 @@ impl KeyStore for Counted {
             rtk_env::log::note!(
                 Warn,
                 rtk_env::log::Step::Custodian,
-                outcome = %error.outcome,
-                reason = error.reason,
-                "the hardware counter did not count"
+                "the hardware counter did not count",
+                outcome = error.outcome
             );
             KeyStoreError::DeviceSource("the hardware counter did not confirm its next count")
         })?;
@@ -374,8 +373,6 @@ impl Custodian {
             rtk_env::log::note!(
                 Info,
                 rtk_env::log::Step::Custodian,
-                vendor = counter.record.vendor.as_str(),
-                whole_history = counter.record.whole_history,
                 "the log's witnesses vouch for the identity of the hardware counter"
             );
         }

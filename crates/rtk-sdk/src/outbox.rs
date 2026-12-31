@@ -710,6 +710,7 @@ fn named_hold(ctx: &Ctx<'_>, record: &SpaceRecord, entry: &OutboxEntry) -> Resul
 fn hold_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     drop_sealed_excerpt(ctx, space)?;
     pass_hidden(ctx, space)?;
+    ends_first(ctx, space)?;
     let record = space::load(ctx.tx, space)?;
     let holding = crate::verification::hold(ctx, &record)?.is_some();
     if !holding && record.policy.policy.checkpoint_before.is_empty() {
@@ -793,6 +794,70 @@ fn pass_hidden(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             behind.push(entry);
         }
     }
+    put_ahead(ctx, ahead, behind)
+}
+
+/// Spaces where the end of a secret was queued and may wait behind something else.
+const ENDS: &str = "outbox-ends";
+
+/// The end of a secret was queued in `space`: at the next pass it goes before whatever this device
+/// wrote there earlier and gave to nobody yet, as after a time without the broker (§7.11).
+pub(crate) fn go_first(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.put(ENDS, space.as_bytes(), &())
+}
+
+fn ends_first(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !ctx.tx.exists(ENDS, space.as_bytes())?
+        || crate::transparent::went_public(ctx, space)?
+        || space::load(ctx.tx, space)?.pending_commit.is_some()
+    {
+        return Ok(());
+    }
+    ctx.tx.delete(ENDS, space.as_bytes())?;
+    let mut ahead = Vec::new();
+    let mut behind = Vec::new();
+    for entry in entries(ctx.tx, space)? {
+        // What was handed on may have its place in the chain, and what follows it goes after it.
+        if !matches!(entry.kind, EntryKind::Message)
+            || !crate::transmission::can_recall(ctx, &entry)?
+        {
+            ahead.clear();
+            behind.clear();
+        } else if ends_a_secret(ctx.tx, &entry)? {
+            ahead.push(entry);
+        } else {
+            behind.push(entry);
+        }
+    }
+    let first = behind.iter().map(|entry| entry.order).min();
+    if ahead
+        .iter()
+        .all(|end| first.is_none_or(|first| end.order < first))
+    {
+        return Ok(());
+    }
+    put_ahead(ctx, ahead, behind)
+}
+
+fn ends_a_secret(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    if entry.meta.kind != Kind::Control {
+        return Ok(false);
+    }
+    let Some(bytes) = body(tx, entry)? else {
+        return Ok(false);
+    };
+    Ok(match crate::store::stored_body(&bytes)?.payload {
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) => {
+            name == crate::secret_proof::CONTROL && crate::secret_proof::only_ends(&body)
+                || name == crate::secret_word::CONTROL && crate::secret_word::names_an_end(&body)
+        }
+        _ => false,
+    })
+}
+
+/// Give `ahead` and then `behind` the places they hold together. All of them wait and were given to
+/// nobody.
+fn put_ahead(ctx: &mut Ctx<'_>, ahead: Vec<OutboxEntry>, behind: Vec<OutboxEntry>) -> Result<()> {
     if ahead.is_empty() {
         return Ok(());
     }

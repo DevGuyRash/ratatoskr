@@ -397,6 +397,49 @@ async fn a_message_that_waits_is_not_sent_once_its_secret_ended() {
     }
 }
 
+/// §7.11 "Revoke and burn": what a device wrote while it had no server waits in order. The end of a
+/// secret goes before all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_goes_before_what_was_written_without_the_server() {
+    let world = Deployment::start().await;
+    let creator = member(&world, 7371, PrincipalKind::Human).await;
+    let agent = member(&world, 7372, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let space = world
+        .team((&creator, &creators), &[(&agent, &agents)])
+        .await;
+    let (_, gift) = give((&creator, &creators), space, 1, 1, &[&agent]).await;
+    close_broker_client(creators).await;
+    let thread = creator
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let mut texts = Vec::new();
+    for text in ["one", "two"] {
+        let sent = creator.endpoint.send_text(space, thread, text.into()).await;
+        texts.push(sent.unwrap());
+    }
+    creator
+        .endpoint
+        .withdraw_secret(space, gift.handle, None)
+        .await
+        .unwrap();
+    let words = creator.endpoint.vouch_for_secrets().await.unwrap();
+    let creators = world.client(&creator).await;
+    let mut places = Vec::new();
+    for sent in words.into_iter().chain(texts) {
+        places.push(creators.wait_accepted(sent, WAIT).await.unwrap());
+    }
+    assert_eq!(places.len(), 3);
+    assert!(places.is_sorted(), "{places:?}");
+    for client in [creators, agents] {
+        close_broker_client(client).await;
+    }
+}
+
 /// §12.9: a recipient's yes counts for an hour. A `secret` message that waited longer for the server
 /// is withheld, and goes out under the same key once the recipient said yes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

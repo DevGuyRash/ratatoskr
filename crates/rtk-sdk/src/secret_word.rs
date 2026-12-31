@@ -116,6 +116,11 @@ pub(crate) fn joined(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(GIVEN, space.as_bytes())
 }
 
+/// Whether the word `body` says of any secret that it is over.
+pub(crate) fn names_an_end(body: &[u8]) -> bool {
+    rtk_codec::from_slice::<Word>(body).is_ok_and(|word| !word.state.ended.is_empty())
+}
+
 /// This device ends the secret `handle` of its principal's in `space`.
 pub(crate) fn ended_here(ctx: &Ctx<'_>, space: SpaceId, handle: SecretHandleId) -> Result<()> {
     ctx.tx.put(ENDED_HERE, &ended_key(space, handle), &())
@@ -348,6 +353,9 @@ pub(crate) fn give(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId
     );
     match crate::receive::verdict(outbox::queue(ctx, compose))? {
         Ok(sent) => {
+            if !word.state.ended.is_empty() {
+                outbox::go_first(ctx.tx, space)?;
+            }
             let last = Last {
                 at,
                 since,

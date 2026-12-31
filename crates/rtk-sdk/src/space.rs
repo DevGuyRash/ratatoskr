@@ -877,6 +877,40 @@ pub(crate) fn direct_peer(record: &SpaceRecord, me: PrincipalId) -> Option<Princ
     }
 }
 
+/// [`Endpoint::direct_space`] inside a transaction.
+pub(crate) fn direct_with(ctx: &mut Ctx<'_>, peer: PrincipalId) -> Result<Option<SpaceId>> {
+    let me = ctx.principal()?;
+    let mut open: Vec<_> = all(ctx.tx)?
+        .into_iter()
+        .filter(|record| {
+            record.state == SpaceState::Active && direct_peer(record, me) == Some(peer)
+        })
+        .collect();
+    // Arrival order differs across devices. Tied and legacy conversations
+    // without a shared timestamp have the same ID ordering everywhere.
+    open.sort_by_key(SpaceRecord::direct_order);
+    let Some(facts) = facts::load(ctx.tx, peer)? else {
+        return Ok(open.pop().map(|record| record.space));
+    };
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    while let Some(record) = open.pop() {
+        if crate::contradiction::given_up(ctx.tx, record.space)? {
+            continue;
+        }
+        let mut theirs = shown_roster(ctx, record.space)?
+            .into_iter()
+            .filter(|member| member.principal == peer)
+            .peekable();
+        // While they have not joined yet, nobody is missing. Once they had, everybody is.
+        if (theirs.peek().is_none() && record.paired_at.is_none())
+            || theirs.any(|member| set.active_devices().any(|id| id == member.device))
+        {
+            return Ok(Some(record.space));
+        }
+    }
+    Ok(None)
+}
+
 impl SpaceRecord {
     /// In a single-thread space no message can introduce a second partition,
     /// even by announcing it inside the main thread (§24 T30).
@@ -2100,39 +2134,7 @@ impl Endpoint {
     /// more: they lost every device in it and came back with another (§4.6). Nor one that the broker
     /// lost part of, once this device's human took that loss: it can't go on (§19).
     pub async fn direct_space(&self, peer: PrincipalId) -> Result<Option<SpaceId>> {
-        self.run(move |ctx| {
-            let me = ctx.principal()?;
-            let mut open: Vec<_> = all(ctx.tx)?
-                .into_iter()
-                .filter(|record| {
-                    record.state == SpaceState::Active && direct_peer(record, me) == Some(peer)
-                })
-                .collect();
-            // Arrival order differs across devices. Tied and legacy conversations
-            // without a shared timestamp have the same ID ordering everywhere.
-            open.sort_by_key(SpaceRecord::direct_order);
-            let Some(facts) = facts::load(ctx.tx, peer)? else {
-                return Ok(open.pop().map(|record| record.space));
-            };
-            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            while let Some(record) = open.pop() {
-                if crate::contradiction::given_up(ctx.tx, record.space)? {
-                    continue;
-                }
-                let mut theirs = shown_roster(ctx, record.space)?
-                    .into_iter()
-                    .filter(|member| member.principal == peer)
-                    .peekable();
-                // While they have not joined yet, nobody is missing. Once they had, everybody is.
-                if (theirs.peek().is_none() && record.paired_at.is_none())
-                    || theirs.any(|member| set.active_devices().any(|id| id == member.device))
-                {
-                    return Ok(Some(record.space));
-                }
-            }
-            Ok(None)
-        })
-        .await
+        self.run(move |ctx| direct_with(ctx, peer)).await
     }
 
     /// What waits in this principal's airlock, oldest first. Entries whose window lapsed are
