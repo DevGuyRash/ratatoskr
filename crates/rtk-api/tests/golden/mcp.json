@@ -127,7 +127,7 @@
     "inputSchema": {
       "$defs": {
         "ExtensionCapability": {
-          "description": "A host privilege conferred by one `ext:grant:<capability>` request (PRD §16.4). Secret use\nis not offered: an extension that needs a credential reaches it through the gate (§7.11).",
+          "description": "A host privilege conferred by one `ext:grant:<capability>` request (PRD §16.4). A secret\nuse never hands the extension the value: the custodian's gate makes it (§7.11).",
           "oneOf": [
             {
               "additionalProperties": false,
@@ -237,6 +237,28 @@
                 "origin"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "One named use of one secret this device holds (§16.1). It counts only in a grant of the\nprincipal whose device runs the extension.",
+              "properties": {
+                "capability": {
+                  "const": "secret-use",
+                  "type": "string"
+                },
+                "handle": {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                "use_name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "capability",
+                "handle",
+                "use_name"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -331,6 +353,10 @@
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "SpaceId": {
@@ -5181,6 +5207,16 @@
                 }
               ]
             },
+            "linked_ceiling": {
+              "description": "The rights a message from a linked platform account may carry above a guest's, as the\ncomplete list (PRD §17.6). `wake:normal` lets it wake the members it mentions.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "policy": {
               "anyOf": [
                 {
@@ -5583,6 +5619,16 @@
             }
           ]
         },
+        "linked_ceiling": {
+          "description": "The rights a message from a linked platform account may carry above a guest's, as the\ncomplete list (PRD §17.6). `wake:normal` lets it wake the members it mentions.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "policy": {
           "anyOf": [
             {
@@ -5925,7 +5971,7 @@
   },
   {
     "name": "space_remove",
-    "description": "Remove a principal under membership policy, or only the one device of it that `device` names. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
+    "description": "Remove a principal under membership policy, or only the one device of it that `device` and `since` from space.get name. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
     "inputSchema": {
       "$defs": {
         "DeviceId": {
@@ -5953,6 +5999,16 @@
             },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
+            },
+            "since": {
+              "description": "Admission position seen in `space.get`. Required with `device`.",
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -5987,6 +6043,16 @@
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
+        },
+        "since": {
+          "description": "Admission position seen in `space.get`. Required with `device`.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -9014,7 +9080,7 @@
   },
   {
     "name": "join",
-    "description": "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
+    "description": "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees the destination and your identity. The ticket is sealed to the issuing server. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {

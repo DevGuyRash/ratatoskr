@@ -553,11 +553,11 @@ pub struct RemoveRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    /// Remove this device of the principal and leave its others in, as for one that `airlock.list`
-    /// says is not known to have joined.
+    /// Admission position seen in `space.get`. Required with `device`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
-    /// Required together with the admission position in `since`.
+    /// Remove this device of the principal and leave its others in, as for one that `airlock.list`
+    /// says is not known to have joined.
     #[schemars(with = "Option<Via<DeviceId>>")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceId>,

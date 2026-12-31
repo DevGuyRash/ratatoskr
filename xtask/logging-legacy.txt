@@ -6,7 +6,7 @@ crates/rtk-bridges/src/principal.rs 1
 crates/rtk-bridges/src/service.rs 2
 crates/rtk-bridges/src/start.rs 1
 crates/rtk-bridges/src/transport/poll.rs 3
-crates/rtk-broker/src/authority.rs 5
+crates/rtk-broker/src/authority.rs 4
 crates/rtk-broker/src/blob.rs 5
 crates/rtk-broker/src/broker.rs 13
 crates/rtk-broker/src/context.rs 1
@@ -89,7 +89,7 @@ crates/rtk-sdk/src/identity_confirm.rs 1
 crates/rtk-sdk/src/identity_journal.rs 7
 crates/rtk-sdk/src/identity_recovery.rs 2
 crates/rtk-sdk/src/identity_ticket.rs 1
-crates/rtk-sdk/src/join_flow.rs 6
+crates/rtk-sdk/src/join_flow.rs 8
 crates/rtk-sdk/src/label_state.rs 2
 crates/rtk-sdk/src/link_enroll.rs 2
 crates/rtk-sdk/src/link_join.rs 2

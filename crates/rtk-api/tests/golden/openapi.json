@@ -9370,7 +9370,7 @@
         "type": "object"
       },
       "ExtensionCapability": {
-        "description": "A host privilege conferred by one `ext:grant:<capability>` request (PRD §16.4). Secret use\nis not offered: an extension that needs a credential reaches it through the gate (§7.11).",
+        "description": "A host privilege conferred by one `ext:grant:<capability>` request (PRD §16.4). A secret\nuse never hands the extension the value: the custodian's gate makes it (§7.11).",
         "oneOf": [
           {
             "additionalProperties": false,
@@ -9478,6 +9478,28 @@
             "required": [
               "capability",
               "origin"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "One named use of one secret this device holds (§16.1). It counts only in a grant of the\nprincipal whose device runs the extension.",
+            "properties": {
+              "capability": {
+                "const": "secret-use",
+                "type": "string"
+              },
+              "handle": {
+                "$ref": "#/components/schemas/SecretHandleId"
+              },
+              "use_name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "capability",
+              "handle",
+              "use_name"
             ],
             "type": "object"
           }
@@ -11043,6 +11065,13 @@
       "InboxPage": {
         "description": "Validated inbox items; a cursor does not grant authority.",
         "properties": {
+          "admission_notice": {
+            "description": "Pending admission decisions, without the requester's text or any wake.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "messages": {
             "items": {
               "$ref": "#/components/schemas/MessageView"
@@ -11980,6 +12009,44 @@
           "space",
           "if_generation",
           "policy"
+        ],
+        "type": "object"
+      },
+      "LateAnswer": {
+        "description": "What the device that made an attempt was answered, sent into the space after its claim had\npassed to another (§10.4). It is evidence for whoever decides and settles nothing.",
+        "properties": {
+          "device": {
+            "description": "The device that was answered.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The HTTP status or what the operation has in its place.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The first 4 KiB of the answer where it is text. The outside system wrote it, no member did.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "told_at": {
+            "description": "When the space took its message.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device",
+          "told_at"
         ],
         "type": "object"
       },
@@ -13215,8 +13282,23 @@
             "$ref": "#/components/schemas/ReachClass",
             "description": "Established by MLS membership for this endpoint alone, never for its delegates."
           },
+          "join_notice": {
+            "description": "What this endpoint knows about an outstanding Welcome.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "since": {
+            "default": 0,
+            "description": "First position at which we saw this stay. Supply with device on removal.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -14980,6 +15062,13 @@
           "root": {
             "description": "The root key in hexadecimal, for a person to compare.",
             "type": "string"
+          },
+          "rotation_warning": {
+            "description": "A signed rotation covered by the declaration and how to recover.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "signer_threshold": {
             "description": "How many of them. None were pinned when this is 0, and the root changes only by hand.",
@@ -18131,6 +18220,16 @@
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "since": {
+            "description": "Admission position seen in `space.get`. Required with `device`.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -36693,6 +36792,16 @@
               }
             ]
           },
+          "linked_ceiling": {
+            "description": "The rights a message from a linked platform account may carry above a guest's, as the\ncomplete list (PRD §17.6). `wake:normal` lets it wake the members it mentions.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "policy": {
             "anyOf": [
               {
@@ -38396,6 +38505,17 @@
               }
             ],
             "description": "What this device was answered where the journal did not take it: only this device knows.\n`null` says nothing about another executor, which may hold such an answer and shows it when\nit is asked itself."
+          },
+          "late_answer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LateAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What another executor was answered, where it told the space and the journal did not take it."
           },
           "may_reconcile": {
             "description": "Whether the reader holds `reconcile` in the space.",
@@ -62195,7 +62315,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
+        "summary": "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees the destination and your identity. The ticket is sealed to the issuing server. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.join/7",
         "x-rtk-outcome-families": [
@@ -79479,7 +79599,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Remove a principal under membership policy, or only the one device of it that `device` names. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
+        "summary": "Remove a principal under membership policy, or only the one device of it that `device` and `since` from space.get name. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.space.remove/4",
         "x-rtk-outcome-families": [
