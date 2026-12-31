@@ -196,7 +196,9 @@ pub(crate) struct WakeRuntime {
     pub ceiling: WakeLevel,
     pub pings: rtk_wake::PingLimiter,
     pub limits: WakeLimits,
-    pub mentions: rtk_wake::MentionRateLimiter,
+    /// What each member's group and role mentions have used of a window in each space. One member's
+    /// flood takes nothing from what another may still do (§15.2).
+    pub mentions: std::collections::BTreeMap<(SpaceId, PrincipalId), rtk_wake::MentionRateLimiter>,
 }
 
 impl WakeRuntime {
@@ -208,10 +210,7 @@ impl WakeRuntime {
                 limits.per_recipient,
                 limits.window,
             )),
-            mentions: rtk_wake::MentionRateLimiter::new(rtk_wake::WakeBudget::new(
-                limits.per_sender,
-                limits.window,
-            )),
+            mentions: Default::default(),
         }
     }
 }
@@ -551,13 +550,25 @@ fn mention_flag(
             },
         };
         let resolution = {
-            let mut limiter = ctx
+            let mut runtime = ctx
                 .inner
                 .wake
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let limits = runtime.limits;
+            let limiter = runtime
+                .mentions
+                .entry((record.space, sender))
+                .or_insert_with(|| {
+                    rtk_wake::MentionRateLimiter::new(rtk_wake::WakeBudget::new(
+                        limits.per_sender,
+                        limits.window,
+                    ))
+                });
+            // Counted when the space took them: whoever was away reads a week at once, and that is no
+            // flood.
             rtk_wake::resolve_mention(
-                ctx.now,
+                validated.annotation().statement.delivered_at,
                 &rtk_wake::MentionRequest {
                     target,
                     recipients: std::slice::from_ref(&recipient),
@@ -566,7 +577,7 @@ fn mention_flag(
                     wake: &wake,
                     claimant,
                 },
-                &mut limiter.mentions,
+                limiter,
                 1,
             )
         };
@@ -755,6 +766,17 @@ pub(crate) fn revalidate_execution(
         return Ok(Err(Outcome::DependencyMissing));
     }
     revalidate_at(ctx, record, message, true)
+}
+/// Whether this endpoint may still work under a claim it holds: a role change or a restriction that
+/// takes `claim` away reaches work in flight at its next boundary (§12.1, §12.2). The broker checks the same at
+/// each renewal and attempt.
+pub(crate) fn still_claims(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+) -> Result<std::result::Result<(), Outcome>> {
+    let right = rtk_policy::Right::new("claim")?;
+    let holds = crate::authority::may(ctx, record, ctx.principal()?, &right)?;
+    Ok(holds.then_some(()).ok_or(Outcome::PolicyDenied))
 }
 /// Refuse to begin `held` where it has to be asked again and nothing of it was begun outside. What was
 /// begun is settled first (§10.3), and somebody may have to take the request over for that.
@@ -2520,6 +2542,13 @@ impl Endpoint {
                 crate::coordination::execution_gate(ctx, executing.space, request.request_id())
             {
                 return Ok(Err(error.outcome()));
+            }
+            if request
+                .claim
+                .is_some_and(|claim| claim.device == ctx.inner.device)
+                && let Err(outcome) = still_claims(ctx, &record)?
+            {
+                return Ok(Err(outcome));
             }
             let approvals = crate::approval::plan(ctx, &record, &request, &op, &args)?;
             if ctx.inner.registry.resolve(&op).effect_class == rtk_types::EffectClass::E1 {

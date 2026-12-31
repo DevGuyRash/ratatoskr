@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
+/// Where the store counts possible duplicates of a registration's deliveries, with the last requests
+/// counted.
+pub(crate) const DUPLICATES: &str = "possible-duplicates";
+const COUNTED: usize = 16;
+
 /// The control name a notify registration's sequenced declaration carries.
 pub use rtk_sdk::NOTIFY_CONTROL as DECLARATION;
 /// The control name a mirror or relay-sealed attachment's sequenced declaration carries.
@@ -620,6 +625,36 @@ impl Registration {
         value: T,
     ) -> Result<()> {
         self.store.put(key(name, &self.config.id)?, value).await
+    }
+    /// Count how often the delivery `request` carried may have reached the platform more than once
+    /// (PRD §10.2, §10.6), before anything else says that it is over. Counted once for each request.
+    pub(crate) async fn count_duplicates(
+        &self,
+        runner: &rtk_sdk::EffectRunner,
+        carrier: SpaceId,
+        request: rtk_types::RequestId,
+    ) -> Result<()> {
+        let more = runner
+            .duplicates(carrier, request)
+            .await
+            .map_err(crate::error::mapped)?;
+        if more == 0 {
+            return Ok(());
+        }
+        let row = key(DUPLICATES, &self.config.id)?;
+        self.store
+            .transaction(move |tx| {
+                let (total, mut counted): (u64, Vec<rtk_types::RequestId>) =
+                    crate::store::get(tx, &row)?.unwrap_or_default();
+                if counted.contains(&request) {
+                    return Ok(());
+                }
+                // One flight of each part is open at a time, so only the last ones can come back.
+                counted.push(request);
+                counted.drain(..counted.len().saturating_sub(COUNTED));
+                crate::store::put(tx, &row, &(total.saturating_add(more), counted))
+            })
+            .await
     }
     /// Whether the bridge of this attachment has been admitted to the space.
     pub async fn admitted(&self) -> Result<bool> {

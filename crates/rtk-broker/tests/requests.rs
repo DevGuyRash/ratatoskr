@@ -44,6 +44,7 @@ on_both! {
     floor_changes_are_authorized_and_no_ops_keep_the_generation => floor_changes;
     an_editor_of_named_roles_realigns_enforced_rights_and_nothing_else => realigned_rights;
     a_lapsed_or_given_up_claim_authorizes_no_attempt => lapsed_claims;
+    a_right_taken_away_or_a_cancellation_authorizes_no_attempt => curtailed_claims;
     same_lease_actors_share_the_last_wake_token => shared_wake_budget;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
     an_interrupt_needs_its_own_right => interrupts;
@@ -1009,6 +1010,64 @@ async fn lapsed_claims(env: Env) {
 
     let after = generation_of(&send(&mut owner, space, &Spec::text(), b"after").await);
     assert_eq!(after, before, "the space kept its sequencer");
+    owner.close().await;
+    worker.close().await;
+    broker.stop().await;
+}
+
+/// §12.1, §12.2: a claim's holder is judged again at each renewal and each attempt, by the broker and
+/// whatever program the holder runs. A role change that takes `claim` away reaches the claim it
+/// already has, and a cancellation the holder has not read yet stops its next attempt (§14.4).
+async fn curtailed_claims(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let worker_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut worker = Client::connect(broker.addr, &env.ca, &worker_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut worker]).await;
+    let attempt_at = |request| attempt(&worker_id, space, request, Generation(1), EffectClass::E3);
+
+    let request = Spec::request(EffectClass::E3);
+    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &request, b"work").await).unwrap();
+    let claim = Spec::claim(request.request, StateChange::Claim, Generation(1));
+    open_or_refusal::<SendAccepted>(&send(&mut worker, space, &claim, b"mine").await).unwrap();
+    let cancel = Spec::claim(request.request, StateChange::Cancel, Generation(0));
+    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &cancel, b"stop").await).unwrap();
+    assert_eq!(
+        refused(&worker.call(&attempt_at(request.request)).await),
+        Outcome::Fenced,
+        "nothing new begins after the cancellation"
+    );
+
+    let held = request_and_claim(&mut worker, space, EffectClass::E3).await;
+    let first = attempt_at(held);
+    open_or_refusal::<rtk_proto::AttemptAck>(&worker.call(&first).await).unwrap();
+    let mut policy = rtk_broker::policy::SpacePolicy::new_private(owner_id.principal);
+    policy.generation = Generation(2);
+    policy
+        .roles
+        .get_mut("member")
+        .unwrap()
+        .retain(|right| right.as_str() != "claim");
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(
+        &owner
+            .call(&rtk_broker::wire::PolicyChange { space, policy })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        refused(&worker.call(&attempt_at(held)).await),
+        Outcome::PolicyDenied,
+        "the claim is live, and its holder may no longer claim"
+    );
+    let renew = Spec {
+        policy_generation: Generation(2),
+        ..Spec::claim(held, StateChange::Renew, Generation(1))
+    };
+    assert_eq!(
+        refused(&send(&mut worker, space, &renew, b"longer").await),
+        Outcome::PolicyDenied
+    );
     owner.close().await;
     worker.close().await;
     broker.stop().await;

@@ -807,6 +807,25 @@ fn render(
                 .map(ToString::to_string)
                 .collect(),
         );
+        // A ceiling is shown only where the operator set one: none set is not "none".
+        if let Some(most) = policy.wake_ceiling {
+            list(&mut text, "woken at most at", vec![most.to_string()]);
+        }
+        if !policy.refused.is_empty() {
+            let refused = policy.refused.iter().map(|action| format!("{action:?}"));
+            list(&mut text, "allowed to nobody", refused.collect());
+        }
+        if let Some(most) = &policy.derivatives {
+            list(
+                &mut text,
+                "copies of its messages at most",
+                vec![format!("{most:?}")],
+            );
+        }
+        if let Some(platforms) = &policy.bridge_platforms {
+            let platforms = platforms.iter().cloned().collect();
+            list(&mut text, "platforms it may opt in to", platforms);
+        }
     }
     match &shown.review {
         Some(review) if remote => {

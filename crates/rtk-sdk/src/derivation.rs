@@ -666,8 +666,16 @@ pub(crate) fn renewable_projection(
     Ok(last)
 }
 
-/// The filtered local view has already lost these permissions. Publish
-/// against the unfiltered log or other members could still use them.
+/// The widest decision about derivatives of this principal's messages that its operator lets count.
+fn ceiling(ctx: &Ctx<'_>) -> Result<DerivativeValue> {
+    Ok(crate::ops::consent_config(ctx.tx)?
+        .1
+        .map_or(DerivativeValue::Allow, |policy| policy.derivative_ceiling()))
+}
+
+/// The filtered local view has already lost these permissions, because the consent mechanism was
+/// withdrawn or the operator allows less. Publish against the unfiltered log or other members could
+/// still use them.
 pub(crate) fn publish_withdrawal(
     ctx: &mut Ctx<'_>,
     record: &crate::space::SpaceRecord,
@@ -679,24 +687,32 @@ pub(crate) fn publish_withdrawal(
     let queued = ctx
         .tx
         .get::<rtk_policy::ConsentProjection>(CONSENT_QUEUED, &key)?;
-    let Some(last) = held.iter().chain(&queued).max_by_key(|p| p.cg) else {
-        return Ok(None);
-    };
-    if last.value != DerivativeValue::Allow && !last.names_a_bridge() {
+    // Of an author who published nothing, the default holds.
+    let last = held.iter().chain(&queued).max_by_key(|p| p.cg).cloned();
+    let last = last.unwrap_or(rtk_policy::ConsentProjection {
+        principal: me,
+        space,
+        cg: floor(ctx, space, me)?,
+        value: DerivativeValue::default(),
+        bridge_attachments: BTreeSet::new(),
+        published_at: ctx.now,
+        bridge_threads: BTreeMap::new(),
+    });
+    let mut next = last.clone();
+    limit(ctx, &mut next)?;
+    if next == last {
         return Ok(None);
     }
-    let mut next = last.clone();
     if let Some(held) = &held {
         next.value = next.value.min(held.value);
     }
-    withdraw_grants(&mut next);
-    next.cg = next_generation(ctx, space, me, Some(last))?;
+    next.cg = next_generation(ctx, space, me, Some(&last))?;
     next.published_at = ctx.now;
     let id = queue_projection(ctx, record.main_thread, &next)?;
     rtk_env::log::note!(
         Info,
         rtk_env::log::Step::Consent,
-        "published removal of grants after consent mechanism withdrawal",
+        "published removal of grants that no longer count",
         space,
         generation = next.cg
     );
@@ -783,7 +799,10 @@ fn remember_opt_ins(ctx: &Ctx<'_>, next: &rtk_policy::ConsentProjection) -> Resu
 /// widen their decision later. For everybody else it is the default, within the space.
 pub(crate) fn standing_policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<DerivativePolicy> {
     let decided = latest_own_projection(ctx, space, ctx.principal()?)?;
-    let value = decided.map_or_else(DerivativeValue::default, |decided| decided.value);
+    let value = match decided {
+        Some(decided) => decided.value,
+        None => DerivativeValue::default().min(ceiling(ctx)?),
+    };
     Ok(DerivativePolicy {
         quote: value,
         cross_post: value,
@@ -803,8 +822,9 @@ pub(crate) fn narrow_to_decision(
     space: SpaceId,
     policy: &mut DerivativePolicy,
 ) -> Result<bool> {
-    let Some(decided) = latest_own_projection(ctx, space, ctx.principal()?)? else {
-        return Ok(false);
+    let decided = match latest_own_projection(ctx, space, ctx.principal()?)? {
+        Some(decided) => decided.value,
+        None => ceiling(ctx)?,
     };
     let bridged = !policy.bridge_platforms.is_empty() && policy.cross_post != DerivativeValue::Deny;
     for value in [
@@ -814,13 +834,13 @@ pub(crate) fn narrow_to_decision(
         &mut policy.webhook,
         &mut policy.project,
     ] {
-        *value = (*value).min(decided.value);
+        *value = (*value).min(decided);
     }
     if bridged {
         // One that forbids cross-posts outright crosses no bridge.
         policy.cross_post = policy.cross_post.max(DerivativeValue::WithinSpace);
     }
-    Ok(bridged && decided.value == DerivativeValue::Deny)
+    Ok(bridged && decided == DerivativeValue::Deny)
 }
 
 /// How much a derivative decision allows: a lower value is narrower (§12.9).
@@ -1481,8 +1501,9 @@ fn covered(
         crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
     }
     let action = rtk_proto::ConsentAction::Derivatives;
-    if value != DerivativeValue::Deny
-        && !crate::consent::decide(ctx, action, record, me, None)?.is_allow()
+    if value > ceiling(ctx)?
+        || value != DerivativeValue::Deny
+            && !crate::consent::decide(ctx, action, record, me, None)?.is_allow()
     {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
@@ -2038,6 +2059,16 @@ impl Endpoint {
             if !connected || !self.inner.read_to_end.contains(&space, None) {
                 continue;
             }
+            // Before the renewal: what the operator lowered meanwhile must not stay open.
+            renewed |= self
+                .run_changed(move |ctx| {
+                    let record = crate::space::load(ctx.tx, space)?;
+                    if !record.is_operational() {
+                        return Ok(false);
+                    }
+                    publish_withdrawal(ctx, &record).map(|id| id.is_some())
+                })
+                .await?;
             if self.run(move |ctx| due(ctx, space)).await?.is_none() {
                 continue;
             }
@@ -3481,6 +3512,18 @@ pub(crate) fn restore(
     Ok(())
 }
 
+/// Take from `p` what does not count here: every grant without a usable manifest, and of this
+/// principal's own decision whatever its operator does not allow (§12.9).
+fn limit(ctx: &Ctx<'_>, p: &mut rtk_policy::ConsentProjection) -> Result<()> {
+    if !crate::consent::usable(ctx)? {
+        withdraw_grants(p);
+    }
+    if p.principal == ctx.principal()? {
+        p.value = p.value.min(ceiling(ctx)?);
+    }
+    Ok(())
+}
+
 fn withdraw_grants(p: &mut rtk_policy::ConsentProjection) {
     p.value = p.value.min(DerivativeValue::WithinSpace);
     p.withdraw_bridges();
@@ -3492,10 +3535,8 @@ fn effective(
     ctx: &Ctx<'_>,
     mut held: Option<rtk_policy::ConsentProjection>,
 ) -> Result<Option<rtk_policy::ConsentProjection>> {
-    if let Some(p) = &mut held
-        && !crate::consent::usable(ctx)?
-    {
-        withdraw_grants(p);
+    if let Some(p) = &mut held {
+        limit(ctx, p)?;
     }
     Ok(held)
 }
@@ -3529,7 +3570,7 @@ fn protected(
     if current.as_ref().is_some_and(|p| p.cg > floor) {
         return effective(ctx, current);
     }
-    Ok(Some(rtk_policy::ConsentProjection {
+    let returned = rtk_policy::ConsentProjection {
         principal: author,
         space,
         cg: floor,
@@ -3537,7 +3578,8 @@ fn protected(
         published_at: Timestamp::UNIX_EPOCH,
         bridge_attachments: BTreeSet::new(),
         bridge_threads: BTreeMap::new(),
-    }))
+    };
+    effective(ctx, Some(returned))
 }
 
 pub(crate) fn recorded_projection(

@@ -1030,6 +1030,49 @@ async fn pause_dispatch_allows_running_tools_and_blocks_new_claims_while_stop_bl
     client.close().await;
 }
 
+/// Taking `claim` away stops work that is already under way, at its next tool call, and the endpoint
+/// decides that by itself: a tool call asks no broker (§12.1, §12.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_under_a_claim_stops_once_the_right_to_claim_is_taken_away() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 889, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let template = pki.template(rtk_policy::SpaceTemplate::Team);
+    let space = endpoint.create_space(template, SpaceKind::Group);
+    let space = space.await.unwrap();
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let request = submit(&member, &client, space, None).await;
+    rtk_sdk::EffectRunner::new(endpoint.clone())
+        .claim(&client, space, request, Generation(1))
+        .await
+        .unwrap();
+    let reference = endpoint.request_trace_message(request).await.unwrap();
+    let uses = || endpoint.authorize_tool(reference, "send".into(), Vec::new());
+    uses().await.unwrap();
+    for (denied, expected) in [(Some("claim"), Err(Outcome::PolicyDenied)), (None, Ok(()))] {
+        let rules = rtk_sdk::AuthorityRules {
+            restrictions: rtk_policy::MandatoryRestrictions {
+                denied_rights: denied
+                    .into_iter()
+                    .map(|right| rtk_policy::Right::new(right).unwrap())
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ruled = endpoint.publish_authority(space, member.principal, rules);
+        client
+            .wait_accepted(ruled.await.unwrap(), WAIT)
+            .await
+            .unwrap();
+        let used = uses().await.map_err(|error| error.outcome());
+        assert_eq!(used, expected, "with {denied:?} denied");
+    }
+    client.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_never_claim_a_safe_point()
  {

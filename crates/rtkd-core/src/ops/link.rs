@@ -1082,10 +1082,16 @@ async fn create_native(
     })
 }
 
-/// Why no link was made, for a person who did not decide yet, or not in time for this message, that
-/// what they write may leave its space (§12.9).
+/// Why no link was made: for a person who did not decide yet, or not in time for this message, that
+/// what they write may leave its space (§12.9), and for a holder whose right the server does not know.
 fn uncopied(error: rtk_sdk::SdkError) -> Error {
     let outcome = error.outcome();
+    if matches!(error, rtk_sdk::SdkError::LinkRightUntold) {
+        return Error::refused(
+            outcome,
+            "you may make this link, but the server does not know that yet. The device of an administrator or role editor of the space tells it, soon after it is connected. Nothing was made. Repeat the same command then",
+        );
+    }
     let reason = match outcome {
         Outcome::PolicyStaleSyncRequired => {
             "a link copies a message out of its space, and there is no decision in force of whoever wrote it that this is allowed. For what you write yourself, run `rtk consent publish-derivatives --args '{\"space\": \"SPACE\", \"value\": \"allow\"}'`. It counts for what you send there from then on, so send the message again and make the link of that one. Somebody else decides for their own messages, and that counts while their daemon is connected"

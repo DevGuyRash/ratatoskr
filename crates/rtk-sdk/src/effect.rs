@@ -1281,8 +1281,10 @@ impl EffectRunner {
                         .require(kind::SPACE, message.space.as_bytes(), "space record")?;
                 crate::receive::held(ctx.tx, message)?;
                 let burn = crate::dispatch::retention_gate(ctx, message)?;
+                let claims = crate::dispatch::still_claims(ctx, &record)?;
                 let authority = crate::dispatch::revalidate_execution(ctx, &record, message)?
                     .map(|_| ())
+                    .and(claims)
                     .and_then(|()| {
                         crate::coordination::execution_gate(ctx, message.space, request_id)
                             .map_err(|error| rtk_types::HasOutcome::outcome(&error))

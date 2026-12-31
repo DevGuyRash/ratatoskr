@@ -4511,9 +4511,10 @@ fn admission_consent_at(
     // `deny` there ends an invitation to a group too (§12.9).
     if action == ConsentAction::Admission
         && !shares_a_space
-        && manifest.as_ref().is_some_and(|held| {
-            rtk_policy::withdraws(ctx.now, held, ConsentAction::Contact, &world)
-        })
+        && ((policy.as_ref()).is_some_and(|policy| policy.refuses(ConsentAction::Contact))
+            || manifest.as_ref().is_some_and(|held| {
+                rtk_policy::withdraws(ctx.now, held, ConsentAction::Contact, &world)
+            }))
     {
         return Ok((rtk_proto::ConsentDecision::Deny, true));
     }

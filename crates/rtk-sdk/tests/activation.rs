@@ -885,6 +885,22 @@ async fn a_wake_that_joined_a_refused_message_is_due() {
     t.close().await;
 }
 
+/// An organization limits how its agents are woken, whatever a controller allowed (PRD §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_ceiling_holds_for_every_wake() {
+    let t = Pair::new(9196).await;
+    let bob = &t.bob.endpoint;
+    let first = t.wakes("first").await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+    let mut policy = bob.agent_policy().await.unwrap().unwrap_or_default();
+    policy.wake_ceiling = Some(WakeLevel::None);
+    bob.set_agent_policy(policy).await.unwrap();
+    let after = t.wakes("after").await;
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    assert_eq!(t.state(after).await, InboxState::InboxOnly);
+    t.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stored_join_cannot_start_a_wake_after_withdrawal() {
     let t = Pair::new(9194).await;

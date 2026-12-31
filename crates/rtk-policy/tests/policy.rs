@@ -758,6 +758,77 @@ fn a_space_role_named_like_a_kind_of_principal_is_not_that_kind() {
     ));
 }
 
+/// An operator can take back every action a manifest knows, whatever a controller allowed, and says
+/// nothing about the others (§12.9: an org sets consent ceilings and can force nothing).
+#[test]
+fn an_operator_can_cap_every_action_of_a_manifest() {
+    let me = rtk_types::PrincipalId::from_bytes([45; 16]);
+    let now = Timestamp::UNIX_EPOCH;
+    let world = ConsentWorld {
+        sender: Some(rtk_types::PrincipalId::from_bytes([43; 16])),
+        shared_space: true,
+        ..Default::default()
+    };
+    let mut manifest = reference_agent_manifest(now, me, &AgentConsentPolicy::default()).unwrap();
+    let actions = [
+        ConsentAction::ReplyNotification,
+        ConsentAction::Mention,
+        ConsentAction::Wake,
+        ConsentAction::Derivatives,
+        ConsentAction::Observation,
+    ];
+    manifest.rules = actions
+        .map(|action| {
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                action,
+                rtk_proto::ConsentDecision::Allow,
+                None,
+                rtk_proto::ConsentScope::Global,
+                Some(now.saturating_add(rtk_types::DurationMs::from_days(1))),
+                false,
+                None,
+                None,
+            )
+            .unwrap()
+        })
+        .into();
+    let ask = |action, policy: &AgentConsentPolicy, manifest: Option<&ConsentManifest>| {
+        evaluate_private_consent(
+            now,
+            manifest,
+            action,
+            &world,
+            PrincipalKind::Agent,
+            Some(policy),
+        )
+        .is_allow()
+    };
+    for action in actions {
+        let policy = AgentConsentPolicy {
+            refused: [action].into(),
+            ..Default::default()
+        };
+        for other in actions {
+            assert_eq!(ask(other, &policy, Some(&manifest)), other != action);
+        }
+        assert!(!ask(action, &policy, None), "without a manifest either");
+    }
+
+    use rtk_proto::DerivativeValue as Copies;
+    let open = AgentConsentPolicy::default();
+    assert_eq!(open.derivative_ceiling(), Copies::Allow);
+    assert!(open.allows_bridge(Some("slack")) && open.allows_bridge(None));
+    let capped = AgentConsentPolicy {
+        derivatives: Some(Copies::WithinSpace),
+        bridge_platforms: Some(["matrix".to_owned()].into()),
+        ..Default::default()
+    };
+    assert_eq!(capped.derivative_ceiling(), Copies::WithinSpace);
+    assert!(capped.allows_bridge(Some("matrix")));
+    assert!(!capped.allows_bridge(Some("slack")) && !capped.allows_bridge(None));
+}
+
 #[test]
 fn consent_defaults_are_action_specific_and_missing_manifest_is_not_allow() {
     let sender_org = rtk_types::OrgId::from_bytes([42; 16]);
@@ -825,6 +896,7 @@ fn f3_defaults_enforce_admission_secret_dispatch_and_posture_inputs() {
         contained_secret_principals: BTreeSet::new(),
         operation_allow_list: ["send".to_owned()].into_iter().collect(),
         approved_destinations: ["approved.example".to_owned()].into_iter().collect(),
+        ..Default::default()
     };
     let mut world = ConsentWorld {
         sender: Some(sender),

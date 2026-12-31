@@ -152,6 +152,8 @@ where
                 {
                     return Err(BrokerError::not_found());
                 }
+                crate::links::check_creation(&shared, &request.caller, space, declaration.level)
+                    .await?;
                 if !shared.limiter.allow_identity(
                     "links.create",
                     &request.caller,

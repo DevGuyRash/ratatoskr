@@ -165,6 +165,18 @@ pub struct AgentConsentPolicy {
     pub operation_allow_list: BTreeSet<String>,
     /// Approved egress destinations for space posture.
     pub approved_destinations: BTreeSet<String>,
+    /// The highest level at which anybody may wake the agent, whatever its controller allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_ceiling: Option<WakeLevel>,
+    /// What the agent's controller can allow nobody.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub refused: BTreeSet<ConsentAction>,
+    /// The most the agent may decide for derivatives of its messages, apart from bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivatives: Option<DerivativeValue>,
+    /// The only platforms whose bridges the agent may opt in to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_platforms: Option<BTreeSet<String>>,
 }
 
 const KINDS: [PrincipalKind; 4] = [
@@ -185,6 +197,29 @@ pub fn org_role(kind: PrincipalKind) -> &'static str {
 }
 
 impl AgentConsentPolicy {
+    /// Whether the operator lets nobody do this to the agent, whatever its controller allows.
+    pub fn refuses(&self, action: ConsentAction) -> bool {
+        self.refused.contains(&action)
+    }
+
+    /// The widest decision about derivatives of its messages that counts for the agent.
+    pub fn derivative_ceiling(&self) -> DerivativeValue {
+        if self.refuses(ConsentAction::Derivatives) {
+            DerivativeValue::Deny
+        } else {
+            self.derivatives.unwrap_or(DerivativeValue::Allow)
+        }
+    }
+
+    /// Whether the agent may opt in to a bridge to `platform`, or to one whose platform is unknown.
+    pub fn allows_bridge(&self, platform: Option<&str>) -> bool {
+        !self.refuses(ConsentAction::Derivatives)
+            && self
+                .bridge_platforms
+                .as_ref()
+                .is_none_or(|allowed| platform.is_some_and(|platform| allowed.contains(platform)))
+    }
+
     /// Whether the operator lists a role the sender holds in its org. A role in a space that
     /// somebody named like a kind of principal says nothing about the kind its org certified.
     fn lists(&self, world: &ConsentWorld) -> bool {
@@ -606,10 +641,21 @@ pub fn evaluate_consent(
             revealed_rule: None,
         };
     }
-    published
+    let accepted = published
         .0
         .and_then(|manifest| ruled_consent(now, manifest, action, world, principal_kind, policy))
-        .unwrap_or_else(|| default_consent(action, principal_kind, world, policy))
+        .unwrap_or_else(|| default_consent(action, principal_kind, world, policy));
+    // An organization's ceiling on the agents it operates only lowers what they accept (§12.9).
+    match (accepted, policy.and_then(|policy| policy.wake_ceiling)) {
+        (ConsentResult::Allow { ceiling }, Some(most))
+            if matches!(action, ConsentAction::Wake | ConsentAction::Mention) =>
+        {
+            ConsentResult::Allow {
+                ceiling: Some(ceiling.map_or(most, |ceiling| ceiling.min(most))),
+            }
+        }
+        (accepted, _) => accepted,
+    }
 }
 
 /// What the rules of `manifest` say. `None` when none of them decides this and the default does.
@@ -621,6 +667,11 @@ pub fn ruled_consent(
     principal_kind: PrincipalKind,
     policy: Option<&AgentConsentPolicy>,
 ) -> Option<ConsentResult> {
+    if policy.is_some_and(|policy| policy.refuses(action)) {
+        return Some(ConsentResult::Deny {
+            revealed_rule: None,
+        });
+    }
     let mut deny = false;
     let mut ask = false;
     let mut allow = false;
@@ -744,6 +795,11 @@ pub fn default_consent(
     world: &ConsentWorld,
     policy: Option<&AgentConsentPolicy>,
 ) -> ConsentResult {
+    if policy.is_some_and(|policy| policy.refuses(action)) {
+        return ConsentResult::Deny {
+            revealed_rule: None,
+        };
+    }
     let agent = principal_kind == PrincipalKind::Agent;
     let sender_is_own_org = policy
         .and_then(|p| p.own_org)

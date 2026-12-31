@@ -5127,6 +5127,8 @@ where
             }
             StateChange::Renew | StateChange::RenewFor(_) => {
                 coordinator.renew(slot, header.claim_generation, now, lease)?;
+                // Taking the right away reaches work in flight too (§12.2): the lease runs out.
+                self.authorize_claim(caller.principal, now)?;
             }
             StateChange::Decline => {
                 coordinator.decline(slot, header.claim_generation, now)?;
@@ -8867,7 +8869,12 @@ where
                         .admit_evidence_signer(self.space, lease, caller.device, caller.key)
                         .await?;
                 } else {
-                    live_claim = Some((record.request_id, record.claim_generation));
+                    // The right is judged again at every attempt (§12.1), whatever the executor's
+                    // own program checked.
+                    let allowed = self
+                        .authorize_claim(caller.principal, now)
+                        .map_err(|error| rtk_types::HasOutcome::outcome(&error));
+                    live_claim = Some((record.request_id, record.claim_generation, allowed));
                 }
                 record.attempt_id
             }
@@ -8944,9 +8951,10 @@ where
                         return crate::journal::check_reconciliation(tx, &record, clock.now())
                             .await;
                     }
-                    let Some((request, generation)) = live_claim else {
+                    let Some((request, generation, allowed)) = live_claim else {
                         return Ok(());
                     };
+                    allowed.map_err(rtk_store::StoreError::Refused)?;
                     if !approvals.is_empty() {
                         let bytes = rtk_store::ApplyTxn::get_sequenced(
                             tx,
@@ -8977,8 +8985,11 @@ where
                     .transpose()
                     .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?;
                     let now = clock.now();
+                    // A holder that has not read the cancellation yet begins nothing new (§14.4).
                     let held = record
-                        .filter(|record| record.closed_at.is_none())
+                        .filter(|record| {
+                            record.closed_at.is_none() && record.cancellation.is_none()
+                        })
                         .and_then(|record| record.claim)
                         .is_some_and(|claim| claim.accepts(executor, generation, now));
                     if held {
