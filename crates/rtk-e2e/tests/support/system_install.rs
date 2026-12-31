@@ -1068,9 +1068,21 @@ async fn base(report: &mut Report, personal: bool) {
             format!("{service}={}", log.display()),
         ]);
     }
-    let mut provisioned = release.options(&rtkd, false);
-    provisioned.extend(brokers);
-    installed(&provisioned);
+    // Only a legacy pin without either source of log trust needs a warning.
+    let provision = |args: &[String], warn: bool| {
+        let (status, _, said) = run(Command::new(rtkd_core::service::own_installer().unwrap())
+            .args(["install", "--system"])
+            .args(release.options(&rtkd, false))
+            .args(args));
+        assert!(status.success(), "{said}");
+        assert_eq!(said.contains("endpoint has no key log pin"), warn, "{said}");
+        if warn {
+            assert!(said.contains("--kt-trust endpoint=FILE"), "{said}");
+        }
+    };
+    provision(&brokers[..2], true);
+    provision(&brokers, false);
+    provision(&brokers[..2], false);
 
     // ---- Each principal's second device takes its controllers over ----
     for service in [Service::Endpoint, slack] {

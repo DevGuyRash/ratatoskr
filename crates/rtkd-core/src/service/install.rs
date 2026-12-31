@@ -525,7 +525,12 @@ impl SystemInstaller {
         }
         let mut anchors = BTreeMap::new();
         for (service, path) in &self.brokers {
-            let (bytes, log) = super::given_broker(source(path, MAX_FILE)?)?;
+            let (bytes, log) = super::given_broker(
+                source(path, MAX_FILE)?,
+                *service,
+                self.kt_trust.contains_key(service),
+                held,
+            )?;
             if let Some(log) = log {
                 put_for(Some(*service), service.configured("kt-trust", "rce"), log);
             }
