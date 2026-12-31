@@ -196,6 +196,7 @@ fn mailbox_mime_carries_native_files_and_subject_commands_remain_proposals() {
     let mime = rtk_bridges::email::mirror_mail(
         "sender@example.test",
         "bridge@example.test",
+        None,
         "hello",
         &files,
     )

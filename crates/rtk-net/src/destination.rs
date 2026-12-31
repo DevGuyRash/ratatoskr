@@ -33,6 +33,19 @@ impl Protocol {
             Self::Postgres => "postgresql",
         }
     }
+    pub fn from_scheme(scheme: &str) -> Option<Self> {
+        Some(match scheme {
+            "https" => Self::Https,
+            "wss" => Self::Wss,
+            "smtps" => Self::Smtps,
+            "imaps" => Self::Imaps,
+            "smtp" => Self::Smtp,
+            "imap" => Self::Imap,
+            "ssh" => Self::Ssh,
+            "postgresql" => Self::Postgres,
+            _ => return None,
+        })
+    }
     pub fn default_port(self) -> u16 {
         match self {
             Self::Https | Self::Wss => 443,
@@ -112,17 +125,8 @@ impl Destination {
         let (scheme, rest) = input
             .split_once("://")
             .ok_or_else(|| Error::new(ErrorKind::InvalidDestination))?;
-        let protocol = match scheme {
-            "https" => Protocol::Https,
-            "wss" => Protocol::Wss,
-            "smtps" => Protocol::Smtps,
-            "imaps" => Protocol::Imaps,
-            "smtp" => Protocol::Smtp,
-            "imap" => Protocol::Imap,
-            "ssh" => Protocol::Ssh,
-            "postgresql" => Protocol::Postgres,
-            _ => return Err(Error::new(ErrorKind::InvalidDestination)),
-        };
+        let protocol = Protocol::from_scheme(scheme)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidDestination))?;
         let authority = rest.split(['/', '?']).next().unwrap_or_default();
         if authority.contains('@') {
             return Err(Error::new(ErrorKind::CredentialsInUrl));
@@ -243,6 +247,26 @@ impl Destination {
     }
     pub fn host(&self) -> &str {
         &self.host
+    }
+    /// Whether whoever holds the domain of one name can have a certificate for the other: both are, or
+    /// are below, the same domain that somebody can register. Below the few public suffixes of two
+    /// labels that are known here a name counts with its third. Under any other, as with a hosting
+    /// service that gives out names below its own, two strangers count as one.
+    pub fn shares_domain(&self, other: &Self) -> bool {
+        const SECOND_LEVEL: [&str; 10] = [
+            "ac", "co", "com", "edu", "go", "gov", "ne", "net", "or", "org",
+        ];
+        fn domain(host: &str) -> &str {
+            if host.parse::<std::net::Ipv4Addr>().is_ok() || host.contains(':') {
+                return host;
+            }
+            let mut labels = host.rsplit('.');
+            let country = labels.next().is_some_and(|label| label.len() == 2);
+            let public = country && labels.next().is_some_and(|l| SECOND_LEVEL.contains(&l));
+            let dots = host.rmatch_indices('.').nth(if public { 2 } else { 1 });
+            dots.map_or(host, |(dot, _)| &host[dot + 1..])
+        }
+        domain(&self.host) == domain(&other.host)
     }
     pub fn port(&self) -> u16 {
         self.port

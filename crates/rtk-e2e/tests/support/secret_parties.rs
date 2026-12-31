@@ -847,6 +847,7 @@ pub async fn destination(
         ca: ca.cert_der().to_vec(),
         postgres: None,
         bounds: Default::default(),
+        ports: Vec::new(),
         destinations: vec![rtkd_core::custody::PinnedDestination {
             origin,
             addresses: vec![addr.ip()],

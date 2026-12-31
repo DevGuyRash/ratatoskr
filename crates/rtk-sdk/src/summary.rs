@@ -67,7 +67,7 @@ impl Endpoint {
                 let class = crate::space_management::source_class(ctx.tx, &record, &held)?;
                 let prior = TaintLineage {
                     derived_from: body.lineage.derived_from.clone(),
-                    trust_floor: body.lineage.trust_floor,
+                    trust_floor: crate::lineage::floor(ctx, &held, &body)?,
                     retention: class.retention,
                     burn: class.burn.triggers.clone(),
                 };

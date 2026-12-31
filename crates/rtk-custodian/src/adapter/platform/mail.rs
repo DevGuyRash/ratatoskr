@@ -7,6 +7,8 @@ pub(super) struct Session {
     connection: Connection,
     mailbox: String,
     validity: u32,
+    /// The server said it has IDLE (RFC 2177).
+    idles: bool,
 }
 pub(super) fn address(value: &str) -> Result<()> {
     atom(value, 254)?;
@@ -208,13 +210,18 @@ impl Custodian {
             }
         };
         if uid_validity.is_some_and(|v| v != session.validity) {
-            return Err(Outcome::PolicyInputStale.into());
+            // The answer names the new number, and no mail: `after_uid` belongs to the old one.
+            let body = serde_json::to_vec(
+                &serde_json::json!({"uid_validity":session.validity,"uid":after_uid,"mail":null}),
+            )
+            .map_err(|_| fixed_error())?;
+            return Ok((super::Session::Mailbox(session), body));
         }
         let c = &mut session.connection;
         c.begin_operation(limits(), SendProgress::default())?;
         let after = after_uid.checked_add(1).ok_or_else(outside)?;
         let mut uid = search(c, after, received).await?;
-        if uid.is_none() && *idle {
+        if uid.is_none() && *idle && session.idles {
             write(c, b"idle IDLE\r\n").await?;
             if !line(c, received).await?.starts_with(b"+") {
                 return Err(fixed_error());
@@ -341,7 +348,12 @@ impl Custodian {
         }
         let auth = Zeroizing::new(format!("{}\r\n", *sasl(&plan.account, value)?));
         write(&mut c, auth.as_bytes()).await?;
-        tagged(&mut c, b"auth", received).await?;
+        let signed_in = tagged(&mut c, b"auth", received).await?;
+        // Some servers say it only to an account they know.
+        let idles = caps.iter().chain(&signed_in).any(|line| {
+            line.split(|b| b" []".contains(b))
+                .any(|word| word.eq_ignore_ascii_case(b"IDLE"))
+        });
         write(
             &mut c,
             format!("select SELECT \"{mailbox}\"\r\n").as_bytes(),
@@ -361,6 +373,7 @@ impl Custodian {
             connection: c,
             mailbox: mailbox.into(),
             validity,
+            idles,
         })
     }
 }

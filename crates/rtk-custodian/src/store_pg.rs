@@ -12,7 +12,7 @@ use tokio::time::timeout;
 // result of a COMMIT whose reply did not arrive.
 const WAIT: Duration = Duration::from_secs(3);
 
-async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     timeout(WAIT, work)
         .await
         .map_err(|_| Error::new(Outcome::Overloaded, "custodian database wait"))?
@@ -28,12 +28,19 @@ const SCHEMA: &str = "
     );
     CREATE TABLE IF NOT EXISTS custodian_verifier (id SMALLINT PRIMARY KEY CHECK (id = 1), state BYTEA NOT NULL);
     CREATE TABLE IF NOT EXISTS custodian_seeds (id SMALLINT PRIMARY KEY CHECK (id = 1), wrapped BYTEA NOT NULL);
+    CREATE TABLE IF NOT EXISTS custodian_matrix_devices (
+        device TEXT NOT NULL, kind TEXT NOT NULL, slot TEXT NOT NULL, sealed BYTEA NOT NULL,
+        PRIMARY KEY (device, kind, slot)
+    );
+    CREATE TABLE IF NOT EXISTS custodian_matrix_owners (
+        handle TEXT PRIMARY KEY, device TEXT NOT NULL, generation BIGINT NOT NULL, ended BOOLEAN NOT NULL
+    );
 ";
 
 /// Serializes concurrent schema creation by two custodian processes on one database.
 const MIGRATION_LOCK: i64 = 0x7274_6b63_7573_7401;
 
-fn pg(reason: &'static str) -> impl Fn(tokio_postgres::Error) -> Error {
+pub(crate) fn pg(reason: &'static str) -> impl Fn(tokio_postgres::Error) -> Error {
     move |e| {
         tracing::warn!(code = ?e.code().map(|c| c.code()), "custodian store");
         Error::failed(reason)
@@ -42,10 +49,10 @@ fn pg(reason: &'static str) -> impl Fn(tokio_postgres::Error) -> Error {
 
 /// A pooled connection that holds an open transaction. Unless the transaction commits, the
 /// connection is discarded, never returned to the pool mid-transaction (cancellation included).
-struct Session(Option<deadpool_postgres::Client>);
+pub(crate) struct Session(Option<deadpool_postgres::Client>);
 
 impl Session {
-    async fn begin(pool: &deadpool_postgres::Pool, isolation: &str) -> Result<Self> {
+    pub(crate) async fn begin(pool: &deadpool_postgres::Pool, isolation: &str) -> Result<Self> {
         let client = timeout(Duration::from_secs(2), pool.get())
             .await
             .map_err(|_| Error::new(Outcome::Overloaded, "custodian pool wait"))?
@@ -59,13 +66,13 @@ impl Session {
         Ok(session)
     }
 
-    fn client(&self) -> Result<&deadpool_postgres::Client> {
+    pub(crate) fn client(&self) -> Result<&deadpool_postgres::Client> {
         self.0
             .as_ref()
             .ok_or_else(|| Error::failed("custodian store session"))
     }
 
-    async fn commit(mut self) -> Result<()> {
+    pub(crate) async fn commit(mut self) -> Result<()> {
         self.client()?
             .batch_execute("COMMIT")
             .await
@@ -101,7 +108,8 @@ pub(crate) async fn migrate(pool: &deadpool_postgres::Pool) -> Result<()> {
 
 /// Replacing the whole store for a restored custody backup (§7.9, §7.11 "Backups"). The store
 /// waits under other names, and each step is one transaction, so a crash leaves either the
-/// original in place or all of it aside.
+/// original in place or all of it aside. The Matrix devices stay where they are: a backup holds
+/// none, and an older state of one would use its ratchet twice.
 const TABLES: [&str; 4] = [
     "custodian_records",
     "custodian_head",
@@ -270,7 +278,7 @@ pub(crate) async fn load(
     })
 }
 
-fn signed(n: u64) -> Result<i64> {
+pub(crate) fn signed(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| Error::failed("custodian head out of range"))
 }
 

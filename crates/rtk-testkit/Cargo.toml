@@ -27,6 +27,7 @@ axum = { workspace = true }
 futures = { workspace = true }
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
+aws-lc-rs = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tempfile = { workspace = true }

@@ -807,8 +807,24 @@ async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
     // A custodian refuses to start without a destination.
     let mut empty = custodian;
     empty["destinations"] = serde_json::json!([]);
-    let empty = edited("custodian-network", &empty).await;
-    assert!(!run(&["write", "custodian-network"], Some(&empty)).await.0);
+    let refused = edited("custodian-network", &empty).await;
+    assert!(!run(&["write", "custodian-network"], Some(&refused)).await.0);
+    // Ports are opened at public servers, whose authorities are the public ones, and by name.
+    empty["ports"] = serde_json::json!(["smtps:465"]);
+    let refused = edited("custodian-network", &empty).await;
+    assert!(!run(&["write", "custodian-network"], Some(&refused)).await.0);
+    for port in ["465", "smtps:0", "smtps:0465", "ftp:21"] {
+        let refused = edited("custodian-network", &serde_json::json!({"ports": [port]})).await;
+        assert!(
+            !run(&["write", "custodian-network"], Some(&refused)).await.0,
+            "{port}"
+        );
+    }
+    let ports = serde_json::json!({"ports": ["smtps:465", "imaps:993"], "postgres": null});
+    let file = edited("custodian-network", &ports).await;
+    let (written, stored) = run(&["write", "custodian-network"], Some(&file)).await;
+    assert!(written, "{stored}");
+    assert_eq!(stored["value"], ports);
     for name in ["monitoring", "monitor-network", "custodian-network"] {
         std::fs::remove_file(state.join(format!("{name}.rce"))).unwrap();
     }

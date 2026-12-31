@@ -15,8 +15,8 @@ mod common;
 use common::*;
 use rtk_custodian::{
     Custodian,
-    adapter::platform::{File, Output, PhoneCommand, Profile, Request},
-    protocol::{IngestAnswer, UseAnswer, UseCall},
+    adapter::platform::{File, Output, PhoneCommand, Profile, Request, staged::STAGED_PART},
+    protocol::{GateAnswer, GateCall, IngestAnswer, UseAnswer, UseCall},
 };
 use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, UseEffect, UseResult};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause, UsePolicy};
@@ -286,6 +286,7 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
             gateway_pin: fake.pin,
         };
         let request = Request::Post {
+            thread: None,
             target: if platform == "matrix" {
                 "@reader:example.org".into()
             } else {
@@ -487,6 +488,7 @@ async fn slack_definitive_provider_rejections_are_refused() {
     ] {
         for request in [
             Request::Post {
+                thread: None,
                 target: "channel".into(),
                 text: "hello".into(),
                 files: vec![],
@@ -596,6 +598,7 @@ async fn a_tier_h_or_m_rejection_records_the_echo_it_discards() {
             gateway_pin: fake.pin,
         };
         let post = |text: &str| Request::Post {
+            thread: None,
             target: "C1".into(),
             text: text.into(),
             files: vec![],
@@ -651,7 +654,13 @@ async fn a_tier_h_or_m_rejection_records_the_echo_it_discards() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody() {
-    for (smtp, notify) in [(true, false), (true, true), (false, false)] {
+    // The last server has no IDLE (RFC 2177), and is never asked for it.
+    for (smtp, notify, idles) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
         let env = Env::new();
         let ca = rtk_testkit::TestCa::new();
         let cert = ca.issue_localhost();
@@ -818,9 +827,13 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                 tls.write_all(b"250 queued\r\n").await.unwrap();
             } else {
                 assert_eq!(line(&mut tls).await, b"cap CAPABILITY\r\n");
-                tls.write_all(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN IDLE\r\ncap OK ready\r\n")
-                    .await
-                    .unwrap();
+                let able = if idles { " IDLE" } else { "" };
+                tls.write_all(
+                    format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN{able}\r\ncap OK ready\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(line(&mut tls).await, b"auth AUTHENTICATE PLAIN\r\n");
                 tls.write_all(b"+\r\n").await.unwrap();
                 let auth = line(&mut tls).await;
@@ -840,6 +853,9 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                     tls.write_all(b"* SEARCH\r\nsearch OK empty\r\n")
                         .await
                         .unwrap();
+                    if !idles {
+                        continue;
+                    }
                     assert_eq!(line(&mut tls).await, b"idle IDLE\r\n");
                     tls.write_all(b"+ waiting\r\n* 1 EX").await.unwrap();
                     assert_eq!(line(&mut tls).await, b"DONE\r\n");
@@ -885,6 +901,29 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                     assert_eq!(quiet["uid"], 0);
                     assert_eq!(quiet["uid_validity"], 123);
                 }
+                // A position from before the server numbered the mailbox anew: the answer names the
+                // new number, and the server is asked nothing.
+                let before = Request::Mailbox {
+                    mailbox: "INBOX".into(),
+                    after_uid: 6,
+                    uid_validity: Some(122),
+                    idle: true,
+                };
+                let anew = gate
+                    .call(call(
+                        &creator,
+                        &cell,
+                        &p,
+                        &profile,
+                        &before,
+                        UseEffect::Internal,
+                        &env,
+                    ))
+                    .await;
+                let anew: serde_json::Value =
+                    serde_json::from_slice(&output(&anew, password.as_bytes()).1).unwrap();
+                assert!(anew["mail"].is_null());
+                assert_eq!(anew["uid_validity"], 123);
             }
             let answer = gate
                 .call(call(
@@ -1362,6 +1401,7 @@ async fn only_a_new_journaled_duplicate_tolerant_attempt_can_repeat_an_ambiguous
             gateway_pin: fake.pin,
         };
         let request = Request::Post {
+            thread: None,
             target: "recipient".into(),
             text: "hello".into(),
             files: vec![],
@@ -1479,6 +1519,7 @@ async fn twilio_mms_sends_hosted_media_urls_with_custodian_basic_auth() {
         .await;
     assert_eq!(output(&result, secret.as_bytes()).0, 201);
     let raw = Request::Post {
+        thread: None,
         target: "+15550000002".into(),
         text: "a file".into(),
         files: vec![File {
@@ -1618,6 +1659,7 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
             );
         }
         let mutation = Request::Post {
+            thread: None,
             target: "channel".into(),
             text: "not authorized".into(),
             files: vec![],
@@ -2251,6 +2293,7 @@ async fn a_tier_l_failure_is_checked_with_the_reply_that_caused_it() {
         gateway_pin: fake.pin,
     };
     let post = |text: &str| Request::Post {
+        thread: None,
         target: "C1".into(),
         text: text.into(),
         files: vec![],
@@ -2913,6 +2956,60 @@ async fn a_github_delivery_signature_is_judged_in_custody() {
             "{signature}"
         );
     }
+
+    // A body that no call holds comes in parts first, and is there for one use.
+    let body = vec![b'e'; 3 * 1024 * 1024];
+    let digest = rtk_crypto::sha256(&body);
+    let good = data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(key, &body));
+    let asked = Request::VerifyStagedGithub {
+        signature: format!("sha256={good}"),
+        body: digest,
+    };
+    let part = |offset: usize, part: &[u8]| {
+        let call = GateCall::StageBody {
+            digest,
+            size: body.len().try_into().unwrap(),
+            offset: offset.try_into().unwrap(),
+            part: part.to_vec(),
+        };
+        rtk_custodian::serve::answer_gate(&c, call)
+    };
+    for (whole, valid) in [(true, true), (false, false)] {
+        if whole {
+            let mut offset = 0;
+            for piece in body.chunks(STAGED_PART) {
+                assert_eq!(part(offset, piece).await, GateAnswer::Done);
+                offset += piece.len();
+            }
+            assert_ne!(part(offset, b"more").await, GateAnswer::Done);
+        }
+        let used = call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &asked,
+            UseEffect::Internal,
+            &env,
+        );
+        let answer = c.use_secret(used).await;
+        if valid {
+            let verdict = output(&answer, key).1;
+            assert_eq!(verdict.as_slice(), br#"{"valid":true}"#);
+        } else {
+            assert!(matches!(answer.result, UseResult::Refused(_)), "{answer:?}");
+        }
+    }
+    // A part out of its order is refused, and so is a body larger than a provider may declare.
+    assert_ne!(part(STAGED_PART, b"late").await, GateAnswer::Done);
+    let huge = GateCall::StageBody {
+        digest,
+        size: 26 * 1024 * 1024,
+        offset: 0,
+        part: b"e".to_vec(),
+    };
+    let huge = rtk_custodian::serve::answer_gate(&c, huge).await;
+    assert_eq!(huge, GateAnswer::Refused(Outcome::Malformed));
 }
 
 /// GitHub answers its rate limits with 403 as well as 429. A limited comment was not refused:
@@ -2946,6 +3043,7 @@ async fn a_github_rate_limit_is_not_a_refusal() {
             gateway_pin: fake.pin,
         };
         let request = Request::Post {
+            thread: None,
             target: "7".into(),
             text: "hello".into(),
             files: vec![],
@@ -3059,12 +3157,17 @@ impl App {
             ("GET", "/repos/owner/repo/installation") => Reply::Json(404, json!({})),
             ("POST", "/app/installations/42/access_tokens") => {
                 let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
-                // Never more than the bridge needs, whatever else the App may do.
+                // Never more than the bridge needs, whatever else the App may do. "metadata" is for
+                // reading whether the repository is still private.
+                let mut permissions = json!({"contents": "write", "issues": "write"});
+                if let Some(metadata) = self.permissions.get("metadata") {
+                    permissions["metadata"] = metadata.clone();
+                }
                 assert_eq!(
                     body,
                     json!({
                         "repositories": ["repo"],
-                        "permissions": {"contents": "write", "issues": "write"},
+                        "permissions": permissions,
                     })
                 );
                 let n = self
@@ -3130,6 +3233,7 @@ async fn a_github_app_posts_with_minted_tokens_and_keeps_its_key_in_custody() {
         gateway_pin: files.pin,
     };
     let request = Request::Post {
+        thread: None,
         target: "7".into(),
         text: "hello".into(),
         files: vec![],
@@ -3253,6 +3357,7 @@ async fn a_github_app_that_github_does_not_accept_posts_nothing() {
         gateway_pin: api.pin,
     };
     let request = Request::Post {
+        thread: None,
         target: "7".into(),
         text: "hello".into(),
         files: vec![],
@@ -3321,6 +3426,7 @@ async fn a_github_app_that_can_make_lasting_authority_needs_a_custodian_elsewher
             gateway_pin: api.pin,
         };
         let request = Request::Post {
+            thread: None,
             target: "7".into(),
             text: "hello".into(),
             files: vec![],
@@ -3402,6 +3508,7 @@ async fn a_refused_teams_access_token_is_minted_again() {
         gateway_pin: fake.pin,
     };
     let request = Request::Post {
+        thread: None,
         target: "channel".into(),
         text: "hello".into(),
         files: vec![],
@@ -3616,6 +3723,7 @@ async fn a_telephone_call_streams_only_to_the_origin_the_creator_fixed() {
     for request in [
         dial("wss://elsewhere.example.test/voice/media/one"),
         Request::Post {
+            thread: None,
             target: "+15550000002".into(),
             text: "hello".into(),
             files: vec![],
@@ -3757,6 +3865,7 @@ async fn a_deletion_takes_back_the_files_of_a_post_or_is_unfinished() {
         };
         let value = data_encoding::HEXLOWER.encode(&random32());
         let post = Request::Post {
+            thread: None,
             target: "channel".into(),
             text: "look".into(),
             files: vec![File {

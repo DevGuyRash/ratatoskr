@@ -72,6 +72,74 @@ async fn published_standard_webhooks_vectors_and_custodial_hmac() {
     .unwrap();
 }
 
+/// The sink that the documents describe (PRD §17.3 "Replay inside the window"): it pins a key and
+/// acts once per event ID, for as long as it must keep the IDs.
+struct Sink {
+    pinned: TrustedKey,
+    seen: std::collections::BTreeMap<String, Timestamp>,
+    effects: usize,
+}
+impl Sink {
+    async fn receive(&mut self, sent: &SignedWebhookHeaders, body: &[u8], now: Timestamp) -> bool {
+        let verified = verify(
+            &sent.webhook_id,
+            &sent.webhook_timestamp,
+            &sent.webhook_signature,
+            body,
+            std::slice::from_ref(&self.pinned),
+            now,
+            &NoMac,
+            &common::compute(),
+        )
+        .await;
+        let Ok(verified) = verified else {
+            return false;
+        };
+        let keep = rtk_webhooks::registration::SINK_KEEPS_IDS;
+        self.seen.retain(|_, at| at.saturating_add(keep) > now);
+        if self.seen.insert(verified.webhook_id, now).is_none() {
+            self.effects += 1;
+        }
+        true
+    }
+}
+
+/// Every retry carries a fresh time under the same ID, and somebody can send a captured request
+/// again. A sink that keeps the IDs as long as it is told acts once. A signature by another key
+/// neither acts nor takes the ID from the event that is real.
+#[tokio::test]
+async fn a_sink_acts_once_on_every_valid_attempt_of_one_event() {
+    let body = br#"{"specversion":"1.0"}"#;
+    let member = WebhookSigner::Ed25519(key());
+    let broker = Ed25519SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(7));
+    let broker = WebhookSigner::Ed25519(broker);
+    let mut sink = Sink {
+        pinned: TrustedKey::Ed25519(key().verifying_key()),
+        seen: Default::default(),
+        effects: 0,
+    };
+    let attempt = async |signer: &WebhookSigner, at| {
+        SignedWebhookHeaders::sign(&[signer], "evt_1", at, body, &NoMac, &common::compute())
+            .await
+            .unwrap()
+    };
+    let first = now();
+    let forged = attempt(&broker, first).await;
+    assert!(!sink.receive(&forged, body, first).await);
+    assert_eq!(sink.effects, 0);
+    let sent = attempt(&member, first).await;
+    assert!(sink.receive(&sent, body, first).await);
+    // The captured request, sent again as late as it still verifies.
+    let late = first.saturating_add(DurationMs::from_mins(5));
+    assert!(sink.receive(&sent, body, late).await);
+    // The sender's last retry, a whole horizon after the first attempt.
+    let last = first.saturating_add(rtk_types::defaults::RETRY_HORIZON);
+    let retried = attempt(&member, last).await;
+    assert_ne!(retried.webhook_timestamp, sent.webhook_timestamp);
+    assert!(sink.receive(&retried, body, last).await);
+    assert_eq!(sink.effects, 1);
+}
+
 #[tokio::test]
 async fn raw_binary_rotation_and_freshness_are_strict() {
     let first = key();

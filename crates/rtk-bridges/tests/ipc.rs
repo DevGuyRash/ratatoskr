@@ -323,7 +323,10 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         types::{KeyDetails, Password},
     };
     use rtk_bridges::{
-        email::BoundEmailSigner, ingest::Ingest, store::BridgeStore, transport::CustodianPlatform,
+        email::BoundEmailSigner,
+        ingest::Ingest,
+        store::BridgeStore,
+        transport::{CustodianPlatform, MailboxRead},
     };
     let pki = sdk::system_pki();
     let member = sdk::Member::enroll(&pki, 9301, rtk_proto::PrincipalKind::Human).await;
@@ -496,7 +499,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         let blobs = sdk::blobs::Blobs::start(&pki).await;
         let mut receipt = None;
         for uid in 1..=5 {
-            let event = transport
+            let MailboxRead::Mail(event) = transport
                 .receive_mail(
                     SecretHandleId::from_bytes([9; 16]),
                     "INBOX".into(),
@@ -506,7 +509,9 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
                 )
                 .await
                 .unwrap()
-                .unwrap();
+            else {
+                panic!("a mail");
+            };
             assert_eq!(event.uid, uid);
             if uid >= 3 {
                 if uid == 5 {
@@ -579,7 +584,7 @@ struct MailJournal<'a>(rtk_bridges::registration::EndpointPublisher<'a>);
 #[cfg(feature = "openpgp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
-    use rtk_bridges::{registration::*, store::BridgeStore};
+    use rtk_bridges::{registration::*, store::BridgeStore, transport::MailboxRead};
     let pki = sdk::system_pki();
     let member = sdk::Member::enroll(&pki, 9401, rtk_proto::PrincipalKind::Human).await;
     let broker = pki.sqlite_broker();
@@ -708,7 +713,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         ],
     )
     .await;
-    let event = transport
+    let MailboxRead::Mail(event) = transport
         .receive_mail(
             SecretHandleId::from_bytes([9; 16]),
             "INBOX".into(),
@@ -718,7 +723,9 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         )
         .await
         .unwrap()
-        .unwrap();
+    else {
+        panic!("a mail");
+    };
     let event_id = "42/1".to_owned();
     assert_eq!(
         wrong_ingest
@@ -742,7 +749,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
             .unwrap()
             .is_none()
     );
-    let event = transport
+    let MailboxRead::Mail(event) = transport
         .receive_mail(
             SecretHandleId::from_bytes([9; 16]),
             "INBOX".into(),
@@ -752,7 +759,9 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         )
         .await
         .unwrap()
-        .unwrap();
+    else {
+        panic!("a mail");
+    };
     let id = ingest
         .accept_mail(
             &member.endpoint,

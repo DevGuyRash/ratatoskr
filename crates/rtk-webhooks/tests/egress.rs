@@ -115,6 +115,7 @@ async fn another_registrations_failed_challenges_do_not_trip_this_sink() {
     bad.publish(&f.host, f.clock.now()).await.unwrap();
     bad.challenge(
         &f.executor.signer,
+        None,
         &mut rtk_crypto::SeededRng::from_u64(1),
         f.clock.now(),
     )
@@ -755,6 +756,7 @@ async fn challenge_lapse_rotation_and_journaled_removal() {
     );
     reg.challenge(
         &signer,
+        None,
         &mut rtk_crypto::SeededRng::from_u64(3),
         f.clock.now(),
     )

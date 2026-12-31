@@ -45,15 +45,10 @@ pub(crate) fn compose(
     let mut result = MessageLineage {
         parent_constraints: Vec::new(),
         derived_from: sources.clone(),
-        trust_floor: if matches!(compose.payload, Payload::External(_)) {
-            TrustFloor::External
-        } else if ctx.identity()?.certificate.statement.client_class
-            == rtk_types::ClientClass::HostTrusting
-        {
-            TrustFloor::HostAsserted
-        } else {
-            TrustFloor::MemberVerified
-        },
+        trust_floor: ceiling(
+            &compose.payload,
+            ctx.identity()?.certificate.statement.client_class,
+        ),
     };
     let mut classes = Vec::new();
     for reference in sources {
@@ -69,8 +64,8 @@ pub(crate) fn compose(
             .filter(|m| m.reference() == reference)
             .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
         let source = crate::receive::held_body(ctx.tx, &held)?;
+        result.trust_floor = result.trust_floor.min(floor(ctx, &held, &source)?);
         result.derived_from.extend(source.lineage.derived_from);
-        result.trust_floor = result.trust_floor.min(source.lineage.trust_floor);
         let from = crate::space::load(ctx.tx, reference.space)?;
         classes.push(crate::space_management::source_class(ctx.tx, &from, &held)?);
     }
@@ -99,6 +94,25 @@ pub(crate) fn compose(
         return Err(Outcome::Malformed.into());
     }
     Ok(result)
+}
+
+/// The highest floor a message of its own may state: what its payload is, and which kind of device
+/// sealed it.
+fn ceiling(payload: &Payload, device: rtk_types::ClientClass) -> TrustFloor {
+    match payload {
+        Payload::External(value) if crate::external::names_bridge(value) => {
+            TrustFloor::BridgeAsserted
+        }
+        Payload::External(_) => TrustFloor::External,
+        _ if device == rtk_types::ClientClass::HostTrusting => TrustFloor::HostAsserted,
+        _ => TrustFloor::MemberVerified,
+    }
+}
+
+/// [`crate::external::floor`] of a message this endpoint holds.
+pub(crate) fn floor(ctx: &Ctx<'_>, held: &MessageRecord, body: &SealedBody) -> Result<TrustFloor> {
+    let at = held.annotation.statement.delivered_at;
+    crate::external::floor(ctx, held.reference(), held.sender, at, body)
 }
 
 fn held(tx: &Tx<'_>, source: MessageRef) -> Result<Option<MessageRecord>> {
@@ -178,14 +192,7 @@ pub(crate) fn check(
     if body.lineage.derived_from.len() > 1024 {
         return Err(Outcome::Malformed.into());
     }
-    let sender_floor = if matches!(body.payload, Payload::External(_)) {
-        TrustFloor::External
-    } else if sender.client_class == rtk_types::ClientClass::HostTrusting {
-        TrustFloor::HostAsserted
-    } else {
-        TrustFloor::MemberVerified
-    };
-    if body.lineage.trust_floor > sender_floor {
+    if body.lineage.trust_floor > ceiling(&body.payload, sender.client_class) {
         return Err(Outcome::HeaderMismatch.into());
     }
     let header = &opened.header().statement;

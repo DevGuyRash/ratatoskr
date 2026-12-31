@@ -162,6 +162,7 @@ impl Inner {
                     text: shown(text),
                     files: 0,
                     deleted: false,
+                    thread: json["thread_ts"].as_str().map(str::to_owned),
                 });
                 done(json!({"channel": to, "ts": id}))
             }
@@ -218,6 +219,7 @@ impl Inner {
                     text: file["title"].as_str().unwrap_or(id).to_owned(),
                     files: 1,
                     deleted: false,
+                    thread: json["thread_ts"].as_str().map(str::to_owned),
                 });
                 done(json!({"files": [{"id": id, "title": file["title"]}]}))
             }
@@ -274,6 +276,19 @@ impl ProviderFake {
     /// `user` writes in the channel, or to the bot alone. Returns the message's timestamp.
     pub fn slack_says(&self, user: &str, text: &str, private: bool) -> String {
         self.slack_sends(user, text, private, None)
+    }
+    /// `user` answers in the channel, in the thread that the message of `parent` starts.
+    pub fn slack_replies(&self, user: &str, text: &str, parent: &str) -> String {
+        let mut state = lock(&self.state);
+        state.next += 1;
+        let ts = stamp(state.next);
+        state.slack_event(json!({
+            "type": "message", "user": user, "text": escaped(text), "ts": ts, "event_ts": ts,
+            "thread_ts": parent, "channel": known::SLACK_CHANNEL, "channel_type": "channel",
+        }));
+        drop(state);
+        self.slack_wakes();
+        ts
     }
     /// The same, with a file: its name, media type and bytes.
     pub fn slack_sends(

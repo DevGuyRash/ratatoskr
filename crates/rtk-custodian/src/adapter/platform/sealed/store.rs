@@ -1,5 +1,5 @@
-//! Matrix device state (§25 E3, §7.11). SQLite is the custodian's connection, but
-//! these records are outside its backup enumeration. Each device has its own
+//! Matrix device state (§25 E3, §7.11) in the custodian's own database, SQLite or PostgreSQL.
+//! These records are outside its backup enumeration. Each device has its own
 //! non-backed-up wrapping key. The SDK owns pickling and in-memory indexes.
 use matrix_sdk_common::cross_process_lock::CrossProcessLockGeneration;
 use matrix_sdk_crypto::{
@@ -23,7 +23,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-type Db = Arc<Mutex<Connection>>;
+/// Where the custodian keeps its devices.
+#[derive(Clone)]
+pub(super) enum Db {
+    Sqlite(Arc<Mutex<Connection>>),
+    /// The pool, and the token under which this custodian holds the head.
+    #[cfg(feature = "postgres")]
+    Postgres(deadpool_postgres::Pool, u64),
+}
 const DOMAIN: &[u8] = b"rtk-matrix-device/1";
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS matrix_device(
     device TEXT NOT NULL, kind TEXT NOT NULL, slot TEXT NOT NULL, sealed BLOB NOT NULL,
@@ -168,6 +175,11 @@ impl Batch {
     }
 }
 
+// SQLite is the one database of a build without `postgres`.
+#[cfg_attr(
+    not(feature = "postgres"),
+    allow(clippy::infallible_destructuring_match)
+)]
 impl DeviceStore {
     /// One credential owns one attachment for the lifetime of the login. An
     /// ended handle cannot recreate the device from a delayed operation.
@@ -178,6 +190,15 @@ impl DeviceStore {
         generation: u64,
         end: bool,
     ) -> Result<bool> {
+        let db = match db {
+            Db::Sqlite(db) => db,
+            #[cfg(feature = "postgres")]
+            Db::Postgres(pool, _) => {
+                return super::pg::bind(&pool, &handle, &name, generation, end)
+                    .await
+                    .map_err(failure);
+            }
+        };
         tokio::task::spawn_blocking(move || {
             let mut db = db.lock().map_err(failure)?;
             db.execute_batch(SCHEMA).map_err(failure)?;
@@ -206,6 +227,15 @@ impl DeviceStore {
     }
 
     pub(super) async fn owner(db: Db, handle: String, through: u64) -> Result<Option<String>> {
+        let db = match db {
+            Db::Sqlite(db) => db,
+            #[cfg(feature = "postgres")]
+            Db::Postgres(pool, _) => {
+                return super::pg::owner(&pool, &handle, through)
+                    .await
+                    .map_err(failure);
+            }
+        };
         tokio::task::spawn_blocking(move || {
             let db = db.lock().map_err(failure)?;
             if !db.table_exists(None, "matrix_owners").map_err(failure)? {
@@ -224,6 +254,13 @@ impl DeviceStore {
     }
 
     pub(super) async fn erase(db: Db, name: String) -> Result<()> {
+        let db = match db {
+            Db::Sqlite(db) => db,
+            #[cfg(feature = "postgres")]
+            Db::Postgres(pool, _) => {
+                return super::pg::erase(&pool, &name).await.map_err(failure);
+            }
+        };
         tokio::task::spawn_blocking(move || {
             let db = db.lock().map_err(failure)?;
             db.execute_batch(SCHEMA).map_err(failure)?;
@@ -235,20 +272,28 @@ impl DeviceStore {
         .map_err(failure)?
     }
     async fn commit(&self, batch: Batch) -> Result<()> {
-        let (db, name, key) = (self.db.clone(), self.name.clone(), self.key.public_key());
-        tokio::task::spawn_blocking(move || {
-            let mut writes = Vec::new();
-            for (kind, id, data) in batch.0 {
-                let sealed = if let Some(bytes) = data {
-                    let aad = slot((&name, kind, &id))?;
-                    let envelope =
-                        hpke_seal(&key, DOMAIN, aad.as_bytes(), &bytes).map_err(failure)?;
-                    Some(rtk_codec::to_vec(&envelope).map_err(failure)?)
-                } else {
-                    None
-                };
-                writes.push((kind, id, sealed));
+        let (name, key) = (self.name.clone(), self.key.public_key());
+        let mut writes = Vec::new();
+        for (kind, id, data) in batch.0 {
+            let sealed = if let Some(bytes) = data {
+                let aad = slot((&name, kind, &id))?;
+                let envelope = hpke_seal(&key, DOMAIN, aad.as_bytes(), &bytes).map_err(failure)?;
+                Some(rtk_codec::to_vec(&envelope).map_err(failure)?)
+            } else {
+                None
+            };
+            writes.push((kind, id, sealed));
+        }
+        let db = match &self.db {
+            Db::Sqlite(db) => db.clone(),
+            #[cfg(feature = "postgres")]
+            Db::Postgres(pool, fencing) => {
+                return super::pg::write(pool, &name, *fencing, &writes)
+                    .await
+                    .map_err(failure);
             }
+        };
+        tokio::task::spawn_blocking(move || {
             let mut conn = db.lock().map_err(failure)?;
             let tx = conn.transaction().map_err(failure)?;
             // Cancellation can leave a blocking write running after the
@@ -285,6 +330,30 @@ impl DeviceStore {
         .map_err(failure)?
     }
 
+    /// The sealed rows of the device `name`, its account first.
+    async fn rows(db: Db, name: String) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let db = match db {
+            Db::Sqlite(db) => db,
+            #[cfg(feature = "postgres")]
+            Db::Postgres(pool, _) => return super::pg::read(&pool, &name).await.map_err(failure),
+        };
+        tokio::task::spawn_blocking(move || {
+            let conn = db.lock().map_err(failure)?;
+            conn.execute_batch(SCHEMA).map_err(failure)?;
+            let mut query = conn
+                .prepare(
+                    "SELECT kind,slot,sealed FROM matrix_device WHERE device=?1 ORDER BY kind,slot",
+                )
+                .map_err(failure)?;
+            let rows = query
+                .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(failure)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(failure)
+        })
+        .await
+        .map_err(failure)?
+    }
+
     pub(super) async fn open(db: Db, name: String, key: Arc<X25519Secret>) -> Result<Self> {
         let store = Self {
             db: db.clone(),
@@ -293,37 +362,16 @@ impl DeviceStore {
             index: MemoryStore::new(),
             writer: Default::default(),
         };
-        let records = tokio::task::spawn_blocking(move || {
-            let rows = {
-                let conn = db.lock().map_err(failure)?;
-                conn.execute_batch(SCHEMA).map_err(failure)?;
-                let mut query = conn.prepare(
-                    "SELECT kind,slot,sealed FROM matrix_device WHERE device=?1 ORDER BY kind,slot"
-                ).map_err(failure)?;
-                let rows = query
-                    .query_map([&name], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Vec<u8>>(2)?,
-                        ))
-                    })
-                    .map_err(failure)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(failure)?
-            };
-            rows.into_iter()
-                .map(|(kind, id, sealed)| {
-                    let aad = slot((&name, &kind, &id))?;
-                    let envelope = rtk_codec::from_slice(&sealed).map_err(failure)?;
-                    let bytes =
-                        hpke_open(&key, DOMAIN, aad.as_bytes(), &envelope).map_err(failure)?;
-                    Ok((kind, id, bytes))
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .await
-        .map_err(failure)??;
+        let rows = Self::rows(db, name.clone()).await?;
+        let records = rows
+            .into_iter()
+            .map(|(kind, id, sealed)| {
+                let aad = slot((&name, &kind, &id))?;
+                let envelope = rtk_codec::from_slice(&sealed).map_err(failure)?;
+                let bytes = hpke_open(&key, DOMAIN, aad.as_bytes(), &envelope).map_err(failure)?;
+                Ok((kind, id, bytes))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut changes = Changes::default();
         let mut account = None;
         let mut versions = Vec::new();
@@ -841,7 +889,7 @@ mod tests {
         static DB: std::sync::OnceLock<Db> = std::sync::OnceLock::new();
         static KEY: std::sync::OnceLock<Arc<X25519Secret>> = std::sync::OnceLock::new();
         let db = DB
-            .get_or_init(|| Arc::new(Mutex::new(Connection::open_in_memory().unwrap())))
+            .get_or_init(|| Db::Sqlite(Arc::new(Mutex::new(Connection::open_in_memory().unwrap()))))
             .clone();
         let key = KEY
             .get_or_init(|| Arc::new(X25519Secret::generate(&mut rtk_crypto::OsRng)))
@@ -856,11 +904,58 @@ mod tests {
     #[tokio::test]
     async fn sealed_account_survives_reopen_and_ends_with_its_attachment() {
         let temp = rtk_testkit::private_tempdir().unwrap();
-        let db = || {
-            Arc::new(Mutex::new(
-                Connection::open(temp.path().join("device.sqlite")).unwrap(),
-            ))
+        ends_with_its_attachment(|| {
+            let db = Connection::open(temp.path().join("device.sqlite")).unwrap();
+            Db::Sqlite(Arc::new(Mutex::new(db)))
+        })
+        .await;
+    }
+
+    /// The same on PostgreSQL, where a custodian that another took over from writes nothing more.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_fenced_custodian_moves_no_device_on_postgresql() {
+        use deadpool_postgres::{Manager, Pool, Runtime};
+        let cluster = match rtk_testkit::PgCluster::start().await {
+            Ok(cluster) => cluster,
+            Err(skip) => return skip.report(),
         };
+        let name = cluster.create_database().await;
+        let pool = Pool::builder(Manager::new(cluster.config(&name), tokio_postgres::NoTls))
+            .max_size(4)
+            .runtime(Runtime::Tokio1)
+            .build()
+            .unwrap();
+        crate::store_pg::migrate(&pool).await.unwrap();
+        let held_under = async |fencing: i64| {
+            let sql = "INSERT INTO custodian_head (id, sequence, fencing, head)
+                       VALUES (1, 0, $1, '') ON CONFLICT (id) DO UPDATE SET fencing = $1";
+            let client = pool.get().await.unwrap();
+            client.execute(sql, &[&fencing]).await.unwrap();
+        };
+        held_under(1).await;
+        ends_with_its_attachment(|| Db::Postgres(pool.clone(), 1)).await;
+
+        let key = Arc::new(X25519Secret::generate(&mut rtk_crypto::OsRng));
+        let open = async |fencing| {
+            DeviceStore::open(
+                Db::Postgres(pool.clone(), fencing),
+                "taken".into(),
+                key.clone(),
+            )
+            .await
+            .unwrap()
+        };
+        let before = open(1).await;
+        before.set_custom_value("word", vec![1]).await.unwrap();
+        held_under(2).await;
+        assert!(before.set_custom_value("word", vec![2]).await.is_err());
+        let after = open(2).await;
+        assert_eq!(after.get_custom_value("word").await.unwrap(), Some(vec![1]));
+        after.set_custom_value("word", vec![3]).await.unwrap();
+    }
+
+    async fn ends_with_its_attachment(db: impl Fn() -> Db) {
         let key = Arc::new(X25519Secret::generate(&mut rtk_crypto::OsRng));
         let name = || String::from("attachment");
         let handle = || String::from("handle");

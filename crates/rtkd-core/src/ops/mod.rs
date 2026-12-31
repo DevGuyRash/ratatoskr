@@ -92,6 +92,23 @@ pub struct DispatchContext {
 }
 
 impl DispatchContext {
+    /// This context as each local agent has it: with the agent's endpoint and state directory, as
+    /// for a call it makes itself.
+    #[cfg(feature = "notify")]
+    pub(crate) async fn of_agents(&self) -> Vec<Arc<Self>> {
+        let agents = self.agents.bindings().await.into_iter();
+        agents
+            .map(|(endpoint, state_dir)| {
+                Arc::new(Self {
+                    endpoint: Some(endpoint),
+                    state_dir,
+                    caller: None,
+                    ..self.clone()
+                })
+            })
+            .collect()
+    }
+
     /// A run borrows its principal's endpoint, never the authority to end its gifts.
     async fn require_secret_owner(&self) -> Result<()> {
         if let Some(caller) = self.caller
@@ -1004,6 +1021,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         template_policy: Some(info.template_policy.clone()),
         label_text: info.label_text.clone(),
         space: info.space,
+        creator: Some(info.creator),
         name: info.name.clone(),
         confidentiality: info.confidentiality,
         profile: info.profile.into(),

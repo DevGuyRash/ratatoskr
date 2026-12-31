@@ -173,6 +173,7 @@ async fn enter(
             space: plan.request.space,
             display_name: plan.request.display_name.clone(),
             expires: plan.expires,
+            bridge: custodian.served_bridge().cloned(),
         }
     };
     // The person can inspect the exact policy before typing. No plan is spent

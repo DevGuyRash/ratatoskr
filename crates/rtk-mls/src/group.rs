@@ -6,7 +6,7 @@ use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
 use openmls_traits::storage::StorageProvider as _;
 use rtk_proto::{DeviceCertificate, KeyPackageRef, SignedHeader};
-use rtk_types::{DeviceId, DurationMs, Outcome, SpaceId};
+use rtk_types::{CapabilityId, DeviceId, DurationMs, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
@@ -392,6 +392,23 @@ impl Group {
             members,
             active: group.is_active() && !state.is_some_and(|s| s.blocked || s.retired.is_some()),
         })
+    }
+    /// The members' devices whose build does not say that it supports `capability`.
+    pub fn devices_without<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        v: &Validation<'_>,
+        capability: &CapabilityId,
+    ) -> Result<Vec<DeviceCertificate>, Error> {
+        let group = self.load(p)?;
+        let mut without = Vec::new();
+        for leaf in group.export_ratchet_tree().leaves() {
+            if !policy::leaf_supports(leaf)?.contains(capability) {
+                let key = leaf.signature_key().as_slice();
+                without.push(v.recorded_credential(leaf.credential(), key)?);
+            }
+        }
+        Ok(without)
     }
     fn own(
         &self,

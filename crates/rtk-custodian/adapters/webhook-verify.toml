@@ -1,6 +1,8 @@
 # The ingest `verify-mac` operation (§17.3, architecture §2 rtk-custodian): verify a provider's
 # Standard Webhooks `v1` HMAC signature over an ingested event with the provider's signing secret,
 # a sealed secret held by the ingest member's custodian. Only the verdict leaves the custodian.
+# `verify_body` and `verify_stripe` do the same for senders with a convention of their own (§25 E4):
+# the hexadecimal tag of the body alone, or of `timestamp.body`, under the text of the secret.
 id = "webhook-verify"
 domain = "standard-webhooks-hmac"
 kind = "crypto"
@@ -17,10 +19,33 @@ effect = "E1"
 class = "MRA-3"
 safe_idempotent = true
 output = "mac"
-content = { max = 900000 }
+content = { max = 1048576 }
 params = [
     { name = "msg_id", type = "text", max = 512, charset = "printable" },
     { name = "timestamp", type = "integer", min = 0, max = 17179869184 },
     { name = "signature", type = "text", max = 2048, charset = "printable" },
+]
+projection = [{ name = "valid", type = "boolean", rule = "compared" }]
+
+[[operations]]
+name = "verify_body"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+output = "mac"
+content = { max = 1048576 }
+params = [{ name = "signature", type = "text", max = 64, charset = "hex" }]
+projection = [{ name = "valid", type = "boolean", rule = "compared" }]
+
+[[operations]]
+name = "verify_stripe"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+output = "mac"
+content = { max = 1048576 }
+params = [
+    { name = "timestamp", type = "integer", min = 0, max = 17179869184 },
+    { name = "signature", type = "text", max = 64, charset = "hex" },
 ]
 projection = [{ name = "valid", type = "boolean", rule = "compared" }]

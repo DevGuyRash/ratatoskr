@@ -1556,6 +1556,158 @@ async fn remote_entry_requires_the_creators_deciding_device() {
     task.await.unwrap().unwrap();
 }
 
+/// PRD §17.5, §17.6: at a custodian on another machine a bridge's credential is typed for the bridge
+/// and the destinations its operator named there, whatever the bridge's machine proposes.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test]
+async fn a_remote_custodian_takes_one_bridges_credential_for_its_named_destinations() {
+    use rtk_custodian::protocol::{EntryPreview, GateAnswer, GateCall, ValueSource};
+    use rtk_secrets::policy::ParameterRule;
+    const SLACK: &str = "https://slack.example";
+    const FILES: &str = "https://files.example";
+    let env = Env::new();
+    let mut config = env.config();
+    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    let custodian = Custodian::open(config).await.unwrap();
+    let (bridge, other) = (Creator::new(1), Creator::new(2));
+    let own = custodian.identity().custodian_key;
+    let now = env.now();
+    custodian.pin_keys(Org::new().pins());
+    custodian.serve_only(
+        rtk_custodian::ServedBridge::new(
+            bridge.principal,
+            "slack",
+            ["TEAM".to_owned()],
+            [format!("{SLACK}/"), FILES.to_owned()],
+        )
+        .unwrap(),
+    );
+    let (client, stop, task) = remote_pair(&env, &custodian).await;
+    let published = Some(custodian.statement().unwrap().statement.digest().unwrap());
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let credential = tokens.mint(&mut OsRng).unwrap();
+    let path = env.dir.path().join("entry.sock");
+    let listener =
+        rtk_ipc::IpcListener::bind(&path, rtk_ipc::PeerAuthorization::for_current_user(tokens))
+            .await
+            .unwrap();
+    let entries = tokio::spawn(rtk_custodian::remote::serve_entries(
+        custodian.clone(),
+        listener,
+    ));
+    let value = Zeroizing::new(token());
+    let credential_for = |creator: &Creator, platform: &str, account: &str, to: [&str; 2]| {
+        let mut clause = bound(
+            "bridge-platform",
+            "send",
+            "bridge-platform",
+            Destination::Origin {
+                origin: to[0].to_owned(),
+                identity_pin: [0; 32],
+            },
+            MraClass::Mra3,
+            EffectClass::E3,
+        );
+        let gateway_pin = "0".repeat(64);
+        for (name, value) in [
+            ("platform", platform),
+            ("account", account),
+            ("gateway", to[1]),
+            ("gateway_pin", &gateway_pin),
+        ] {
+            clause.parameters.insert(
+                name.to_owned(),
+                ParameterRule::Enumeration([value.to_owned()].into()),
+            );
+        }
+        let mut policy = own_policy(creator, own, now);
+        policy.uses = vec![clause];
+        policy
+    };
+    let plan = async |creator: &Creator, policy: &UsePolicy| {
+        let mut request = creator.request(policy, IngestOrigin::Import, own, value.len(), now);
+        request.recipients[0].principal = creator.principal;
+        let (answer, seen) = client
+            .call(
+                GateCall::PlanEntry {
+                    creator: creator.context(),
+                    request,
+                    expires: now.saturating_add(DurationMs::from_mins(10)),
+                },
+                published,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen.bridge, Some(bridge.principal));
+        answer
+    };
+    let elsewhere = "https://elsewhere.example";
+    for (whose, creator, policy) in [
+        (
+            "another bridge",
+            &other,
+            credential_for(&other, "slack", "TEAM", [SLACK, FILES]),
+        ),
+        (
+            "another platform",
+            &bridge,
+            credential_for(&bridge, "teams", "TEAM", [SLACK, FILES]),
+        ),
+        (
+            "another account",
+            &bridge,
+            credential_for(&bridge, "slack", "OTHER", [SLACK, FILES]),
+        ),
+        (
+            "another origin",
+            &bridge,
+            credential_for(&bridge, "slack", "TEAM", [elsewhere, FILES]),
+        ),
+        (
+            "another gateway",
+            &bridge,
+            credential_for(&bridge, "slack", "TEAM", [SLACK, elsewhere]),
+        ),
+        ("another adapter", &bridge, own_policy(&bridge, own, now)),
+    ] {
+        assert_eq!(
+            plan(creator, &policy).await,
+            GateAnswer::Refused(Outcome::PolicyDenied),
+            "{whose}"
+        );
+    }
+
+    let policy = credential_for(&bridge, "slack", "TEAM", [SLACK, FILES]);
+    let GateAnswer::Entry(id) = plan(&bridge, &policy).await else {
+        panic!("missing entry")
+    };
+    let mut stream = rtk_ipc::connect_local(&path, &credential).await.unwrap();
+    stream
+        .send(&rtk_codec::to_vec(&(id, ValueSource::Stdin)).unwrap())
+        .await
+        .unwrap();
+    let preview: EntryPreview = rtk_codec::from_slice(&stream.recv().await.unwrap()).unwrap();
+    let notice = preview.bridge_notice().unwrap();
+    for told in [
+        "slack bridge",
+        &bridge.principal.to_string(),
+        &preview.space.to_string(),
+        &format!("To send: {SLACK}, account \"TEAM\", gateway \"{FILES}\""),
+    ] {
+        assert!(notice.contains(told), "{told}: {notice}");
+    }
+    stream.send(&value).await.unwrap();
+    let answer: IngestAnswer = rtk_codec::from_slice(&stream.recv().await.unwrap()).unwrap();
+    assert!(
+        matches!(answer, IngestAnswer::PendingActivation { .. }),
+        "{answer:?}"
+    );
+    entries.abort();
+    assert!(entries.await.unwrap_err().is_cancelled());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[cfg(feature = "remote-custodian")]
 #[tokio::test]
 async fn ending_an_entry_invalidates_even_an_open_preview() {

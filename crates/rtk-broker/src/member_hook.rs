@@ -33,6 +33,8 @@ pub(crate) struct Service {
     /// Devices with hooks in spaces that partners sequence, and where those are kept.
     abroad: Mutex<std::collections::BTreeMap<DeviceId, BTreeSet<SpaceId>>>,
     visits: tokio::sync::Semaphore,
+    /// Ingest bodies beyond what every request may bring, which are held whole while judged.
+    pub(crate) large_events: tokio::sync::Semaphore,
 }
 
 impl Service {
@@ -60,6 +62,7 @@ impl Service {
             ingesting: Default::default(),
             abroad: Default::default(),
             visits: tokio::sync::Semaphore::new(limits.pool_workers),
+            large_events: tokio::sync::Semaphore::new(4),
         })
     }
 
@@ -625,7 +628,7 @@ where
                 .bind_member(device, shared.now())
                 .map_err(mapped)?;
             registration
-                .challenge(shared.keys.signing(), &mut OsRng, shared.now())
+                .challenge(shared.keys.signing(), None, &mut OsRng, shared.now())
                 .map_err(mapped)?;
             let binding = Binding {
                 registration,
@@ -672,7 +675,7 @@ where
             } else if binding.registration.challenge_due(now) {
                 binding
                     .registration
-                    .challenge(shared.keys.signing(), &mut OsRng, now)
+                    .challenge(shared.keys.signing(), None, &mut OsRng, now)
                     .map_err(mapped)?;
             }
             live(shared, place, &binding, Ask::Standing).await?;
@@ -809,7 +812,7 @@ where
     {
         binding
             .registration
-            .challenge(shared.keys.signing(), &mut OsRng, now)
+            .challenge(shared.keys.signing(), None, &mut OsRng, now)
             .map_err(mapped)?;
         binding
             .save(shared, place, Some(bytes), true, false)

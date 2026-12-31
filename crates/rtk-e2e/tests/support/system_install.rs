@@ -1182,6 +1182,7 @@ impl World {
                 }],
                 postgres: None,
                 bounds: Default::default(),
+                ports: Vec::new(),
             })
             .unwrap(),
         )

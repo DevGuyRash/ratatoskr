@@ -367,7 +367,7 @@ async fn github_unsigned_delivery_id_never_controls_dedup() {
             "x-hub-signature-256",
             format!(
                 "sha256={}",
-                data_encoding::HEXLOWER.encode(&mac.tag(MacInput::Github { body }))
+                data_encoding::HEXLOWER.encode(&mac.tag(MacInput::Body { body }))
             )
             .parse()
             .unwrap(),
@@ -1018,6 +1018,119 @@ async fn a_symmetric_sender_verifies_and_is_labeled_forgeable_by_the_member() {
         )
         .is_err()
     );
+}
+
+/// §25 E4: the senders with a convention of their own. Each header lists hexadecimal tags of the
+/// body, Stripe's of `time.body`, and an event is known by what is signed alone.
+#[tokio::test]
+async fn senders_that_share_a_secret_are_known_by_what_they_sign() {
+    let compute = common::driver::compute();
+    let custodian = common::Custodian(b"what the sender showed".to_vec().into());
+    let handle = SecretHandleId::from_bytes([4; 16]);
+    let seconds = common::now().as_millis() / 1000;
+    let hex = |signed: &str| {
+        let body = signed.as_bytes();
+        data_encoding::HEXLOWER.encode(&custodian.tag(MacInput::Body { body }))
+    };
+    let other = "0".repeat(64);
+    let sentry = r#"{"action":"created"}"#;
+    let pagerduty = r#"{"event":{"id":"01ABC","occurred_at":"2021-02-25T15:02:09.169Z"}}"#;
+    let snapshot = format!(r#"{{"id":"evt_1","created":{seconds}}}"#);
+    let thin = r#"{"id":"evt_2","created":"2021-02-25T15:02:09.169Z"}"#;
+    let linear = format!(r#"{{"type":"Issue","webhookTimestamp":{seconds}000}}"#);
+    let stripe = |body: &str, at: u64| {
+        let tag = hex(&format!("{at}.{body}"));
+        format!("t={at},v0={other},v1={other},v1={tag},payload=a25aefc6")
+    };
+    for (sender, header, value, body, id) in [
+        ("sentry", "sentry-hook-signature", hex(sentry), sentry, None),
+        (
+            "pagerduty",
+            "x-pagerduty-signature",
+            format!("v1={other},v1={}", hex(pagerduty)),
+            pagerduty,
+            Some("01ABC"),
+        ),
+        (
+            "stripe",
+            "stripe-signature",
+            stripe(&snapshot, seconds),
+            &snapshot,
+            Some("evt_1"),
+        ),
+        (
+            "stripe",
+            "stripe-signature",
+            stripe(thin, seconds),
+            thin,
+            Some("evt_2"),
+        ),
+        ("linear", "linear-signature", hex(&linear), &linear, None),
+    ] {
+        let known = Sender::from_capability(&format!("rtk.cap.webhook.ingest.{sender}/1")).unwrap();
+        assert!(known.shares_secret() && known.makes_secret());
+        let source = known.source(ingest_config().id);
+        assert!(Sender::registration(&source).is_some());
+        let reg = registration(
+            known.profile(source.clone()).unwrap(),
+            member(),
+            TrustedKey::CompatHmac(handle),
+        );
+        assert_eq!(reg.horizon_label().is_some(), sender == "sentry");
+        let verify = |value: &str, body: &str, now| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(header, value.parse().unwrap());
+            let body = Zeroizing::new(body.as_bytes().to_vec());
+            let (reg, custodian, compute) = (&reg, &custodian, &compute);
+            async move { reg.verify(&headers, body, now, custodian, compute).await }
+        };
+        let event = verify(&value, body, common::now()).await.unwrap();
+        assert_eq!(event.forgeability(), Forgeability::SourceAndMember);
+        let id = id.map_or_else(
+            || data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(body.as_bytes())),
+            str::to_owned,
+        );
+        assert_eq!(event.payload().event_id, id, "{sender}");
+        // Other words, no true tag, and a tag of another convention.
+        let changed = body.replacen('{', "{ ", 1);
+        assert!(verify(&value, &changed, common::now()).await.is_err());
+        let wrong = value.replace(value.rsplit(['=', ',']).next().unwrap(), &other);
+        if sender != "stripe" {
+            assert!(verify(&wrong, body, common::now()).await.is_err());
+        }
+        // Replayed when what is remembered of it is gone.
+        let later = common::now().saturating_add(DurationMs::from_days(40));
+        assert_eq!(
+            verify(&value, body, later).await.is_err(),
+            sender != "sentry",
+            "{sender}"
+        );
+    }
+    // Stripe signs when it sent the event: an old request is no new one.
+    let reg = registration(
+        VerifiedProfile::stripe("stripe:account-1".into()).unwrap(),
+        member(),
+        TrustedKey::CompatHmac(handle),
+    );
+    for (at, taken) in [(seconds, true), (seconds - 3600, false)] {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("stripe-signature", stripe(thin, at).parse().unwrap());
+        let body = Zeroizing::new(thin.as_bytes().to_vec());
+        let judged = reg
+            .verify(&headers, body, common::now(), &custodian, &compute)
+            .await;
+        assert_eq!(judged.is_ok(), taken);
+    }
+    let gitlab = Sender::from_capability("rtk.cap.webhook.ingest.gitlab/1").unwrap();
+    assert!(gitlab.makes_secret());
+    assert!(matches!(
+        gitlab
+            .profile("gitlab:1".into())
+            .unwrap()
+            .declaration()
+            .scheme,
+        Scheme::Standard { .. }
+    ));
 }
 
 /// §17.3 I-2: at the member, a host's event is the host's word. It ranks below a verified one, says

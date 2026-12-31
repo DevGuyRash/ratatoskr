@@ -394,9 +394,9 @@ impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
         use rtk_webhooks::signing::MacInput;
         let generation = Self::generation(handle);
         let content = input.signed_bytes()?;
-        // GitHub keys its MAC with the text it was given; Standard Webhooks with what it encodes.
+        // Standard Webhooks keys its MAC with what the secret encodes, every other with its text.
         Ok(match input {
-            MacInput::Github { .. } => {
+            MacInput::Body { .. } => {
                 let secret = self
                     .keys
                     .webhook_secret(self.registration, generation)
@@ -409,6 +409,14 @@ impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
                     .webhook_mac_key(self.registration, generation)
                     .map_err(mac_failed)?;
                 rtk_crypto::verify_hmac_sha256(key.as_ref(), &content, tag).is_ok()
+            }
+            // No sender whose events a broker takes in signs so: a bridge judges Slack's, and Stripe
+            // takes no secret that a broker made.
+            MacInput::Slack { .. } | MacInput::Stripe { .. } => {
+                return Err(rtk_webhooks::Error::new(
+                    rtk_types::Outcome::CapabilityAbsent,
+                    "this signature at a broker",
+                ));
             }
         })
     }

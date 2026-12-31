@@ -227,6 +227,53 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
                 .any(|item| item.contains(&format!("{destination:?}")))
         );
     }
+    // The second of these spaces is not at the broker, so it can't be told. The first was told by
+    // then, and that is undone: nothing is listed, and it names no such destination any more.
+    let unpublished = runtime
+        .endpoint()
+        .create_space(
+            runtime
+                .release_template(rtk_policy::SpaceTemplate::Solo)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let mut halfway = input.clone();
+    halfway.destinations.push(NotifySpace {
+        space: unpublished,
+        space_alias: "nowhere".into(),
+    });
+    let refused = api.call::<ops::NotifyAdd>(&halfway).await;
+    assert!(
+        !matches!(refused.reply, Reply::Completed { .. }),
+        "{refused:?}"
+    );
+    assert!(
+        completed(
+            api.call::<ops::NotifyList>(&PageRequest {
+                space: None,
+                cursor: None,
+                limit: 10,
+            })
+            .await
+        )
+        .items
+        .is_empty()
+    );
+    assert!(
+        runtime
+            .endpoint()
+            .gateway_inventories(space)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|entry| &entry.declaration.statement.destinations)
+            .all(|destination| !matches!(
+                destination.kind,
+                rtk_labels::inventory::DestinationKind::Notify { .. }
+            ))
+    );
     let registration = completed(api.call::<ops::NotifyAdd>(&input).await);
     assert_eq!(registration.destinations, input.destinations);
     let explanation = completed(
@@ -488,7 +535,7 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
             space,
             principal: runtime.principal(),
             platform: Platform::Email,
-            mode: rtk_proto::BridgeMode::Mirror,
+            mode: Some(rtk_proto::BridgeMode::Mirror),
             operator: "operator".into(),
             infrastructure: "infrastructure".into(),
             stance: rtk_types::E3Stance::AtMostOnce,

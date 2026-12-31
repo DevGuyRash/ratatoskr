@@ -429,6 +429,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         "template.team",
         "consent.manifest",
         "consent.bridge-opt-in",
+        rtk_types::capabilities::BRIDGE_PLATFORMS,
         "webhook.ping",
         "secret.s1",
         #[cfg(feature = "secret-driver")]

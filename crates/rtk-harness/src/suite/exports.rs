@@ -60,6 +60,7 @@ pub(super) fn run(
         },
         bridge_attachments: [attachment].into(),
         published_at: manifest.issued_at,
+        bridge_threads: Default::default(),
     };
     let mut projections = ProjectionStore::default();
     projections.accept(projection(&live))?;
@@ -140,6 +141,7 @@ pub(super) fn run(
     for (age, at) in [("fresh", edge), ("stale", stale)] {
         let bridge = || DerivativeKind::Bridge {
             platform: "slack".into(),
+            thread: None,
         };
         let result = export(&projections, at, bridge(), Some(attachment), limit);
         let bridge_ok = if at == edge {

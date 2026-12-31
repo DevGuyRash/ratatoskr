@@ -257,6 +257,7 @@ impl Fixture {
                 }],
                 postgres,
                 bounds: Default::default(),
+                ports: Vec::new(),
             };
             std::fs::write(
                 state.path().join("custodian-network.rce"),

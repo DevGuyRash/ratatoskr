@@ -488,17 +488,22 @@ pub async fn journey(report: &mut Report, across: bool) {
             .into(),
             postgres: None,
             bounds: Default::default(),
+            ports: Vec::new(),
         })
         .unwrap(),
     )
     .unwrap();
-    let configured = |spaces: &[&Value]| {
+    let configured = |spaces: &[(&Value, &Value)]| {
         let path = env.path("bridge.toml");
+        let spaces: Vec<_> = spaces
+            .iter()
+            .map(|(id, creator)| format!("{{ id = {id}, creator = {creator} }}"))
+            .collect();
         fs::write(
             &path,
             format!(
-                "operator = \"Acme Bridges\"\nspaces = {}\nworkspace = \"{}\"\ntarget = \"{}\"\n",
-                json!(spaces),
+                "operator = \"Acme Bridges\"\nspaces = [{}]\nworkspace = \"{}\"\ntarget = \"{}\"\n",
+                spaces.join(", "),
                 known::TEAM,
                 known::SLACK_CHANNEL
             ),
@@ -619,13 +624,13 @@ pub async fn journey(report: &mut Report, across: bool) {
     // ---- A space they share ----
     let endpoint = Someone::service(Service::Endpoint);
     let bridge = Someone::service(slack);
-    let space = result(eventually("a team space", || {
+    let made = result(eventually("a team space", || {
         let made = endpoint.ask(&["space", "create", "--name", "team"]);
         (made["reply"]["status"] == "completed")
             .then_some(made.clone())
             .ok_or_else(|| made.to_string())
-    }))["space"]
-        .clone();
+    }));
+    let space = made["space"].clone();
     let id = space.as_str().unwrap();
     result(endpoint.ask(&["invite", id, their["principal"].as_str().unwrap()]));
     // A person is asked each time who takes them into a space.
@@ -686,7 +691,7 @@ pub async fn journey(report: &mut Report, across: bool) {
     let credentials = format!("[credentials]\nslack = \"{token}\"\n");
     bridge.done(&["config", "set"], &json!({ "toml": credentials }));
     let mut reconfigured = release.options(&rtkd, true);
-    reconfigured.extend(configured(&[&space]));
+    reconfigured.extend(configured(&[(&space, &made["creator"])]));
     installed(&reconfigured);
     earns_sc2("bridge-slack");
     let principal = result(bridge.ask(&["up"]))["principal"].clone();

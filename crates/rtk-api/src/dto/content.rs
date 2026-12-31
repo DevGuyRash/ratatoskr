@@ -72,6 +72,11 @@ pub struct MessageView {
     /// (PRD §3.5). Absent where the endpoint cannot tell: a snapshot opened from a link, or a
     /// restored message of a space it has not joined again.
     pub host_readable: Option<bool>,
+    /// Who else reads the conversation this message is in, where it goes through a bridge
+    /// (PRD §6.11). Absent for every other space, and in a link's snapshot, which says nothing of
+    /// the space it was taken from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
     /// Set for a message a member shared with a newcomer (PRD §7.3). Everything shown is then the
     /// original's, and `author` is the member who shared it.
     pub shared: Option<SharedFrom>,

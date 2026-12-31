@@ -168,6 +168,7 @@ impl SpaceKind {
     }
 }
 
+/// What a bridged pair space says of itself, and the best label it can have.
 pub(crate) fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLabel, String)> {
     let MembershipLock::BridgedPair {
         bridge,
@@ -178,6 +179,8 @@ pub(crate) fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLab
     else {
         return None;
     };
+    // The lock keeps the platform's registered name.
+    let platform = crate::platform_display(platform).unwrap_or(platform);
     Some((
         ConfidentialityLabel::Sealed,
         format!(
@@ -1749,6 +1752,8 @@ pub struct SpaceInfo {
     pub name: String,
     /// The space.
     pub space: SpaceId,
+    /// Who made it and signed its policy.
+    pub creator: PrincipalId,
     /// Its kind.
     pub kind: SpaceKind,
     /// Its template.
@@ -2023,9 +2028,14 @@ impl Endpoint {
                 return Ok((id, invitation));
             }
             let who = *counterpart;
-            let id = create_space(ctx, template, pair, None)?;
-            let first = load(ctx.tx, id)?.policy.generation;
-            begin_broker_generation(ctx.tx, id, first, first)?;
+            let id = match left_empty(ctx, &pair)? {
+                Some(id) => id,
+                None => create_space(ctx, template, pair, None)?,
+            };
+            if broker_generation(ctx.tx, id)?.is_none() {
+                let first = load(ctx.tx, id)?.policy.generation;
+                begin_broker_generation(ctx.tx, id, first, first)?;
+            }
             let invitation = invite(ctx, id, who, None)?;
             if crate::pair_service::space(ctx.tx)? == Some(id) {
                 ctx.tx.put(kind::SINGLETON, FIRST, &invitation)?;
@@ -2284,6 +2294,17 @@ impl Endpoint {
         .await
     }
 
+    /// Who else reads `space`, where it is a conversation through a bridge (PRD §6.11). `None` for
+    /// any other space, and for one this endpoint does not know.
+    pub async fn bridged_statement(&self, space: SpaceId) -> Result<Option<String>> {
+        self.run(move |ctx| match load(ctx.tx, space) {
+            Ok(record) => Ok(bridged_label(&record.group.membership).map(|(_, text)| text)),
+            Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => Ok(None),
+            Err(error) => Err(error),
+        })
+        .await
+    }
+
     /// A space as this endpoint sees it.
     pub async fn space_info(&self, space: SpaceId) -> Result<SpaceInfo> {
         self.run(move |ctx| view(ctx, space)).await
@@ -2344,31 +2365,29 @@ impl Endpoint {
     /// the group (§6.1).
     pub async fn create_thread(&self, space: SpaceId, title: String) -> Result<ThreadId> {
         self.run_changed(move |ctx| {
-            let record = load(ctx.tx, space)?;
             let thread = ThreadId::from_bytes(ctx.random());
-            let announcement = ThreadAnnouncement {
-                default_burn: None,
-                thread,
-                title: title.clone(),
-            };
-            ctx.tx
-                .put(kind::THREAD, &thread_key(space, thread), &announcement)?;
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: THREAD_CONTROL.into(),
-                        body: rtk_codec::to_vec(&announcement)?,
-                    }),
-                ),
-            )?;
+            announce_thread(ctx, space, thread, title.clone())?;
             Ok(thread)
         })
         .await
     }
 
+    /// Open `thread`, whose ID the caller derived from what the thread stands for. However often it
+    /// is asked for, also after an interruption, the space is told of it once.
+    pub async fn ensure_thread(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        title: String,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            if ctx.tx.exists(kind::THREAD, &thread_key(space, thread))? {
+                return Ok(());
+            }
+            announce_thread(ctx, space, thread, title.clone())
+        })
+        .await
+    }
     /// The sealed title of a thread. It is empty where this member knows the thread only by its
     /// messages: a title announced before it joined is history (§7.3), and one may have burned.
     /// `None` for a thread it does not know.
@@ -2925,10 +2944,54 @@ pub(crate) fn acknowledge(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Result
     store(ctx.tx, record)
 }
 
+fn announce_thread(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    title: String,
+) -> Result<()> {
+    let record = load(ctx.tx, space)?;
+    let announcement = ThreadAnnouncement {
+        default_burn: None,
+        thread,
+        title,
+    };
+    ctx.tx
+        .put(kind::THREAD, &thread_key(space, thread), &announcement)?;
+    outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: THREAD_CONTROL.into(),
+                body: rtk_codec::to_vec(&announcement)?,
+            }),
+        ),
+    )?;
+    Ok(())
+}
 pub(crate) fn thread_key(space: SpaceId, thread: ThreadId) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(thread.as_bytes());
     key
+}
+
+/// The pair space of `kind` that this device is alone in: a stop between its creation and its
+/// registration left it, and the next try goes on with it.
+fn left_empty(ctx: &mut Ctx<'_>, kind: &SpaceKind) -> Result<Option<SpaceId>> {
+    for record in all(ctx.tx)? {
+        if record.policy.kind == *kind
+            && matches!(
+                record.state,
+                SpaceState::Active | SpaceState::PendingPublication
+            )
+            && view(ctx, record.space)?.devices.len() == 1
+        {
+            return Ok(Some(record.space));
+        }
+    }
+    Ok(None)
 }
 
 fn create_space(
@@ -3395,33 +3458,32 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     };
     let inventories = crate::label_state::inventories(ctx, space)?;
     let label = &inventories.current;
-    let (shown_label, label_text) = match bridged_label(&record.group.membership) {
-        Some((shown, mut text)) => {
+    let lines = label.render_lines(
+        &inventories.history,
+        &inventories.plaintext,
+        &inventories.exported,
+    );
+    let shown = match bridged_label(&record.group.membership) {
+        Some((best, mut text)) if label.label == best => {
             label.append_device_disclosures(&mut text);
             label.append_operator_statements(&mut text);
-            (shown, text)
+            text
         }
-        None => {
-            let lines = label.render_lines(
-                &inventories.history,
-                &inventories.plaintext,
-                &inventories.exported,
-            );
-            let mut shown = lines.label;
-            if crate::transparent::is_public(&record.policy) {
-                shown = format!("{shown} {}", rtk_labels::labels::PUBLIC_TEXT);
-            }
-            let label_text = [
-                shown,
-                lines.declared_destinations,
-                lines.history,
-                lines.exported_objects,
-            ]
-            .join("\n");
-            (label.label, label_text)
+        Some((_, text)) => format!("{text}\n{}", lines.label),
+        None if crate::transparent::is_public(&record.policy) => {
+            format!("{} {}", lines.label, rtk_labels::labels::PUBLIC_TEXT)
         }
+        None => lines.label,
     };
-    let mut label_text = format!("{label_text}\n{}", record.policy.reporting_label());
+    let shown_label = label.label;
+    let mut label_text = [
+        shown,
+        lines.declared_destinations,
+        lines.history,
+        lines.exported_objects,
+        record.policy.reporting_label(),
+    ]
+    .join("\n");
     label_text.push('\n');
     label_text.push_str(rtk_labels::catalog::SEQUENCER_ASSURANCE);
     // The host reads a transparent space, whatever it is encrypted under.
@@ -3500,6 +3562,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
             .collect::<Result<_>>()?,
         name: record.shown_name(),
         space,
+        creator: record.policy.creator,
         kind: record.policy.kind,
         template: record.policy.template,
         template_policy: record.policy.policy.clone(),

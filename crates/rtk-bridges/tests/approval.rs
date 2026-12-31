@@ -396,13 +396,13 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
     // Everything but the announcement: the bridge answers, is admitted, joins, and is
     // acknowledged by the humans.
     assert_eq!(
-        s.bridge.serve_handoffs(space).await.unwrap().answered,
+        s.bridge.serve_handoffs(&s.served()).await.unwrap().answered,
         [s.id]
     );
     attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, space)
         .await
         .unwrap();
-    assert!(s.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(s.bridge.serve_handoffs(&s.served()).await.unwrap().joined);
     for human in [&s.bob, &s.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
@@ -674,11 +674,11 @@ async fn what_came_before_stays_the_members() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
     let (space, bridges) = (s.space, world::bridges_word(s.platform));
-    s.bridge.serve_handoffs(space).await.unwrap();
+    s.bridge.serve_handoffs(&s.served()).await.unwrap();
     attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, space)
         .await
         .unwrap();
-    assert!(s.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(s.bridge.serve_handoffs(&s.served()).await.unwrap().joined);
     let says = async |text| {
         world::seals_as_bridge(&s.member, &s.m, space, s.platform, text).await;
     };
@@ -800,7 +800,7 @@ async fn who_cannot_judge_the_attacher_opts_in_to_nothing() {
     s.adopted().await;
     let (bob, space) = (&s.bob.endpoint, s.space);
     let platforms = || async {
-        let policy = bob.default_derivative_policy(space).await.unwrap();
+        let policy = bob.default_derivative_policy(space, None).await.unwrap();
         policy.bridge_platforms
     };
     let pair = |id| {

@@ -48,10 +48,7 @@ async fn read(input: ArchiveReadRequest, sdk: &rtk_sdk::Endpoint) -> Result<Arch
         next: more
             .then(|| messages.last().map(|message| message.message.seq))
             .flatten(),
-        messages: messages
-            .into_iter()
-            .map(|held| sdk.archived_view(held.into()).map_err(domain))
-            .collect::<Result<_>>()?,
+        messages: super::message::archived(sdk, messages).await?,
     })
 }
 

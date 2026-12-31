@@ -96,6 +96,7 @@ pub fn slack_request(
             serde_json::json!({"channel":target,"text":std::str::from_utf8(&notice).unwrap()}),
         ),
         Request::Post {
+            thread: None,
             target,
             text,
             files,

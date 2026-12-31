@@ -445,6 +445,18 @@ For other values you can omit `--value-file` to type one line with echo off on U
 
 A custodian on the daemon's machine answers `capability-absent` to this request. For `unsupported-for-recipient` check SC-1 in `rtk daemon status`. A wrong, spent or expired entry ID gives `not-found`. Restarting the custodian forgets unused entries. Ask for a new one if needed. A short or long file gives `malformed` and you can correct it and retry the same entry. If the upload answer was lost, try the confirmation before preparing a replacement.
 
+#### The credential of a bridge
+
+A bridge can keep its platform credential with a custodian on another machine. Run it as `rtkd bridge PLATFORM --state-dir DIR --config FILE --token-stdin`, because an installed service uses the custodian it was installed with. Start it once and run `rtk up` against it, set up the custodian as above, and on the custodian's machine name the bridge before anything is typed there:
+
+```sh
+rtkd remote-custodian bridge --state-dir /srv/custodian --platform slack --principal PRINCIPAL --account TEAM --destination https://slack.com --destination https://files.slack.com
+```
+
+Take the principal from `rtk up`. Repeat `--account` and `--destination` for each account, origin and gateway URL that the [credential's policy](#bridge-process) names, written as there. Restart the custodian's service. It then takes no credential but this bridge's, for bound uses of its platform at those destinations. `policy-denied` means that the bridge's machine proposed something else. Another bridge needs a custodian of its own. The bridge serves nothing until its custodian names it, and its log says so.
+
+Prepare the credential on the bridge's machine and enter it [at the custodian](#local-entry-at-the-remote-custodian). Before the value is read, `rtk secret put --entry` says which bridge the credential is for, in which space, and every account and address it goes to. Confirm it on the bridge's second device and name its handle under `[credentials]`. No sealed value is ever sent to a bridge.
+
 #### From another computer of yours
 
 To choose among devices, use the device ID from `rtk device list PRINCIPAL`. Add `"recipient_devices": {"principal:…": "device:…"}` to the metadata, with the same principal ID as in `recipients`. The daemon refuses the request if that device lacks a verified custodian in the space. Without a choice it selects the strongest eligible custodian, then the newest. Check the device ID and custodian key on the confirming device.
@@ -507,11 +519,15 @@ A use whose count is shared between devices takes its place in the space's order
 
 ## Webhooks
 
-A ping tells an HTTPS sink that something happened in a space, never what. The broker delivers it and so knows the sink. An egress webhook sends the plaintext of selected messages from this endpoint, and the broker never learns where. An ingest webhook takes a provider's signed events into a space through a listener of this process. A ping can add `kind` and `wake-granted` (`include`), which its sink then holds. Registering any of them needs `webhook:register:ping`, `webhook:register:egress` or `webhook:register:ingest` in the space, and each stops when that right is withdrawn. A space whose policy sets `webhooks_allowed` to `false` (`space.update`) has none of them.
+A ping tells an HTTPS sink that something happened in a space, never what. The broker delivers it and so knows the sink. An egress webhook sends the plaintext of selected messages from this endpoint, and the broker never learns where. An ingest webhook takes a provider's signed events into a space through a listener of this process. A ping can add `kind` and `wake-granted` (`include`), which its sink then holds. A ping about something that will burn has neither, and no cursor. A ping authorizes nothing. A sink that is no member can take it as a signal and nothing more. A member reads the space with its own access afterwards, and a sink behind a gateway needs a delegate capability of its own. Registering any of them needs `webhook:register:ping`, `webhook:register:egress` or `webhook:register:ingest` in the space, and each stops when that right is withdrawn. A space whose policy sets `webhooks_allowed` to `false` (`space.update`) has none of them.
 
 An egress webhook is the space's decision. Its registration names who runs the sink (`operator`) and on whose hardware or cloud (`infrastructure`). Approvers are shown both, every member finds them among the space's declared destinations, and the space's label follows from them. A sink that names neither counts as the host's, and is refused where the space lets its host read nothing. The first `webhook.register` returns `ceremony-required` with a proposal. Another member finds it with `approval.list`, runs `approval.propose` on its message and confirms it on an enrolled device. The registrant's own approval does not count. Repeat the call with `approval` set to the proposal. The selector is `all` or a combination of `thread:<id>`, `from:<principal>` and `kind:<kind>`. It covers whatever a member says: text, notices, requests and their results, register writes, secrets and the rest. Controls, receipts, reports and join requests never match. A message leaves only when its author's message policy and published decision both allow webhooks, and it is checked again after connecting. View-limited messages never leave, and a secret leaves as its handle.
 
 An egress webhook whose E2 key window is at most the retry plus redrive horizon (eight days by default) runs as E3 at-most-once. Check the reason in preflight, the approval and `rtk explain`. After an ambiguous delivery, check the sink before reconciling. An E2 window above the horizon must also cover clock skew and the deduplication floor. Extension manifests must declare E3 explicitly if their keys fall short. Provisioning an invalid E2 manifest returns `bound-violated:dedup-retention`.
+
+Ping and egress sinks prove their origin with the challenge that registration returns. An ingest webhook has none: here the provider is the sender, and each of its events proves itself by its signature.
+
+A sink must keep the `webhook-id` of every event it acted on for at least 24 hours and five minutes, the time in which an event is retried plus the time in which a captured request stays fresh, and do nothing for an ID it already has. An event that is redriven keeps its ID, so a sink of an egress webhook should keep the IDs for eight days and five minutes. These IDs are for webhook events only. The frames of a [member delivery](../rtk-cli/README.md#receive-encrypted-member-deliveries) carry none: a fresh proof signed by the broker authenticates each attempt, and the member deduplicates by message ID.
 
 When omitted, `scope` is `unknown`, `stance` is E3 at most once and `signing` is `ed25519`. Use HTTPS routes without credentials, queries or encoded segments for delivery and E2 lookup. The endpoint accepts up to 16 active or pending egress and ingest registrations per registrant. Revoking a device ends its registrations, including across restarts. Revoking the principal ends them on all devices.
 
@@ -568,13 +584,35 @@ key = "/etc/rtkd/events.key"
 
 The ingest profile is `rtk.cap.webhook.ingest.standard-webhooks-v1a/1` or `rtk.cap.webhook.ingest.telnyx/1` with the provider's public key, or `rtk.cap.webhook.ingest.standard-webhooks-v1/1` or `rtk.cap.webhook.ingest.github/1` with the custodian handle of the webhook's secret. A Standard Webhooks secret needs the bound use `verify` of the adapter `webhook-verify`. The provider must support TLS 1.3. Give it the `callback_url` that registration returns. It ends in a random part that no other member is shown, so keep it between you and the provider.
 
+Five more senders have a reviewed record. Each makes its secret itself and shows it to you, so it takes placement `i1` alone. Name the custodian handle of that secret, whose policy allows this use of `webhook-verify`:
+
+| Profile | Secret | Use |
+|---|---|---|
+| `rtk.cap.webhook.ingest.sentry/1` | The client secret of your Sentry integration | `verify_body` |
+| `rtk.cap.webhook.ingest.pagerduty/1` | The secret shown when the V3 subscription is made | `verify_body` |
+| `rtk.cap.webhook.ingest.stripe/1` | The endpoint's signing secret, whole | `verify_stripe` |
+| `rtk.cap.webhook.ingest.linear/1` | The webhook's signing secret | `verify_body` |
+| `rtk.cap.webhook.ingest.gitlab/1` | The webhook's signing token (GitLab 19.1 or later), not its older secret token | `verify` |
+
 A member without a listener can use placement `i2` with the broker's own name as `domain`. The broker then ends TLS, sees every payload and judges the signature. This is a labeled downgrade, and a host-confidential space refuses it. The broker makes the secret for a provider that shares one and returns it once as `secret`. `message.read` says "verified by the host, not by a member" of every event taken in this way. It believes this, and what a bridge says of a platform user, only from the member that declared the webhook and from a bridge the space approved for that platform. The same content from anyone else is shown as that member's own claim.
 
 Each verdict on a shared secret is recorded in the secret's space. Anyone who knows a callback URL can cause a failed one, so failures are told of together, at most every 10 minutes, and an address that has only ever failed is answered `429` after 10 of them.
 
 ## Bridge process
 
-`rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS, voice and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs; it fetches the files of mirrored messages from the same listener, under `<url>/media/`. Email, Slack, Discord, Matrix and Telegram take no such section.
+`rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, each as `{ id = "space:…", creator = "principal:…" }`, the platform workspace and conversation, and the credential's handle. A space's creator reads both IDs in `rtk space get`. The bridge joins no space whose policy somebody else signed, and its log says so. GitHub, SMS, voice and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name outside the broker's own domain. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs; it fetches the files of mirrored messages from the same listener, under `<url>/media/`. Email, Matrix and Telegram take no such section. Slack and Discord need none either, and take one only where the network lets the bridge open no connection to them. For Slack, turn Socket Mode off, name the URL for events, interactivity and commands, and give `signing_secret`, the handle of the app's signing secret with the bound use `verify`; `[credentials]` must then have no `slack-socket`. For Discord, name the URL as the interactions endpoint and give the application's `public_key`. Discord sends commands and buttons there and nothing that people just write in the channel: only its Gateway brings that.
+
+The space's list of recipients names the bridge's `workspace`. Add `workspace_name` to show the name people know beside that ID. A GitHub bridge needs `private_repository = true`, and it asks GitHub before it posts: while the repository is public nothing goes there, and what waited follows once it is private again.
+
+Email uses one credential with two bound uses of `bridge-platform`: `send` (and `notify`) to the submission server, as `smtps://mail.example.org` or `smtp://mail.example.org:587`, and `receive` from the mailbox, as `imaps://mail.example.org`. Both need TLS. The server must offer `AUTH PLAIN`. A custodian reaches port 443 alone until its operator opens others (PRD §17.3), so give its network file the line `"ports": ["smtps:465", "imaps:993"]` first ([`rtk operator write custodian-network`](../rtk-cli/README.md), or `--network SERVICE=FILE` of the installer) and restart it. `secret put` refuses a credential for a closed port and names the line that is missing. The bridge takes mail that arrived after its attachment was adopted.
+
+A thread of the Slack channel becomes a thread of the space, named by its time, and what members say there is posted back into it. A thread that a member opens in the space stays there.
+
+A thread of the Discord channel becomes a thread of the space too, named after it. `target` may name several channels of the server, separated by commas. The first is the space's main thread, and each of the others is a thread of its own. The bot must be able to see them. What is said in a private thread is never passed on, because Discord shows it only to those who were invited to it.
+
+Each thread of the space is a mail thread of its own. Its mails have the thread's title as their subject once the title's author lets their words go to the mail bridge, and a neutral one until then. An answer to one of them comes back into its thread.
+
+Mail to somebody whose OpenPGP or S/MIME key is bound (`rtk key bind`, role `mail-encryption`) is encrypted to that key unless the request says `"mode": "mirror"`. Give the certificate as `relay_certificate`: the armored OpenPGP one, or the S/MIME one as PEM. The bridge itself still reads everything, and mail providers see addresses, times, sizes and which mail answers which. An S/MIME certificate must allow key agreement (P-256, P-384, P-521) or key encipherment (RSA of at least 3072 bits), and the bound key has to be the one mail is encrypted to: with separate certificates for signing and encryption, `rtk key bind` cannot prove that the second is yours.
 
 Slack takes two tokens and refuses each where the other belongs, so its bridge has two credentials. Name their handles under `[credentials]` with `rtk --service bridge-slack config set`:
 
@@ -605,7 +643,9 @@ Whether an author's messages stand on a platform is that author's decision. They
 
 ### Reply from a chat platform or phone
 
-Send `talk name@org` privately to the bridge to ask for a conversation. Wait for the person to join. With one conversation you can simply send a message. With several on the same account, use the platform’s **Reply** on a message in the conversation or continue its thread. On SMS, or if the bridge cannot tell which conversation you mean, send a new message such as `to name@org Are you free?` using the exact handle you used with `talk`. Only “Are you free?” goes into that conversation.
+Send `talk name@org` privately to the bridge to ask for a conversation. By mail, write `rtk talk name@org` as the subject. The address on a mail proves nothing, so the bridge writes to it once, and goes on when you answer that mail with `talk name@org` as its first line. Wait for the person to join. With one conversation you can simply send a message. With several on the same account, use the platform’s **Reply** on a message in the conversation or continue its thread. On SMS, or if the bridge cannot tell which conversation you mean, send a new message such as `to name@org Are you free?` using the exact handle you used with `talk`. Only “Are you free?” goes into that conversation.
+
+To hear what is new, say `updates every` (each new person at once), `updates hourly` or `updates daily` (a summary of new people, new messages and open requests, counted as in a notice) or `updates off`. Said in a shared channel, the choice is for that channel and the summary goes there. Said in private, it is for the conversations you started. Messages always come as they are said, and an answer to what you wrote comes as an answer to it: `updates mentions` keeps to that. A conversation by relay-sealed mail has no summaries, because they would be readable on the way. Your answer to any mail of a conversation goes into that conversation.
 
 If the bridge asks you to choose, nobody received your message. Resend it with the handle outside the old thread. The bridge and platform can read what you send. A shared secret appears only as a notice with a locator. Open it in a native client.
 
@@ -627,7 +667,7 @@ The call is let go when either side hangs up, the space's call ends, the space a
 ```toml
 # bridge.toml
 operator = "Acme Corp"
-spaces = ["space:…"]
+spaces = [{ id = "space:…", creator = "principal:…" }]
 workspace = "1494404757140276705"   # the Call Control application, used by this bridge alone
 target = "+15550100099"             # the telephone that may join
 credential = "secret:…"

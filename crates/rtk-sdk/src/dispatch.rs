@@ -2077,7 +2077,10 @@ fn evaluate_gate(
         return Ok(Gate::Wake(Box::new(WokenMessage {
             message,
             sender: entry.sender,
-            trust: validated.body().lineage.trust_floor,
+            trust: {
+                let at = validated.annotation().statement.delivered_at;
+                crate::external::floor(ctx, message, entry.sender, at, validated.body())?
+            },
             limited_views: limited,
             evidence: rtk_proto::WakeCleared::new(&validated, &gates)?,
             inherited_constraints,
@@ -2650,6 +2653,9 @@ pub(crate) fn sealed_view(
         None => SealedBodyView::of(body, reply, reply_meta),
     };
     view.offline_stale = crate::bundle::offline_stale(ctx.tx, message)?;
+    if let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)? {
+        view.lineage.trust_floor = crate::lineage::floor(ctx, &held, body)?;
+    }
     if view.shared.is_none() {
         crate::mention::resolve_mentions(ctx, message, &mut view.mentions)?;
     }

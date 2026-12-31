@@ -421,6 +421,7 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
                 }],
                 postgres: None,
                 bounds: Default::default(),
+                ports: Vec::new(),
             })
             .unwrap(),
         );

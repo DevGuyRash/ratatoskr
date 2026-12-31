@@ -628,6 +628,25 @@ enum RemoteStep {
         #[arg(long)]
         fingerprint: String,
     },
+    /// On the custodian's machine: keep the credentials of this one bridge and nobody else's, for
+    /// bound uses alone. Restart to apply. The same bridge may be given again with other accounts
+    /// and destinations.
+    Bridge {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Its platform, such as slack.
+        #[arg(long)]
+        platform: String,
+        /// The bridge's own principal, which `rtk up` printed on its machine.
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        /// Each account its credentials act as, as in their policy.
+        #[arg(long = "account", required = true)]
+        accounts: Vec<String>,
+        /// Each origin and gateway URL its credentials may go to, as in their policy.
+        #[arg(long = "destination", required = true)]
+        destinations: Vec<String>,
+    },
     /// On the custodian machine, replace the signed partner list and restart to apply.
     Partners {
         #[arg(long)]
@@ -2582,6 +2601,19 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
             key_file,
         } => remote_host::restore(&state_dir, &backup, &key_file),
         RemoteStep::Disconnect { state_dir } => remote_host::disconnect(&state_dir),
+        RemoteStep::Bridge {
+            state_dir,
+            platform,
+            principal,
+            accounts,
+            destinations,
+        } => {
+            let ProcessRole::Bridge(platform) = ProcessRole::parse(&["bridge".into(), platform])?
+            else {
+                unreachable!("parsed bridge")
+            };
+            remote_host::bridge(&state_dir, platform, principal, accounts, destinations)
+        }
         RemoteStep::Partners {
             state_dir,
             partner_orgs,
@@ -3122,8 +3154,9 @@ async fn run(
         // space (PRD §6.11, §17.6). Every other daemon delivers its own notify registrations and
         // runs the attaching principal's side of its bridges.
         #[cfg(feature = "notify")]
-        let (notify, bridges, webhooks, bridge_service) = match bridge {
+        let (notify, bridges, webhooks, for_agents, bridge_service) = match bridge {
             Some(role) => (
+                None,
                 None,
                 None,
                 None,
@@ -3142,6 +3175,10 @@ async fn run(
                     context.clone(),
                 )),
                 Some(rtkd_core::webhooks::WebhookWorker::start(
+                    context.clone(),
+                    custodian_peer.clone(),
+                )),
+                Some(rtkd_core::agent_services::AgentServices::start(
                     context.clone(),
                     custodian_peer,
                 )),
@@ -3405,6 +3442,9 @@ async fn run(
         }
         #[cfg(feature = "notify")]
         {
+            if let Some(for_agents) = for_agents {
+                for_agents.shutdown().await;
+            }
             if let Some(notify) = notify {
                 notify.shutdown().await;
             }

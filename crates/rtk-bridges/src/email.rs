@@ -1,4 +1,4 @@
-//! MIME parsing and protected OpenPGP MIME (§17.6). SMTP/IMAP live in the custodian.
+//! MIME parsing, and mail encrypted with OpenPGP or S/MIME under header protection (§17.6). SMTP/IMAP live in the custodian.
 use crate::error::malformed;
 use crate::ingest::SignatureRefusal;
 use crate::{Error, Result};
@@ -400,11 +400,18 @@ fn address(s: &str) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(feature = "openpgp")]
+#[cfg(any(feature = "openpgp", feature = "smime"))]
 pub struct BoundEncryptionKey {
-    pub(crate) key: pgp::packet::PublicSubkey,
+    key: EncryptionKey,
     pub principal: rtk_types::PrincipalId,
     pub valid_until: rtk_types::Timestamp,
+}
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+enum EncryptionKey {
+    #[cfg(feature = "openpgp")]
+    OpenPgp(Box<pgp::packet::PublicSubkey>),
+    #[cfg(feature = "smime")]
+    Smime(Box<rtk_crypto::SmimeRecipient>),
 }
 #[cfg(feature = "openpgp")]
 impl BoundEncryptionKey {
@@ -462,14 +469,62 @@ impl BoundEncryptionKey {
         }
         algorithm.map_err(crate::error::mapped)?;
         Ok(Self {
-            key: sub.key,
+            key: EncryptionKey::OpenPgp(Box::new(sub.key)),
             principal,
             valid_until,
         })
     }
 }
-#[cfg(feature = "openpgp")]
+#[cfg(any(feature = "openpgp", feature = "smime"))]
 impl BoundEncryptionKey {
+    /// The key a live mail-encryption binding names, out of the text of its certificate: an
+    /// armored OpenPGP one, or the PEM of an S/MIME one (PRD §4.11, §17.6). Where the certificate
+    /// came from does not matter, since the binding says which key is meant.
+    pub fn from_binding(
+        certificate: &str,
+        binding: &rtk_sdk::MailEncryptionBinding,
+        now: rtk_types::Timestamp,
+    ) -> Result<Self> {
+        let valid_until = binding.expires_at.ok_or(Error(Outcome::PolicyDenied))?;
+        if certificate.contains("-----BEGIN CERTIFICATE-----") {
+            #[cfg(feature = "smime")]
+            return Self::from_smime_binding(certificate, binding, valid_until, now);
+            #[cfg(not(feature = "smime"))]
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        #[cfg(feature = "openpgp")]
+        return Self::from_openpgp_binding(certificate, binding, valid_until, now);
+        #[cfg(not(feature = "openpgp"))]
+        Err(Outcome::CapabilityAbsent.into())
+    }
+
+    /// The key of the one certificate given, when it is the bound one, valid until the earlier of
+    /// the certificate's end and the binding's.
+    #[cfg(feature = "smime")]
+    fn from_smime_binding(
+        certificate: &str,
+        binding: &rtk_sdk::MailEncryptionBinding,
+        valid_until: rtk_types::Timestamp,
+        now: rtk_types::Timestamp,
+    ) -> Result<Self> {
+        let recipient = rtk_crypto::SmimeRecipient::from_pem(certificate, now).map_err(
+            |error| match error {
+                rtk_crypto::CryptoError::Malformed => Outcome::Malformed,
+                _ => Outcome::PolicyDenied,
+            },
+        )?;
+        let spki = recipient.spki().map_err(crate::error::mapped)?;
+        let id = rtk_proto::KeyMaterial::X509 { spki }.id();
+        if !id.is_ok_and(|id| id.0.as_slice() == binding.fingerprint.as_slice()) {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        Ok(Self {
+            valid_until: valid_until.min(recipient.not_after()),
+            key: EncryptionKey::Smime(Box::new(recipient)),
+            principal: binding.principal,
+        })
+    }
+
     /// The encryption subkey of the certificate a live mail-encryption binding names (PRD §4.11,
     /// §17.6). The binding names the certificate's signing key with its primary, so the
     /// certificate is the bound one only when one of its keys, with its primary, is that key; the
@@ -478,12 +533,13 @@ impl BoundEncryptionKey {
     /// The encryption subkey is the one the certificate currently binds for encryption at `now`
     /// (never a revoked or expired one), valid until the earlier of its own expiry and the
     /// binding's.
-    pub fn from_binding(
+    #[cfg(feature = "openpgp")]
+    fn from_openpgp_binding(
         armored: &str,
         binding: &rtk_sdk::MailEncryptionBinding,
+        valid_until: rtk_types::Timestamp,
         now: rtk_types::Timestamp,
     ) -> Result<Self> {
-        let valid_until = binding.expires_at.ok_or(Error(Outcome::PolicyDenied))?;
         let cert = Self::certificate(armored)?;
         let primary = cert.fingerprint();
         let named = |fingerprint: &[u8]| {
@@ -516,23 +572,71 @@ impl BoundEncryptionKey {
         Self::from_certificate(cert, &encryption, binding.principal, valid_until)
     }
 }
-#[cfg(feature = "openpgp")]
+#[cfg(any(feature = "openpgp", feature = "smime"))]
 pub struct ProtectedMail {
     bytes: Vec<u8>,
     thread: MailThread,
 }
-#[cfg(feature = "openpgp")]
+/// The host part of every `Message-ID` a bridge gives.
+const MAIL_HOST: &str = "@ratatoskr.invalid>";
+/// The most mails a `References` field names.
+const MAX_REFERENCES: usize = 32;
+
+/// A mail's place in its thread, in random identifiers: they tell who answers whom, and nothing else
+/// (PRD §17.6).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MailThread {
     id: String,
     ancestors: Vec<String>,
 }
-#[cfg(feature = "openpgp")]
 impl MailThread {
     pub fn id(&self) -> &str {
         &self.id
     }
+    /// The first mail of its thread, which every later one names.
+    pub(crate) fn root(&self) -> &str {
+        self.ancestors.first().unwrap_or(&self.id)
+    }
+    /// The next mail after `parent`, or the first of a thread. It names the first mail and the newest
+    /// ones, however long the thread is.
+    pub(crate) fn following(parent: Option<&Self>, rng: &mut dyn rtk_crypto::Rng) -> Self {
+        let mut nonce = [0; 16];
+        rng.fill_bytes(&mut nonce);
+        let mut ancestors: Vec<_> = parent
+            .into_iter()
+            .flat_map(|parent| parent.ancestors.iter().chain([&parent.id]).cloned())
+            .collect();
+        if ancestors.len() > MAX_REFERENCES {
+            ancestors.drain(1..=ancestors.len() - MAX_REFERENCES);
+        }
+        Self {
+            id: data_encoding::HEXLOWER.encode(&nonce),
+            ancestors,
+        }
+    }
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        let named = |id: &String| format!("<{id}{MAIL_HOST}");
+        let mut fields = vec![("Message-ID", named(&self.id))];
+        if let Some(parent) = self.ancestors.last() {
+            let references: Vec<_> = self.ancestors.iter().map(named).collect();
+            fields.push(("In-Reply-To", named(parent)));
+            fields.push(("References", references.join("\r\n ")));
+        }
+        fields
+    }
 }
-#[cfg(feature = "openpgp")]
+
+/// What somebody is told whose address stands on a mail that asks something of the bridge, which
+/// proves nothing yet. The words are fixed: whoever wrote the mail chooses none of them.
+pub const PROVE: &str = "Somebody asked this bridge for something in your name. If it was you, answer this mail and write your request as its first line, such as `talk name@org`. Otherwise do nothing.";
+
+/// What a mirrored mail says of its place: the title of its thread, and the mails before it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MailHead {
+    pub subject: String,
+    pub thread: MailThread,
+}
+#[cfg(any(feature = "openpgp", feature = "smime"))]
 impl ProtectedMail {
     pub(crate) fn into_parts(self) -> (Vec<u8>, MailThread) {
         (self.bytes, self.thread)
@@ -544,7 +648,12 @@ impl ProtectedMail {
         &self.bytes
     }
 }
-#[cfg(feature = "openpgp")]
+/// A subject as one header line can carry it.
+pub(crate) fn subject(title: &str) -> String {
+    let title = &title[..title.floor_char_boundary(998)];
+    title.replace(char::is_control, " ")
+}
+
 fn encoded_subject(mut text: &str) -> String {
     // Fold between RFC 2047 encoded words. Each word contains whole UTF-8 characters.
     let mut header = String::new();
@@ -594,7 +703,7 @@ fn mime_parts(
     Ok(())
 }
 
-#[cfg(feature = "openpgp")]
+#[cfg(any(feature = "openpgp", feature = "smime"))]
 #[allow(clippy::too_many_arguments)]
 pub fn protect(
     from: &str,
@@ -625,20 +734,7 @@ pub fn protect(
     let mut nonce = [0; 16];
     rng.fill_bytes(&mut nonce);
     let boundary = data_encoding::HEXLOWER.encode(&nonce);
-    rng.fill_bytes(&mut nonce);
-    let id = data_encoding::HEXLOWER.encode(&nonce);
-    let ancestors = parent
-        .map(|p| {
-            p.ancestors
-                .iter()
-                .cloned()
-                .chain([p.id.clone()])
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if ancestors.len() > 32 {
-        return Err(Outcome::Malformed.into());
-    }
+    let thread = MailThread::following(parent, rng);
     // RFC 9788 §5.2.1: render non-structural fields once, recording every
     // visible value in the encrypted payload, including the obscured subject.
     let mut fields = vec![
@@ -646,19 +742,8 @@ pub fn protect(
         ("To", to.to_owned()),
         ("Date", date.to_owned()),
         ("Subject", OUTER_SUBJECT.to_owned()),
-        ("Message-ID", format!("<{id}@ratatoskr.invalid>")),
     ];
-    if let Some(parent) = parent {
-        fields.push(("In-Reply-To", format!("<{}@ratatoskr.invalid>", parent.id)));
-        fields.push((
-            "References",
-            ancestors
-                .iter()
-                .map(|id| format!("<{id}@ratatoskr.invalid>"))
-                .collect::<Vec<_>>()
-                .join("\r\n "),
-        ));
-    }
+    fields.extend(thread.fields());
     let mut public = String::new();
     let mut inner = zeroize::Zeroizing::new(String::new());
     for (name, value) in &fields {
@@ -676,39 +761,71 @@ pub fn protect(
         "Content-Type: multipart/mixed; hp=\"cipher\"; boundary=\"{boundary}\"\r\n\r\n"
     ));
     mime_parts(&mut inner, &boundary, text, files, 16 * 1024 * 1024)?;
-    let mut rng = rng;
-    let mut builder = pgp::composed::MessageBuilder::from_bytes("", inner.as_bytes().to_vec())
-        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
-    builder
-        .encrypt_to_key(&mut rng, &key.key)
-        .map_err(malformed)?;
-    let encrypted = builder
-        .to_armored_string(&mut rng, Default::default())
-        .map_err(malformed)?;
-    rng.fill_bytes(&mut nonce);
-    let outer = data_encoding::HEXLOWER.encode(&nonce);
-    // PGP/MIME's control part carries only its version; the sole content-bearing part is encrypted.
-    let wire = format!(
-        "{public}MIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{outer}\"\r\n\r\n--{outer}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--{outer}\r\nContent-Type: application/octet-stream\r\n\r\n{encrypted}\r\n--{outer}--\r\n"
-    );
+    let body = match &key.key {
+        #[cfg(feature = "openpgp")]
+        EncryptionKey::OpenPgp(key) => pgp_mime(key, inner.as_bytes(), rng)?,
+        // One part, whose type says nothing but that it is encrypted (RFC 8551 §3.4).
+        #[cfg(feature = "smime")]
+        EncryptionKey::Smime(key) => format!(
+            "Content-Type: application/pkcs7-mime; smime-type=authEnveloped-data; name=\"smime.p7m\"\r\nContent-Disposition: attachment; filename=\"smime.p7m\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            data_encoding::BASE64_MIME.encode(
+                &key.encrypt(inner.as_bytes(), rng)
+                    .map_err(crate::error::mapped)?
+            )
+        ),
+    };
+    let wire = format!("{public}MIME-Version: 1.0\r\n{body}");
     Ok(ProtectedMail {
         bytes: wire.into_bytes(),
-        thread: MailThread { id, ancestors },
+        thread,
     })
 }
 
-/// Plain mirror MIME. The caller has already applied author consent and secret/burn filtering.
+#[cfg(feature = "openpgp")]
+fn pgp_mime(
+    key: &pgp::packet::PublicSubkey,
+    inner: &[u8],
+    mut rng: &mut dyn rtk_crypto::Rng,
+) -> Result<String> {
+    let mut builder = pgp::composed::MessageBuilder::from_bytes("", inner.to_vec())
+        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
+    builder.encrypt_to_key(&mut rng, key).map_err(malformed)?;
+    let encrypted = builder
+        .to_armored_string(&mut rng, Default::default())
+        .map_err(malformed)?;
+    let mut nonce = [0; 16];
+    rng.fill_bytes(&mut nonce);
+    let outer = data_encoding::HEXLOWER.encode(&nonce);
+    // PGP/MIME's control part carries only its version; the sole content-bearing part is encrypted.
+    Ok(format!(
+        "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{outer}\"\r\n\r\n--{outer}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--{outer}\r\nContent-Type: application/octet-stream\r\n\r\n{encrypted}\r\n--{outer}--\r\n"
+    ))
+}
+
+/// Plain mirror MIME. The caller has already applied author consent and secret/burn filtering. A
+/// mail without a `head` is the bridge's own statement, in no thread.
 pub fn mirror_mail(
     from: &str,
     to: &str,
+    head: Option<&MailHead>,
     text: &str,
     files: &[crate::outbound::File],
 ) -> Result<Vec<u8>> {
     address(from)?;
     address(to)?;
     let boundary = "ratatoskr-mirror-part";
+    let subject = match head {
+        Some(head) if head.subject != MIRROR_SUBJECT => encoded_subject(&head.subject),
+        _ => MIRROR_SUBJECT.into(),
+    };
+    let thread: String = head
+        .map(|head| head.thread.fields())
+        .unwrap_or_default()
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let mut message = format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: {MIRROR_SUBJECT}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n{thread}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
     );
     mime_parts(
         &mut message,
@@ -738,6 +855,11 @@ pub struct ReceivedMail {
     /// A member's signature covers this mail and names no recipient. The words are the member's; a
     /// command in them is not the member's command to this bridge.
     pub recipients_unsigned: bool,
+    /// The bridge's own mails this one answers. Anybody can write any: they only say in which of the
+    /// threads the bridge mailed it is shown.
+    pub(crate) answers: Vec<String>,
+    /// A program sent it, such as an absence notice (RFC 3834): it asks nothing of the bridge.
+    pub(crate) automatic: bool,
 }
 impl ReceivedMail {
     pub fn parse(mime: &[u8]) -> Result<Self> {
@@ -767,7 +889,7 @@ impl ReceivedMail {
             bridge_origin: parsed
                 .headers
                 .get_first_value("Message-ID")
-                .is_some_and(|id| id.trim().ends_with("@ratatoskr.invalid>")),
+                .is_some_and(|id| id.trim().ends_with(MAIL_HOST)),
             // The MIME header is controlled by the sender. A trusted mailbox/MTA attestation
             // is not part of this interface, so unsigned mail never mints an identity from it.
             from: UNAUTHENTICATED_SENDER.into(),
@@ -778,6 +900,23 @@ impl ReceivedMail {
             trust: crate::ingest::Trust::BridgeAsserted,
             refused_signature: None,
             recipients_unsigned: false,
+            answers: ["References", "In-Reply-To"]
+                .iter()
+                .filter_map(|name| parsed.headers.get_first_value(name))
+                .flat_map(|field| {
+                    let named = field.split_ascii_whitespace();
+                    named
+                        .filter_map(|id| id.strip_prefix('<')?.strip_suffix(MAIL_HOST))
+                        .filter(|id| id.len() == 32)
+                        .map(str::to_owned)
+                        .take(MAX_REFERENCES)
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+            automatic: parsed
+                .headers
+                .get_first_value("Auto-Submitted")
+                .is_some_and(|value| !value.trim().eq_ignore_ascii_case("no")),
         };
         let subject = parsed
             .headers
@@ -939,8 +1078,21 @@ fn collect_mail(
     Ok(())
 }
 
+/// When the mailbox's own server took `mime`: the date of the topmost `Received` field, which that
+/// server wrote (RFC 5321 §4.4). `None` where it says none.
+pub(crate) fn arrived(mime: &[u8]) -> Option<rtk_types::Timestamp> {
+    use mailparse::MailHeaderMap;
+    let (headers, _) = mailparse::parse_headers(mime).ok()?;
+    let received = headers.get_first_value("Received")?;
+    let (_, date) = received.rsplit_once(';')?;
+    let seconds = mailparse::dateparse(date.trim()).ok()?;
+    Some(rtk_types::Timestamp::from_millis(
+        u64::try_from(seconds).ok()?.checked_mul(1000)?,
+    ))
+}
+
 /// `now` as an RFC 5322 date in UTC, as a mail's `Date` header carries it.
-#[cfg(feature = "openpgp")]
+#[cfg(any(feature = "openpgp", feature = "smime"))]
 pub(crate) fn date(now: rtk_types::Timestamp) -> String {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = [

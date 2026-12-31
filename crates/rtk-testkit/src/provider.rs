@@ -66,6 +66,8 @@ pub struct Posted {
     pub text: String,
     pub files: usize,
     pub deleted: bool,
+    /// The first message of the thread it was posted in. Slack alone.
+    pub thread: Option<String>,
 }
 
 /// One HTTP delivery to the bridge, signed by the provider.
@@ -108,6 +110,8 @@ pub mod known {
     pub const ISSUE: &str = "7";
     pub const GUILD: &str = "900000000000000001";
     pub const CHANNEL: &str = "900000000000000002";
+    /// Another channel of that server.
+    pub const SECOND_CHANNEL: &str = "900000000000000004";
     pub const TEAM: &str = "T0ACME";
     pub const SLACK_CHANNEL: &str = "C0MIRROR";
     pub const BOT: &str = "900000000000000003";
@@ -142,6 +146,8 @@ struct Inner {
     faults: VecDeque<Fault>,
     /// Calls that go well before the next fault.
     spared: usize,
+    /// Whether everybody can read the repository.
+    public: bool,
     next: u64,
     /// Messages people sent the bridge's number, which Twilio's API reports.
     received: BTreeMap<String, Value>,
@@ -150,6 +156,8 @@ struct Inner {
     tree: BTreeMap<String, String>,
     /// Bearer tokens the token endpoint issued.
     tokens: Vec<String>,
+    /// The Discord server's channels, as its API shows each.
+    channels: BTreeMap<String, Value>,
     session: Option<Session>,
     identified: usize,
     resumed: usize,
@@ -235,7 +243,9 @@ impl ProviderFake {
         let signing = match provider {
             // Twilio signs with the account's own auth token.
             Provider::Twilio => credential.clone().into_bytes(),
-            Provider::Telnyx => rtk_crypto::sha256(random_hex().as_bytes()).to_vec(),
+            Provider::Telnyx | Provider::Discord => {
+                rtk_crypto::sha256(random_hex().as_bytes()).to_vec()
+            }
             _ => random_hex().into_bytes(),
         };
         let state = Arc::new(Mutex::new(Inner {
@@ -245,10 +255,12 @@ impl ProviderFake {
             tree: BTreeMap::new(),
             faults: VecDeque::new(),
             spared: 0,
+            public: false,
             next: 1,
             received: BTreeMap::new(),
             media: BTreeMap::new(),
             tokens: Vec::new(),
+            channels: BTreeMap::new(),
             session: None,
             identified: 0,
             resumed: 0,
@@ -336,6 +348,10 @@ impl ProviderFake {
     pub fn public_key(&self) -> String {
         data_encoding::BASE64.encode(self.telnyx_key().verifying_key().as_bytes())
     }
+    /// The public key Discord's portal shows for an application.
+    pub fn application_key(&self) -> String {
+        data_encoding::HEXLOWER.encode(self.telnyx_key().verifying_key().as_bytes())
+    }
     fn telnyx_key(&self) -> ed25519_dalek::SigningKey {
         let seed: [u8; 32] = self.signing.as_slice().try_into().expect("a 32-byte seed");
         ed25519_dalek::SigningKey::from_bytes(&seed)
@@ -359,6 +375,10 @@ impl ProviderFake {
         let mut state = lock(&self.state);
         state.spared = spared;
         state.faults.push_back(fault);
+    }
+    /// The repository's owner opens it to everybody, or closes it again.
+    pub fn make_public(&self, public: bool) {
+        lock(&self.state).public = public;
     }
     /// Faults not yet met.
     pub fn faults_left(&self) -> usize {
@@ -423,6 +443,47 @@ impl ProviderFake {
             "ping",
             json!({"zen": "Keep it logically awesome.", "hook_id": 1}),
         )
+    }
+    /// A request of Slack's HTTP mode, signed at `now`: an event is JSON, a command a form.
+    pub fn slack_request(&self, body: &str, now: i64) -> Callback {
+        let signed = format!("v0:{now}:{body}");
+        let tag = rtk_crypto::hmac_sha256(&self.signing, signed.as_bytes());
+        let form = !body.starts_with('{');
+        Callback {
+            headers: headers(&[
+                (
+                    "content-type",
+                    if form {
+                        "application/x-www-form-urlencoded"
+                    } else {
+                        "application/json"
+                    },
+                ),
+                ("x-slack-request-timestamp", &now.to_string()),
+                (
+                    "x-slack-signature",
+                    &format!("v0={}", data_encoding::HEXLOWER.encode(&tag)),
+                ),
+            ]),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+    /// An interaction as Discord sends it to an application that named an address for them.
+    pub fn discord_request(&self, body: &Value, now: i64) -> Callback {
+        use ed25519_dalek::Signer;
+        let body = body.to_string();
+        let tag = self.telnyx_key().sign(format!("{now}{body}").as_bytes());
+        Callback {
+            headers: headers(&[
+                ("content-type", "application/json"),
+                ("x-signature-timestamp", &now.to_string()),
+                (
+                    "x-signature-ed25519",
+                    &data_encoding::HEXLOWER.encode(&tag.to_bytes()),
+                ),
+            ]),
+            body: body.into_bytes(),
+        }
     }
     fn github(&self, event: &str, body: Value) -> Callback {
         let body = body.to_string().into_bytes();
@@ -607,11 +668,23 @@ impl ProviderFake {
         }
     }
 
+    /// The server has a channel, or a thread in `parent`: type 0 is a text channel, 11 a public
+    /// thread and 12 a private one.
+    pub fn has_channel(&self, id: &str, name: &str, kind: u8, parent: Option<&str>) {
+        let channel = json!({
+            "id": id, "guild_id": known::GUILD, "name": name, "type": kind, "parent_id": parent,
+        });
+        lock(&self.state).channels.insert(id.to_owned(), channel);
+    }
     /// Someone writes in the guild's channel, or to the bot in private. Returns the message ID.
     pub fn says(&self, author: &str, text: &str, private: bool) -> String {
+        self.says_in(known::CHANNEL, author, text, private)
+    }
+    /// The same in another channel or thread. As at Discord, the message names no parent.
+    pub fn says_in(&self, channel: &str, author: &str, text: &str, private: bool) -> String {
         let id = snowflake();
         let mut message = json!({
-            "id": id, "channel_id": if private { format!("dm-{author}") } else { known::CHANNEL.into() },
+            "id": id, "channel_id": if private { format!("dm-{author}") } else { channel.into() },
             "author": {"id": author, "username": author, "bot": false},
             "content": text, "attachments": [],
         });
@@ -1024,8 +1097,20 @@ impl Inner {
                 return json_reply(200, message.clone());
             }
         }
+        if self.provider == Provider::GitHub && path == format!("/repos/{}", known::REPOSITORY) {
+            return json_reply(
+                200,
+                json!({"full_name": known::REPOSITORY, "private": !self.public}),
+            );
+        }
         if let Some(sha) = self.tree.get(path) {
             return json_reply(200, blob(path, sha));
+        }
+        if let Some(channel) = path
+            .strip_prefix("/api/v10/channels/")
+            .and_then(|id| self.channels.get(id))
+        {
+            return json_reply(200, channel.clone());
         }
         json_reply(404, json!({"message": "Not Found"}))
     }
@@ -1068,7 +1153,9 @@ impl Inner {
                 Provider::GitHub => {
                     path == format!("/repos/{}/issues/comments/{id}", known::REPOSITORY)
                 }
-                Provider::Discord => path.starts_with("/api/v10/channels/"),
+                Provider::Discord => self.posts.iter().any(|post| {
+                    path == format!("/api/v10/channels/{}/messages/{}", post.to, post.id)
+                }),
                 Provider::Teams => path.starts_with("/teams/v3/conversations/"),
                 // A telephony provider has no request that takes a text message back.
                 Provider::Telnyx | Provider::Twilio => false,
@@ -1223,6 +1310,7 @@ impl Inner {
             text,
             files,
             deleted: false,
+            thread: None,
         });
         match self.provider {
             Provider::GitHub => json_reply(

@@ -340,7 +340,7 @@ pub const EXPOSURE_PATHS: &[ExposurePathDef] = &[
     ExposurePathDef {
         kind: ExposureKind::RelaySealedBridge,
         feature: "Relay-sealed bridge (§17.6)",
-        exposed: "Plaintext to the bridge operator; OpenPGP or S/MIME ciphertext to mail providers, together with the unprotected fields listed in §17.6 (addresses, dates, sizes, message and threading IDs, MIME outer structure)",
+        exposed: "Plaintext to the bridge operator; OpenPGP or S/MIME ciphertext to mail providers, together with the unprotected fields listed in §17.6 (addresses, dates, sizes, message and threading IDs, MIME outer structure, transport path and timing)",
         recipients: "The bridge operator; providers see the listed fields",
         relation: ExposureRelation::GatewayOperator,
         default: ExposureDefault::NeedsApproval,

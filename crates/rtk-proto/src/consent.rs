@@ -389,7 +389,7 @@ pub enum BindingRole {
     Controller,
     /// A recovery signer.
     RecoverySigner,
-    /// The OpenPGP key the email bridge encrypts relay-sealed mail to (§4.11, §17.6). It
+    /// The OpenPGP or S/MIME key the email bridge encrypts relay-sealed mail to (§4.11, §17.6). It
     /// authorizes nothing else: no statement, no recovery.
     MailEncryption,
     /// The OpenPGP or S/MIME key whose signature on inbound mail makes it the principal's own

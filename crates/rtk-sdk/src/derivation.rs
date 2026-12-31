@@ -301,6 +301,9 @@ struct Refusals {
     /// What the person last decided on this device. Another decision that repeats the one before it may be a
     /// copy that a device made by itself, for a bridge.
     asked: u64,
+    /// As `bridges`, for a permission lost in one thread.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    threads: BTreeMap<(ThreadId, rtk_types::RegistrationId), u64>,
 }
 
 /// The generation of a no that was never published: nothing is known to have opened it.
@@ -321,6 +324,7 @@ impl Refusals {
         for cg in [&mut self.deny, &mut self.within]
             .into_iter()
             .chain(self.bridges.values_mut())
+            .chain(self.threads.values_mut())
         {
             if *cg == UNPUBLISHED {
                 *cg = generation;
@@ -340,9 +344,7 @@ impl Refusals {
     ) {
         let copied = self.asked != next.cg
             && before.is_some_and(|before| {
-                let named = &next.bridge_attachments;
-                before.value == next.value
-                    && (!named.is_empty() || *named != before.bridge_attachments)
+                before.value == next.value && (next.names_a_bridge() || before.names_a_bridge())
             });
         match next.value {
             _ if copied => {}
@@ -350,10 +352,15 @@ impl Refusals {
             DerivativeValue::WithinSpace => self.within = self.within.max(cg),
             DerivativeValue::Allow => {}
         }
-        let named = before.map(|before| before.bridge_attachments.iter());
-        for bridge in named.into_iter().flatten().filter(|_| bridges) {
-            if !next.bridge_attachments.contains(bridge) {
-                let refused = self.bridges.entry(*bridge).or_default();
+        let Some(before) = before.filter(|_| bridges) else {
+            return;
+        };
+        for scope in before.bridge_scopes().chain(next.bridge_scopes()) {
+            for bridge in before.bridges_in(scope).difference(next.bridges_in(scope)) {
+                let refused = match scope {
+                    None => self.bridges.entry(*bridge).or_default(),
+                    Some(thread) => self.threads.entry((thread, *bridge)).or_default(),
+                };
                 *refused = cg.max(*refused);
             }
         }
@@ -387,8 +394,17 @@ impl Refusals {
                 left.value = limit;
             }
         }
-        left.bridge_attachments
-            .retain(|bridge| !self.bridges.contains_key(bridge));
+        let named = left.clone();
+        let threads = named.bridge_threads.keys().copied();
+        let threads = threads.chain(self.threads.keys().map(|(thread, _)| *thread));
+        left.name_bridges(threads, |scope| {
+            let open = |bridge: &rtk_types::RegistrationId| {
+                !self.bridges.contains_key(bridge)
+                    && scope.is_none_or(|thread| !self.threads.contains_key(&(thread, *bridge)))
+            };
+            let named = named.bridges_in(scope).iter().copied();
+            named.filter(open).collect()
+        });
         Ok(takes_back(&left, held.widest()).then_some(left))
     }
 }
@@ -430,14 +446,18 @@ fn remember(
         // Nothing is missing, so a bridge that this adds was given the permission after it lost it, and one
         // that it leaves out has lost it for everybody.
         let repairing = ctx.repairing.get();
-        now.bridges.retain(|bridge, refused| {
-            let named = before.is_some_and(|before| before.bridge_attachments.contains(bridge));
-            if next.bridge_attachments.contains(bridge) {
-                named || *refused >= next.cg
+        let stands = |scope: Option<ThreadId>, bridge: &rtk_types::RegistrationId, refused: u64| {
+            let named = before.is_some_and(|before| before.bridges_in(scope).contains(bridge));
+            if next.bridges_in(scope).contains(bridge) {
+                named || refused >= next.cg
             } else {
                 repairing
             }
-        });
+        };
+        now.bridges
+            .retain(|bridge, refused| stands(None, bridge, *refused));
+        now.threads
+            .retain(|(thread, bridge), refused| stands(Some(*thread), bridge, *refused));
     }
     if now != known {
         ctx.tx.put(REFUSALS, next.space.as_bytes(), &now)?;
@@ -467,10 +487,15 @@ pub(crate) fn given_up(
         return Ok(());
     }
     let scope = intent(name, body);
-    if let Some(Intent::Bridges { removed, .. }) = &scope {
+    if let Some(Intent::Bridges(edit)) = &scope {
         let mut known = Refusals::of(ctx, space)?;
-        for bridge in removed {
+        for bridge in &edit.removed {
             known.bridges.insert(*bridge, UNPUBLISHED);
+        }
+        for (thread, (_, removed)) in &edit.threads {
+            for bridge in removed {
+                known.threads.insert((*thread, *bridge), UNPUBLISHED);
+            }
         }
         ctx.tx.put(REFUSALS, space.as_bytes(), &known)?;
     }
@@ -528,6 +553,7 @@ fn lost(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<rtk_policy::ConsentProje
                 value: DerivativeValue::default(),
                 bridge_attachments: BTreeSet::new(),
                 published_at: ctx.now,
+                bridge_threads: BTreeMap::new(),
             },
             wider: Vec::new(),
             default_only: false,
@@ -652,7 +678,7 @@ pub(crate) fn publish_withdrawal(
     let Some(last) = held.iter().chain(&queued).max_by_key(|p| p.cg) else {
         return Ok(None);
     };
-    if last.value != DerivativeValue::Allow && last.bridge_attachments.is_empty() {
+    if last.value != DerivativeValue::Allow && !last.names_a_bridge() {
         return Ok(None);
     }
     let mut next = last.clone();
@@ -692,6 +718,8 @@ fn widens(next: &rtk_policy::ConsentProjection, held: &rtk_policy::ConsentProjec
 struct OptIns {
     attachments: BTreeSet<rtk_types::RegistrationId>,
     after: Vec<rtk_policy::ConsentProjection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    threads: BTreeMap<ThreadId, BTreeSet<rtk_types::RegistrationId>>,
 }
 
 /// Whether `next`, a projection of this endpoint's principal, names a bridge attachment that `held`
@@ -702,13 +730,18 @@ fn restores(
     next: &rtk_policy::ConsentProjection,
     held: &rtk_policy::ConsentProjection,
 ) -> Result<bool> {
-    if next.bridge_attachments.is_subset(&held.bridge_attachments) {
+    if next.names_no_bridge_beyond(held) {
         return Ok(false);
     }
     let key = rtk_codec::to_vec(&(next.space, next.principal))?;
     let added: Option<OptIns> = ctx.tx.get(OPT_INS_QUEUED, &key)?;
     Ok(!added.is_some_and(|added| {
-        added.after.contains(held) && next.bridge_attachments.is_subset(&added.attachments)
+        added.after.contains(held)
+            && next.names_no_bridge_beyond(&rtk_policy::ConsentProjection {
+                bridge_attachments: added.attachments,
+                bridge_threads: added.threads,
+                ..held.clone()
+            })
     }))
 }
 
@@ -716,8 +749,7 @@ fn restores(
 fn remember_opt_ins(ctx: &Ctx<'_>, next: &rtk_policy::ConsentProjection) -> Result<()> {
     let key = rtk_codec::to_vec(&(next.space, next.principal))?;
     let applied = last_published(ctx, next.space, next.principal)?;
-    let named = applied.as_ref().map(|applied| &applied.bridge_attachments);
-    if named.is_some_and(|named| next.bridge_attachments.is_subset(named)) {
+    if (applied.as_ref()).is_some_and(|applied| next.names_no_bridge_beyond(applied)) {
         return Ok(());
     }
     // Several may wait: whichever of them is applied by then, this one follows it.
@@ -732,9 +764,12 @@ fn remember_opt_ins(ctx: &Ctx<'_>, next: &rtk_policy::ConsentProjection) -> Resu
     for follows in [applied, latest_to_follow(ctx, next.space, next.principal)?] {
         after.extend(follows.filter(|follows| !after.contains(follows)));
     }
-    let attachments = next.bridge_attachments.clone();
-    ctx.tx
-        .put(OPT_INS_QUEUED, &key, &OptIns { attachments, after })
+    let added = OptIns {
+        attachments: next.bridge_attachments.clone(),
+        after,
+        threads: next.bridge_threads.clone(),
+    };
+    ctx.tx.put(OPT_INS_QUEUED, &key, &added)
 }
 
 /// What a message of this endpoint's principal to `space` says about derivatives where its author
@@ -795,8 +830,7 @@ fn breadth(value: DerivativeValue) -> u8 {
 
 /// Whether `next` takes anything away from [`last_published`], even if it also grants something.
 fn takes_back(next: &rtk_policy::ConsentProjection, last: &rtk_policy::ConsentProjection) -> bool {
-    breadth(next.value) < breadth(last.value)
-        || !last.bridge_attachments.is_subset(&next.bridge_attachments)
+    breadth(next.value) < breadth(last.value) || !last.names_no_bridge_beyond(next)
 }
 
 /// Whether the projection in `bytes` only takes back something of what this principal has published in
@@ -809,7 +843,7 @@ pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId, bytes: &[u8
     let Some(held) = last_published(ctx, space, ctx.principal()?)? else {
         return Ok(false);
     };
-    let attached = next.bridge_attachments.is_subset(&held.bridge_attachments);
+    let attached = next.names_no_bridge_beyond(&held);
     Ok(attached && breadth(next.value) <= breadth(held.value) && takes_back(&next, &held))
 }
 
@@ -833,15 +867,11 @@ fn still_open(
             cg: floor(ctx, lost.space, lost.principal)?,
             value: DerivativeValue::default(),
             bridge_attachments: BTreeSet::new(),
+            bridge_threads: BTreeMap::new(),
             ..lost.clone()
         });
-    if let Some(Intent::Bridges { removed, .. }) = scoped {
-        lost.value = held.value;
-        lost.bridge_attachments = held
-            .bridge_attachments
-            .difference(&removed)
-            .copied()
-            .collect();
+    if let Some(Intent::Bridges(edit)) = scoped {
+        edit.apply(&held, &mut lost, false);
     }
     Ok(takes_back(&lost, &held).then_some((lost, held)))
 }
@@ -898,7 +928,7 @@ pub(crate) fn queue_projection(
     thread: ThreadId,
     projection: &rtk_policy::ConsentProjection,
 ) -> Result<crate::OutboxId> {
-    let body = if projection.bridge_attachments.is_empty() {
+    let body = if !projection.names_a_bridge() {
         rtk_codec::to_vec(projection)?
     } else {
         let follows = latest_to_follow(ctx, projection.space, projection.principal)?;
@@ -941,13 +971,67 @@ fn queue_publication(
 /// cannot close the general decision or remove a bridge it never saw.
 #[derive(Clone, Serialize, Deserialize)]
 enum Intent {
-    Repeat {
-        after: u64,
-    },
-    Bridges {
-        added: BTreeSet<rtk_types::RegistrationId>,
-        removed: BTreeSet<rtk_types::RegistrationId>,
-    },
+    Repeat { after: u64 },
+    Bridges(BridgeEdit),
+}
+
+type Attachments = BTreeSet<rtk_types::RegistrationId>;
+
+/// Changes relative to what the publishing device saw. A thread without an
+/// exception follows the space edit, including when a different device
+/// already granted another attachment there.
+#[derive(Clone, Serialize, Deserialize)]
+struct BridgeEdit {
+    added: Attachments,
+    removed: Attachments,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    threads: BTreeMap<ThreadId, (Attachments, Attachments)>,
+}
+
+impl BridgeEdit {
+    fn at(&self, thread: Option<ThreadId>) -> (&Attachments, &Attachments) {
+        match thread.and_then(|id| self.threads.get(&id)) {
+            Some((added, removed)) => (added, removed),
+            None => (&self.added, &self.removed),
+        }
+    }
+
+    fn matches(&self, next: &rtk_policy::ConsentProjection) -> bool {
+        next.bridge_scopes()
+            .chain(self.threads.keys().copied().map(Some))
+            .all(|scope| {
+                let (added, removed) = self.at(scope);
+                added.is_subset(next.bridges_in(scope))
+                    && removed.is_disjoint(next.bridges_in(scope))
+            })
+    }
+
+    /// Only the removals survive a refused or lost publication.
+    fn apply(
+        &self,
+        before: &rtk_policy::ConsentProjection,
+        next: &mut rtk_policy::ConsentProjection,
+        accepted: bool,
+    ) {
+        next.value = before.value;
+        let threads = before
+            .bridge_threads
+            .keys()
+            .chain(self.threads.keys())
+            .copied();
+        next.name_bridges(threads, |scope| {
+            let (added, removed) = self.at(scope);
+            let mut named: Attachments = before
+                .bridges_in(scope)
+                .difference(removed)
+                .copied()
+                .collect();
+            if accepted {
+                named.extend(added);
+            }
+            named
+        });
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -980,18 +1064,35 @@ pub(crate) fn queue_bridges(
     ctx: &mut Ctx<'_>,
     thread: ThreadId,
     projection: &rtk_policy::ConsentProjection,
-    before: &BTreeSet<rtk_types::RegistrationId>,
+    before: Option<&rtk_policy::ConsentProjection>,
 ) -> Result<OutboxId> {
-    let removed = before
-        .difference(&projection.bridge_attachments)
-        .copied()
+    let empty = Attachments::new();
+    let changes = |scope| {
+        let old = before.map_or(&empty, |p| p.bridges_in(scope));
+        let new = projection.bridges_in(scope);
+        (
+            new.difference(old).copied().collect(),
+            old.difference(new).copied().collect(),
+        )
+    };
+    let (added, removed) = changes(None);
+    let threads = projection
+        .bridge_threads
+        .keys()
+        .chain(before.into_iter().flat_map(|p| p.bridge_threads.keys()))
+        .map(|&thread| (thread, changes(Some(thread))))
+        .filter(|(_, (add, remove))| add != &added || remove != &removed)
         .collect();
-    let added = projection
-        .bridge_attachments
-        .difference(before)
-        .copied()
-        .collect();
-    queue_update(ctx, thread, projection, Intent::Bridges { added, removed })
+    queue_update(
+        ctx,
+        thread,
+        projection,
+        Intent::Bridges(BridgeEdit {
+            added,
+            removed,
+            threads,
+        }),
+    )
 }
 
 /// What a [`WIDENING_CONTROL`] carries.
@@ -1017,7 +1118,7 @@ pub(crate) fn grants_consent(name: &str, bytes: &[u8]) -> Result<bool> {
         return Ok(false);
     }
     let (p, _) = publication(name, bytes)?;
-    Ok(p.value == DerivativeValue::Allow || !p.bridge_attachments.is_empty())
+    Ok(p.value == DerivativeValue::Allow || p.names_a_bridge())
 }
 
 /// Keep a queued refusal or in-space decision without refreshing any bridge.
@@ -1032,7 +1133,7 @@ pub(crate) fn strip_withdrawn_bridges(ctx: &Ctx<'_>, payload: &mut Payload) -> R
     }
     let (mut projection, widening) = publication(name, body)?;
     if projection.value == DerivativeValue::Allow
-        || projection.bridge_attachments.is_empty()
+        || !projection.names_a_bridge()
         || intent(name, body).is_some()
     {
         return Ok(false);
@@ -1070,9 +1171,7 @@ fn lost_base(
     next: &rtk_policy::ConsentProjection,
     held: Option<&rtk_policy::ConsentProjection>,
 ) -> Result<bool> {
-    if next.bridge_attachments.is_empty()
-        || held.is_some_and(|held| next.bridge_attachments.is_subset(&held.bridge_attachments))
-    {
+    if !next.names_a_bridge() || held.is_some_and(|held| next.names_no_bridge_beyond(held)) {
         return Ok(false);
     }
     let base = bridge_base(held)?;
@@ -1163,13 +1262,8 @@ pub(crate) fn generation_seen(
         if refused.cg <= before.cg && intent.is_some() {
             return Ok(());
         }
-        if let Some(Intent::Bridges { removed, .. }) = intent {
-            refused.value = before.value;
-            refused.bridge_attachments = before
-                .bridge_attachments
-                .difference(&removed)
-                .copied()
-                .collect();
+        if let Some(Intent::Bridges(edit)) = intent {
+            edit.apply(&before, &mut refused, false);
         }
         if !repeat {
             let heard = (false, says_so(header) && !received_retry(ctx, header)?);
@@ -1227,20 +1321,15 @@ pub(crate) fn refused(
         Some(before) => before.cg,
         None => floor(ctx, space, sender)?,
     };
-    if let Some(Intent::Bridges { removed, .. }) = &intent {
+    if let Some(Intent::Bridges(edit)) = &intent {
         let Some(prior) = before.as_ref() else {
             return Ok(false);
         };
-        publication.value = prior.value;
-        publication.bridge_attachments = prior
-            .bridge_attachments
-            .difference(removed)
-            .copied()
-            .collect();
+        edit.apply(prior, &mut publication, false);
     }
     if publication.cg > held
         // Older devices sent an initial bridge list without an explicit scope.
-        || (intent.is_none() && publication.cg == 1 && !publication.bridge_attachments.is_empty())
+        || (intent.is_none() && publication.cg == 1 && publication.names_a_bridge())
         || ctx.repairing.get()
         || widening.is_some_and(|widening| !widening.takes_back)
     {
@@ -1297,7 +1386,12 @@ pub(crate) fn apply_consent(
         return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
     }
     let stored = recorded_projection(ctx.tx, space, sender)?;
-    let bridges = matches!(intent, Some(Intent::Bridges { .. }));
+    let bridges = matches!(intent, Some(Intent::Bridges(_)));
+    if let Some(Intent::Bridges(edit)) = &intent
+        && !edit.matches(&next)
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     if let Some(Intent::Repeat { after }) = &intent
         && stored.as_ref().map_or(floor(ctx, space, sender)?, |p| p.cg) != *after
     {
@@ -1327,19 +1421,8 @@ pub(crate) fn apply_consent(
             let later = next.cg > held.cg;
             let mut proof = snapshot(ctx, held)?;
             let before = proof.widest().clone();
-            if let Some(Intent::Bridges { added, removed }) = &intent {
-                if !added.is_subset(&next.bridge_attachments)
-                    || !removed.is_disjoint(&next.bridge_attachments)
-                {
-                    return Err(Outcome::HeaderMismatch.into());
-                }
-                next.value = before.value;
-                next.bridge_attachments = before
-                    .bridge_attachments
-                    .difference(removed)
-                    .copied()
-                    .chain(added.iter().copied())
-                    .collect();
+            if let Some(Intent::Bridges(edit)) = &intent {
+                edit.apply(&before, &mut next, true);
             }
             if later && proof.advance(&next, widening.clone(), says_so(header), bridges) {
                 hold(ctx, &proof)?;
@@ -1438,7 +1521,7 @@ fn follows(
 ) -> bool {
     old.cg.checked_add(1) == Some(next.cg)
         // A signed change of the general decision may drop opt-ins, never add them.
-        && next.bridge_attachments.is_subset(&old.bridge_attachments)
+        && next.names_no_bridge_beyond(old)
         && names(decision, next)
 }
 
@@ -1561,8 +1644,7 @@ fn take_back(held: &mut rtk_policy::ConsentProjection, next: &rtk_policy::Consen
     if breadth(next.value) < breadth(held.value) {
         held.value = next.value;
     }
-    held.bridge_attachments
-        .retain(|bridge| next.bridge_attachments.contains(bridge));
+    held.keep_bridges_of(next);
 }
 
 pub(crate) fn snapshot(ctx: &Ctx<'_>, current: rtk_policy::ConsentProjection) -> Result<Proof> {
@@ -1642,7 +1724,7 @@ pub(crate) fn inherit(ctx: &Ctx<'_>, proof: &Proof) -> Result<()> {
             || breadth(held.value) > breadth(signed.value)
             || breadth(held.value) <= breadth(narrow.value)
             || breadth(held.value) < breadth(below.value)
-            || !below.bridge_attachments.is_subset(&held.bridge_attachments)
+            || !below.names_no_bridge_beyond(held)
             || !dated(ctx, held)
             || !dated(ctx, signed)
         {
@@ -1940,7 +2022,7 @@ impl Endpoint {
             }
             let action = rtk_proto::ConsentAction::Derivatives;
             let covered = crate::consent::decide(ctx, action, &record, me, None)?.is_allow()
-                && crate::bridge_support::can_renew(ctx, space, &held.bridge_attachments)?;
+                && crate::bridge_support::can_renew(ctx, &held)?;
             Ok(covered.then_some((record.main_thread, held)))
         }
         let mut renewed = self.publish_derivative_decisions().await?;
@@ -2046,6 +2128,10 @@ impl Endpoint {
                     .map(|p| p.bridge_attachments.clone())
                     .unwrap_or_default(),
                 published_at: ctx.now,
+                bridge_threads: old
+                    .as_ref()
+                    .map(|p| p.bridge_threads.clone())
+                    .unwrap_or_default(),
             };
             let id = queue_projection(ctx, record.main_thread, &projection)?;
             let mut known = Refusals::of(ctx, space)?;
@@ -2209,8 +2295,8 @@ pub(crate) fn requires_declassification(
             sources: vec![(
                 *source,
                 rtk_delivery::TaintLineage {
+                    trust_floor: crate::lineage::floor(ctx, &held, &body)?,
                     derived_from: body.lineage.derived_from,
-                    trust_floor: body.lineage.trust_floor,
                     retention: class.retention,
                     burn: class.burn.triggers,
                 },
@@ -3393,7 +3479,7 @@ pub(crate) fn restore(
 
 fn withdraw_grants(p: &mut rtk_policy::ConsentProjection) {
     p.value = p.value.min(DerivativeValue::WithinSpace);
-    p.bridge_attachments.clear();
+    p.withdraw_bridges();
 }
 
 /// The signed history must stay intact for sequencing and replication. Only
@@ -3446,6 +3532,7 @@ fn protected(
         value: current.map_or(limit, |p| p.value.min(limit)),
         published_at: Timestamp::UNIX_EPOCH,
         bridge_attachments: BTreeSet::new(),
+        bridge_threads: BTreeMap::new(),
     }))
 }
 

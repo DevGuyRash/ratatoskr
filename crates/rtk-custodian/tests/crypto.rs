@@ -595,11 +595,36 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
             ("content_sha256", ParameterRule::Text { max_bytes: 64 }),
         ],
     );
+    let hex = || ParameterRule::Text { max_bytes: 64 };
+    let verify_body = clause(
+        "webhook-verify",
+        "verify_body",
+        "standard-webhooks-hmac",
+        MraClass::Mra3,
+        &[("signature", hex()), ("content_sha256", hex())],
+    );
+    let verify_stripe = clause(
+        "webhook-verify",
+        "verify_stripe",
+        "standard-webhooks-hmac",
+        MraClass::Mra3,
+        &[
+            (
+                "timestamp",
+                ParameterRule::Integer {
+                    min: 0,
+                    max: 17179869184,
+                },
+            ),
+            ("signature", hex()),
+            ("content_sha256", hex()),
+        ],
+    );
     let policy = policy(
         &creator,
         key,
         SecretKind::MacKey,
-        vec![deliver, verify],
+        vec![deliver, verify, verify_body, verify_stripe],
         None,
         env.now(),
     );
@@ -698,6 +723,38 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
         let output: serde_json::Value =
             serde_json::from_slice(&done(&custodian.use_secret(call).await)).unwrap();
         assert_eq!(output, json!({"valid": valid}));
+    }
+
+    // Senders with a convention of their own (§25 E4) use the secret's text as the key, though it
+    // looks like one that encodes its key.
+    let at = Parameter::Integer(1_791_000_000);
+    let timed = [b"1791000000.".as_slice(), payload].concat();
+    for (operation, key, signed, valid) in [
+        ("verify_body", value.as_slice(), payload.as_slice(), true),
+        ("verify_body", raw.as_slice(), payload.as_slice(), false),
+        ("verify_stripe", value.as_slice(), timed.as_slice(), true),
+        ("verify_stripe", value.as_slice(), payload.as_slice(), false),
+    ] {
+        let tag = data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(key, signed));
+        let mut given = vec![
+            ("signature", text(&tag)),
+            ("content_sha256", text(&sha256_hex(payload))),
+        ];
+        if operation == "verify_stripe" {
+            given.push(("timestamp", at.clone()));
+        }
+        let call = cell.call(
+            &creator,
+            &policy,
+            &format!("bound:webhook-verify:{operation}"),
+            &params(&given),
+            UseEffect::Internal,
+            Some(payload),
+            env.now(),
+        );
+        let output: serde_json::Value =
+            serde_json::from_slice(&done(&custodian.use_secret(call).await)).unwrap();
+        assert_eq!(output, json!({"valid": valid}), "{operation}");
     }
 }
 

@@ -28,8 +28,8 @@ use rtk_api::{
         ConfirmRequest, DerivativeConsentRequest, ExternalEffectScope, IngestPlacement,
         IngestProfile, MessageRequest, PageRequest, PingField, ProposalRequest, Rce,
         ReconcileRequest, RegistrationRequest, Reply, WebhookKind, WebhookPublicKey,
-        WebhookRedriveRequest, WebhookRegisterRequest, WebhookRotateRequest, WebhookSigning,
-        WebhookStance, WebhookState, WebhookUndeliveredState, WebhookView,
+        WebhookRedriveRequest, WebhookRegisterRequest, WebhookRotateRequest, WebhookSenderProfile,
+        WebhookSigning, WebhookStance, WebhookState, WebhookUndeliveredState, WebhookView,
     },
     ops,
 };
@@ -689,6 +689,25 @@ fn signed_by(delivery: &Delivery, keys: &[WebhookPublicKey]) -> usize {
         })
         .count()
 }
+/// `delivery` as a hostile broker would send it: the same event under the broker's own signature.
+fn by_the_broker(mut delivery: Delivery) -> Delivery {
+    use ed25519_dalek::Signer as _;
+    let content = [
+        header(&delivery, "webhook-id").as_bytes(),
+        b".",
+        header(&delivery, "webhook-timestamp").as_bytes(),
+        b".",
+        &delivery.body,
+    ]
+    .concat();
+    let signature = ed25519_dalek::SigningKey::from_bytes(&random()).sign(&content);
+    let signature = data_encoding::BASE64.encode(&signature.to_bytes());
+    delivery.headers.insert(
+        "webhook-signature",
+        format!("v1a,{signature}").parse().unwrap(),
+    );
+    delivery
+}
 fn random() -> [u8; 32] {
     let mut bytes = [0; 32];
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);
@@ -731,9 +750,12 @@ fn tagged_by(delivery: &Delivery, secrets: &[&[u8]]) -> usize {
 }
 /// What a Standard Webhooks sender that shares `secret` posts.
 fn standard_event(secret: &[u8], id: &str, at: i64, text: &str) -> Callback {
-    let body = serde_json::json!({"type": "alarm", "text": text})
-        .to_string()
-        .into_bytes();
+    let body = serde_json::json!({"type": "alarm", "text": text});
+    signed_event(secret, id, at, &body)
+}
+/// The same with a body of its own.
+fn signed_event(secret: &[u8], id: &str, at: i64, body: &serde_json::Value) -> Callback {
+    let body = body.to_string().into_bytes();
     let mut headers = http::HeaderMap::new();
     for (name, value) in [
         ("webhook-id", id.to_owned()),
@@ -813,6 +835,21 @@ fn verdicts(origin: &str) -> UseClause {
             ),
             ("signature", ParameterRule::Text { max_bytes: 2048 }),
         ],
+        EffectClass::E1,
+    )
+}
+/// The same for a sender with a convention of its own, whose tag is hexadecimal.
+fn verdicts_by(operation: &str, origin: &str) -> UseClause {
+    let mut parameters = vec![("signature", ParameterRule::Text { max_bytes: 64 })];
+    if operation == "verify_stripe" {
+        let (min, max) = (0, 17_179_869_184);
+        parameters.push(("timestamp", ParameterRule::Integer { min, max }));
+    }
+    bound(
+        "webhook-verify",
+        operation,
+        origin,
+        &parameters,
         EffectClass::E1,
     )
 }
@@ -1244,6 +1281,9 @@ async fn shared_ping() {
         "both sides can forge it",
         "what kind of message",
         "wake level",
+        "A ping is a signal and authorizes nothing",
+        // In exactly these words (PRD §17.3 "Burn and webhooks", 6).
+        "A sink's own retention cannot be controlled.",
     ] {
         assert!(declaration.contains(told), "{told:?} in {declaration}");
     }
@@ -1265,8 +1305,10 @@ async fn shared_ping() {
         assert_eq!(data["wake_granted"], "normal");
         assert!(!String::from_utf8_lossy(&delivery.body).contains("wake up"));
     }
-    // A burn-classed message: its kind stays here too.
+    // A burn-classed message: the sink learns that there was activity, and nothing else.
     r.says("this one burns", |compose| {
+        compose.wake = rtk_types::WakeLevel::Normal;
+        compose.wake_targets = [r.base.alice.principal].into();
         compose.burn = Some(burning(rtk_types::BurnTrigger::AfterDuration {
             after: DurationMs::from_hours(1),
         }));
@@ -1274,7 +1316,36 @@ async fn shared_ping() {
     .await;
     let seen = r.sink.wait_for(3, PATIENCE).await;
     let data = json(&seen[2])["data"].clone();
-    assert!(data.get("cursor").is_none() && data.get("kind").is_none());
+    let mut told: Vec<_> = data.as_object().unwrap().keys().cloned().collect();
+    told.sort();
+    assert_eq!(told, ["space", "subscription"]);
+
+    // A hostile broker holds the secret and can say that something urgent happened. Alice, whose
+    // sink this is, looks into the space with her own access, finds nothing granted, and no model
+    // of hers starts.
+    let alice = &r.base.alice.endpoint;
+    world::catch_up(&r.base.alice, r.base.space, &r.base.bob).await;
+    while !alice.take_wakes(16).await.unwrap().is_empty() {}
+    let known = alice.history(r.base.space).await.unwrap().len();
+    let mut forged = seen[0].clone();
+    let mut body = json(&forged);
+    body["id"] = "forged".into();
+    body["data"]["cursor"] = 1_000_000.into();
+    body["data"]["wake_granted"] = "urgent".into();
+    forged.body = body.to_string().into_bytes().into();
+    let signature = tag(
+        &first,
+        "forged",
+        header(&forged, "webhook-timestamp"),
+        &forged.body,
+    );
+    let sent = &mut forged.headers;
+    sent.insert("webhook-id", "forged".parse().unwrap());
+    sent.insert("webhook-signature", signature.parse().unwrap());
+    assert_eq!(tagged_by(&forged, &[&first]), 1, "the sink believes it");
+    world::catch_up(&r.base.alice, r.base.space, &r.base.bob).await;
+    assert!(alice.take_wakes(16).await.unwrap().is_empty());
+    assert_eq!(alice.history(r.base.space).await.unwrap().len(), known);
 
     // Both secrets sign while the replaced one retires.
     let rotated = completed(
@@ -2187,6 +2258,7 @@ async fn approved(r: &Running, request: &WebhookRegisterRequest) -> WebhookView 
         r.url.as_str(),
         "Approves future deliveries matching",
         "this sink keeps what it receives",
+        "A sink's own retention cannot be controlled.",
         "operator \"Acme Operations\", infrastructure \"Acme Cloud\", as its registrant declares",
         "Declared external effect scope: Notify",
     ] {
@@ -2194,13 +2266,21 @@ async fn approved(r: &Running, request: &WebhookRegisterRequest) -> WebhookView 
     }
     world::acknowledge_pending(&r.base.bob, r.base.space).await;
     confirm(&r.bob, &r.base.bob, shown.id).await;
-    world::until(&r.base.alice.endpoint, || async {
+    let made = world::until(&r.base.alice.endpoint, || async {
         match r.alice.call::<ops::WebhookRegister>(&with).await.reply {
             Reply::Completed { result } => Some(result),
             _ => None,
         }
     })
-    .await
+    .await;
+    // Once it is registered there is nothing left to decide.
+    world::until(&r.base.bob.endpoint, || async {
+        let asked = r.base.bob.endpoint.approval_ask(ask).await;
+        matches!(asked, Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::PolicyDenied)
+            .then_some(())
+    })
+    .await;
+    made
 }
 
 /// Alice's endpoint asks for a webhook in words of its own: whatever part of the ask is prose, or
@@ -2390,6 +2470,27 @@ async fn egress() {
     let sent = r.says("the build is green", |_| {}).await;
     let seen = r.sink.wait_for(1, PATIENCE).await;
     assert_eq!(signed_by(&seen[0], &view.signing_keys), 1);
+    // The broker holds a key of its own and can write the same event. A sink that pinned the
+    // member's key takes nothing from it.
+    let forged = by_the_broker(seen[0].clone());
+    assert_eq!(signed_by(&forged, &view.signing_keys), 0);
+    // What a sink that is another deployment registers this sender with.
+    let sender = view.sender_profile.as_ref().unwrap();
+    let WebhookPublicKey::Ed25519 { hex } = &sender.signer;
+    let published = rtk_webhooks::ingest::Published {
+        signed: sender.signed.clone(),
+        signer: *hex,
+    };
+    let published = rtk_webhooks::ingest::Sender::Standard
+        .declared("recorded here".into(), Some(&published))
+        .unwrap();
+    let published = published.declaration();
+    assert_eq!(published.source, "recorded here");
+    assert_eq!(
+        published.creation_time.as_ref().unwrap().pointer,
+        "/time",
+        "{published:?}"
+    );
     let body = json(&seen[0]).to_string();
     assert!(body.contains("the build is green") && body.contains("untrusted"));
     assert!(body.contains(&r.base.bob.principal.to_string()));
@@ -3218,6 +3319,127 @@ async fn burned() {
     r.close().await;
 }
 
+/// The request of a delivery is a message to Alice's own devices. A burn of what it carries, and the
+/// end of the delivery, take it from each of them.
+#[test]
+fn a_deliverys_request_burns_on_the_members_other_device() {
+    world::on_large_stack(burned_on_every_device);
+}
+async fn burned_on_every_device() {
+    let _serial = SERIAL.lock().await;
+    let mut r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress", "burn"]).await;
+    let runtime = r.alice.context.endpoint().unwrap();
+    let (solo, _) = runtime.ensure_solo().await.unwrap();
+    let base = &mut r.base;
+    let second = base.alice.link_device(&base.world.pki, 9_201).await;
+    base.world.register(&base.alice).await;
+    for other in [&base.bob, &base.carol] {
+        let facts = base.alice.facts.clone();
+        other.endpoint.record_principal(facts).await.unwrap();
+    }
+    let client = base.world.client(&second).await;
+    base.world.join(&base.alice, &base.a, &second, solo).await;
+    sdk::confirm_growth(&base.alice, solo).await;
+
+    let request = WebhookRegisterRequest {
+        stance: WebhookStance::E3AtMostOnce,
+        ..r.request(WebhookKind::Egress)
+    };
+    let view = approved(&r, &request).await;
+    let id = view.registration;
+    r.prove(&view).await;
+    let open = r.unanswered(id, "a plan that nobody confirmed").await;
+    let requests = async || {
+        let rows = second.endpoint.history(solo).await.unwrap();
+        let requests = rows
+            .into_iter()
+            .filter(|row| row.kind == rtk_types::Kind::Request);
+        requests.map(|row| row.message).collect::<Vec<_>>()
+    };
+    awaited("the request on the other device", || async {
+        !requests().await.is_empty()
+    })
+    .await;
+    let held = requests().await;
+    for message in &held {
+        assert!(second.endpoint.message_facts(*message).await.is_ok());
+    }
+
+    let burn = r.base.alice.endpoint.request_burn(open).await.unwrap();
+    r.base.a.burn(burn).await.unwrap();
+    awaited("the request to burn there too", || async {
+        let mut gone = true;
+        for message in &held {
+            let facts = second.endpoint.message_facts(*message).await;
+            gone &= facts.is_err_and(|error| {
+                rtk_types::HasOutcome::outcome(&error) == Outcome::TargetBurned
+            });
+        }
+        gone
+    })
+    .await;
+    // Whether the sink acted is still open.
+    r.becomes(id, open, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    client.stop().await.unwrap();
+    r.close().await;
+}
+
+#[test]
+fn a_replaced_key_signs_until_the_sink_has_the_new_one_and_nothing_under_it_is_open() {
+    world::on_large_stack(replaced_key);
+}
+async fn replaced_key() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let request = WebhookRegisterRequest {
+        stance: WebhookStance::E3AtMostOnce,
+        ..r.request(WebhookKind::Egress)
+    };
+    let view = approved(&r, &request).await;
+    let id = view.registration;
+    r.prove(&view).await;
+    let open = r.unanswered(id, "nobody knows whether this arrived").await;
+    let row = r
+        .becomes(id, open, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+
+    let rotated = completed(
+        r.alice
+            .call::<ops::WebhookRotate>(&WebhookRotateRequest {
+                registration: id,
+                signing_handle: None,
+                key: None,
+            })
+            .await
+            .reply,
+    );
+    // The token its administrator serves names the key they are to pin.
+    let token = rotated.challenge.as_ref().unwrap().token.as_bytes();
+    let token = data_encoding::BASE64URL_NOPAD.decode(token).unwrap();
+    let named: Signed<rtk_webhooks::registration::ChallengeStatement> =
+        rtk_codec::from_slice(&token).unwrap();
+    let WebhookPublicKey::Ed25519 { hex } = &rotated.signing_keys[0];
+    assert_eq!(named.statement.signing_key.as_ref(), Some(hex));
+
+    // Neither the time alone nor the sink's proof retires the old key while a delivery made under
+    // it is open.
+    r.base.pass_time(&r.clock, DurationMs::from_hours(25)).await;
+    assert_eq!(r.view(id).await.signing_keys, rotated.signing_keys);
+    r.prove(&r.view(id).await).await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.view(id).await.signing_keys, rotated.signing_keys);
+    r.reconciles(&row, rtk_proto::Resolution::ConfirmedDone)
+        .await;
+    awaited("the old key to retire", || async {
+        r.view(id).await.signing_keys == rotated.signing_keys[..1]
+    })
+    .await;
+    r.close().await;
+}
+
 #[test]
 fn a_provider_posts_signed_events_into_the_space_through_the_members_own_listener() {
     world::on_large_stack(ingest);
@@ -3266,6 +3488,7 @@ async fn ingest() {
         verification_handle: None,
         key: Some(WebhookPublicKey::Ed25519 { hex: pinned }),
         domain: "localhost".into(),
+        sender: None,
     };
     let request = |ingest| WebhookRegisterRequest {
         sink_url: None,
@@ -3437,7 +3660,14 @@ async fn ingest() {
             r.base.space,
             rtk_types::SecretKind::MacKey,
             shared_secret(&raw).as_bytes(),
-            vec![verdicts(&format!("https://localhost:{port}"))],
+            {
+                let origin = format!("https://localhost:{port}");
+                vec![
+                    verdicts(&origin),
+                    verdicts_by("verify_body", &origin),
+                    verdicts_by("verify_stripe", &origin),
+                ]
+            },
         )
         .await;
     // GitHub shares a secret, which only the custodian holds.
@@ -3490,6 +3720,34 @@ async fn ingest() {
     let mut forged = comment.clone();
     forged.body.push(b' ');
     assert_eq!(forged.deliver(&ca, &github_url).await, 401);
+    // GitHub may send up to 25 MiB (PRD §25 C1). No call to the custodian and no message holds that:
+    // the signature is judged in parts, and the event is the message's attachment.
+    let named = view.declaration.as_ref().unwrap();
+    assert!(named.contains("max body: 26214400 bytes"), "{named}");
+    let words = "x".repeat(9 * 1024 * 1024);
+    let long = github.comment("created", known::ISSUE, 10, 42, &words);
+    let mut forged = long.clone();
+    forged.body.push(b' ');
+    assert_eq!(forged.deliver(&ca, &github_url).await, 401);
+    assert_eq!(long.deliver(&ca, &github_url).await, 200);
+    let bob = &r.base.bob.endpoint;
+    let attached = async || {
+        for row in bob.history(r.base.space).await.unwrap() {
+            if row.kind == rtk_types::Kind::External
+                && let Ok(view) = bob.bridge_message(row.message).await
+                && let rtk_proto::Payload::External(external) = view.payload
+                && String::from_utf8_lossy(&external.content).contains("It is the attachment.")
+            {
+                return Some(row.message);
+            }
+        }
+        None
+    };
+    awaited("the large event", || async { attached().await.is_some() }).await;
+    let message = attached().await.unwrap();
+    let most = 32 * 1024 * 1024;
+    let file = bob.read_attachment(message, 0, most, &*r.base.b).await;
+    assert_eq!(file.unwrap().as_slice(), long.body);
     awaited("the comment", || async {
         external()
             .await
@@ -3537,6 +3795,49 @@ async fn ingest() {
     assert!(declaration.contains("forgeable by the source and the member"));
     assert!(standard.signing_keys.is_empty() && standard.secret.is_none());
     let standard_url = standard.callback_url.clone().unwrap();
+
+    // Another Ratatoskr deployment publishes where its events say when they were made. One older than
+    // what is remembered here is refused even under a fresh signature; without the profile it would
+    // be taken for a new one.
+    let publisher =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let published = rtk_webhooks::ingest::SenderProfile::ratatoskr(
+        "ratatoskr:principal/another".into(),
+        rtk_webhooks::SigningMode::CompatHmac,
+    );
+    let with_sender = |signer: &rtk_crypto::SigningKey| {
+        request(IngestProfile {
+            verification_handle: Some(shared),
+            key: None,
+            sender: Some(WebhookSenderProfile {
+                signed: published.clone().publish(&publisher).unwrap().signed,
+                signer: WebhookPublicKey::Ed25519 {
+                    hex: signer.verifying_key().to_bytes(),
+                },
+            }),
+            ..profile(symmetric)
+        })
+    };
+    let stranger =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let unsigned = with_sender(&stranger);
+    let unsigned = r.alice.call::<ops::WebhookRegister>(&unsigned);
+    assert_eq!(outcome(unsigned.await.reply), Outcome::SignatureInvalid);
+    let deployment = with_sender(&publisher);
+    let deployment = r.alice.call::<ops::WebhookRegister>(&deployment);
+    let deployment = completed(deployment.await.reply);
+    let named = deployment.declaration.as_ref().unwrap();
+    assert!(!named.contains("retry horizon unknown"), "{named}");
+    let deployment_url = deployment.callback_url.clone().unwrap();
+    for (id, days, status) in [("evt-new", 1, 200), ("evt-old", 40, 403)] {
+        let created = time::OffsetDateTime::from_unix_timestamp(now() - days * 86_400).unwrap();
+        let created = created
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let body = serde_json::json!({"type": "alarm", "time": created, "text": id});
+        let event = signed_event(&raw, id, now(), &body);
+        assert_eq!(event.deliver(&ca, &deployment_url).await, status, "{id}");
+    }
     let alarm = standard_event(&raw, "evt-1", now(), "the freezer is warm");
     for _ in 0..2 {
         assert_eq!(alarm.deliver(&ca, &standard_url).await, 200);
@@ -3566,6 +3867,68 @@ async fn ingest() {
             .count(),
         1
     );
+    // Senders that sign in a way of their own with a secret they show (PRD §25 E4).
+    let hex = |signed: &str| {
+        use hmac::{KeyInit, Mac};
+        let secret = shared_secret(&raw);
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(signed.as_bytes());
+        data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
+    };
+    let at = now();
+    let invoice = format!(r#"{{"id":"evt_1","created":{at},"text":"an invoice was paid"}}"#);
+    let issue = format!(r#"{{"webhookTimestamp":{at}000,"text":"an issue was opened"}}"#);
+    for (sender, header, value, body, words) in [
+        (
+            "stripe",
+            "stripe-signature",
+            format!("t={at},v1={}", hex(&format!("{at}.{invoice}"))),
+            &invoice,
+            "an invoice was paid",
+        ),
+        (
+            "linear",
+            "linear-signature",
+            hex(&issue),
+            &issue,
+            "an issue was opened",
+        ),
+    ] {
+        let theirs = |ingest| IngestProfile {
+            verification_handle: Some(shared),
+            key: None,
+            ..ingest
+        };
+        let name = format!("rtk.cap.webhook.ingest.{sender}/1");
+        // The host cannot be given a secret that the sender made.
+        let at_host = request(IngestProfile {
+            placement: IngestPlacement::I2,
+            verification_handle: None,
+            key: None,
+            ..profile(&name)
+        });
+        let at_host = r.alice.call::<ops::WebhookRegister>(&at_host).await.reply;
+        assert_eq!(outcome(at_host), Outcome::PolicyDenied);
+        let made = request(theirs(profile(&name)));
+        let made = completed(r.alice.call::<ops::WebhookRegister>(&made).await.reply);
+        let url = made.callback_url.unwrap();
+        let mut event = Callback {
+            headers: http::HeaderMap::new(),
+            body: body.clone().into_bytes(),
+        };
+        event.headers.insert(header, value.parse().unwrap());
+        for _ in 0..2 {
+            assert_eq!(event.deliver(&ca, &url).await, 200, "{sender}");
+        }
+        event.body.push(b' ');
+        assert_eq!(event.deliver(&ca, &url).await, 401, "{sender}");
+        awaited("the sender's event", || async {
+            external().await.iter().any(|body| body.contains(words))
+        })
+        .await;
+        let taken = external().await;
+        assert_eq!(taken.iter().filter(|body| body.contains(words)).count(), 1);
+    }
     // A stranger who learns a callback's URL can have signatures judged, and not fill the space
     // with what the custodian says of each.
     let messages = || async {
@@ -3725,6 +4088,7 @@ async fn host_ingest() {
         verification_handle: None,
         key,
         domain: "127.0.0.1".into(),
+        sender: None,
     };
     let request = |space, ingest| WebhookRegisterRequest {
         space,
@@ -3903,6 +4267,46 @@ async fn host_ingest() {
         r.base.world.dir.path(),
         data_encoding::BASE64.encode(&second).as_bytes()
     ));
+
+    // What no message holds goes from the broker in parts, and into the space as an attachment.
+    let words = "y".repeat(700 * 1024);
+    let long = standard_event(&first, "evt-long", now(), &words);
+    assert_eq!(long.deliver(ca, &url).await, 200);
+    awaited("the large event", || async {
+        external().await.iter().any(|message| {
+            message.attachments.first().is_some_and(|file| {
+                file.name == "event.json" && file.size == long.body.len() as u64
+            })
+        })
+    })
+    .await;
+
+    // Another deployment's profile holds here as well.
+    let publisher =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let published = rtk_webhooks::ingest::SenderProfile::ratatoskr(
+        "ratatoskr:principal/another".into(),
+        rtk_webhooks::SigningMode::CompatHmac,
+    )
+    .publish(&publisher)
+    .unwrap();
+    let deployment = IngestProfile {
+        sender: Some(WebhookSenderProfile {
+            signed: published.signed,
+            signer: WebhookPublicKey::Ed25519 {
+                hex: published.signer,
+            },
+        }),
+        ..profile(symmetric, None)
+    };
+    let deployment = request(open, deployment);
+    let deployment = r.alice.call::<ops::WebhookRegister>(&deployment);
+    let deployment = completed(deployment.await.reply);
+    let secret = raw_secret(deployment.secret.as_ref().unwrap());
+    let old = serde_json::json!({"time": "2020-01-01T00:00:00Z", "text": "long ago"});
+    let old = signed_event(&secret, "evt-old", now(), &old);
+    let deployment_url = deployment.callback_url.clone().unwrap();
+    assert_eq!(old.deliver(ca, &deployment_url).await, 403);
 
     // A sender that signs with its own key is judged by that key, and by the host all the same.
     let telnyx = ProviderFake::start(ca, Provider::Telnyx).await;

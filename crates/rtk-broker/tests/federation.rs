@@ -1712,6 +1712,7 @@ async fn partner_hooks(env: Env) {
     let hosted: IngestHookStatus = open_or_refusal(
         &bob.call(&ask_ingest(IngestHookAction::Declare {
             registration: ingest,
+            published: None,
             sender: rtk_webhooks::ingest::Sender::from_capability(
                 "rtk.cap.webhook.ingest.standard-webhooks-v1/1",
             )

@@ -572,6 +572,13 @@ impl std::ops::Deref for Scenario {
     }
 }
 impl Base {
+    /// The mirrored space as the bridge's operator names it: Alice made it.
+    pub fn served(&self) -> rtk_bridges::service::Served {
+        rtk_bridges::service::Served {
+            id: self.space,
+            creator: self.alice.principal,
+        }
+    }
     /// The client that carries one of the three humans' messages to the broker.
     pub fn client_of(&self, member: &sdk::Member) -> &Arc<BrokerClient> {
         [
@@ -1225,7 +1232,11 @@ impl Scenario {
     pub async fn admitted(&self) {
         let (space, id) = (self.space, self.id);
         assert_eq!(
-            self.bridge.serve_handoffs(space).await.unwrap().answered,
+            self.bridge
+                .serve_handoffs(&self.served())
+                .await
+                .unwrap()
+                .answered,
             [id]
         );
         assert_eq!(
@@ -1240,7 +1251,13 @@ impl Scenario {
             .unwrap(),
             [id]
         );
-        assert!(self.bridge.serve_handoffs(space).await.unwrap().joined);
+        assert!(
+            self.bridge
+                .serve_handoffs(&self.served())
+                .await
+                .unwrap()
+                .joined
+        );
         self.settled().await;
     }
     /// The humans acknowledge the growth and the attachment is announced.
@@ -1374,9 +1391,19 @@ impl Scenario {
 impl Base {
     pub async fn says(&self, who: &sdk::Member, client: &BrokerClient, text: &str) -> MessageRef {
         let info = who.endpoint.space_info(self.space).await.unwrap();
+        self.says_in(info.main_thread, who, client, text).await
+    }
+    pub async fn says_in(
+        &self,
+        thread: rtk_types::ThreadId,
+        who: &sdk::Member,
+        client: &BrokerClient,
+        text: &str,
+    ) -> MessageRef {
+        let info = who.endpoint.space_info(self.space).await.unwrap();
         let mut compose = rtk_sdk::Compose::new(
             self.space,
-            info.main_thread,
+            thread,
             rtk_proto::Payload::Text(rtk_proto::TextPayload {
                 text: text.into(),
                 supersedes: None,
@@ -1595,12 +1622,22 @@ impl Base {
         command: &str,
         text: &str,
     ) -> rtk_bridges::ingest::VerifiedEvent {
+        self.slack_command_in(user, command, text, "channel").await
+    }
+    /// The same typed in `channel`.
+    pub async fn slack_command_in(
+        &self,
+        user: &str,
+        command: &str,
+        text: &str,
+        channel: &str,
+    ) -> rtk_bridges::ingest::VerifiedEvent {
         let body: String = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("command", command)
             .append_pair("text", text)
             .append_pair("team_id", "team")
             .append_pair("user_id", user)
-            .append_pair("channel_id", "channel")
+            .append_pair("channel_id", channel)
             .finish();
         let now = self.world.pki.now();
         rtk_bridges::ingest::Verifier::Slack {

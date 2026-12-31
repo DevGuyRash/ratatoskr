@@ -3,6 +3,11 @@
 //! fixture uses the custodian's public generate/accept API before starting the daemon; it never
 //! invents a database row or sends a value to the endpoint (PRD §7.11, §21.1).
 
+#[cfg(target_os = "linux")]
+#[path = "support/link_holder.rs"]
+#[allow(dead_code)] // Only a drop box is read here.
+mod link_holder;
+
 use rand_core::{OsRng, RngCore};
 use rtk_api::{LocalClient, dto::*, ops};
 use rtk_crypto::{ComputePool, FileKeyStore, KeyClass, MachineId, MachineKey, SigningKey, Unlock};
@@ -171,11 +176,16 @@ impl Daemon {
         Self::spawn(state, command, true).await
     }
     /// The Slack bridge of `state`, whose operator provisioned it with `credential`.
-    async fn start_bridge(state: &Path, space: SpaceId, credential: SecretHandleId) -> Self {
+    async fn start_bridge(
+        state: &Path,
+        space: SpaceId,
+        creator: PrincipalId,
+        credential: SecretHandleId,
+    ) -> Self {
         std::fs::write(
             state.join("bridge.toml"),
             format!(
-                "operator = \"Acme Bridges\"\nspaces = [\"{space}\"]\nworkspace = \"team\"\ntarget = \"channel\"\ncredential = \"{credential}\"\n"
+                "operator = \"Acme Bridges\"\nspaces = [{{ id = \"{space}\", creator = \"{creator}\" }}]\nworkspace = \"team\"\ntarget = \"channel\"\ncredential = \"{credential}\"\n"
             ),
         )
         .unwrap();
@@ -1252,7 +1262,7 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
     daemon.stop().await;
 
     becomes_a_service(state.path()).await;
-    let bridge = Daemon::start_bridge(state.path(), up.solo.space, held).await;
+    let bridge = Daemon::start_bridge(state.path(), up.solo.space, up.principal, held).await;
     let outside = Outcome::SecretUseDenied {
         reason: Some(SecretUseDeniedReason::OutsideAdapter),
     };
@@ -1346,17 +1356,151 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
     bridge.stop().await;
 }
 
+/// A drop box that was made before a bridge's secrets had bound uses alone takes in nothing any
+/// more: whoever leaves a secret there is told, nothing of it stays, and the box ends.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridges_older_drop_box_ends_at_the_first_secret_left_in_it() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    // With a contained use, which only an endpoint that is no bridge may give a box.
+    let mut intake = import_metadata(&up);
+    intake.value_len = 0;
+    let request = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
+        passphrase_transfer: None,
+        uses: Some(2),
+        shortener: None,
+        space: up.solo.space,
+        level: LinkLevel::L1,
+        verb: rtk_policy::LinkVerb::Post,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
+        messages: vec![],
+        expiry: Some(SystemClock.now().saturating_add(DurationMs::from_hours(1))),
+        rights: vec![],
+        gateway: None,
+        approval: None,
+        gateway_endpoint: None,
+        secret_intake: Some(Box::new(intake)),
+        join: None,
+        enroll: None,
+    };
+    let created = daemon.client.call::<ops::LinkCreate>(&request, DEADLINE);
+    let created = completed(created.await.unwrap());
+    let read = BlobReadRequest {
+        upload: created.credential_transfer.unwrap(),
+        offset: 0,
+        length: created.credential_size.unwrap(),
+    };
+    let credential = daemon.client.call::<ops::BlobRead>(&read, DEADLINE);
+    let credential = completed(credential.await.unwrap()).data;
+    let url = rtk_sdk::links::LinkCredential::parse(&credential)
+        .unwrap()
+        .share_url()
+        .unwrap();
+    daemon.stop().await;
+
+    // Any device the receiver can authenticate may leave a secret: here its own.
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state.path())
+        .await
+        .unwrap();
+    let identity = runtime.endpoint().identity().await.unwrap();
+    let certificate = identity.certificate.statement;
+    drop(runtime);
+    let device = rtk_crypto::KeyStore::signing_key(&stored_keys(state.path()), "rtk-sdk.device")
+        .unwrap()
+        .unwrap();
+    becomes_a_service(state.path()).await;
+    let credential = SecretHandleId::from_bytes([7; 16]);
+    let bridge = Daemon::start_bridge(state.path(), up.solo.space, up.principal, credential).await;
+    let role = DaemonRequest {
+        role: DaemonRole::Broker,
+    };
+    let served = bridge.client.call::<ops::DaemonStart>(&role, DEADLINE);
+    completed(served.await.unwrap());
+
+    let mut open = rtk_links::urls::OpenUrl::parse(&url).unwrap();
+    let network = link_holder::holder(state.path(), open.fragment.origin().as_str());
+    let boxed = rtk_links::client::fetch_box(&network, &mut open, false)
+        .await
+        .unwrap();
+    let link = created.link;
+    let descriptor =
+        rtk_links::dropbox::open_box(&boxed, &open.fragment, None, &certificate, link).unwrap();
+    let mut value = zeroize::Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *value);
+    let deposit = rtk_links::dropbox::Deposit {
+        link,
+        receiver: descriptor.receiver.principal,
+        depositor: Some(certificate.principal),
+        secret: true,
+        ciphertext: descriptor.seal(&*value).unwrap(),
+    };
+    let submission = rtk_links::deposits::SecretDepositSubmission {
+        authorization: deposit.authorize(&certificate, &device).unwrap(),
+        deposit,
+        introduction: Default::default(),
+    };
+    let post = format!(
+        "{}/l/{}",
+        open.fragment.origin().as_str(),
+        data_encoding::BASE32_NOPAD.encode(link.as_bytes())
+    );
+    let mut post = rtk_net::HttpRequest::new(
+        http::Method::POST,
+        rtk_net::Destination::parse(&post).unwrap(),
+        zeroize::Zeroizing::new(rtk_codec::to_vec(&submission).unwrap()),
+    );
+    let bearer = descriptor.credential.expose_for_redemption();
+    post.headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/age"),
+    );
+    post.headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_str(&format!("Bearer {}", bearer.as_str())).unwrap(),
+    );
+    let limits = rtk_net::Limits {
+        absolute: DurationMs::from_secs(65),
+        ..Default::default()
+    };
+    let answer = network
+        .send(post, limits, rtk_net::SendProgress::default())
+        .await
+        .unwrap();
+    assert_eq!(answer.status, 404);
+    let records = std::fs::read_dir(state.path().join("secret-policies"));
+    assert_eq!(records.map_or(0, |records| records.count()), 0);
+
+    // One of its two uses is left, and still nobody finds the box.
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let mut open = rtk_links::urls::OpenUrl::parse(&url).unwrap();
+            match rtk_links::client::fetch_box(&network, &mut open, false).await {
+                Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(error) => break assert_eq!(error.outcome(), Outcome::NotFound),
+            }
+        }
+    })
+    .await
+    .expect("the box ends");
+    bridge.stop().await;
+}
+
 /// What a daemon may do with its secrets follows from whom its state belongs to, not from the
 /// command that opens it: `rtk` starts `rtkd run` by itself where no daemon answers.
 #[tokio::test]
 async fn a_bridges_state_is_opened_by_a_bridge_alone() {
     let [agents, bridges] = [(); 2].map(|()| tempfile::tempdir().unwrap());
-    let (space, credential) = (
+    let (space, creator, credential) = (
         SpaceId::from_bytes([5; 16]),
+        PrincipalId::from_bytes([6; 16]),
         SecretHandleId::from_bytes([7; 16]),
     );
     Daemon::start(agents.path()).await.stop().await;
-    let bridge = Daemon::start_bridge(bridges.path(), space, credential).await;
+    let bridge = Daemon::start_bridge(bridges.path(), space, creator, credential).await;
     bridge.stop().await;
 
     for person in [false, true] {
@@ -1391,8 +1535,20 @@ async fn a_bridges_state_is_opened_by_a_bridge_alone() {
     );
     // Neither attempt changed whose it is.
     Daemon::start(agents.path()).await.stop().await;
-    let bridge = Daemon::start_bridge(bridges.path(), space, credential).await;
+    let bridge = Daemon::start_bridge(bridges.path(), space, creator, credential).await;
     bridge.stop().await;
+}
+
+/// The keys the stopped daemon of `state` holds.
+fn stored_keys(state: &Path) -> FileKeyStore {
+    let directory = state.join("endpoint");
+    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    FileKeyStore::open(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&machine_key),
+        &MachineId::detect().unwrap(),
+    )
+    .unwrap()
 }
 
 /// Certify the principal of the stopped daemon in `state` as a service, which is what a bridge is.
@@ -1404,14 +1560,7 @@ async fn becomes_a_service(state: &Path) {
         .unwrap();
     let mut identity = runtime.endpoint().identity().await.unwrap();
     drop(runtime);
-    let directory = state.join("endpoint");
-    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
-    let keys = FileKeyStore::open(
-        &directory.join("keys.rce"),
-        Unlock::MachineKey(&machine_key),
-        &MachineId::detect().unwrap(),
-    )
-    .unwrap();
+    let keys = stored_keys(state);
     let authority = rtk_crypto::KeyStore::signing_key(&keys, "daemon-identity-authority")
         .unwrap()
         .unwrap();
@@ -1662,6 +1811,7 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
         }],
         postgres: None,
         bounds: Default::default(),
+        ports: Vec::new(),
     };
     std::fs::write(
         state.path().join("custodian-network.rce"),
@@ -2582,5 +2732,132 @@ async fn a_twin_without_signed_release_acceptance_is_absent() {
         ),
         Outcome::CapabilityAbsent
     );
+    daemon.stop().await;
+}
+
+/// Mail has no HTTPS form (PRD §17.6 "Email"): its credential names the submission server for what it
+/// sends and the mailbox server for what it reads, and nothing else.
+#[cfg(feature = "notify")]
+#[tokio::test]
+async fn a_mail_credential_names_its_smtp_and_imap_servers() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let Reply::Completed { result: up } = daemon
+        .client
+        .call::<ops::Up>(
+            &UpRequest {
+                broker: None,
+                display_name: None,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap()
+        .reply
+    else {
+        panic!("up");
+    };
+    let put = async |send: &str, receive: &str| {
+        let using = |operation: &str, origin: &str| {
+            let one = |value: &str| serde_json::json!({"kind": "enumeration", "values": [value]});
+            serde_json::json!({
+                "adapter": "bridge-platform",
+                "operation": operation,
+                "parameters": {
+                    "platform": one("email"),
+                    "account": one("bridge@example.org"),
+                    "gateway": one("none"),
+                    "gateway_pin": one("public"),
+                },
+                "charged": false,
+                "twin": null,
+                "destination": {"kind": "origin", "origin": origin, "method": null, "path_prefix": null},
+                "rate": {"uses": 60, "per": 60_000},
+            })
+        };
+        let mut metadata = serde_json::to_value(import_metadata(&up)).unwrap();
+        metadata["policy"]["contained_uses"] = serde_json::json!([]);
+        metadata["policy"]["bound_uses"] =
+            serde_json::json!([using("send", send), using("receive", receive)]);
+        daemon
+            .client
+            .call::<ops::SecretPut>(
+                &SecretPutRequest {
+                    source: Default::default(),
+                    metadata: serde_json::from_value(metadata).unwrap(),
+                    generate: None,
+                    exchange: None,
+                    rotates: None,
+                },
+                DEADLINE,
+            )
+            .await
+    };
+    // Only the operator opens a port beside 443 (PRD §17.3), and the refusal has the line to add.
+    let open = |ports: &[&str]| {
+        std::fs::write(
+            state.path().join("custodian-network.rce"),
+            rtk_codec::to_vec(&rtkd_core::custody::NetworkProvision {
+                ports: ports.iter().map(|port| (*port).to_owned()).collect(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    for (opened, line) in [
+        (&[][..], r#""ports": ["smtps:465", "imaps:993"]"#),
+        (&["smtps:465"], r#""ports": ["smtps:465", "imaps:993"]"#),
+        (
+            &["imaps:465", "smtps:993"],
+            r#""ports": ["imaps:465", "smtps:993", "smtps:465", "imaps:993"]"#,
+        ),
+    ] {
+        if !opened.is_empty() {
+            open(opened);
+        }
+        let Reply::Reported {
+            outcome: Outcome::PolicyDenied,
+            reason: Some(reason),
+            ..
+        } = put("smtps://mail.example.org", "imaps://mail.example.org")
+            .await
+            .unwrap()
+            .reply
+        else {
+            panic!("a closed port");
+        };
+        assert!(reason.contains(line), "{reason}");
+    }
+    open(&["smtps:465", "smtp:587", "imaps:993", "imap:143"]);
+    for (send, receive) in [
+        ("smtps://mail.example.org", "imaps://mail.example.org"),
+        ("smtp://mail.example.org:587", "imap://mail.example.org"),
+    ] {
+        let answer = put(send, receive).await.unwrap().reply;
+        assert!(
+            matches!(
+                answer,
+                Reply::Completed {
+                    result: SecretPutResult::Handoff(_)
+                }
+            ),
+            "{send} {receive}: {answer:?}"
+        );
+    }
+    for (send, receive) in [
+        ("https://mail.example.org", "imaps://mail.example.org"),
+        ("smtps://mail.example.org", "smtps://mail.example.org"),
+        ("smtps://mail.example.org:465", "imaps://mail.example.org"),
+    ] {
+        let answer = put(send, receive).await;
+        assert!(
+            !matches!(
+                &answer,
+                Ok(response) if matches!(response.reply, Reply::Completed { .. })
+            ),
+            "{send} {receive}: {answer:?}"
+        );
+    }
     daemon.stop().await;
 }

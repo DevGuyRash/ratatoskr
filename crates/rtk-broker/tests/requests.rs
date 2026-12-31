@@ -3056,6 +3056,7 @@ async fn ingest_in(env: Env, closed: bool) {
             origin: "https://localhost".into(),
             key: None,
             expires: now().saturating_add(DurationMs::from_hours(1)),
+            published: None,
         })
     };
     let declare = declaration(id);

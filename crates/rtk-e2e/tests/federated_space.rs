@@ -1137,7 +1137,11 @@ async fn partner_bridge() {
         )),
         Default::default(),
     );
-    let served = bridge.serve_handoffs(space).await.unwrap();
+    let named = rtk_bridges::service::Served {
+        id: space,
+        creator: alice.member.principal,
+    };
+    let served = bridge.serve_handoffs(&named).await.unwrap();
     assert_eq!(served.answered, [registration]);
     assert!(!served.joined);
     let read = BridgeHandoffRead { space };
@@ -1160,7 +1164,7 @@ async fn partner_bridge() {
     submit.recipient = None;
     submit.welcome = Some(rtk_codec::to_vec(&welcome).unwrap());
     let _: Accepted = alice.client.request(&submit, sdk::WAIT).await.unwrap();
-    assert!(bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(bridge.serve_handoffs(&named).await.unwrap().joined);
     client.follow_partners().await.unwrap();
     client.flush();
     // Membership alone never activates a mirror. Sequence an approval without

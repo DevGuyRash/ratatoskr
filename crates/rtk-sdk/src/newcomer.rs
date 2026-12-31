@@ -513,7 +513,7 @@ pub(crate) fn epoch_started(
     crate::let_in::members_changed(
         ctx.tx,
         space,
-        (committer.device, seq),
+        (committer.device, seq, ctx.now),
         adds,
         removes,
         &group.members,
@@ -919,7 +919,7 @@ pub(crate) fn accept(
         if !binding.agrees_with(ctx.tx, member, heads)? {
             return Err(Outcome::HeaderMismatch.into());
         }
-        crate::let_in::bind(ctx.tx, space, device, binding)?;
+        crate::let_in::found(ctx.tx, space, device, binding, ctx.now)?;
     }
     #[cfg(feature = "calls")]
     crate::calls::snapshot::install(ctx, space, state.calls.as_deref(), &group)?;

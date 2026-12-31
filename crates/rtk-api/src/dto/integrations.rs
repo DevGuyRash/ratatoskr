@@ -733,6 +733,21 @@ pub struct IngestProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<WebhookPublicKey>,
     pub domain: String,
+    /// The profile that another Ratatoskr deployment published for its egress webhook, for a Standard
+    /// Webhooks sender. With it an event older than those this endpoint remembers is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<WebhookSenderProfile>,
+}
+
+/// How a deployment signs, identifies and repeats its events, signed by the endpoint that sends
+/// them (§17.3, §25 E4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookSenderProfile {
+    /// The signed profile as unpadded base64url.
+    pub signed: String,
+    /// The key it is signed with. Whoever gave you the profile vouches for it.
+    pub signer: WebhookPublicKey,
 }
 
 /// Metadata a registrant can add to its pings (§17.3 "Ping webhook").
@@ -778,6 +793,10 @@ pub struct WebhookView {
     /// those a rotation is retiring. For an ingest registration, the provider keys it accepts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signing_keys: Vec<WebhookPublicKey>,
+    /// For the sink of an egress webhook that is itself a Ratatoskr deployment: what its ingest
+    /// registration takes as `sender`. Absent where the events are encrypted to the sink's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_profile: Option<WebhookSenderProfile>,
     /// A secret the broker made for the other side to hold: a `compat-hmac` ping's sink, or the
     /// provider of a host-terminated ingest. Both sides can forge with it. It is shown here once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -843,17 +862,21 @@ pub struct BridgeAttachRequest {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub platform: Platform,
-    #[schemars(with = "Via<rtk_proto::BridgeMode>")]
-    pub mode: rtk_proto::BridgeMode,
+    /// Without it, mail to a person whose OpenPGP or S/MIME key is bound is relay-sealed, and
+    /// everything else is mirrored (PRD §17.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_proto::BridgeMode>>")]
+    pub mode: Option<rtk_proto::BridgeMode>,
     pub operator: String,
     pub infrastructure: String,
     #[schemars(with = "Via<E3Stance>")]
     pub stance: E3Stance,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
-    /// For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only
-    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6). It
-    /// needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with
+    /// For relay-sealed mail, the caller's armored OpenPGP certificate, or their S/MIME one as
+    /// PEM. The bridge encrypts only to the key the caller's live mail-encryption binding names in
+    /// it (PRD §4.11, §17.6). An S/MIME key is one on P-256, P-384 or P-521 for key agreement, or
+    /// an RSA one of at least 3072 bits for key encipherment. An OpenPGP certificate needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with
     /// only NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 1048576))]

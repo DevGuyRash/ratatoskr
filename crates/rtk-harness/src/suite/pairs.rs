@@ -311,6 +311,7 @@ pub(super) fn dispatch(
                     value: DerivativeValue::Allow,
                     bridge_attachments: [registration].into(),
                     published_at: now,
+                    bridge_threads: Default::default(),
                 })?;
                 let limit = freshness_limit(rtk_types::Param::ConsentFreshness)?;
                 let edge = now.saturating_add(limit);
@@ -329,6 +330,7 @@ pub(super) fn dispatch(
                     (
                         DerivativeKind::Bridge {
                             platform: "email".into(),
+                            thread: None,
                         },
                         Some(registration),
                     )

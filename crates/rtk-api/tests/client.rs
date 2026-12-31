@@ -567,6 +567,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 shared: None,
                                 burn_label: None,
                                 host_readable: Some(false),
+                                conversation: None,
                             });
                             json!(
                                 ops::MessageSend::response(Reply::Reported {

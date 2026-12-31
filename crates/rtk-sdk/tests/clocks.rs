@@ -246,6 +246,7 @@ async fn the_number_and_not_the_date_says_which_decision_is_newer() {
         value,
         bridge_attachments: Default::default(),
         published_at: room.pki.now().saturating_add(ahead),
+        bridge_threads: Default::default(),
     };
     let name = "rtk-sdk.derivative-consent";
     let far = decision(1, DerivativeValue::Deny, SIX);
@@ -633,6 +634,7 @@ async fn stale_projection_allows_in_space_quotes_but_keeps_a_deny() {
             cg,
             value,
             bridge_attachments: Default::default(),
+            bridge_threads: Default::default(),
             published_at: rtk_types::Timestamp::UNIX_EPOCH,
         };
         room.says("rtk-sdk.derivative-consent", &stale)

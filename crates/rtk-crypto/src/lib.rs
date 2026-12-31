@@ -73,6 +73,8 @@ mod rng;
 mod sign;
 #[cfg(feature = "smime")]
 mod smime;
+#[cfg(feature = "smime")]
+mod smime_encrypt;
 #[cfg(feature = "sshsig")]
 mod sshsig;
 mod stream;
@@ -109,6 +111,8 @@ pub use rng::{OsRng, Rng, SeededRng};
 pub use sign::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, signed_bytes};
 #[cfg(feature = "smime")]
 pub use smime::{SmimeSigner, verify_smime_detached, verify_smime_statement};
+#[cfg(feature = "smime")]
+pub use smime_encrypt::SmimeRecipient;
 #[cfg(feature = "sshsig")]
 pub use sshsig::{SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, verify_sshsig};
 pub use stream::{

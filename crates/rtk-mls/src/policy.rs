@@ -215,21 +215,25 @@ pub(crate) fn check_leaf(leaf: &LeafNode, required: &BTreeSet<CapabilityId>) -> 
     if !leaf.capabilities().extensions().contains(&EXTENSION_TYPE) {
         return Err(Error::PolicyChanged);
     }
+    let supported = leaf_supports(leaf)?;
+    check_mandatory(&supported)?;
+    rtk_proto::check_requirements(&supported, required)?;
+    Ok(())
+}
+/// What the device of `leaf` says its build supports.
+pub(crate) fn leaf_supports(leaf: &LeafNode) -> Result<BTreeSet<CapabilityId>, Error> {
     let ext = leaf
         .extensions()
         .unknown(REQUIREMENTS_EXTENSION)
         .ok_or(Error::PolicyChanged)?;
-    let supported: BTreeSet<CapabilityId> = rtk_codec::from_slice_with_limits(
+    Ok(rtk_codec::from_slice_with_limits(
         &ext.0,
         rtk_codec::Limits {
             max_size: 64 * 1024,
             max_depth: 8,
             max_seq_len: 256,
         },
-    )?;
-    check_mandatory(&supported)?;
-    rtk_proto::check_requirements(&supported, required)?;
-    Ok(())
+    )?)
 }
 
 fn check_mandatory(supported: &BTreeSet<CapabilityId>) -> Result<(), Error> {

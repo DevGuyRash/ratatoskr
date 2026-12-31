@@ -549,6 +549,7 @@ fn author_withholding_is_reported_without_rejecting_registration() {
             value: DerivativeValue::Allow,
             bridge_attachments: [].into(),
             published_at: now(),
+            bridge_threads: Default::default(),
         })
         .unwrap();
     a.authors.push(AuthorInput {
@@ -560,6 +561,7 @@ fn author_withholding_is_reported_without_rejecting_registration() {
         },
         kind: DerivativeKind::Bridge {
             platform: "test".into(),
+            thread: None,
         },
         attachment: None,
         freshness: DurationMs::from_hours(1),

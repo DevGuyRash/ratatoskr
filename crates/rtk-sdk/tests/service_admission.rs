@@ -303,7 +303,12 @@ async fn renewal(withdraw: bool) {
     let broker = pki.sqlite_broker();
     let client = BrokerClient::start(endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
-    let standing = async || endpoint.default_derivative_policy(space).await.unwrap();
+    let standing = async || {
+        endpoint
+            .default_derivative_policy(space, None)
+            .await
+            .unwrap()
+    };
     let renew = async || endpoint.renew_derivative_consent(&client).await.unwrap();
     assert_eq!(standing().await, DerivativePolicy::default());
     assert!(!renew().await, "nothing was decided");
