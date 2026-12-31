@@ -604,10 +604,10 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     assert_eq!(asked.seen.len(), 16);
 }
 
-fn refused_with(response: rtk_api::Response<RehearseResult>) -> Outcome {
+fn refused_with(response: Response<RehearseResult>) -> Outcome {
     match response.reply {
-        rtk_api::Reply::Reported { outcome, .. } => outcome,
-        rtk_api::Reply::Completed { result } => panic!("the rehearsal ran: {result:?}"),
+        Reply::Reported { outcome, .. } => outcome,
+        Reply::Completed { result } => panic!("the rehearsal ran: {result:?}"),
     }
 }
 

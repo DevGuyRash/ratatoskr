@@ -71,7 +71,7 @@ async fn world(measured: bool) -> World {
     ];
     let (status, created) = daemon.cli(&create, None).await;
     assert!(status.success(), "{created}");
-    let created: rtk_api::Response<SpaceView> = serde_json::from_value(created).unwrap();
+    let created: Response<SpaceView> = serde_json::from_value(created).unwrap();
     let space = completed(created).space;
     let threads = completed(
         daemon
