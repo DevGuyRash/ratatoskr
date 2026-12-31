@@ -2921,20 +2921,25 @@ fn growth_proposal(
     for device in &record.acknowledged_devices {
         known.extend(facts::principal_of(ctx.tx, *device)?);
     }
+    let added = added
+        .iter()
+        .map(|cert| {
+            Ok(crate::ceremony::AddedDevice {
+                device: cert.device,
+                principal: cert.principal,
+                new_principal: !known.contains(&cert.principal),
+                client_class: cert.client_class,
+                key_custody: cert.key_custody.clone(),
+                origin: crate::security_answers::origin(ctx, cert.principal, cert.device)?
+                    .map(|(event, _)| event),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let decision =
         crate::ceremony::TypedDecision::DestinationGrowth(crate::ceremony::GrowthDecision {
             space: record.space,
             membership_generation: record.membership_generation,
-            added: added
-                .iter()
-                .map(|cert| crate::ceremony::AddedDevice {
-                    device: cert.device,
-                    principal: cert.principal,
-                    new_principal: !known.contains(&cert.principal),
-                    client_class: cert.client_class,
-                    key_custody: cert.key_custody.clone(),
-                })
-                .collect(),
+            added,
             removed: removed.to_vec(),
             public: crate::transparent::went_public(ctx, record.space)?,
         });

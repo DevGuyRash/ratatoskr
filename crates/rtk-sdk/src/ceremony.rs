@@ -253,6 +253,10 @@ pub struct AddedDevice {
     pub client_class: ClientClass,
     /// Who holds its key.
     pub key_custody: KeyCustody,
+    /// How it came to act for its principal: which device approved it, or what stood in for one
+    /// (§4.5). Absent where its principal's device history is not held here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<rtk_labels::ux::MembershipEvent>,
 }
 
 /// What grew in a space's membership since the human last sent.
@@ -571,14 +575,22 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 ));
             }
             for added in &growth.added {
+                use rtk_labels::ux::MembershipEvent;
+                let origin = match added.origin {
+                    Some(MembershipEvent::NewDevice { approved_by }) => {
+                        format!("approved by device {approved_by}, ")
+                    }
+                    None | Some(MembershipEvent::NewPrincipal) => String::new(),
+                    Some(event) => format!("{}, ", event.render()),
+                };
                 if added.new_principal {
                     text.push_str(&format!(
-                        "+ new principal {} with device {} (client {}, key custody {})\n",
+                        "+ new principal {} with device {} ({origin}client {}, key custody {})\n",
                         added.principal, added.device, added.client_class, added.key_custody
                     ));
                 } else {
                     text.push_str(&format!(
-                        "+ new device {} of {} (client {}, key custody {})\n",
+                        "+ new device {} of {} ({origin}client {}, key custody {})\n",
                         added.device, added.principal, added.client_class, added.key_custody
                     ));
                 }

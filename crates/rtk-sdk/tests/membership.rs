@@ -599,6 +599,62 @@ async fn growth_is_shown_before_the_next_send_and_held_until_a_human_confirms_it
     let _ = (&team.pki, &team.alice);
 }
 
+/// §4.5: whoever is in a space sees which device approved a member's new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_new_device_is_shown_with_the_device_that_approved_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 2651, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 2652, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 2653, PrincipalKind::Agent).await;
+    let phone = bob.link_device(&pki, 2654).await;
+    for (x, y) in [
+        (&alice, &bob),
+        (&alice, &carol),
+        (&alice, &phone),
+        (&carol, &bob),
+        (&carol, &phone),
+    ] {
+        introduce(x, y).await;
+    }
+    let clients = [&alice, &bob, &carol, &phone]
+        .map(|m| BrokerClient::start(m.endpoint.clone(), broker.connector()));
+    for client in &clients {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &clients[0], &bob, space).await;
+    join(&pki, &alice, &clients[0], &carol, space).await;
+    carol
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    join(&pki, &alice, &clients[0], &phone, space).await;
+    eventually(&carol.endpoint, || async {
+        let changes = carol.endpoint.membership_changes(space).await.unwrap();
+        changes.added.iter().any(|cert| cert.device == phone.device)
+    })
+    .await;
+    let shown = carol.endpoint.growth_since_last_send(space).await.unwrap();
+    let line = format!(
+        "+ new device {} of {} (approved by device {}, ",
+        phone.device, bob.principal, bob.device
+    );
+    assert!(
+        shown.changes.iter().any(|change| change.contains(&line)),
+        "{:?}",
+        shown.changes
+    );
+    for client in clients {
+        client.close().await;
+    }
+}
+
 /// A human who was away for the whole confirmation window is asked again, not locked out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_growth_nobody_confirmed_in_its_window_can_still_be_confirmed() {

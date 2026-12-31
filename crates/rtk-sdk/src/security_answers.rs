@@ -8,7 +8,10 @@ use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
 use rtk_labels::ux::*;
 use rtk_proto::Admitter;
-use rtk_types::{DeviceId, Discoverability, HasOutcome, MessageRef, Outcome, Seq, SpaceId};
+use rtk_types::{
+    DeviceId, Discoverability, HasOutcome, MessageRef, Outcome, PrincipalId, Seq, SpaceId,
+    Timestamp,
+};
 
 /// A space's visibility as this endpoint holds it. The live L0 handles of an Unlisted space are
 /// the broker's to list.
@@ -46,6 +49,47 @@ pub(crate) fn note_readers(
     )
 }
 
+/// How `device` came to act for `principal`, and when its certificate was signed. `None` where the
+/// principal's device history doesn't name it here.
+pub(crate) fn origin(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<Option<(MembershipEvent, Timestamp)>> {
+    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(None);
+    };
+    let Some(entry) = facts.entry(device) else {
+        return Ok(None);
+    };
+    let certificate = &entry.certificate.statement;
+    let first = facts
+        .chain
+        .first()
+        .is_some_and(|first| first.certificate.statement.device == device);
+    let reissued =
+        crate::identity_journal::held_recoveries(ctx.tx, &ctx.inner.trust, ctx.now, principal)?
+            .iter()
+            .any(|record| {
+                let announced = &record.announcement.statement;
+                announced.kind == rtk_identity::RecoveryEventKind::IdentityReissued
+                    && announced.device == Some(device)
+            });
+    let event = match certificate.admitted_by {
+        _ if reissued || (first && facts.credential.statement.reissued) => {
+            MembershipEvent::IdentityReissued {
+                org: facts.credential.statement.org,
+            }
+        }
+        Admitter::RecoverySigner(_) => MembershipEvent::RecoveredWithRecoveryKey,
+        Admitter::Device(approver) if !first => MembershipEvent::NewDevice {
+            approved_by: approver,
+        },
+        Admitter::Device(_) | Admitter::OrgEnrollment(_) => MembershipEvent::NewPrincipal,
+    };
+    Ok(Some((event, certificate.issued_at)))
+}
+
 impl Endpoint {
     /// MLS epochs this endpoint saw a device of its principal hold (§4.7).
     /// With no device selected, include every device, including those since removed.
@@ -78,45 +122,13 @@ impl Endpoint {
     pub async fn device_origin(&self, device: DeviceId) -> Result<MembershipAnswer> {
         self.run(move |ctx| {
             let principal = crate::diagnostics::visible_device(ctx, device)?;
-            let facts = crate::facts::load(ctx.tx, principal)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let entry = facts
-                .entry(device)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let certificate = &entry.certificate.statement;
-            let first = facts
-                .chain
-                .first()
-                .is_some_and(|first| first.certificate.statement.device == device);
-            let reissued = crate::identity_journal::held_recoveries(
-                ctx.tx,
-                &ctx.inner.trust,
-                ctx.now,
-                principal,
-            )?
-            .iter()
-            .any(|record| {
-                let announced = &record.announcement.statement;
-                announced.kind == rtk_identity::RecoveryEventKind::IdentityReissued
-                    && announced.device == Some(device)
-            });
-            let event = match certificate.admitted_by {
-                _ if reissued || (first && facts.credential.statement.reissued) => {
-                    MembershipEvent::IdentityReissued {
-                        org: facts.credential.statement.org,
-                    }
-                }
-                Admitter::RecoverySigner(_) => MembershipEvent::RecoveredWithRecoveryKey,
-                Admitter::Device(approver) if !first => MembershipEvent::NewDevice {
-                    approved_by: approver,
-                },
-                Admitter::Device(_) | Admitter::OrgEnrollment(_) => MembershipEvent::NewPrincipal,
-            };
+            let (event, at) =
+                origin(ctx, principal, device)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             Ok(MembershipAnswer {
                 principal,
                 device,
                 event,
-                at: certificate.issued_at,
+                at,
             })
         })
         .await
