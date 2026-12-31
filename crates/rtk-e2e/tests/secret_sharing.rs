@@ -589,6 +589,7 @@ async fn giving_and_ending() {
                     .gate(GateCall::ApplyFeed {
                         handle,
                         snapshot: page.snapshot,
+                        openings: page.openings,
                         admission: page.admission
                     })
                     .await

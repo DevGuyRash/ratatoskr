@@ -349,8 +349,9 @@ impl Custodian {
                 now,
                 record.bundle.policy.revocation_freshness,
             )?;
+            // One that is resumed was judged when it was bound.
+            authority.approved(proof, proof.space, caller)?;
         }
-        authority.approved(proof, proof.space, caller)?;
         Ok(true)
     }
 }
