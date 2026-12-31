@@ -51,6 +51,9 @@ const PUBLISHED_IN: &[u8] = b"introduction-card-session";
 const SENT: &str = "introduction-sent";
 /// One automatic question per direct space and linked device, including after a refusal.
 const ASKED_DEVICE: &str = "direct-asked-device";
+// Give the first member a head start, without relying on it being online.
+const LINK_WAIT: &str = "direct-link-wait";
+const HEAD_START: DurationMs = DurationMs::from_mins(1);
 const UNSUPPORTED: &[u8] = b"introduction-unsupported";
 const RECEIVED: &str = "introduction-received";
 const INFO: &[u8] = b"ratatoskr.introduction";
@@ -1498,22 +1501,36 @@ impl Endpoint {
                 if !roster.iter().any(|m| m.principal == peer) {
                     continue;
                 }
-                // Only one device asks, even when several know about the link.
+                // The lowest device asks first. Others wait for the Add.
                 let ours: BTreeSet<_> = roster
                     .iter()
                     .filter(|m| m.principal == me)
                     .map(|m| m.device)
                     .collect();
-                if ours.first() != Some(&ctx.inner.device) {
-                    continue;
-                }
                 for &device in &linked {
                     let key = admitted_key(space, device);
                     if ours.contains(&device)
                         || ctx.tx.exists(ASKED_DEVICE, &key)?
                         || crate::removal::has_departed(ctx.tx, space, device)?
                     {
+                        ctx.tx.delete(LINK_WAIT, &key)?;
                         continue;
+                    }
+                    if ours.first() != Some(&ctx.inner.device) {
+                        let Some(start) = ctx.tx.get::<Timestamp>(LINK_WAIT, &key)? else {
+                            ctx.tx.put(LINK_WAIT, &key, &ctx.now)?;
+                            continue;
+                        };
+                        if ctx.now.saturating_since(start) < HEAD_START {
+                            continue;
+                        }
+                        rtk_env::log::note!(
+                            Info,
+                            rtk_env::log::Step::Introductions,
+                            "no Add arrived during the first member device's turn",
+                            space,
+                            device
+                        );
                     }
                     if let Err(error) = room_to_send(ctx) {
                         if error.outcome() == Outcome::Overloaded {
@@ -1525,6 +1542,7 @@ impl Endpoint {
                     let mut sent = Sent::new(ctx, invitation, false)?;
                     sent.linked = Some(BTreeSet::from([device]));
                     put_sent(ctx, &sent)?;
+                    ctx.tx.delete(LINK_WAIT, &key)?;
                     ctx.tx.put(ASKED_DEVICE, &key, &())?;
                     break;
                 }

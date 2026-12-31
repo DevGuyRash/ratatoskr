@@ -3510,7 +3510,8 @@ async fn conversations_crossed_proposals_respect_new() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn conversations_new_device_is_asked_once_and_joins_after_consent() {
     let _serial = FAILPOINTS.lock().await;
-    let mut team = Team::new(18031, 2).await;
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let mut team = Team::new_on(clock.clone(), 18031, 2).await;
     team.space = team.propose(ALICE, BOB, false).await;
     team.pass(ALICE).await.unwrap();
     team.pass(BOB).await.unwrap();
@@ -3538,6 +3539,31 @@ async fn conversations_new_device_is_asked_once_and_joins_after_consent() {
     })
     .await;
     team.say(laptop, &[ALICE, BOB]).await;
+    // Only the higher-numbered member takes passes after the next link.
+    let other = if team.members[BOB].device > team.members[laptop].device {
+        BOB
+    } else {
+        laptop
+    };
+    let third = team.link(BOB, 18034).await;
+    team.answer(third, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.consult_log().await;
+    team.pass(other).await.unwrap();
+    team.pass(third).await.unwrap();
+    assert!(!team.is_asked(third).await);
+    clock.advance(DurationMs::from_secs(61));
+    team.pass(other).await.unwrap();
+    team.until_alone(third, async || team.is_asked(third).await)
+        .await;
+    sdk::accept_from_airlock(&team.members[third], team.space).await;
+    team.pass(third).await.unwrap();
+    team.until_alone(other, async || team.size(other).await == 4)
+        .await;
+    team.pass(other).await.unwrap();
+    team.until_alone(third, async || team.is_in(third).await)
+        .await;
+    team.say(third, &[ALICE, other]).await;
     team.close().await;
 }
 
