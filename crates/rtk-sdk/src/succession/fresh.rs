@@ -103,6 +103,11 @@ fn local(
             return Err(HistoryGap::Unverified { position }.into());
         }
         let result = page.observe(proposal, at).map_err(refused)?;
+        rtk_broker::succession::check_capacity(
+            "uncompacted history records",
+            records.len() + 1,
+            2048,
+        )?;
         records.push(signed);
         if let Some((_, valid)) = result {
             matches &= valid;

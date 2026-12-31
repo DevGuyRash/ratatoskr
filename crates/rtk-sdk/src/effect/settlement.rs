@@ -1465,7 +1465,8 @@ impl EffectRunner {
                 "The journal cannot place this E3 action before the checkpoint. Ask the original executor for evidence.",
             ));
         }
-        if item.executor != self.endpoint.device() {
+        let more = proof.part.is_some_and(|(n, count)| n < count);
+        if !more && item.executor != self.endpoint.device() {
             return Err(SdkError::OriginalUnknown(
                 "Ask the device that ran this request to check its original receipt.",
             ));
@@ -1485,17 +1486,37 @@ impl EffectRunner {
                 "This device lacks a complete journal acknowledgment. Ask the operator to recover the original evidence journal.",
             ));
         }
+        // Store coverage separately so a missing page, a crash or an
+        // unrelated appointment cannot turn partial evidence into a lookup.
+        let effect = log.effect;
+        let index = rtk_proto::tagged_digest(
+            "ratatoskr.original.pages/1",
+            &(space, request, effect, proof.head, proof.appointment),
+        )?;
+        let item = item.clone();
+        let required = log.attempts.clone();
+        let complete = self.endpoint.run(move |ctx| {
+            use rtk_broker::succession::fresh::WorkProgress;
+            const COVERAGE:&str = "original-work-pages";
+            let mut progress = ctx.tx.get::<WorkProgress>(COVERAGE,&index)?.unwrap_or_default();
+            let complete = progress.include(&work.statement,request,effect,&required)
+                .map_err(|_| SdkError::OriginalUnknown("Check the signed attempts against the executor’s log. Supply this request’s work pages in order starting with its first page."))?;
+            if work.statement.part.is_some() {
+                ctx.tx.put(COVERAGE,&index,&progress)?;
+                rtk_env::log::note!(Info,rtk_env::log::Step::Broker,
+                    "checked a signed work page against the original appointment",space=space,request=request,complete=complete);
+            }
+            Ok(complete)
+        }).await?;
+        if !complete {
+            return Err(SdkError::OriginalUnknown(
+                "Page checked. Repeat reconcile with the next work page for this request. No lookup has run.",
+            ));
+        }
         if log.effect != item.effect
             || !item
                 .matches(record)
                 .map_err(|_| SdkError::Outcome(Outcome::HeaderMismatch))?
-            || !log.attempts.iter().all(|attempt| {
-                proof.attempts.iter().any(|other| {
-                    other.request == request
-                        && other.effect == log.effect
-                        && other.attempt == *attempt
-                })
-            })
         {
             return Err(SdkError::OriginalUnknown(
                 "The signed attempts disagree. Ask the operator and executor to compare their records.",

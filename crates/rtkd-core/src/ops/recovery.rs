@@ -20,7 +20,10 @@ const MAX_TEXT: usize = 768 * 1024;
 pub(super) fn text<T: Serialize>(value: &T) -> Result<String> {
     let text = data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?);
     if text.len() > MAX_TEXT {
-        return Err(Error::refused(Outcome::Overloaded, "recovery text size"));
+        return Err(Error::refused(
+            Outcome::Overloaded,
+            "This recovery handover exceeds 768 KiB. Keep the complete records. Do not truncate a signed report or omit a voter.",
+        ));
     }
     Ok(text)
 }

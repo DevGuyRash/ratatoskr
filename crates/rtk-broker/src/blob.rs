@@ -267,9 +267,18 @@ impl BlobStore {
         for &id in expected {
             files.insert(id, None);
         }
-        for dir in entries(&self.dir.join(hex(space.as_bytes()))).await? {
-            if let Some(blob) = directory_id::<32>(&dir) {
+        let dir = self.dir.join(hex(space.as_bytes()));
+        let mut listing = match tokio::fs::read_dir(dir).await {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+            Err(error) => return Err(io(error)),
+        };
+        while let Some(entry) = listing.next_entry().await.map_err(io)? {
+            if entry.file_type().await.map_err(io)?.is_dir()
+                && let Some(blob) = directory_id::<32>(&entry.path())
+            {
                 files.insert(binding_key(&blob).0, Some(blob));
+                inventory::check_size(files.len())?;
             }
         }
         Ok(files)

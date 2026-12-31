@@ -44,6 +44,10 @@ fn fenced() -> BrokerError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HistoryGap {
     #[error(
+        "Recovery needs more than {limit} {index}. The operator must keep the complete stores and use a server with a larger recovery limit. Do not trim either journal or repeat outside work."
+    )]
+    Capacity { index: &'static str, limit: usize },
+    #[error(
         "Start the original server once to finish the partner return and record its evidence gaps. Stop it before attempting succession again."
     )]
     PartnerReturn,
@@ -108,6 +112,7 @@ pub enum HistoryGap {
 impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::Capacity { .. } => Outcome::Overloaded,
             Self::PartnerReturn => Outcome::JournalUnavailable,
             Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
             Self::Prepared => Outcome::CapabilityAbsent,
@@ -349,6 +354,22 @@ impl Plan {
 /// Only metadata digests travel to voters. Every position must be
 /// accounted for, including messages erased under a verified burn.
 pub const PAGE: usize = 128;
+
+/// Bound whole indexes independently of the size of one transport page.
+/// Stop before certifying a partial inspection, even on a retry.
+pub fn check_capacity(index: &'static str, used: usize, limit: usize) -> Result<(), HistoryGap> {
+    if used > limit {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Broker,
+            "recovery index exceeds its limit, keep the complete stores",
+            count = used,
+            limit = limit
+        );
+        return Err(HistoryGap::Capacity { index, limit });
+    }
+    Ok(())
+}
 // Retain exact position comparisons for recent disagreements, including
 // an incomplete final page and the last two completed pages.
 const RECENT: usize = 2 * PAGE;
@@ -516,6 +537,7 @@ impl Proposal {
         {
             return Err(denied());
         }
+        check_capacity("checkpoint pages", self.pages.len(), 12_288)?;
         let mut previous = 0;
         for end in self.pages.keys() {
             if end.0 == 0 || end.0 - previous > PAGE as u64 {
@@ -900,6 +922,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             && source.roster.member(cert.principal, cert.device).is_none()
         {
             former.insert((cert.principal, cert.device));
+            check_capacity("former voting devices", former.len(), 65_536)?;
         }
     }
     let mut pages = BTreeMap::new();
@@ -917,6 +940,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         if n <= count.saturating_sub(RECENT as u64)
             && (history.len() == PAGE || joins.contains(&n) || joins.contains(&(n + 1)))
         {
+            check_capacity("checkpoint pages", pages.len() + 1, 12_288)?;
             pages.insert(Seq(n), page_digest(&history)?);
             history.clear();
         }
@@ -976,6 +1000,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
                 && source.roster.member(cert.principal, cert.device).is_none()
             {
                 former.insert((cert.principal, cert.device));
+                check_capacity("former voting devices", former.len(), 65_536)?;
             }
         }
         append(n, hash)?;

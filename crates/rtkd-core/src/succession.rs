@@ -228,7 +228,7 @@ pub async fn appointment(
         .flat_map(|(page, batch)| batch.statement.attempts.iter().map(move |item| (page, item)))
         .map(|(page, item)| {
             serde_json::json!({
-                "work_page":page + 1, "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
+                "work_page":page + 1,"request_part":work[page].statement.part, "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
                 "class":item.class, "recorded":item.recorded, "resolution":item.resolution,
                 "epoch":item.epoch, "claim_generation":item.claim_generation,
                 "review":if item.class == rtk_types::EffectClass::E3 ||

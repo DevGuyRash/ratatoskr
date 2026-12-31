@@ -10,6 +10,11 @@ use rtk_store::{ApplyTxn, StateTable, StoreResult};
 use std::collections::BTreeMap;
 
 const LEAF: usize = 64;
+
+pub(super) fn check_size(size: usize) -> BrokerResult<()> {
+    crate::succession::check_capacity("file inventory entries", size, 262_144)?;
+    Ok(())
+}
 // An empty RCE set followed by more bytes is never a valid leaf.
 const BRANCH: &[u8] = &[0, 1];
 type Children = BTreeMap<u8, [u8; 32]>;
@@ -90,6 +95,7 @@ async fn collect<T: Send>(
     while let Some((prefix, bytes)) = stack.pop() {
         let Some(map) = children(&bytes, prefix.len())? else {
             index.files.extend(leaf(&bytes, &prefix)?);
+            check_size(index.files.len())?;
             continue;
         };
         for (digit, hash) in map {
@@ -99,6 +105,11 @@ async fn collect<T: Send>(
             let mut child = prefix.clone();
             child.push(digit);
             let at = key(&child);
+            crate::succession::check_capacity(
+                "file inventory pages",
+                index.pages.len() + 1,
+                262_144,
+            )?;
             index.pages.push(at);
             stack.push((child, page(get(tx, at).await?, hash)?));
         }

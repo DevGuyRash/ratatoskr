@@ -291,6 +291,21 @@ async fn seal_state(
 
 type Sealed = std::collections::BTreeMap<[u8; 32], Binding>;
 
+fn add_binding(
+    files: &mut Sealed,
+    uses: &mut usize,
+    id: [u8; 32],
+    binding: Binding,
+) -> BrokerResult<()> {
+    *uses = uses.saturating_add(binding.uses.len());
+    crate::succession::check_capacity("file uses", *uses, 262_144)?;
+    inventory::check_size(files.len() + 1)?;
+    if files.insert(id, binding).is_some() {
+        return Err(fenced());
+    }
+    Ok(())
+}
+
 /// What the predecessor can still say about every accepted file up to the anchor.
 async fn accepted(
     tx: &mut impl SequencedTxn,
@@ -301,13 +316,14 @@ async fn accepted(
     let space = appointment.space;
     let changes = floors(tx).await?;
     let mut files = Sealed::new();
+    let mut uses = 0;
     let expected = inventory::read(tx, None).await?;
     for (id, _) in store.surviving(space, &expected.files).await? {
         let key = rtk_proto::DedupKey(id);
         if let Some(bytes) = tx.get(TABLE, key).await? {
             let mut binding = store.binding(space, key, &bytes)?;
             restrict(tx, &mut binding, appointment, &changes, now).await?;
-            files.insert(id, binding);
+            add_binding(&mut files, &mut uses, id, binding)?;
         }
     }
     Ok(files)
@@ -349,12 +365,14 @@ async fn open_state(
         &transfer.envelope,
     )?);
     let mut files = Sealed::new();
+    let mut uses = 0;
     for (blob, binding) in decode::<Vec<([u8; 32], Binding)>>(&plain)? {
-        if files.insert(blob, binding).is_some() {
-            return Err(fenced());
-        }
+        add_binding(&mut files, &mut uses, blob, binding)?;
     }
     if let Some((count, expected)) = transfer.pages {
+        if count > 8192 {
+            return Err(fenced());
+        }
         let mut root = [0; 32];
         for n in 1..=count {
             let page = tx.get(TABLE, transfer_page(n)).await?.ok_or_else(fenced)?;
@@ -366,9 +384,7 @@ async fn open_state(
                 &decode(&page)?,
             )?);
             for (blob, binding) in decode::<Vec<([u8; 32], Binding)>>(&plain)? {
-                if files.insert(blob, binding).is_some() {
-                    return Err(fenced());
-                }
+                add_binding(&mut files, &mut uses, blob, binding)?;
             }
         }
         if expected != root {
@@ -419,6 +435,7 @@ async fn take_over(
     for id in files.keys() {
         surviving.entry(*id).or_default();
     }
+    inventory::check_size(surviving.len())?;
     let mut updated: super::Inventory = surviving.keys().copied().collect();
     tx.put(TABLE, super::recovery_key(), encode(&(now, until))?)
         .await?;

@@ -98,6 +98,7 @@ pub(super) async fn load(
             let digest = compute
                 .submit(move || checked(&signer, event, &notice, &proof))?
                 .await??;
+            check_capacity("burn records", erased.len() + 1, 1_048_576)?;
             if erased.insert(seq, digest).is_some() {
                 return Err(fenced());
             }
