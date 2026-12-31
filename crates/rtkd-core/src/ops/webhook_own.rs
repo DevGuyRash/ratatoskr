@@ -917,6 +917,12 @@ async fn register_host_ingest(
             "a secret in custody never goes to the host; it makes the one its provider is given",
         ));
     }
+    if provider.makes_secret() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this sender shows a secret of its own, which no host may be given: use i1",
+        ));
+    }
     if broker.host() != profile.domain {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -1087,8 +1093,8 @@ async fn provider_key(
             // The credential must be one this endpoint may use to verify, before anyone is told
             // where to send events.
             let record = crate::bound_use::usable(context, handle).await?;
-            if provider == Sender::StandardSymmetric {
-                crate::notify_worker::permitted(&record, "webhook-verify", "verify")?;
+            if let Some(verdict) = crate::bridge_callback::verdict_of(provider) {
+                crate::notify_worker::permitted(&record, "webhook-verify", verdict)?;
             } else {
                 crate::notify_worker::profile(&record, "verify")?;
             }

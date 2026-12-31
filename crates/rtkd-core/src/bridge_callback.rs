@@ -33,8 +33,8 @@ pub(crate) type Taking<G> = Receiver<Arc<Transport<G>>, Arc<SecretUse<G>>, Arc<G
 /// The signing secret this bridge's platform shares with it, where it shares one.
 pub(crate) enum Secrets<G> {
     Platform(SignatureSecret<Arc<SecretUse<G>>, Arc<G>>),
-    /// A Standard Webhooks `v1` secret, judged by the `webhook-verify` adapter.
-    Standard(Arc<SecretUse<G>>),
+    /// The secret of a webhook's sender, judged by the `webhook-verify` adapter.
+    Sender(Arc<SecretUse<G>>),
     None(rtk_webhooks::signing::NoMac),
 }
 impl<G: Gate> rtk_webhooks::signing::MacAdapter for Secrets<G> {
@@ -57,45 +57,68 @@ impl<G: Gate> rtk_webhooks::signing::MacAdapter for Secrets<G> {
     ) -> rtk_webhooks::Result<bool> {
         match self {
             Self::Platform(secret) => secret.verify(handle, input, tag).await,
-            Self::Standard(uses) => standard(uses.as_ref(), handle, input, tag).await,
+            Self::Sender(uses) => of_sender(uses.as_ref(), handle, input, tag).await,
             Self::None(none) => none.verify(handle, input, tag).await,
         }
     }
 }
 
-/// The custodian's verdict on one Standard Webhooks `v1` signature (PRD §17.3, §7.11).
-async fn standard(
+/// The operation of `webhook-verify` that judges what `sender` signs. GitHub's is the bridge's own,
+/// which takes its large events.
+pub(crate) fn verdict_of(sender: rtk_webhooks::ingest::Sender) -> Option<&'static str> {
+    use rtk_webhooks::ingest::Sender;
+    match sender {
+        Sender::StandardSymmetric | Sender::Gitlab => Some("verify"),
+        Sender::Sentry | Sender::PagerDuty | Sender::Linear => Some("verify_body"),
+        Sender::Stripe => Some("verify_stripe"),
+        Sender::Github | Sender::Standard | Sender::Telnyx => None,
+    }
+}
+
+/// The custodian's verdict on one signature of a webhook's sender (PRD §17.3, §7.11).
+async fn of_sender(
     uses: &dyn Custody,
     handle: rtk_types::SecretHandleId,
     input: rtk_webhooks::signing::MacInput<'_>,
     tag: &[u8],
 ) -> rtk_webhooks::Result<bool> {
     use rtk_secrets::policy::Parameter;
+    use rtk_webhooks::signing::MacInput;
     let failed = |outcome| rtk_webhooks::Error::new(outcome, "webhook secret verdict");
-    let rtk_webhooks::signing::MacInput::Standard {
-        id,
-        timestamp,
-        body,
-    } = input
-    else {
-        return Err(failed(Outcome::Malformed));
+    let at = |timestamp| {
+        rtk_webhooks::signing::parse_timestamp(timestamp)
+            .map(|at| ("timestamp", Parameter::Integer(at)))
     };
-    let wanted = BoundUse::new(
-        "webhook-verify",
-        "verify",
-        [
-            ("msg_id", Parameter::Text(id.to_owned())),
-            (
-                "timestamp",
-                Parameter::Integer(rtk_webhooks::signing::parse_timestamp(timestamp)?),
-            ),
-            (
-                "signature",
-                Parameter::Text(format!("v1,{}", data_encoding::BASE64.encode(tag))),
-            ),
-        ],
-        body.to_vec(),
-    );
+    let hex = || {
+        (
+            "signature",
+            Parameter::Text(data_encoding::HEXLOWER.encode(tag)),
+        )
+    };
+    let (operation, parameters, body) = match input {
+        MacInput::Standard {
+            id,
+            timestamp,
+            body,
+        } => (
+            "verify",
+            vec![
+                ("msg_id", Parameter::Text(id.to_owned())),
+                at(timestamp)?,
+                (
+                    "signature",
+                    Parameter::Text(format!("v1,{}", data_encoding::BASE64.encode(tag))),
+                ),
+            ],
+            body,
+        ),
+        MacInput::Body { body } => ("verify_body", vec![hex()], body),
+        MacInput::Stripe { timestamp, body } => {
+            ("verify_stripe", vec![at(timestamp)?, hex()], body)
+        }
+        MacInput::Slack { .. } => return Err(failed(Outcome::Malformed)),
+    };
+    let wanted = BoundUse::new("webhook-verify", operation, parameters, body.to_vec());
     match uses.run(handle, wanted, None).await {
         Used::Done(output) => output
             .get("valid")

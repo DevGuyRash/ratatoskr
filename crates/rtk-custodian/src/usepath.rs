@@ -2036,11 +2036,15 @@ impl Custodian {
                         .await??;
                     adapter.finish(&input, StepResult::Signature(&signature))?
                 }
-                Plan::VerifyMac { message, tags } => {
+                Plan::VerifyMac {
+                    message,
+                    tags,
+                    text,
+                } => {
                     let value = SecretValue::new(zeroize::Zeroizing::new(value.expose().to_vec()));
-                    let (message, tags) = (message.clone(), tags.clone());
+                    let (message, tags, text) = (message.clone(), tags.clone(), *text);
                     let verdict = self
-                        .compute(move || crate::adapter::verify_mac(&value, &message, &tags))
+                        .compute(move || crate::adapter::verify_mac(&value, &message, &tags, text))
                         .await?;
                     adapter.finish(&input, StepResult::MacVerdict(verdict))?
                 }

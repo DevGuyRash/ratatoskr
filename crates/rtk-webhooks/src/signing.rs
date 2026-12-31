@@ -21,14 +21,12 @@ pub enum MacInput<'a> {
         timestamp: &'a str,
         body: &'a [u8],
     },
-    Github {
-        body: &'a [u8],
-    },
+    /// GitHub, Sentry, PagerDuty and Linear sign the body alone.
+    Body { body: &'a [u8] },
+    /// Stripe signs the time and the body.
+    Stripe { timestamp: &'a str, body: &'a [u8] },
     /// Slack signs its version, the time and the body together.
-    Slack {
-        timestamp: &'a str,
-        body: &'a [u8],
-    },
+    Slack { timestamp: &'a str, body: &'a [u8] },
 }
 impl MacInput<'_> {
     /// Called inside the custodian; not an unrestricted signing operation.
@@ -39,7 +37,12 @@ impl MacInput<'_> {
                 timestamp,
                 body,
             } => signed_content(id, timestamp, body),
-            Self::Github { body } => Ok(Zeroizing::new(body.to_vec())),
+            Self::Body { body } => Ok(Zeroizing::new(body.to_vec())),
+            Self::Stripe { timestamp, body } => {
+                let mut signed = Zeroizing::new(format!("{timestamp}.").into_bytes());
+                signed.extend_from_slice(body);
+                Ok(signed)
+            }
             Self::Slack { timestamp, body } => {
                 let mut signed = Zeroizing::new(format!("v0:{timestamp}:").into_bytes());
                 signed.extend_from_slice(body);

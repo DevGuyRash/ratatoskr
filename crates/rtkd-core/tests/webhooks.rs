@@ -839,6 +839,21 @@ fn verdicts(origin: &str) -> UseClause {
         EffectClass::E1,
     )
 }
+/// The same for a sender with a convention of its own, whose tag is hexadecimal.
+fn verdicts_by(operation: &str, origin: &str) -> UseClause {
+    let mut parameters = vec![("signature", ParameterRule::Text { max_bytes: 64 })];
+    if operation == "verify_stripe" {
+        let (min, max) = (0, 17_179_869_184);
+        parameters.push(("timestamp", ParameterRule::Integer { min, max }));
+    }
+    bound(
+        "webhook-verify",
+        operation,
+        origin,
+        &parameters,
+        EffectClass::E1,
+    )
+}
 /// The whole event `id` as a daemon writes it of a message.
 #[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 fn written(id: &str) -> Vec<u8> {
@@ -3640,7 +3655,14 @@ async fn ingest() {
             r.base.space,
             rtk_types::SecretKind::MacKey,
             shared_secret(&raw).as_bytes(),
-            vec![verdicts(&format!("https://localhost:{port}"))],
+            {
+                let origin = format!("https://localhost:{port}");
+                vec![
+                    verdicts(&origin),
+                    verdicts_by("verify_body", &origin),
+                    verdicts_by("verify_stripe", &origin),
+                ]
+            },
         )
         .await;
     // GitHub shares a secret, which only the custodian holds.
@@ -3840,6 +3862,68 @@ async fn ingest() {
             .count(),
         1
     );
+    // Senders that sign in a way of their own with a secret they show (PRD §25 E4).
+    let hex = |signed: &str| {
+        use hmac::{KeyInit, Mac};
+        let secret = shared_secret(&raw);
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(signed.as_bytes());
+        data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
+    };
+    let at = now();
+    let invoice = format!(r#"{{"id":"evt_1","created":{at},"text":"an invoice was paid"}}"#);
+    let issue = format!(r#"{{"webhookTimestamp":{at}000,"text":"an issue was opened"}}"#);
+    for (sender, header, value, body, words) in [
+        (
+            "stripe",
+            "stripe-signature",
+            format!("t={at},v1={}", hex(&format!("{at}.{invoice}"))),
+            &invoice,
+            "an invoice was paid",
+        ),
+        (
+            "linear",
+            "linear-signature",
+            hex(&issue),
+            &issue,
+            "an issue was opened",
+        ),
+    ] {
+        let theirs = |ingest| IngestProfile {
+            verification_handle: Some(shared),
+            key: None,
+            ..ingest
+        };
+        let name = format!("rtk.cap.webhook.ingest.{sender}/1");
+        // The host cannot be given a secret that the sender made.
+        let at_host = request(IngestProfile {
+            placement: IngestPlacement::I2,
+            verification_handle: None,
+            key: None,
+            ..profile(&name)
+        });
+        let at_host = r.alice.call::<ops::WebhookRegister>(&at_host).await.reply;
+        assert_eq!(outcome(at_host), Outcome::PolicyDenied);
+        let made = request(theirs(profile(&name)));
+        let made = completed(r.alice.call::<ops::WebhookRegister>(&made).await.reply);
+        let url = made.callback_url.unwrap();
+        let mut event = Callback {
+            headers: http::HeaderMap::new(),
+            body: body.clone().into_bytes(),
+        };
+        event.headers.insert(header, value.parse().unwrap());
+        for _ in 0..2 {
+            assert_eq!(event.deliver(&ca, &url).await, 200, "{sender}");
+        }
+        event.body.push(b' ');
+        assert_eq!(event.deliver(&ca, &url).await, 401, "{sender}");
+        awaited("the sender's event", || async {
+            external().await.iter().any(|body| body.contains(words))
+        })
+        .await;
+        let taken = external().await;
+        assert_eq!(taken.iter().filter(|body| body.contains(words)).count(), 1);
+    }
     // A stranger who learns a callback's URL can have signatures judged, and not fill the space
     // with what the custodian says of each.
     let messages = || async {

@@ -130,7 +130,7 @@ impl Hook {
         given: Option<[u8; 32]>,
     ) -> BrokerResult<(Key, Option<String>)> {
         match (self.sender.shares_secret(), given) {
-            (true, None) => Ok((
+            (true, None) if !self.sender.makes_secret() => Ok((
                 Key::Shared(generation),
                 Some(
                     shared

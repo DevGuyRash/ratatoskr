@@ -444,8 +444,10 @@ async fn accept<G: Gate + 'static>(
         Err(outcome) => return Err(outcome),
     }
     let mac = match ingest.keys.first().map(|key| &key.key) {
-        Some(ProviderKeyKind::Secret(_)) if ingest.provider == Sender::StandardSymmetric => {
-            Secrets::Standard(uses)
+        Some(ProviderKeyKind::Secret(_))
+            if crate::bridge_callback::verdict_of(ingest.provider).is_some() =>
+        {
+            Secrets::Sender(uses)
         }
         Some(ProviderKeyKind::Secret(handle)) => {
             let record = crate::bound_use::usable(context, *handle)

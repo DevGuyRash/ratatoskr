@@ -33,6 +33,23 @@ pub enum Scheme {
     },
     Github,
     Telnyx,
+    Sentry,
+    PagerDuty,
+    Stripe,
+    Linear,
+}
+impl Scheme {
+    fn symmetric(self) -> bool {
+        match self {
+            Self::Standard { mode, .. } => mode == SigningMode::CompatHmac,
+            Self::Telnyx => false,
+            Self::Github | Self::Sentry | Self::PagerDuty | Self::Stripe | Self::Linear => true,
+        }
+    }
+    /// Whether each attempt's time is signed. The others sign the body alone.
+    fn times_attempts(self) -> bool {
+        matches!(self, Self::Standard { .. } | Self::Telnyx | Self::Stripe)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecretHolder {
@@ -50,6 +67,8 @@ pub enum TimeFormat {
     Rfc3339,
     UnixSeconds,
     UnixMilliseconds,
+    /// Stripe's two kinds of event write it each in its own way.
+    UnixSecondsOrRfc3339,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreationTime {
@@ -123,15 +142,8 @@ impl SenderProfile {
         {
             return Err(Error::malformed("sender profile"));
         }
-        let symmetric = matches!(
-            self.scheme,
-            Scheme::Github
-                | Scheme::Standard {
-                    mode: SigningMode::CompatHmac,
-                    ..
-                }
-        );
-        if symmetric != (self.secret_holder == SecretHolder::SourceAndMemberCustodian) {
+        if self.scheme.symmetric() != (self.secret_holder == SecretHolder::SourceAndMemberCustodian)
+        {
             return Err(Error::policy("profile secret holder mismatch"));
         }
         if matches!(self.event_id, EventIdentity::SignedWebhookId)
@@ -139,13 +151,20 @@ impl SenderProfile {
         {
             return Err(Error::policy("event id is not signed"));
         }
-        if self.scheme == Scheme::Github
-            && (self.event_id != EventIdentity::SignedBodyHash
-                || self.freshness != Freshness::BodyHashTombstone)
+        // These name the event in a header that they do not sign.
+        if matches!(
+            self.scheme,
+            Scheme::Github | Scheme::Sentry | Scheme::Linear
+        ) && self.event_id != EventIdentity::SignedBodyHash
         {
-            return Err(Error::policy("GitHub unsigned headers"));
+            return Err(Error::policy("event id is not signed"));
         }
-        if self.scheme != Scheme::Github && self.freshness != Freshness::SignedAttemptFiveMinutes {
+        let freshness = if self.scheme.times_attempts() {
+            Freshness::SignedAttemptFiveMinutes
+        } else {
+            Freshness::BodyHashTombstone
+        };
+        if self.freshness != freshness {
             return Err(Error::policy("profile freshness rule"));
         }
         for pointer in self
@@ -257,6 +276,78 @@ impl VerifiedProfile {
         p.validate()?;
         Ok(Self(p))
     }
+    /// Reviewed Sentry convention: HMAC-SHA256 over the raw body with the integration's client
+    /// secret. The request's ID and time stand in headers it does not sign, and it documents no
+    /// horizon.
+    pub fn sentry(source: String) -> Result<Self> {
+        Self::shared(
+            source,
+            Scheme::Sentry,
+            EventIdentity::SignedBodyHash,
+            None,
+            None,
+        )
+    }
+    /// Reviewed PagerDuty V3 convention: HMAC-SHA256 over the raw body, one for each secret in use,
+    /// and the event's ID and time in the body. It tries again for 48 hours.
+    pub fn pagerduty(source: String) -> Result<Self> {
+        Self::shared(
+            source,
+            Scheme::PagerDuty,
+            EventIdentity::BodyPointer("/event/id".into()),
+            Some(("/event/occurred_at", TimeFormat::Rfc3339)),
+            Some(DurationMs::from_days(2)),
+        )
+    }
+    /// Reviewed Stripe convention: HMAC-SHA256 over `time.body`, one for each secret in use, and
+    /// the event's ID and time in the body. An event can be sent again for 30 days.
+    pub fn stripe(source: String) -> Result<Self> {
+        Self::shared(
+            source,
+            Scheme::Stripe,
+            EventIdentity::BodyPointer("/id".into()),
+            Some(("/created", TimeFormat::UnixSecondsOrRfc3339)),
+            Some(DurationMs::from_days(30)),
+        )
+    }
+    /// Reviewed Linear convention: HMAC-SHA256 over the raw body, which says when it was sent. The
+    /// delivery's ID is unsigned. Its last attempt comes a little over 7 hours after the first.
+    pub fn linear(source: String) -> Result<Self> {
+        Self::shared(
+            source,
+            Scheme::Linear,
+            EventIdentity::SignedBodyHash,
+            Some(("/webhookTimestamp", TimeFormat::UnixMilliseconds)),
+            Some(DurationMs::from_hours(8)),
+        )
+    }
+    fn shared(
+        source: String,
+        scheme: Scheme,
+        event_id: EventIdentity,
+        creation_time: Option<(&str, TimeFormat)>,
+        retry_and_redrive_horizon: Option<DurationMs>,
+    ) -> Result<Self> {
+        let p = SenderProfile {
+            source,
+            scheme,
+            secret_holder: SecretHolder::SourceAndMemberCustodian,
+            event_id,
+            creation_time: creation_time.map(|(pointer, format)| CreationTime {
+                pointer: pointer.into(),
+                format,
+            }),
+            freshness: if scheme.times_attempts() {
+                Freshness::SignedAttemptFiveMinutes
+            } else {
+                Freshness::BodyHashTombstone
+            },
+            retry_and_redrive_horizon,
+            max_body: defaults::INGEST_BODY_MAX_SIZE,
+        };
+        p.validate()?;
+        Ok(Self(p))
+    }
     pub fn declaration(&self) -> &SenderProfile {
         &self.0
     }
@@ -277,6 +368,12 @@ pub enum Sender {
     StandardSymmetric,
     Github,
     Telnyx,
+    Sentry,
+    PagerDuty,
+    Stripe,
+    Linear,
+    /// Signs as Standard Webhooks do, with its signing token (GitLab 19.1).
+    Gitlab,
 }
 impl Sender {
     pub fn from_capability(id: &str) -> Option<Self> {
@@ -285,6 +382,11 @@ impl Sender {
             "rtk.cap.webhook.ingest.standard-webhooks-v1/1" => Some(Self::StandardSymmetric),
             "rtk.cap.webhook.ingest.github/1" => Some(Self::Github),
             "rtk.cap.webhook.ingest.telnyx/1" => Some(Self::Telnyx),
+            "rtk.cap.webhook.ingest.sentry/1" => Some(Self::Sentry),
+            "rtk.cap.webhook.ingest.pagerduty/1" => Some(Self::PagerDuty),
+            "rtk.cap.webhook.ingest.stripe/1" => Some(Self::Stripe),
+            "rtk.cap.webhook.ingest.linear/1" => Some(Self::Linear),
+            "rtk.cap.webhook.ingest.gitlab/1" => Some(Self::Gitlab),
             _ => None,
         }
     }
@@ -293,11 +395,23 @@ impl Sender {
             Self::Standard | Self::StandardSymmetric => "standard-webhooks",
             Self::Github => "github",
             Self::Telnyx => "telnyx",
+            Self::Sentry => "sentry",
+            Self::PagerDuty => "pagerduty",
+            Self::Stripe => "stripe",
+            Self::Linear => "linear",
+            Self::Gitlab => "gitlab",
         }
     }
     /// Whether the sender signs with a secret it shares with its verifier.
     pub const fn shares_secret(self) -> bool {
-        matches!(self, Self::StandardSymmetric | Self::Github)
+        !matches!(self, Self::Standard | Self::Telnyx)
+    }
+    /// Whether that secret is one the sender made and shows, so that no host can make it.
+    pub const fn makes_secret(self) -> bool {
+        matches!(
+            self,
+            Self::Sentry | Self::PagerDuty | Self::Stripe | Self::Linear | Self::Gitlab
+        )
     }
     /// The source every event of a registration is recorded under.
     pub fn source(self, registration: rtk_types::RegistrationId) -> String {
@@ -306,18 +420,31 @@ impl Sender {
     /// The ingest registration `source` is that of, whose content [`Sealed::open`] reads.
     pub fn registration(source: &str) -> Option<rtk_types::RegistrationId> {
         let (name, id) = source.split_once('/')?;
-        [Self::Standard, Self::Github, Self::Telnyx]
-            .iter()
-            .any(|sender| sender.name() == name)
-            .then(|| id.parse().ok())
-            .flatten()
+        [
+            Self::Standard,
+            Self::Github,
+            Self::Telnyx,
+            Self::Sentry,
+            Self::PagerDuty,
+            Self::Stripe,
+            Self::Linear,
+            Self::Gitlab,
+        ]
+        .iter()
+        .any(|sender| sender.name() == name)
+        .then(|| id.parse().ok())
+        .flatten()
     }
     pub fn profile(self, source: String) -> Result<VerifiedProfile> {
         match self {
             Self::Standard => VerifiedProfile::standard(source),
-            Self::StandardSymmetric => VerifiedProfile::standard_symmetric(source),
+            Self::StandardSymmetric | Self::Gitlab => VerifiedProfile::standard_symmetric(source),
             Self::Github => VerifiedProfile::github(source),
             Self::Telnyx => VerifiedProfile::telnyx(source),
+            Self::Sentry => VerifiedProfile::sentry(source),
+            Self::PagerDuty => VerifiedProfile::pagerduty(source),
+            Self::Stripe => VerifiedProfile::stripe(source),
+            Self::Linear => VerifiedProfile::linear(source),
         }
     }
     /// The profile of a sender that may have published its own, for the registration whose events are
@@ -645,26 +772,64 @@ impl IngestRegistration {
                 )
             }
             Scheme::Github => {
-                let signature = signing::header(headers, "x-hub-signature-256")?
-                    .strip_prefix("sha256=")
-                    .ok_or_else(|| Error::signature("GitHub signature prefix"))?;
-                if signature.len() != 64 {
-                    return Err(Error::signature("GitHub signature length"));
+                self.shared_tag(
+                    headers,
+                    ("x-hub-signature-256", "sha256="),
+                    MacInput::Body { body: &body },
+                    mac,
+                )
+                .await?;
+                None
+            }
+            Scheme::Sentry => {
+                self.shared_tag(
+                    headers,
+                    ("sentry-hook-signature", ""),
+                    MacInput::Body { body: &body },
+                    mac,
+                )
+                .await?;
+                None
+            }
+            Scheme::PagerDuty => {
+                self.shared_tag(
+                    headers,
+                    ("x-pagerduty-signature", "v1="),
+                    MacInput::Body { body: &body },
+                    mac,
+                )
+                .await?;
+                None
+            }
+            Scheme::Linear => {
+                self.shared_tag(
+                    headers,
+                    ("linear-signature", ""),
+                    MacInput::Body { body: &body },
+                    mac,
+                )
+                .await?;
+                None
+            }
+            Scheme::Stripe => {
+                const HEADER: &str = "stripe-signature";
+                let timestamp = signing::header(headers, HEADER)?
+                    .split(',')
+                    .find_map(|entry| entry.trim().strip_prefix("t="))
+                    .ok_or_else(|| Error::signature("Stripe signature time"))?;
+                if !signing::fresh_for(
+                    signing::parse_timestamp(timestamp)?,
+                    now,
+                    self.operational.signature_freshness,
+                ) {
+                    return Err(Error::signature("Stripe freshness"));
                 }
-                let bytes = data_encoding::HEXLOWER
-                    .decode(signature.as_bytes())
-                    .map_err(|_| Error::signature("GitHub signature encoding"))?;
-                let mut valid = false;
-                for key in &self.keys {
-                    if let TrustedKey::CompatHmac(handle) = key {
-                        valid |= mac
-                            .verify(*handle, MacInput::Github { body: &body }, &bytes)
-                            .await?;
-                    }
-                }
-                if !valid {
-                    return Err(Error::signature("GitHub signature"));
-                }
+                let input = MacInput::Stripe {
+                    timestamp,
+                    body: &body,
+                };
+                self.shared_tag(headers, (HEADER, "v1="), input, mac)
+                    .await?;
                 None
             }
             Scheme::Telnyx => {
@@ -708,6 +873,33 @@ impl IngestRegistration {
             .map_err(Error::from)?
             .await
             .map_err(Error::from)?
+    }
+    /// Judge the hexadecimal tags that the header `name` lists behind `prefix`, separated by commas.
+    /// A sender that changes its secret sends one for each. Other entries are not signatures.
+    async fn shared_tag(
+        &self,
+        headers: &http::HeaderMap,
+        (name, prefix): (&str, &str),
+        input: MacInput<'_>,
+        mac: &impl MacAdapter,
+    ) -> Result<()> {
+        let tags: Vec<Vec<u8>> = signing::header(headers, name)?
+            .split(',')
+            .filter_map(|entry| entry.trim().strip_prefix(prefix))
+            .filter_map(|tag| data_encoding::HEXLOWER.decode(tag.as_bytes()).ok())
+            .filter(|tag| tag.len() == 32)
+            .take(signing::MAX_SIGNATURE_ENTRIES)
+            .collect();
+        for key in &self.keys {
+            if let TrustedKey::CompatHmac(handle) = key {
+                for tag in &tags {
+                    if mac.verify(*handle, input, tag).await? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(Error::signature("shared-secret signature"))
     }
     fn finish(
         &self,
@@ -820,17 +1012,22 @@ fn creation(json: &serde_json::Value, field: &CreationTime) -> Result<Timestamp>
     let value = json
         .pointer(&field.pointer)
         .ok_or_else(|| Error::malformed("signed creation time missing"))?;
-    match field.format {
+    let format = match field.format {
+        TimeFormat::UnixSecondsOrRfc3339 if value.is_string() => TimeFormat::Rfc3339,
+        TimeFormat::UnixSecondsOrRfc3339 => TimeFormat::UnixSeconds,
+        format => format,
+    };
+    match format {
         TimeFormat::Rfc3339 => crate::cloudevents::parse_timestamp(
             value
                 .as_str()
                 .ok_or_else(|| Error::malformed("signed creation time"))?,
         ),
-        TimeFormat::UnixSeconds | TimeFormat::UnixMilliseconds => {
+        _ => {
             let n = value
                 .as_u64()
                 .ok_or_else(|| Error::malformed("signed creation time"))?;
-            let n = if field.format == TimeFormat::UnixSeconds {
+            let n = if format == TimeFormat::UnixSeconds {
                 n.checked_mul(1000)
                     .ok_or_else(|| Error::malformed("creation time overflow"))?
             } else {

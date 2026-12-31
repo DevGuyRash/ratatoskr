@@ -156,3 +156,13 @@ The first-party verifier is about 150 lines (probe `src/rfc9421.rs`): `sign`, `v
 ## Probe
 
 `/tmp/claude-1000/-home-rashino-repos-ratatoskr/3b99c5cb-af17-4e4e-a29d-229e4c1103dd/scratchpad/probes/webhooks/`. `src/sw.rs` holds Standard Webhooks, `src/rfc9421.rs` holds RFC 9421, and `src/main.rs` holds the vectors, CloudEvents and cross-checks against `standardwebhooks` 1.0.1 and `httpsig` 0.0.26, which are probe-only deps. Run it with `cargo run -q`; the result is 11 PASS lines and `ALL PASS`.
+
+## Senders with a convention of their own (PRD §25 E4, read 30 Dec 2026)
+
+| Sender | What it signs | What names the event | How long it can come again | Source |
+|---|---|---|---|---|
+| Sentry | HMAC-SHA256 of the raw body with the integration's client secret, hexadecimal, in `Sentry-Hook-Signature` | Nothing in the signed body, so the body's hash | **Not found.** The page could not be opened from here. This line rests on search extracts of it and on two other guides that agree | [Webhooks](https://docs.sentry.io/integrations/integration-platform/webhooks/) |
+| PagerDuty V3 | HMAC-SHA256 of the raw body, hexadecimal, `v1=` entries separated by commas, one for each secret in use. No time | `event.id`. The page asks to know duplicates by `X-Webhook-Id`, which is not signed | 48 hours | [Signatures](https://docs.pagerduty.com/developer/verifying-webhook-signatures), [Overview](https://docs.pagerduty.com/developer/webhooks-overview), [Behavior](https://docs.pagerduty.com/developer/webhook-behavior) |
+| Stripe | HMAC-SHA256 of `t.body` with the whole text of the secret, hexadecimal, `v1` entries of `Stripe-Signature`. Every attempt has its own `t` | `id`, the same on each attempt. `created` is a number in snapshot events and a text in thin ones | 3 days by itself, 30 days by hand | [Webhooks](https://docs.stripe.com/webhooks) |
+| Linear | HMAC-SHA256 of the raw body, hexadecimal, in `Linear-Signature`. `webhookTimestamp` in the body says when it was sent, in milliseconds | `Linear-Delivery`, which is not signed, so the body's hash. Whether an attempt changes `webhookTimestamp` is **not documented**. If it does, a repeated event is taken twice | After 1 minute, 1 hour and 6 hours | [Webhooks](https://linear.app/developers/webhooks) |
+| GitLab | As Standard Webhooks `v1`, with the signing token of 19.1. The older `X-Gitlab-Token` signs nothing and is not taken | `webhook-id`, the same on each attempt | **Not documented** | [Webhooks](https://docs.gitlab.com/user/project/integrations/webhooks/) |

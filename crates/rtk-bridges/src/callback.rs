@@ -294,7 +294,7 @@ impl<A: BoundUseAuthorizer, G: Gate> MacAdapter for SignatureSecret<A, G> {
                     signature: format!("v0={tag}"),
                     body: body.to_vec(),
                 },
-                MacInput::Github { body }
+                MacInput::Body { body }
                     if body.len() > rtk_custodian::adapter::platform::MAX_FILE =>
                 {
                     Request::VerifyStagedGithub {
@@ -302,11 +302,13 @@ impl<A: BoundUseAuthorizer, G: Gate> MacAdapter for SignatureSecret<A, G> {
                         body: self.0.stage(body).await?,
                     }
                 }
-                MacInput::Github { body } => Request::VerifyGithub {
+                MacInput::Body { body } => Request::VerifyGithub {
                     signature: format!("sha256={tag}"),
                     body: body.to_vec(),
                 },
-                MacInput::Standard { .. } => return Err(Outcome::CapabilityAbsent.into()),
+                MacInput::Standard { .. } | MacInput::Stripe { .. } => {
+                    return Err(Outcome::CapabilityAbsent.into());
+                }
             };
             self.0.verdict(handle, request).await
         };
