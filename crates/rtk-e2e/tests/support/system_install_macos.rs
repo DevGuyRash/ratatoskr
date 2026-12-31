@@ -563,6 +563,11 @@ impl Proof {
         });
         assert_eq!(classes["construction_id"], CONSTRUCTION, "{classes}");
         assert_eq!(classes["enforcement"], "X1", "{classes}");
+        // The class does not cover a program with this permission, and the status says so.
+        let limit = classes["s2_guidance"].as_str().unwrap();
+        for told in ["Full Disk Access", "System Settings, Privacy & Security"] {
+            assert!(limit.contains(told), "{told}: {classes}");
+        }
         let unavailable = classes["unavailable"].to_string();
         assert!(
             !unavailable.contains("secret.s2.bound") && unavailable.contains("secret.s2.contained"),

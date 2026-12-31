@@ -69,6 +69,8 @@ pub(crate) mod windows_acl;
 mod windows_install;
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) use installation::veiled_programs;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::STILL_REACHES_THE_KEYS;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub use plain::{await_custodian, notify_ready};
 #[cfg(target_os = "linux")]

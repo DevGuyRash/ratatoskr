@@ -58,7 +58,7 @@ struct Host {
     listen: SocketAddr,
     identity: CustodianIdentity,
     /// It serves a bridge, whose secrets have bound uses only (§17.5, §17.6).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     bridge: bool,
 }
 
@@ -80,7 +80,7 @@ struct Grant {
     authority: Vec<u8>,
     pins: Vec<[u8; 32]>,
     identity: CustodianIdentity,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     bridge: bool,
 }
 

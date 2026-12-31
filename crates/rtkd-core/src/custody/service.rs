@@ -556,10 +556,19 @@ impl ServicePeer {
             ),
             veiled_unavailable,
         )?;
-        if let Err(error) = separation {
-            report.s2_guidance = Some(format!(
-                "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
-            ));
+        match separation {
+            Err(error) => {
+                report.s2_guidance = Some(format!(
+                    "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
+                ));
+            }
+            // The class is earned, and this is what it does not cover here (§17.5).
+            #[cfg(target_os = "macos")]
+            Ok(_) => {
+                report.s2_guidance = Some(crate::service::STILL_REACHES_THE_KEYS.to_owned());
+            }
+            #[cfg(not(target_os = "macos"))]
+            Ok(_) => {}
         }
         #[cfg(not(target_os = "linux"))]
         if crate::sandbox::machine::Runtime::of_daemon().is_err() {

@@ -90,7 +90,7 @@ All those machines had System Integrity Protection (SIP) disabled. We have not t
 
 **What still reaches the keys**, and only you can prevent:
 
-- **A program with Full Disk Access.** macOS takes snapshots of the disk, and such a program can open one as if every file were its own, without a password. An app you gave this right passes it to everything it starts. Look in System Settings, Privacy & Security, Full Disk Access: neither the terminal nor the editor your agents run in may be on, nor the agent itself.
+- **A program with Full Disk Access.** macOS takes snapshots of the disk, and such a program can open one as if every file were its own, without a password. An app you gave this right passes it to everything it starts. Open System Settings, Privacy & Security, Full Disk Access. The list shows every app that asked for it, with a switch: neither the terminal nor the editor your agents run in may be on, nor the agent itself. `rtk --service endpoint daemon status` repeats this for as long as it reports SC-2, because it cannot see the list itself.
 - **An administrator's password.** A program of your account can change your shell's start files and wait for you to type it, and is root from then on. The first account of a Mac is an administrator's. It is safer to run agents under a standard account and to install from another. A `sudo` that asks for no password, and one you used in the same terminal a moment ago, open the keys as well.
 - **A backup of the disk.** Time Machine copies the services' files with everything else. Encrypt the backup, and turn FileVault on: without it, whoever has the disk has the keys.
 
