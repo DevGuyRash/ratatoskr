@@ -337,7 +337,7 @@ impl BoundUses {
                 context,
                 gate,
                 now,
-                clause.class == rtk_secrets::policy::UseClass::Mediated(rtk_types::MraClass::Mra3),
+                clause.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra3),
             )
             .await?;
         let mut nonce = [0; 32];
