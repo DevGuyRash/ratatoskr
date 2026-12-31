@@ -125,16 +125,17 @@ impl Endpoint {
     async fn secret_confirming(
         &self,
         device: DeviceId,
-        touch: Option<rtk_proto::CeremonyConfirmation>,
+        activation: Option<rtk_proto::CeremonyConfirmation>,
     ) -> Result<VerifyingKey> {
-        let touch = touch.filter(|confirmed| {
-            matches!(
-                confirmed.channel,
-                rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
-            )
-        });
         self.run(move |ctx| {
-            if touch.is_none() && device == ctx.inner.device {
+            if device == ctx.inner.device
+                && !activation.as_ref().is_some_and(|confirmed| {
+                    matches!(
+                        confirmed.channel,
+                        rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
+                    )
+                })
+            {
                 return Err(Outcome::SeparationRequired.into());
             }
             let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
@@ -146,7 +147,7 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
                 .current_key();
             let principal = ctx.principal()?;
-            match &touch {
+            match &activation {
                 None => crate::ceremony::separated_device(ctx, principal, device)?,
                 Some(confirmed) => {
                     crate::ceremony::separated_by(ctx, principal, confirmed, ctx.now)?;

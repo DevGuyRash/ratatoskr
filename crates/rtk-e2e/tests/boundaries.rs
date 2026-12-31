@@ -541,26 +541,12 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
         rtk_proto::tagged_digest("ratatoskr.secret.activate-import-and-grants", &policy).unwrap(),
     );
     let evidence = Some("creator controller grant evidence".to_owned());
-    for (rendered, channel) in [
-        (activation_only, CeremonyChannel::SeparateDevice),
-        (RenderedDigest([9; 32]), CeremonyChannel::SeparateDevice),
-        (
-            digest,
-            CeremonyChannel::HardwareAuthenticator(Box::new(rtk_proto::Presence {
-                key: rtk_proto::ControllerKeyId::from_bytes([1; 32]),
-                signature: rtk_proto::ControllerSignature::WebAuthn {
-                    authenticator_data: vec![1],
-                    client_data_json: vec![1],
-                    signature: vec![1],
-                },
-            })),
-        ),
-    ] {
+    for rendered in [activation_only, RenderedDigest([9; 32])] {
         let request = confirmed(
             &keys.confirming_device,
             fixture.confirming,
             rendered,
-            channel,
+            CeremonyChannel::SeparateDevice,
             CeremonyDecision::Confirm,
             now,
             &grants,
@@ -568,6 +554,33 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
         assert_eq!(
             confirm_refusal(fixture, &request).await,
             (Outcome::CeremonyRequired, evidence.clone())
+        );
+    }
+    // The confirming device's signature cannot turn a shared shell into a separated
+    // decision. A touch cannot stand in for this controller grant either.
+    for channel in [
+        CeremonyChannel::SharedShell,
+        CeremonyChannel::HardwareAuthenticator(Box::new(rtk_proto::Presence {
+            key: rtk_proto::ControllerKeyId::from_bytes([1; 32]),
+            signature: rtk_proto::ControllerSignature::WebAuthn {
+                authenticator_data: vec![1],
+                client_data_json: vec![1],
+                signature: vec![1],
+            },
+        })),
+    ] {
+        let request = confirmed(
+            &keys.confirming_device,
+            fixture.confirming,
+            digest,
+            channel,
+            CeremonyDecision::Confirm,
+            now,
+            &grants,
+        );
+        assert_eq!(
+            confirm_refusal(fixture, &request).await.0,
+            Outcome::SeparationRequired
         );
     }
     // A declined decision, one dated before the proposal existed, or one dated in the future

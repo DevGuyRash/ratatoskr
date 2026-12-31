@@ -274,9 +274,7 @@ pub(crate) fn rendered(
             "a secret's value is shown only on another device of yours, where no agent runs, and never on this computer: `rtkd device reveal` there shows it.",
         ),
         CeremonyClass::SecretActivation if crate::ops::secret::needs_a_grant(proposal)? => {
-            elsewhere(
-                "this activation needs a controller's signed grant. Give the proposal to `rtkd device confirm` on another device of yours.",
-            )
+            elsewhere(crate::ops::secret::GRANT_DEVICE)
         }
         CeremonyClass::SecretActivation => crate::ops::secret::render_activation(proposal, &[]),
         _ => crate::secret_confirmation::render(proposal),

@@ -3068,6 +3068,14 @@ async fn ceremony_inner(
                 .map_err(|_| Error::malformed("secret controller grant"))
         })
         .collect::<Result<Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>>()?;
+    // Apply the same grant rule to confirmations submitted directly through the API.
+    if matches!(
+        confirmation.statement.channel,
+        rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
+    ) && needs_a_grant(&record.proposal)?
+    {
+        return Err(Error::refused(Outcome::SeparationRequired, GRANT_DEVICE));
+    }
     // Only an active, separately enrolled device of this principal may confirm, or their
     // security key where no agent reaches them. Any other confirmation of this device is
     // `separation-required`.
@@ -3641,6 +3649,8 @@ pub fn render_reveal(
         ),
     ))
 }
+
+pub(crate) const GRANT_DEVICE: &str = "this activation needs a controller's signed grant. Give the proposal to `rtkd device confirm` on another device of yours.";
 
 /// A touch confirms the decision, but the controller grants signed by a second device
 /// are separate statements (§7.11, §25 D4).
