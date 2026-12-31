@@ -948,7 +948,9 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
             for expected in [&new, &was] {
                 eventually("the endpoint's program", || {
                     let now = fs::read(&endpoint_runs).unwrap_or_default();
-                    (now == *expected).then_some(()).ok_or("another one")
+                    (now == *expected)
+                        .then_some(())
+                        .ok_or_else(|| "another one".to_owned())
                 });
             }
             environment(&format!(
