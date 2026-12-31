@@ -166,6 +166,10 @@ Publish a higher generation to replace a list. Removing the file does not clear 
 
 ### Review agent consent
 
+Keep the principal's devices in a shared note-to-self. They use it to exchange restrictions, signed allowance renewals, mention pull withdrawals and broker-accepted quiet hours, including a clear. A disconnected device applies what it already knows until it catches up. A pull allowance is specific to the approving device. Check it with `rtk consent ls`. A withdrawal invalidates older approvals on each device that receives it. Named blocks stay private when publishing contact preferences.
+
+Inside a space, stale derivative consent still permits a quote unless the source or the author forbids it. For export, wait for the author's fresh projection. A bridge also needs its own opt-in. A change to one attachment leaves the author's general decision intact.
+
 On an organization-managed agent the approval service must have a matching manifest reviewed by the organization's security owner within 90 days. The daemon asks the service to renew expiring allowances. Without a matching signed reissue the allowances lapse. A local controller review cannot substitute for this approval. Bridge opt-ins keep their own expiry.
 
 On a founding installation, nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to authorize automatic 30-day renewals for 90 days. The last renewal can keep the agent accepting work through day 120. Bridge opt-ins do not renew. To stop an allowance sooner, withdraw it.
@@ -916,6 +920,8 @@ Three things concern whoever runs the installation:
 
 ## Share a budget between spaces
 
+After a sealed authority change, the sequencer holds new reservations until a rights publisher has processed that change and updated the policy. On `policy-input-stale`, synchronize the publisher before retrying. Outstanding reservations can still settle.
+
 Create a strict controlled parent with `budget.apply`. The space administrator on the endpoint holding that ledger submits `AllocateSpace { parent, child, space, amount, concurrency }` for each space. Give each slice a fresh child ID. The parent sets aside both the money and the concurrent slots before the sequencer can accept a claim. Use that child ID as 32 lowercase hexadecimal digits for the ledger in a request and in `spend:<ledger>` grants. The slice cannot also be used as a local provider ledger. Each space reserves from its own slice without contacting the allocator.
 
 To move funds, submit the same allocation with a lower total first. The sequencer checks outstanding and settled costs before any money returns to the parent. Then increase the other allocation. Keep the original concurrency and space. If an acknowledgement is lost, retry the allocation after the next policy notice. Money and slots stay committed during uncertainty. The SDK's `space_budget` reads the ceiling and concurrency from that notice. A stop blocks local admission immediately and removes the affected spend rights at the broker on the next policy alignment.
@@ -951,6 +957,12 @@ For `rtk wait-for`, an unknown space or message yields `dependency-missing`. A b
 Use `rtk request get --args` with the same `space` and `request`. Before the sequencer answers, the status can be `durably-queued` and the request has no message reference. At its deadline a silent request reports `timed-out (state unknown)`. Use `rtk explain request` for the lifecycle and any uncertain effect. Check again for a late result. Retrying with the original idempotency key keeps the same request.
 
 The request explanation lists inherited constraints and the latest claiming device’s current declaration. X0 means advisory with no bound on constraints, budget or taint enforcement. An unknown declaration establishes no bound either. Message explanations show the sender’s declaration separately. Lineage records provenance and supplies no security guarantee.
+
+An open evidence hold appears in the request's waiting information with the principals who can resolve it. The requester or appointed authority can use `rtk request resolve`. A dispute from another member can hold the evidence while acceptance proceeds.
+
+For work delegated into another space, keep the device that submitted the child connected to both spaces. It forwards later restrictions and cancellation using the child's own controls. Someone who receives only the child need not join the parent space. See [request ancestry](notes/request-ancestry.md).
+
+To wake after several members take different parts of a job, pass `{"kind":"children","value":"PARENT_REQUEST_ID"}` as the target of `quorum.arrange`. Each named participant counts once on claiming a direct child in this space. The `request` target still counts claims of that request alone. Each individual request has one live claim generation. Both public and private watches use these rules.
 
 ## Open a commitment from another client
 
