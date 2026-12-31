@@ -212,8 +212,7 @@ impl Catalog {
                 manifest
                     .capabilities
                     .iter()
-                    .filter_map(grant_name)
-                    .map(|name| format!("ext:grant:{name}")),
+                    .map(|capability| format!("ext:grant:{}", grant_name(capability))),
             );
         }
         operations
@@ -228,9 +227,7 @@ impl Catalog {
                 rights.extend(op.required_rights.iter().filter_map(|r| Right::new(r).ok()));
             }
             for capability in &manifest.capabilities {
-                if let Some(name) = grant_name(capability) {
-                    rights.extend(Right::new(format!("ext:grant:{name}")).ok());
-                }
+                rights.extend(Right::new(format!("ext:grant:{}", grant_name(capability))).ok());
             }
         }
         rights
@@ -325,9 +322,9 @@ impl EndpointProvision {
     }
 }
 
-/// The name in `ext:grant:<name>` of a capability that can be conferred; secret use cannot.
-pub(crate) fn grant_name(capability: &Capability) -> Option<&'static str> {
-    Some(match capability {
+/// The name in `ext:grant:<name>` of a capability.
+pub(crate) fn grant_name(capability: &Capability) -> &'static str {
+    match capability {
         Capability::Metadata => "metadata",
         Capability::Plaintext => "plaintext",
         Capability::Output => "output",
@@ -336,6 +333,6 @@ pub(crate) fn grant_name(capability: &Capability) -> Option<&'static str> {
         Capability::Resources => "resources",
         Capability::Timer => "timer",
         Capability::Network { .. } => "network",
-        Capability::SecretUse { .. } => return None,
-    })
+        Capability::SecretUse { .. } => "secret-use",
+    }
 }

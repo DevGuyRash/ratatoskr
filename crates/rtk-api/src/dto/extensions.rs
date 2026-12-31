@@ -5,8 +5,8 @@ use rtk_types::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// A host privilege conferred by one `ext:grant:<capability>` request (PRD §16.4). Secret use
-/// is not offered: an extension that needs a credential reaches it through the gate (§7.11).
+/// A host privilege conferred by one `ext:grant:<capability>` request (PRD §16.4). A secret
+/// use never hands the extension the value: the custodian's gate makes it (§7.11).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "capability", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ExtensionCapability {
@@ -20,6 +20,13 @@ pub enum ExtensionCapability {
     /// One exact HTTPS origin; redirects are never followed (§16.2).
     Network {
         origin: String,
+    },
+    /// One named use of one secret this device holds (§16.1). It counts only in a grant of the
+    /// principal whose device runs the extension.
+    SecretUse {
+        #[schemars(with = "Via<SecretHandleId>")]
+        handle: SecretHandleId,
+        use_name: String,
     },
 }
 

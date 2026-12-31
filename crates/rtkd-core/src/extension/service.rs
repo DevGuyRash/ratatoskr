@@ -13,7 +13,7 @@ use crate::{
 };
 use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_policy::Right;
-use rtk_proto::{OutcomeStatus, ResultStatus};
+use rtk_proto::OutcomeStatus;
 use rtk_sdk::{BrokerClient, EffectRunner, Endpoint};
 use rtk_types::{
     DeviceId, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId,
@@ -726,8 +726,7 @@ impl Extensions {
             let grant: Grant = rtk_codec::from_slice(&held.arguments)
                 .map_err(|_| Error::malformed("extension grant"))?;
             let manifest = &live.package.package.manifest;
-            if grant_name(&grant.capability)
-                .is_none_or(|name| held.operation != format!("ext:grant:{name}"))
+            if held.operation != format!("ext:grant:{}", grant_name(&grant.capability))
                 || grant.instance != instance.id
                 || grant.generation != generation
                 || grant.space != instance.space
@@ -749,6 +748,21 @@ impl Extensions {
                 if !canonical {
                     return Err(Error::denied("extension network origin"));
                 }
+            }
+            // Nobody else lends out what this device's principal holds (§7.11, §16.1).
+            if matches!(grant.capability, Capability::SecretUse { .. })
+                && held.requester
+                    != endpoint
+                        .identity()
+                        .await
+                        .map_err(domain)?
+                        .certificate
+                        .statement
+                        .principal
+            {
+                return Err(Error::denied(
+                    "the use of a secret is granted only by the principal whose device holds it",
+                ));
             }
             if let Some(bound) = grant.invocation {
                 spent.push((*source, bound));
@@ -777,8 +791,9 @@ impl Extensions {
 
     /// Execute the held request for an extension operation (PRD §16.2–16.4). The request's
     /// own authority is the only authority the guest has, plus the grants named here.
-    pub async fn invoke(
+    pub(crate) async fn invoke(
         &self,
+        context: &Arc<crate::ops::DispatchContext>,
         endpoint: &Endpoint,
         client: &BrokerClient,
         space: SpaceId,
@@ -920,6 +935,8 @@ impl Extensions {
             _ => return Err(Error::malformed("extension invoke reply")),
         }
         let mut performed = false;
+        // A use of a credential is an effect of its own, journaled under a request of its own.
+        let mut used = false;
         // The invocation's wall clock covers the time it is blocked in a host call (§16.3). The
         // child enforces it on the guest; this is the same bound on the work done for the guest
         // here, which would otherwise outlive the invocation by as long as the remote end takes.
@@ -937,7 +954,7 @@ impl Extensions {
                 match instance.exchange(Command::Collect { request }).await? {
                     Response::Pending(id) if id == request => tokio::time::sleep(POLL).await,
                     Response::Effect { request: id, call } if id == request => {
-                        let answer = if std::mem::replace(&mut performed, true) {
+                        let answer = if used || std::mem::replace(&mut performed, true) {
                             EffectAnswer::Refused(Outcome::PolicyDenied)
                         } else if let Err(error) = self
                             .begin_effect(endpoint, &instance, admitted.generation, request)
@@ -963,6 +980,28 @@ impl Extensions {
                                     endpoint,
                                     client,
                                     &self.network,
+                                    &admitted,
+                                    call,
+                                ) => answer,
+                            }
+                        };
+                        instance.unit(Command::Effect { request, answer }).await?;
+                    }
+                    Response::SecretUse { request: id, call } if id == request => {
+                        let answer = if performed || std::mem::replace(&mut used, true) {
+                            EffectAnswer::Refused(Outcome::PolicyDenied)
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = tokio::time::sleep_until(deadline) => {
+                                    EffectAnswer::Refused(Outcome::ExtensionBudgetExceeded {
+                                        axis: rtk_types::MeterAxis::WallClock,
+                                    })
+                                }
+                                _ = active.2.cancelled() => EffectAnswer::Refused(Outcome::TimedOut),
+                                answer = super::effect::use_secret(
+                                    context,
+                                    endpoint,
                                     &admitted,
                                     call,
                                 ) => answer,

@@ -310,6 +310,7 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
                     &directory,
                     &match answer {
                         EffectAnswer::Refused(outcome) => format!("answered refused:{outcome}"),
+                        EffectAnswer::Used(_) => "answered with a secret's use".to_owned(),
                         EffectAnswer::Executed(execution) => {
                             if execution.status == rtk_proto::OutcomeStatus::Unknown {
                                 let (_, generation, _) = installed.as_ref().expect("installed");

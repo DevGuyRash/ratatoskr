@@ -7,9 +7,7 @@
 use crate::{Error, Result};
 use rtk_proto::DefectReport;
 use rtk_sdk::{Endpoint, ObservedError};
-use rtk_types::{
-    E3Stance, EffectClass, ExtensionKind, HasOutcome, OpClass, RequestId, SpaceId, ThreadId,
-};
+use rtk_types::{E3Stance, EffectClass, HasOutcome, OpClass, RequestId, SpaceId, ThreadId};
 use rtk_wasm::{Capability, InvocationResult, Manifest, OperationDescriptor, Side, StateSchema};
 
 /// The output destination this endpoint turns into defect reports.

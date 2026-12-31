@@ -24,7 +24,7 @@ use rtk_types::{
 };
 use rtk_wasm::{
     Capability, E2_SENDS, GatewayExecution, InvocationScope, OperationDescriptor,
-    ipc::{EffectAnswer, EffectCall},
+    ipc::{EffectAnswer, EffectCall, SecretCall},
     lookup_origin,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -460,6 +460,103 @@ pub(crate) async fn perform(
     }
 }
 
+/// Whether the child asks for what this invocation was admitted to do.
+fn matches_admission(admitted: &Admitted, context: &rtk_wasm::EffectContext) -> bool {
+    context.instance == admitted.instance
+        && context.generation == admitted.generation
+        && context.scope == admitted.scope
+        && context.class == admitted.operation.effective_class()
+        && context.stance == admitted.operation.effective_stance()
+        && context.class != EffectClass::E1
+}
+
+/// Use a credential for the guest through the custodian's gate, as this device's principal would
+/// (§7.11, §16.1): under the secret's own policy, class and counts, journaled as an effect of its
+/// own. The guest gets the projection, never the value. A repeated invocation of the request reads
+/// how a journaled use ended and makes no second one.
+pub(crate) async fn use_secret(
+    context: &std::sync::Arc<crate::ops::DispatchContext>,
+    endpoint: &Endpoint,
+    admitted: &Admitted,
+    call: SecretCall,
+) -> EffectAnswer {
+    match gated(context, endpoint, admitted, call).await {
+        Ok(output) => EffectAnswer::Used(output),
+        Err(outcome) => EffectAnswer::Refused(outcome),
+    }
+}
+
+async fn gated(
+    context: &std::sync::Arc<crate::ops::DispatchContext>,
+    endpoint: &Endpoint,
+    admitted: &Admitted,
+    call: SecretCall,
+) -> Result<Zeroizing<Vec<u8>>, Outcome> {
+    if !matches_admission(admitted, &call.context) {
+        return Err(Outcome::PolicyDenied);
+    }
+    let (space, request) = (admitted.scope.space, admitted.scope.request);
+    let wanted = Capability::SecretUse {
+        handle: call.secret.handle,
+        use_name: call.secret.use_name.clone(),
+    };
+    let grant = admitted
+        .grants
+        .iter()
+        .find(|grant| grant.capability == wanted)
+        .ok_or(Outcome::CapabilityAbsent)?;
+    if !admitted.holds(&wanted, endpoint.now()) {
+        return Err(Outcome::PolicyDenied);
+    }
+    endpoint
+        .verified_request(space, request)
+        .await
+        .map_err(|error| error.outcome())?;
+    endpoint
+        .verified_grant(
+            space,
+            grant.source,
+            Some((admitted.scope.operation.to_string(), Vec::new())),
+        )
+        .await
+        .map_err(|error| error.outcome())?;
+    let args = if call.secret.parameters.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(&call.secret.parameters).map_err(|_| Outcome::Malformed)?
+    };
+    let digest = rtk_proto::tagged_digest("ratatoskr.extension.secret-use/1", &request)
+        .map_err(|error| error.outcome())?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    let input = rtk_api::dto::SecretUseRequest {
+        space,
+        request: RequestId::from_bytes(id),
+        handle: call.secret.handle,
+        use_name: call.secret.use_name.clone(),
+        args,
+        deadline: grant.expires_at,
+    };
+    let used = crate::ops::secret::use_secret(input, context.clone(), None)
+        .await
+        .map_err(|error| error.outcome())?;
+    let output = used
+        .pointer("/reply/result/output")
+        // A person has to confirm the use, or the gate said no.
+        .ok_or_else(|| {
+            used.pointer("/reply/outcome")
+                .and_then(|outcome| serde_json::from_value(outcome.clone()).ok())
+                .unwrap_or(Outcome::PolicyDenied)
+        })?;
+    let output = Zeroizing::new(serde_json::to_vec(output).map_err(|_| Outcome::Malformed)?);
+    if output.len() > call.secret.response_limit as usize {
+        return Err(Outcome::ExtensionBudgetExceeded {
+            axis: rtk_types::MeterAxis::Output,
+        });
+    }
+    Ok(output)
+}
+
 async fn run(
     endpoint: &Endpoint,
     client: &BrokerClient,
@@ -469,13 +566,7 @@ async fn run(
     resume: Option<(&EffectPermit, u32)>,
 ) -> Result<GatewayExecution, Outcome> {
     let context = &call.context;
-    if context.instance != admitted.instance
-        || context.generation != admitted.generation
-        || context.scope != admitted.scope
-        || context.class != admitted.operation.effective_class()
-        || context.stance != admitted.operation.effective_stance()
-        || context.class == EffectClass::E1
-    {
+    if !matches_admission(admitted, context) {
         return Err(Outcome::PolicyDenied);
     }
     let destination = rtk_net::Destination::parse(&call.network.destination)

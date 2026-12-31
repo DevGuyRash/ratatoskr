@@ -97,7 +97,9 @@ mod andon;
 mod approval;
 mod archive;
 mod arguments;
-pub use arguments::{DecodedValue, canonical_json, decode_json, decode_untyped, encode_json};
+pub use arguments::{
+    DecodedValue, canonical_json, decode_json, decode_untyped, encode_json, is_arguments_schema,
+};
 mod attachment;
 mod auto_admit;
 pub use auto_admit::AutoAdmitRule;

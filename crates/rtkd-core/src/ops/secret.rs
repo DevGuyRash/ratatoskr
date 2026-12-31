@@ -219,7 +219,7 @@ pub(super) async fn dispatch(
 }
 
 /// One bound use, for the caller itself or for its local delegate `behalf` (§12.5).
-pub(super) async fn use_secret(
+pub(crate) async fn use_secret(
     input: rtk_api::dto::SecretUseRequest,
     context: Arc<DispatchContext>,
     behalf: Option<Arc<crate::delegates::Live>>,

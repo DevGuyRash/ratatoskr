@@ -132,7 +132,7 @@ pub(super) async fn dispatch(
                     .map(|names| {
                         names
                             .iter()
-                            .map(|name| rtk_policy::Right::new(name))
+                            .map(rtk_policy::Right::new)
                             .collect::<std::result::Result<_, _>>()
                     })
                     .transpose()
