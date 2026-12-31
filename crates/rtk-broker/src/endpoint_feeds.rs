@@ -87,9 +87,11 @@ where
         return Ok(false);
     };
     let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-    Ok(roster.members.get(&caller.device).is_some_and(|entry| {
-        entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
-    }))
+    Ok(roster
+        .member(caller.principal, caller.device)
+        .is_some_and(|entry| {
+            entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
+        }))
 }
 
 pub(crate) async fn handle<P, J>(

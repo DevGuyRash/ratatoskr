@@ -277,7 +277,7 @@ where
     };
     // Startup precedes reading the commit that confirms a rotation. Match the
     // space reader's keys for both the current stay and a stay that ended.
-    let device = caller.device;
+    let device = roster.slot(caller.principal, caller.device);
     let matches = |entry: &crate::wire::RosterEntry| {
         entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
     };
@@ -476,8 +476,7 @@ where
     let space = query.space;
     let roster = roster(shared, space).await?;
     let member = roster
-        .members
-        .get(&caller.device)
+        .member(caller.principal, caller.device)
         .filter(|m| m.matches_caller(caller, crate::wire::MemberKey::Current))
         .ok_or_else(BrokerError::not_found)?;
     let policy = shared

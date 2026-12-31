@@ -237,6 +237,23 @@ async fn same_number(env: Env) {
     feeds(&mut member, &broker.key, &[space], &[])
         .await
         .unwrap();
+    let add = commit(&owner, space, 0, Generation(1), &[&other], &[]);
+    open_or_refusal::<SendAccepted>(&member.call(&add).await).unwrap();
+    for client in [&mut member, &mut stranger] {
+        feeds(client, &broker.key, &[space], &[]).await.unwrap();
+        resume(client, space, 0).await;
+    }
+    // The common fixture normally assumes globally distinct device numbers.
+    // Begin the second person's independent chain at genesis.
+    let prior = sender_head(space, &owner);
+    rewind_sender(space, &other, None);
+    let reply = send_text(&mut stranger, space, 1, b"second principal").await;
+    rewind_sender(space, &owner, prior);
+    let answer = send_text(&mut member, space, 1, b"first principal").await;
+    assert_eq!(
+        answer.annotation.statement.seq.0,
+        reply.annotation.statement.seq.0 + 1
+    );
     broker.stop().await;
 }
 

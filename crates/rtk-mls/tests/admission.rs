@@ -601,3 +601,34 @@ fn duplicate_device_id_with_a_different_signed_key_cannot_get_a_welcome() {
     ));
     assert_eq!(group.info(&p, &w.validation()).unwrap().epoch, 1);
 }
+
+#[test]
+fn two_principals_can_use_the_same_device_number() {
+    let mut world = World::new();
+    let mut alice = world.device(1);
+    let mut bob = world.device(2);
+    bob.certificate.device = alice.certificate.device;
+    let issued = [&alice, &bob]
+        .map(|device| Signed::sign(device.certificate.clone(), &world.recovery).unwrap());
+    let authority = world.recovery.verifying_key();
+    world.verify = Box::new(move |cert| {
+        if issued
+            .iter()
+            .any(|signed| signed.verify(&authority).is_ok_and(|held| held == cert))
+        {
+            Ok(())
+        } else {
+            Err(Error::Credential)
+        }
+    });
+    let group = alice.create(&world, space(), GroupPolicy::default());
+    invite(&world, group, &mut alice, &mut bob);
+    let (header, message) = bob.encrypt(&world, group, b"from the other principal");
+    assert_eq!(
+        alice
+            .decrypt(&world, group, &header, &message)
+            .plaintext
+            .as_slice(),
+        b"from the other principal"
+    );
+}

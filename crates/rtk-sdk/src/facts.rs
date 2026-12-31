@@ -1762,6 +1762,29 @@ pub(crate) fn is_active(
     Ok(crate::receive::verdict(key)?.is_ok())
 }
 
+/// Resolve a signed device number against its certified keys (§4.1).
+/// On a collision the cached owner is only a hint.
+pub(crate) fn signer(
+    tx: &Tx<'_>,
+    device: DeviceId,
+    verifies: impl Fn(&VerifyingKey) -> bool,
+) -> Result<Option<PrincipalId>> {
+    let Some(first) = principal_of(tx, device)? else {
+        return Ok(None);
+    };
+    if let Some(facts) = load(tx, first)?
+        && facts.keys_of(device).any(&verifies)
+    {
+        return Ok(Some(first));
+    }
+    for (_, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
+        if facts.principal() != first && facts.keys_of(device).any(&verifies) {
+            return Ok(Some(facts.principal()));
+        }
+    }
+    Ok(None)
+}
+
 /// The principal a device belongs to, from the recorded chains: `Ok(None)` for a device no
 /// recorded chain certifies. An `Err` is this endpoint's own storage failing to be read, which
 /// says nothing about the device, and is never "not certified".

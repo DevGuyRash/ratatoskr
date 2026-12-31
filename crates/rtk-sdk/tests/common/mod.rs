@@ -52,9 +52,36 @@ pub type SqliteBroker = TestBroker<SqlitePrimaryStore, SqliteJournalStore>;
 /// The domain the test org's handles end in.
 pub const HANDLE_DOMAIN: &str = "test.example";
 
+// Only the enrollment's device number is fixed for the collision case.
+// The keys and all subsequent draws still come from independent streams.
+struct DeviceNumbers(Option<[u8; 16]>, SeededRng);
+
+impl rtk_crypto::rand_core::CryptoRng for DeviceNumbers {}
+impl rtk_crypto::rand_core::RngCore for DeviceNumbers {
+    fn next_u32(&mut self) -> u32 {
+        self.1.next_u32()
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.1.next_u64()
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.1.fill_bytes(dest);
+        if dest.len() == 16
+            && let Some(number) = self.0.take()
+        {
+            dest.copy_from_slice(&number);
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rtk_crypto::rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
 /// The trust roots of one test deployment.
 pub struct Pki {
     list_number: std::sync::atomic::AtomicU64,
+    pub same_number: Option<[u8; 16]>,
     pub kt_trust: rtk_sdk::KtTrust,
     kt_log: Arc<std::sync::Mutex<kt::Log>>,
     /// Roots of other orgs this deployment's endpoints pin (§18.1).
@@ -234,6 +261,7 @@ impl Pki {
             .unwrap(),
         );
         Pki {
+            same_number: None,
             list_number: Default::default(),
             kt_trust: kt::trust(),
             kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
@@ -318,7 +346,7 @@ impl Pki {
         EndpointConfig {
             keystore,
             clock: self.clock.clone(),
-            rng: Box::new(SeededRng::from_u64(seed)),
+            rng: Box::new(DeviceNumbers(self.same_number, SeededRng::from_u64(seed))),
             pool: self.pool.clone(),
             profiles: self.approved(),
             trust: self.trust(),

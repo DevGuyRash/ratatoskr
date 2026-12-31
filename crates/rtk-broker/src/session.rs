@@ -2479,7 +2479,7 @@ fn after(seq: Seq) -> Seq {
 /// the next, which the device subscribes to once it took its Welcome (§4.6).
 fn ends_stay(record: &LogRecord, seq: Seq, recipient: Recipient) -> bool {
     seq > recipient.joined_at
-        && matches!(record, LogRecord::Commit(c) if c.removes.contains(&recipient.device))
+        && matches!(record, LogRecord::Commit(c) if c.removes.contains(&recipient.slot))
 }
 
 /// The response to a request frame: the frames to send back (each carrying the request's
@@ -3151,7 +3151,7 @@ where
     for _ in 0..3 {
         let roster = space.roster.borrow().clone();
         let targets = message.header.statement.audience.clone();
-        let sender = caller.device;
+        let sender = roster.slot(caller.principal, caller.device);
         rtk_env::failpoints::rendezvous("broker.prepare_recipients").await;
         let prepared = run_compute(shared, move || {
             Prepared::new(roster.clone(), sender, &targets)

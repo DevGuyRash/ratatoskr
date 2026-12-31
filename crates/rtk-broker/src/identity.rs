@@ -1666,7 +1666,9 @@ where
                 sequenced_at: Some(now),
                 present,
                 issuer: match &revokes {
-                    Some(credential) => crate::authority::revocation_issuer(shared, credential).await?,
+                    Some(credential) => {
+                        crate::authority::revocation_issuer(shared, credential).await?
+                    }
                     None => None,
                 },
                 credential: revokes,
@@ -1751,9 +1753,8 @@ where
     // admitting commit named. A device ID alone is not; another principal may present the same
     // ID with its own key, and a key a commit has not admitted is no member's (§4.1, §4.9).
     let member = roster
-        .members
-        .get(&caller.1)
-        .is_some_and(|entry| entry.principal == caller.0 && entry.key() == key);
+        .member(caller.0, caller.1)
+        .is_some_and(|entry| entry.key() == key);
     if !member || roster.devices_of(principal).next().is_none() {
         return Err(BrokerError::not_found());
     }

@@ -2628,7 +2628,27 @@ pub(crate) async fn replay_sender(
         .await?
         .is_some()
     {
-        let head = state_key("sender-head", header.statement.sender_device.as_bytes());
+        let device = header.statement.sender_device;
+        // A replayed header still bears the original signature. Resolve
+        // its queue against the roster before this journal position.
+        let roster: crate::wire::Roster = tx
+            .get_sequenced(Registers, crate::space::roster_key())
+            .await?
+            .map(|bytes| rtk_codec::from_slice(&bytes))
+            .transpose()
+            .map_err(store_invalid)?
+            .unwrap_or_default();
+        let slot = roster
+            .members
+            .iter()
+            .find_map(|(slot, member)| {
+                (*slot != device
+                    && member.certificate.statement.device == device
+                    && header.verify(&member.key()).is_ok())
+                .then_some(*slot)
+            })
+            .unwrap_or(device);
+        let head = state_key("sender-head", slot.as_bytes());
         let prior = tx.get_sequenced(Registers, head).await?;
         let next = match crate::space::next_sender(prior, header) {
             Ok(next) => next,

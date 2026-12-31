@@ -1278,6 +1278,30 @@ async fn members_of_two_orgs_talk_at_one_broker() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_number_shared_by_two_homes_keeps_separate_sender_chains() {
+    logged();
+    let mut world = World::peered().await;
+    world.a_pki.same_number = Some([53; 16]);
+    world.b_pki.same_number = world.a_pki.same_number;
+    let (alice, bob, space) = together(&world, false).await;
+    assert_eq!(alice.member.device, bob.member.device);
+    assert_ne!(alice.member.principal, bob.member.principal);
+    assert_ne!(
+        alice.member.endpoint.device_key(),
+        bob.member.endpoint.device_key()
+    );
+    talk(&alice, &bob, space).await;
+    say(&alice.member, &alice.client, space, "still separate").await;
+    has(
+        &bob,
+        space,
+        &["from one org", "from the other", "still separate"],
+    )
+    .await;
+    world.close([alice, bob]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_of_two_orgs_talk_across_two_brokers() {
     logged();
     let world = World::peered().await;

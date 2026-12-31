@@ -71,3 +71,7 @@ After a closed recipient's home declines a group invitation, the sender can name
 ## Revocation evidence after an issuer change
 
 A principal revocation carries the credential and the issuer certificate from the journal. A receiving broker that no longer lists that online issuer can still check the certificate against the organization's current root at the credential's issue time. This grants no admission rights. A changed or compromised root cannot be replaced by anything a peer sends on this path. Unverifiable events wait in the bounded queue until trusted evidence arrives. The queue holds at most 256 entries and 512 KiB per peer. Overflow stops checkpoint advancement and triggers replay after a change or five minutes.
+
+## A device number shared by two people
+
+The home certifies a principal and device together (§4.1). The broker checks both against the enrolled key before selecting a queue, cursor or sender chain. The first holder keeps the original storage address. A second holder gets a separate address derived from both identifiers. A stored address grants no membership. The signed header retains the device number, and the endpoint uses the signature and certified key to distinguish the two sender chains. An MLS removal by number alone refuses an ambiguous target.
