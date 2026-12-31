@@ -565,6 +565,11 @@ pub(crate) mod enabled {
                 .check_notify_registration(destination.space, platform.name().into())
                 .await
                 .map_err(domain)?;
+            // Nothing of this kind begins on an authority that may be out of date (PRD §5.1).
+            endpoint
+                .require_fresh_authority_in(destination.space)
+                .await
+                .map_err(domain)?;
             // The space is told of the registration by a message, which waits like any other until
             // this person has confirmed who joined (PRD §4.3). Asked before anything is recorded.
             let joined = endpoint
