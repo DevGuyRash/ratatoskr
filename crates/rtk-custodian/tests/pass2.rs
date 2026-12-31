@@ -2028,6 +2028,7 @@ async fn the_gate_learns_which_end_of_a_tool_follows_a_request_refused_unchecked
 
 #[cfg(feature = "remote-custodian")]
 struct AppointmentFixture {
+    generation: rtk_types::Generation,
     signed: SignedSpace,
     policy: rtk_broker::SpacePolicy,
     first: rtk_crypto::SigningKey,
@@ -2063,6 +2064,7 @@ impl AppointmentFixture {
         policy.succession = Some(plan);
         policy.custody = Some(signed.head(space(), None).anchor);
         Self {
+            generation: rtk_types::Generation(1),
             signed,
             policy,
             first,
@@ -2082,11 +2084,13 @@ impl AppointmentFixture {
         use rtk_broker::succession::{Appointment, Installed, Proposal};
         use rtk_custodian::{follow::Moved, protocol::GateCall};
         use rtk_proto::BrokerId;
+        let source = query.spaces[0];
         let (destination, opening, hash) = fresh
-            .map_or((space(), None, None), |(id, binding, hash)| {
+            .map_or((source, None, None), |(id, binding, hash)| {
                 (id, Some(binding), Some(hash))
             });
         let Self {
+            generation,
             signed,
             policy,
             first,
@@ -2098,14 +2102,14 @@ impl AppointmentFixture {
             .iter()
             .map(|(&id, member)| (id, (member.principal, member.key)))
             .collect();
-        let mut head = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space()));
-        head.generation = rtk_types::Generation(1);
+        let mut head = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(source));
+        head.generation = *generation;
         let mut proposal = Proposal {
             selection: rtk_delivery::VoterSelection {
                 voters: [principal(1), principal(2)].into(),
                 attempt: 1,
             },
-            space: space(),
+            space: source,
             previous: BrokerId::from_key(former),
             successor: *successor,
             authority: head,
@@ -2288,6 +2292,17 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
 #[cfg(feature = "remote-custodian")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_secret_follows_its_space_to_the_one_its_members_opened_in_its_place() {
+    follow_reopened(false).await;
+}
+
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custodian_can_catch_up_across_an_opening_and_an_intact_move() {
+    follow_reopened(true).await;
+}
+
+#[cfg(feature = "remote-custodian")]
+async fn follow_reopened(together: bool) {
     use rtk_custodian::{
         protocol::{GateAnswer, GateCall},
         serve::answer_gate,
@@ -2343,16 +2358,62 @@ async fn a_secret_follows_its_space_to_the_one_its_members_opened_in_its_place()
     }
     assert_eq!(asked(&custodian).await.spaces, [space()]);
     let follow = opens(opened, opening, &[1, 2]);
+    if !together {
+        for _ in 0..2 {
+            assert_eq!(
+                answer_gate(&custodian, follow.clone()).await,
+                GateAnswer::Done
+            );
+            assert_eq!(asked(&custodian).await.spaces, [opened]);
+        }
+        drop(custodian);
+        let custodian = Custodian::open(env.config()).await.unwrap();
+        custodian.pin_feed(former.verifying_key()).unwrap();
+        assert_eq!(asked(&custodian).await.spaces, [opened]);
+        return;
+    }
+    let third = server();
+    let mut next = AppointmentFixture::new(&successor, &third);
+    next.generation = rtk_types::Generation(2);
+    let mut new_query = query.clone();
+    new_query.spaces = vec![opened];
+    let chain = |voters: &[u8]| {
+        let GateCall::Follow { mut moves, .. } = follow.clone() else {
+            unreachable!()
+        };
+        let GateCall::Follow { moves: tail, .. } =
+            next.follow(&new_query, env.now(), &successor, &third, voters, None)
+        else {
+            unreachable!()
+        };
+        moves.extend(tail);
+        GateCall::Follow {
+            space: opened,
+            moves,
+        }
+    };
+    assert_eq!(answer_gate(&custodian, chain(&[1])).await, refused);
+    assert_eq!(asked(&custodian).await.spaces, [space()]);
     for _ in 0..2 {
-        let answer = answer_gate(&custodian, follow.clone()).await;
-        assert_eq!(answer, GateAnswer::Done);
+        assert_eq!(
+            answer_gate(&custodian, chain(&[1, 2])).await,
+            GateAnswer::Done
+        );
         assert_eq!(asked(&custodian).await.spaces, [opened]);
     }
     drop(custodian);
     // It starts with the same first server as ever.
     let custodian = Custodian::open(env.config()).await.unwrap();
     custodian.pin_feed(former.verifying_key()).unwrap();
-    assert_eq!(asked(&custodian).await.spaces, [opened]);
+    let query = asked(&custodian).await;
+    assert_eq!(query.spaces, [opened]);
+    let page =
+        |key: &rtk_crypto::SigningKey| next.signed.page(handle, query.clone(), key, env.now());
+    assert_eq!(answer_gate(&custodian, page(&successor)).await, refused);
+    assert_eq!(
+        answer_gate(&custodian, page(&third)).await,
+        GateAnswer::Done
+    );
 }
 
 /// A pass-through session at `fake` that may also reach `other`, without the credential.

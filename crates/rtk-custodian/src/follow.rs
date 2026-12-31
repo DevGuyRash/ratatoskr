@@ -136,30 +136,28 @@ impl Custodian {
         &self,
         opened: SpaceId,
         moves: Vec<Moved>,
-        last: &Moved,
+        later: Vec<Moved>,
     ) -> Result<GateAnswer> {
+        let last = moves.last().ok_or(Outcome::Malformed)?;
         let decision = &last.decision.statement;
         let source = decision.space;
         let named = last.opening.as_ref().map(rtk_delivery::opened_space);
         if opened == source
             || named.transpose().map_err(|_| Outcome::Malformed)?
                 != Some((opened, decision.anchor.hash))
-            || moves
-                .iter()
-                .rev()
-                .skip(1)
-                .any(|step| step.opening.is_some())
         {
             return Err(Error::new(
                 Outcome::SignatureInvalid,
                 "the votes open another space",
             ));
         }
-        if self
-            .followed(&opened)
-            .is_some_and(|at| at.key == last.proposal.successor)
-        {
-            return Ok(GateAnswer::Done);
+        if let Some(at) = self.followed(&opened) {
+            // A replay still names the first server of the opened space.
+            let first = at.former.first().map_or(at.key, |(_, key)| *key);
+            if first != last.proposal.successor {
+                return Err(Outcome::Fenced.into());
+            }
+            return self.follow_intact(opened, later).await;
         }
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
         let held = self.followed(&source);
@@ -169,7 +167,7 @@ impl Custodian {
             former: Vec::new(),
         });
         let generation = decision.generation;
-        let left = self
+        let (left, there) = self
             .compute(move || {
                 let (opening, earlier) = moves.split_last().ok_or(Outcome::Malformed)?;
                 let at = earlier
@@ -179,14 +177,19 @@ impl Custodian {
                 if generation <= at.generation {
                     return Err(Outcome::Fenced.into());
                 }
-                at.step(source, opening)
+                let left = at.step(source, opening)?;
+                // Verify the complete path before changing either space or any handle.
+                let first = Followed {
+                    key: left.key,
+                    generation: left.generation,
+                    former: Vec::new(),
+                };
+                let there = later
+                    .iter()
+                    .try_fold(first, |at, step| at.step(opened, step))?;
+                Ok::<_, Error>((left, there))
             })
             .await??;
-        let there = Followed {
-            key: left.key,
-            generation: left.generation,
-            former: Vec::new(),
-        };
         self.transact(|txn, durable| {
             // Another caller may have followed further.
             if durable.state.meta.followed.get(&source) != held.as_ref()
@@ -247,12 +250,18 @@ impl Custodian {
     /// Follow `space` through `moves`, the first of them away from this organization's server.
     /// The space's secrets then wait for the successor's word, as they do after a start.
     pub(crate) async fn follow(&self, space: SpaceId, moves: Vec<Moved>) -> Result<GateAnswer> {
-        if let Some(last) = moves.last().filter(|step| step.opening.is_some()).cloned() {
-            return self.follow_opening(space, moves, &last).await;
+        let mut moves = moves;
+        if let Some(index) = moves.iter().position(|step| step.opening.is_some()) {
+            let later = moves.split_off(index + 1);
+            if later.iter().any(|step| step.opening.is_some()) {
+                return Err(Outcome::Fenced.into());
+            }
+            return self.follow_opening(space, moves, later).await;
         }
-        if moves.iter().any(|step| step.opening.is_some()) {
-            return Err(Outcome::Fenced.into());
-        }
+        self.follow_intact(space, moves).await
+    }
+
+    async fn follow_intact(&self, space: SpaceId, moves: Vec<Moved>) -> Result<GateAnswer> {
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
         let held = self.followed(&space);
         let from = held.clone().unwrap_or(Followed {

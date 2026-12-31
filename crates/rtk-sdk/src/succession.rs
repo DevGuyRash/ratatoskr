@@ -564,6 +564,8 @@ impl Endpoint {
                     return Ok(Vec::new());
                 }
                 steps.push(opening);
+                // The archive stays with the new group through later intact appointments.
+                steps.extend(shown(space)?.1);
                 return Ok(steps);
             }
             Ok(shown(space)?.1)
