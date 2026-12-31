@@ -109,6 +109,7 @@ impl Custodian {
         {
             return Err(Error::policy("device does not certify this custodian"));
         }
+        self.counter_in_log(&evidence.lookup.entry)?;
         self.provision_device(principal, named.device, named.key, rotations)
             .await
     }
@@ -344,7 +345,10 @@ impl Custodian {
             .await?;
         rtk_env::failpoint!("custodian.rotation.after_commit")?;
         keys.adopt(recipient);
-        keys.destroy_replaced(self.key_store())?;
+        // The new key is in force. The next start destroys what the key store kept of the old one.
+        if let Err(error) = keys.destroy_replaced(self.key_store()) {
+            tracing::warn!(outcome = %error.outcome, "replaced custodian key not destroyed");
+        }
         tracing::info!(
             held = count,
             pending = staged_count,

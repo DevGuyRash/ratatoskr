@@ -169,13 +169,40 @@ impl DispatchContext {
     pub(crate) fn own(&self) -> Self {
         let mut own = self.clone();
         own.caller = None;
-        if matches!(own.custodian, Some(CustodianPeer::Local(_)))
-            && crate::custody::Confined::of(&own.classes).is_some()
+        if own.in_containers()
+            || matches!(own.custodian, Some(CustodianPeer::Local(_)))
+                && crate::custody::Confined::of(&own.classes).is_some()
         {
             own.classes.custodian = rtk_types::CustodianClass::Sc3;
             own.classes.enforcement = rtk_types::EnforcementClass::X1;
         }
         own
+    }
+
+    /// Whether the services of this installation have containers of their own.
+    pub(crate) fn in_containers(&self) -> bool {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(CustodianPeer::Service(peer)) = &self.custodian {
+            return peer.in_containers();
+        }
+        false
+    }
+
+    /// Whether an agent asks whose own construction nobody here saw. The operator is none.
+    async fn by_unseen_agent(&self) -> bool {
+        match self.classes.enforcement {
+            rtk_types::EnforcementClass::X2 => false,
+            rtk_types::EnforcementClass::X0 => true,
+            _ => match self.caller {
+                Some(caller) => !self.agents.is_owner(caller.token).await,
+                None => false,
+            },
+        }
     }
 
     /// The classes in force now toward whoever asks. A system install verifies its custodian's
@@ -188,7 +215,11 @@ impl DispatchContext {
             windows
         ))]
         if let Some(CustodianPeer::Service(peer)) = &self.custodian {
-            match peer.classes(self.lifecycle.veiled_unavailable()).await {
+            let beside = peer.in_containers() && self.by_unseen_agent().await;
+            match peer
+                .classes(self.lifecycle.veiled_unavailable(), beside)
+                .await
+            {
                 Ok(classes) => return classes,
                 Err(error) => tracing::warn!(%error, "installed custodian classes"),
             }

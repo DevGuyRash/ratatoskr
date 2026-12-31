@@ -94,8 +94,9 @@ pub struct PlatformRow {
     /// The confinement this build has for agents there (X2), as reports name it.
     pub sandbox: Option<&'static str>,
 }
-/// This table describes constructions actually shipped by this build, not hypothetical VMs,
-/// jails or sibling containers. Remote use-API custody is orthogonal to these local rows.
+/// This table describes constructions actually shipped by this build, not hypothetical VMs or jails.
+/// In the container row `sandbox` is what the launcher nests there; an agent that the service has
+/// started in a container of its own is confined by that container (`rtkd_core::agent::starter`). Remote use-API custody is orthogonal to these local rows.
 pub const PLATFORM_TABLE: &[PlatformRow] = &[
     PlatformRow {
         platform: Platform::Linux,

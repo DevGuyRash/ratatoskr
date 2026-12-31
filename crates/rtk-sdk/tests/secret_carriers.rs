@@ -346,6 +346,49 @@ async fn a_gift_pauses_without_its_carrier_until_another_one_carries_it() {
     );
 }
 
+/// Every carrier left the giver's space. The end still reaches the recipient, from the giver itself
+/// in their direct conversation, and only there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_reaches_the_recipient_without_a_carrier() {
+    let p = Parties::meet(1, 1, false).await;
+    let direct = p
+        .creator
+        .endpoint
+        .create_space(
+            p.world.pki.template(rtk_policy::SpaceTemplate::Direct),
+            rtk_sdk::SpaceKind::Direct {
+                peer: p.user.principal,
+            },
+        )
+        .await
+        .unwrap();
+    p.world.join(&p.creator, &p.creators, &p.user, direct).await;
+    let root = p.give(96).await;
+    let (_, gift) = forward(p.carrier(0), root, p.delivery, &p.user).await;
+    p.confirmed(0, gift).await;
+    p.world
+        .remove(p.maker(), p.source, p.carrier(0).0.device)
+        .await;
+    p.creator
+        .endpoint
+        .withdraw_secret(p.source, handle(&p, root).await, None)
+        .await
+        .unwrap();
+    // The carrier does nothing from here on.
+    eventually(&p.user.endpoint, || async {
+        gifts::standing(&p.user, gift).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+    })
+    .await;
+    let mut there = Vec::new();
+    for entry in p.creator.endpoint.history(direct).await.unwrap() {
+        if entry.kind == rtk_types::Kind::Control {
+            there.extend(said(&p.creator, entry.message).await);
+        }
+    }
+    assert_eq!(there, [(gift.handle, true)]);
+}
+
 /// The handle of the giver's own message `root`.
 async fn handle(p: &Parties, root: MessageRef) -> rtk_types::SecretHandleId {
     let payload = p.creator.endpoint.sealed_secret(root).await.unwrap();
@@ -869,7 +912,7 @@ async fn only_an_end_passes_a_pending_membership_confirmation() {
     gifts::vouched(p.maker()).await;
     gifts::read((carrier, client), &p.creator, p.source).await;
     let renewals = carrier.endpoint.vouch_for_secrets().await.unwrap();
-    assert_eq!(renewals.len(), 2);
+    assert_eq!(renewals.len(), 1, "both go to the same recipient");
     p.creator
         .endpoint
         .withdraw_secret(p.source, first.handle, None)
@@ -885,8 +928,8 @@ async fn only_an_end_passes_a_pending_membership_confirmation() {
     sdk::confirm_growth(carrier, p.delivery).await;
     for id in renewals {
         let said = proofs((carrier, client), id).await;
-        assert_eq!(said.len(), 1);
-        assert!(!said[0].1);
+        assert_eq!(said.len(), 2);
+        assert!(said.iter().all(|(_, over)| !over));
     }
     eventually(&p.user.endpoint, || async {
         p.as_of(second).await > before
@@ -980,6 +1023,17 @@ async fn renewals_grow_with_what_is_carried_and_not_with_who_could() {
     let idle = p.carrier(8);
     gifts::read(idle, &p.creator, p.source).await;
     assert!(idle.0.endpoint.visible_message(word).await.is_err());
+    // The carrier passes them on in one message as well.
+    let carrier = p.carrier(0);
+    gifts::read(carrier, &p.creator, p.source).await;
+    let mut passed = Vec::new();
+    for word in carrier.0.endpoint.vouch_for_secrets().await.unwrap() {
+        let said = proofs(carrier, word).await;
+        if !said.is_empty() {
+            passed.push(said.len());
+        }
+    }
+    assert_eq!(passed, [20]);
     p.round(0).await;
     for gift in &carried {
         assert!(stands(&p.user, *gift).await);

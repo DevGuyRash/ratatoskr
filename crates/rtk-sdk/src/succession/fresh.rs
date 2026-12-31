@@ -575,6 +575,48 @@ fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
     Ok(Some(plan))
 }
 
+/// Reuse the installation and the exact ballot set checked on activation.
+pub(super) fn opened(
+    ctx: &Ctx<'_>,
+    destination: SpaceId,
+) -> Result<Option<(SpaceId, rtk_custodian::follow::Moved)>> {
+    let Some(active) = live(ctx.tx, destination)? else {
+        return Ok(None);
+    };
+    let source = active.plan.statement.space;
+    let Some(page) = crate::custody_evidence::server_page(ctx.tx, source)? else {
+        return Ok(None);
+    };
+    let archive: Archive = ctx
+        .tx
+        .get(ARCHIVE, destination.as_bytes())?
+        .ok_or(Outcome::Fenced)?;
+    let policy = ctx
+        .tx
+        .get(crate::join::BROKER_POLICY, source.as_bytes())?
+        .ok_or(Outcome::PolicyInputStale)?;
+    let decision = rtk_broker::succession::Appointment {
+        statement: active.plan.statement,
+        votes: archive
+            .certificate
+            .ballots
+            .into_iter()
+            .map(|b| b.vote)
+            .collect(),
+        continuity: None,
+    };
+    Ok(Some((
+        source,
+        page.shown(
+            archive.certificate.offer.statement.proposal,
+            policy,
+            decision,
+            active.receipt.statement.installed,
+            Some(active.plan.opening),
+        ),
+    )))
+}
+
 /// Only for reads. Never translate a write, burn, receipt or effect ID.
 pub(crate) fn read_prefix(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<(SpaceId, Option<Seq>)> {
     if let Some(dest) = ctx.tx.get::<SpaceId>(RETIRED, space.as_bytes())? {

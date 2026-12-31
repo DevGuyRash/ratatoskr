@@ -45,7 +45,7 @@ crates/rtk-custodian/src/cells.rs 3
 crates/rtk-custodian/src/commit.rs 2
 crates/rtk-custodian/src/custodian.rs 4
 crates/rtk-custodian/src/ingest.rs 1
-crates/rtk-custodian/src/rotation.rs 1
+crates/rtk-custodian/src/rotation.rs 2
 crates/rtk-custodian/src/sidecar/server.rs 1
 crates/rtk-custodian/src/store.rs 1
 crates/rtk-custodian/src/store_pg.rs 1
@@ -165,6 +165,7 @@ crates/rtkd-core/src/ops/notification.rs 2
 crates/rtkd-core/src/ops/recovery.rs 1
 crates/rtkd-core/src/ops/reminder.rs 1
 crates/rtkd-core/src/ops/secret.rs 4
+crates/rtkd-core/src/ops/secret/recipients.rs 1
 crates/rtkd-core/src/ops/space.rs 3
 crates/rtkd-core/src/ops/up.rs 1
 crates/rtkd-core/src/partners.rs 5

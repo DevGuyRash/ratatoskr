@@ -95,14 +95,21 @@ pub(crate) fn ledger_page<'a>(
     Ok(page)
 }
 
-fn rollback_protection(durable: &crate::commit::Durable) -> OperatorGuarantee {
-    operator_guarantee(&durable.verifier, None, None)
-}
-
 impl Custodian {
+    fn rollback_protection(&self, durable: &crate::commit::Durable) -> OperatorGuarantee {
+        let counter = self
+            .inner
+            .counter
+            .as_ref()
+            .and_then(|counter| counter.evidence());
+        operator_guarantee(&durable.verifier, None, counter.as_ref())
+    }
+
     pub(crate) async fn v_quorum(&self) -> Result<bool> {
-        self.read(|_, durable| Ok(rollback_protection(durable) == OperatorGuarantee::Available))
-            .await
+        self.read(
+            |_, durable| Ok(self.rollback_protection(durable) == OperatorGuarantee::Available),
+        )
+        .await
     }
 
     /// Inventory only handles this principal is named to receive; pending imports remain
@@ -365,7 +372,7 @@ impl Custodian {
                 .ledgers()
                 .get(&record.lineage)
                 .ok_or_else(|| Error::failed("lineage ledger"))?;
-            let operator = rollback_protection(durable);
+            let operator = self.rollback_protection(durable);
             let adapters = record.bundle.policy.uses.iter().filter_map(|clause| {
                 let UseForm::Bound { adapter, .. } = &clause.form else { return None; };
                 let adapter = self.inner.adapters.get(adapter)?;
@@ -428,6 +435,11 @@ impl Custodian {
             labels.push(crate::ingest::creation_label(record.origin, record.importer));
             if let OperatorGuarantee::Unavailable(_) = operator {
                 labels.push("T-ROOT: one operator-run V; rollback resistance and Q_L against the operator are not enforced".to_owned());
+            }
+            if let Some(counter) = &self.inner.counter
+                && !counter.record().whole_history
+            {
+                labels.push("Unverified: what was spent before this custodian's hardware counter was bound".to_owned());
             }
             if restored {
                 labels.push("Unavailable: this custodian was restored from an earlier state; its slices were discarded and its leakage ledger cannot be shown complete".to_owned());

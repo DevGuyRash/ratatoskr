@@ -555,10 +555,11 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
 
 /// The administrator's configuration of `kind` for `service`, if there is one.
 pub(super) fn configuration(service: Service, kind: &str) -> Result<Option<Vec<u8>>> {
-    optional(acl::read_administered(
-        &service.configured(kind, "rce"),
-        MAX_FILE,
-    ))
+    record_file(&service.configured(kind, "rce"))
+}
+/// What an administrator wrote at `path`, if anything.
+pub(super) fn record_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    optional(acl::read_administered(path, MAX_FILE))
 }
 
 /// The installed service whose state is `state` and whose remote broker the administrator set:

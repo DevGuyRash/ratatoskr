@@ -70,6 +70,10 @@ pub struct Plan {
     pub organizer: PrincipalId,
     pub previous: BrokerId,
     pub destination: SpaceId,
+    /// What `destination` is named by. With it anybody who can check the votes can tell where they
+    /// lead ([`rtk_delivery::opened_space`]), without the histories.
+    #[serde(default)]
+    pub opening: [u8; 32],
     pub statement: SuccessionStatement,
     pub members: BTreeSet<PrincipalId>,
     pub left_out: BTreeSet<PrincipalId>,
@@ -269,6 +273,37 @@ impl Proposal {
         })
     }
 
+    /// A custodian has the signed choice of checkpoint and destination, not the
+    /// members' full histories. Check the same appointment, with the electorate
+    /// selected by the fresh ballots and their commitment in place of the old tip.
+    pub fn verify_opening(
+        &self,
+        policy: &SpacePolicy,
+        devices: &Devices,
+        decision: &Appointment,
+        binding: &[u8; 32],
+    ) -> BrokerResult<()> {
+        let mut statement = self.statement(policy, devices)?;
+        let (destination, hash) = rtk_delivery::opened_space(binding)?;
+        if destination == self.space || policy.succession.as_ref().is_some_and(|p| p.pair.is_some())
+        {
+            return Err(denied());
+        }
+        statement.selection.as_mut().ok_or_else(denied)?.voters = decision
+            .votes
+            .iter()
+            .map(|vote| {
+                devices
+                    .get(&vote.statement.device)
+                    .map(|(p, _)| *p)
+                    .ok_or_else(denied)
+            })
+            .collect::<BrokerResult<_>>()?;
+        statement.anchor.seq = decision.statement.anchor.seq;
+        statement.anchor.hash = hash;
+        self.verify_decision(policy, devices, decision, statement)
+    }
+
     /// Reconstruct the signed decision, also on a nonvoting member or the
     /// candidate. Never accept the description of the group from the courier.
     pub fn verify_fresh(
@@ -339,22 +374,18 @@ impl Comparison {
             "ratatoskr.succession.fresh/1",
             &(&statement, self, checkpoint, &members, terms),
         )?;
-        let mut id = [0; 16];
-        id.copy_from_slice(&binding[..16]);
-        let destination = SpaceId::from_bytes(id);
+        let (destination, hash) = rtk_delivery::opened_space(&binding)?;
         if destination == statement.space {
             return Err(fenced());
         }
         statement.anchor.seq = self.through;
-        statement.anchor.hash = tagged_digest(
-            "ratatoskr.succession.destination/1",
-            &(binding, destination),
-        )?;
+        statement.anchor.hash = hash;
         Ok(Plan {
             eligible,
             organizer,
             previous: proposal.previous,
             destination,
+            opening: binding,
             statement,
             left_out: self.members.difference(&members).copied().collect(),
             members,

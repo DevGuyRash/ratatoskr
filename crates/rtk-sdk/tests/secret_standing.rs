@@ -397,6 +397,136 @@ async fn a_message_that_waits_is_not_sent_once_its_secret_ended() {
     }
 }
 
+/// §7.11 "Revoke and burn": what a device wrote while it had no server waits in order. The end of a
+/// secret goes before all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_goes_before_what_was_written_without_the_server() {
+    let world = Deployment::start().await;
+    let creator = member(&world, 7371, PrincipalKind::Human).await;
+    let agent = member(&world, 7372, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let space = world
+        .team((&creator, &creators), &[(&agent, &agents)])
+        .await;
+    let (_, gift) = give((&creator, &creators), space, 1, 1, &[&agent]).await;
+    close_broker_client(creators).await;
+    let thread = creator
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let mut texts = Vec::new();
+    for text in ["one", "two"] {
+        let sent = creator.endpoint.send_text(space, thread, text.into()).await;
+        texts.push(sent.unwrap());
+    }
+    creator
+        .endpoint
+        .withdraw_secret(space, gift.handle, None)
+        .await
+        .unwrap();
+    let words = creator.endpoint.vouch_for_secrets().await.unwrap();
+    let creators = world.client(&creator).await;
+    let mut places = Vec::new();
+    for sent in words.into_iter().chain(texts) {
+        places.push(creators.wait_accepted(sent, WAIT).await.unwrap());
+    }
+    assert_eq!(places.len(), 3);
+    assert!(places.is_sorted(), "{places:?}");
+    for client in [creators, agents] {
+        close_broker_client(client).await;
+    }
+}
+
+/// §12.9: a recipient's yes counts for an hour. A `secret` message that waited longer for the server
+/// is withheld, and goes out under the same key once the recipient said yes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_outwaited_its_recipients_yes_asks_again() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7361, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7362, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let start = |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let (creators, agents) = (start(&creator), start(&agent));
+    for client in [&creators, &agents] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = creator
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    sdk::join(&pki, &creator, &creators, &agent, space).await;
+    confirm_growth(&creator, space).await;
+    let thread = creator
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let (payload, gift) = sealed(&creator, space, 1, 1, &[&agent]).await;
+    let nonce = payload.authority.as_ref().unwrap().statement.nonce;
+    let ask = async |client: &BrokerClient| {
+        let offered = rtk_sdk::OfferedSecret {
+            carried_from: None,
+            transfer: None,
+            authority: None,
+            custodians: Default::default(),
+            creator: creator.principal,
+            nonce,
+            handle: gift.handle,
+            generation: gift.generation,
+            uses: vec![(
+                "deploy".into(),
+                rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra1),
+            )],
+        };
+        let to = vec![(agent.principal, agent.device)];
+        let said = client
+            .secret_consents(space, to, offered, WAIT)
+            .await
+            .unwrap();
+        assert!(said[0].acceptance.is_some());
+    };
+    ask(&creators).await;
+    close_broker_client(creators.into()).await;
+    let message =
+        || rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Secret(payload.clone()));
+    let key = rtk_types::RequestId::from_bytes([61; 16]);
+    let waited = creator
+        .endpoint
+        .send_idempotent(message(), key, [61; 32])
+        .await
+        .unwrap();
+    clock.advance(rtk_types::DurationMs::from_mins(61));
+    let creators = start(&creator);
+    assert_eq!(
+        creators
+            .wait_accepted(waited, WAIT)
+            .await
+            .map_err(|error| error.outcome()),
+        Err(Outcome::PolicyInputStale)
+    );
+    ask(&creators).await;
+    let again = creator
+        .endpoint
+        .requeue_idempotent(message(), key, [61; 32])
+        .await
+        .unwrap();
+    assert_ne!(again, waited);
+    creators.wait_accepted(again, WAIT).await.unwrap();
+    for client in [creators, agents] {
+        close_broker_client(client.into()).await;
+    }
+}
+
 /// A `secret` message that may be sequenced already, because only the broker's answer was lost,
 /// stays in its sender's chain when the secret ends: taking it out would make the next message a
 /// contradiction for every other member (§8.6).

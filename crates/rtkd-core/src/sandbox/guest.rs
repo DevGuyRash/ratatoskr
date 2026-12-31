@@ -67,23 +67,7 @@ async fn prepare(plan: &Plan) -> Result<TcpListener> {
     if plan.protocol != PROTOCOL {
         return Err(Error::absent("the image holds another version of rtkd"));
     }
-    for (here, outside) in [
-        (
-            Ipv4Addr::UNSPECIFIED.into(),
-            Ipv4Addr::new(192, 0, 2, 1).into(),
-        ),
-        (
-            Ipv6Addr::UNSPECIFIED.into(),
-            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
-        ),
-    ] {
-        // Connecting a datagram socket sends nothing. It only asks the kernel for a route.
-        if UdpSocket::bind(SocketAddr::new(here, 0))
-            .is_ok_and(|socket| socket.connect(SocketAddr::new(outside, 9)).is_ok())
-        {
-            return Err(Error::absent("the machine has a route out"));
-        }
-    }
+    no_route()?;
     system::observe(
         plan.request
             .as_ref()
@@ -104,6 +88,35 @@ async fn prepare(plan: &Plan) -> Result<TcpListener> {
     Ok(listener)
 }
 
+/// Whether the kernel knows a way to any address outside.
+fn no_route() -> Result<()> {
+    for (here, outside) in [
+        (
+            Ipv4Addr::UNSPECIFIED.into(),
+            Ipv4Addr::new(192, 0, 2, 1).into(),
+        ),
+        (
+            Ipv6Addr::UNSPECIFIED.into(),
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+        ),
+    ] {
+        // Connecting a datagram socket sends nothing. It only asks the kernel for a route.
+        if UdpSocket::bind(SocketAddr::new(here, 0))
+            .is_ok_and(|socket| socket.connect(SocketAddr::new(outside, 9)).is_ok())
+        {
+            return Err(Error::absent("the machine has a route out"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether this process has no network but its own loopback link.
+#[cfg(target_os = "linux")]
+pub(crate) fn no_way_out() -> Result<()> {
+    no_route()?;
+    system::tables_stay_inside()
+}
+
 /// What a Linux machine is asked about itself.
 #[cfg(target_os = "linux")]
 mod system {
@@ -116,12 +129,15 @@ mod system {
         nix::sys::prctl::set_dumpable(false).map_err(|_| Error::absent("guest process"))
     }
     pub fn observe(workspace: bool) -> Result<()> {
+        tables_stay_inside()?;
+        no_privileges(&std::fs::read_to_string("/proc/self/status")?)?;
+        only_workspace_shared(&std::fs::read_to_string("/proc/self/mountinfo")?, workspace)
+    }
+    pub fn tables_stay_inside() -> Result<()> {
         no_route_out(
             &std::fs::read_to_string("/proc/net/route")?,
             &std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
-        )?;
-        no_privileges(&std::fs::read_to_string("/proc/self/status")?)?;
-        only_workspace_shared(&std::fs::read_to_string("/proc/self/mountinfo")?, workspace)
+        )
     }
     pub(in crate::sandbox) use crate::sandbox::linux::seccomp as filter;
 
@@ -346,8 +362,9 @@ async fn attend(
     })
 }
 
-/// `rtkd sandbox guest-program`: this process becomes the program. The machine keeps it from the
-/// host; the filter also keeps it from sockets that lead to the host beside the network (vsock).
+/// `rtkd sandbox guest-program`: this process becomes the program. The machine, or the container it
+/// has of its own, keeps it from the host; the filter also keeps it from sockets that lead there
+/// beside the network (vsock, and the services' own).
 pub(super) fn program() -> Result<i32> {
     let request: SandboxRequest = std::env::var("RTK_GUEST_REQUEST")
         .ok()

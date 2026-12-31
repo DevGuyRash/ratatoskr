@@ -273,7 +273,7 @@ impl ServiceSeparation {
         if own == 0 || uid == 0 || uid == own || uid != custodian {
             return Err(Error::absent("the custodian does not run as its own user"));
         }
-        if !crate::service::container::hidden(peer) {
+        if !crate::service::container::hidden(&peer.peer_credentials()) {
             return Err(Error::absent(
                 "the custodian's container shares its processes with this one",
             ));

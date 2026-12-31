@@ -117,7 +117,7 @@ impl DispatchContext {
                 tokio::select! {
                     () = stop.cancelled() => break,
                     changed = changes.changed() => if changed.is_err() { break; },
-                    () = tokio::time::sleep(ROUND) => {}
+                    () = next_round(refreshed) => {}
                 }
             }
         };
@@ -159,7 +159,7 @@ impl DispatchContext {
                 tokio::select! {
                     () = stop.cancelled() => break,
                     changed = changes.changed() => if changed.is_err() { break; },
-                    () = tokio::time::sleep(ROUND) => {}
+                    () = next_round(refreshed) => {}
                 }
             }
         };
@@ -170,6 +170,13 @@ impl DispatchContext {
             () = feeds => {},
         }
     }
+}
+
+/// The end of the round that began at `at`. A change that wakes the loop in between moves it no
+/// further away.
+async fn next_round(at: Option<tokio::time::Instant>) {
+    let at = at.unwrap_or_else(tokio::time::Instant::now);
+    tokio::time::sleep_until(at + ROUND).await;
 }
 
 /// A lost reply leaves the same duty as a crash before enqueue. The signed
@@ -590,9 +597,20 @@ async fn accept(
     secret_state::require_not_ended(&context.state_dir, handle)?;
     let held = secret_state::load_received(&context.state_dir, handle)?;
     // The same message again, or an older generation, changes nothing.
+    let given_again = match &held {
+        // Its creator gave it again in the space that took the place of the old one.
+        Some(held) if held.gift.space != gift.space => {
+            let place = sdk.retired_destination(held.gift.space).await;
+            place.map_err(domain)? == Some(gift.space)
+                && gift.generation == held.gift.generation
+                && held.policy == policy
+        }
+        _ => false,
+    };
     if let Some(held) = &held
         && held.accepted
         && gift.generation <= held.gift.generation
+        && !given_again
     {
         if gift.generation == held.gift.generation && held.policy != policy {
             return Err(Error::refused(

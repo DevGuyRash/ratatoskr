@@ -242,6 +242,45 @@ fn proved(state: &std::path::Path, rtkd: &std::path::Path, desk: &release_record
     .unwrap();
 }
 
+/// Have the daemon in `state` take in webhook events on `port`, under a certificate of `ca`. Returns
+/// its key store.
+fn listening(
+    state: &std::path::Path,
+    ca: &rtk_testkit::TestCa,
+    port: u16,
+) -> Arc<rtk_crypto::FileKeyStore> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let certificate = ca.issue_localhost();
+    let (chain, key) = (state.join("tls.pem"), state.join("tls.key"));
+    std::fs::write(&chain, certificate.cert_pem()).unwrap();
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&key)
+        .unwrap()
+        .write_all(certificate.key_pem().as_bytes())
+        .unwrap();
+    std::fs::write(
+        state.join("daemon.toml"),
+        format!(
+            "[webhooks.ingest]\norigin = \"https://localhost:{port}\"\n[webhooks.ingest.listener]\nlisten = \"127.0.0.1:{port}\"\ncertificate = \"{}\"\nkey = \"{}\"\n",
+            chain.display(),
+            key.display()
+        ),
+    )
+    .unwrap();
+    let machine = rtk_crypto::MachineId::detect().unwrap();
+    let machine_key = rtk_crypto::MachineKey::load_or_create(&state.join("machine.key")).unwrap();
+    let keys = rtk_crypto::FileKeyStore::create(
+        &state.join("keys.rce"),
+        rtk_crypto::Unlock::MachineKey(&machine_key),
+        Default::default(),
+        &machine,
+    );
+    Arc::new(keys.unwrap())
+}
+
 /// §17.5 "Linux, user install", §25 F2: two people with ordinary installs share a secret while the
 /// recipient's agents are all confined. As soon as a program outside confinement acts as an agent
 /// there, the class ends: what is held stays held and is not used, what was on its way waits, nobody
@@ -282,7 +321,22 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
     let phone = giver.link_device(&world.pki, 9402).await;
     let taker = world.member(9403, PrincipalKind::Human, held()).await;
     let mut a = Party::start(&world, giver, Some(CustodianPeer::Local(roles[0].clone()))).await;
-    let mut b = Party::start(&world, taker, Some(CustodianPeer::Local(roles[1].clone()))).await;
+    // The recipient's daemon also listens for what a service sends it.
+    let (state, port) = (
+        rtk_testkit::private_tempdir().unwrap(),
+        rtk_testkit::free_port(),
+    );
+    let keys = listening(state.path(), &world.ca, port);
+    let client = world.client(&taker).await;
+    let mut b = Party::keyed(
+        &world.pki,
+        taker,
+        client,
+        state,
+        Some(CustodianPeer::Local(roles[1].clone())),
+        Some(keys),
+    )
+    .await;
     sdk::introduce(&a.member, &b.member).await;
 
     let context = b.daemon.context.clone();
@@ -352,7 +406,13 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
     let posture = phone.endpoint.posture(phone.device).await.unwrap().unwrap();
     b.endpoint().record_posture(posture).await.unwrap();
     confer(&a, &a, space, &["secret:create", "secret:share"]).await;
-    confer(&a, &b, space, &["secret:use"]).await;
+    confer(&a, &b, space, &["secret:use", "webhook:register:ingest"]).await;
+    let (solo, _) = runtime.ensure_solo().await.unwrap();
+    runtime.publish_space(solo).await.unwrap();
+    let worker = rtkd_core::webhooks::WebhookWorker::start(
+        context.clone(),
+        context.custodian.clone().unwrap(),
+    );
 
     let to = b.member.principal;
     let given = async |a: &Party| {
@@ -422,6 +482,95 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
     assert_eq!(judged(within, 91, handle, &[7; 32]).await, Ok(false.into()));
     assert_eq!(b.remaining(handle).await, Some(1));
 
+    // A webhook whose sender shares its secret: the daemon itself has each event judged, under the
+    // class that the whole install has.
+    let (hook, hook_key) = given(&a).await.unwrap();
+    eventually("the webhook's secret in custody", || async {
+        b.remaining(hook).await == Some(3)
+    })
+    .await;
+    let register = async || {
+        let request = WebhookRegisterRequest {
+            space,
+            kind: WebhookKind::Ingest,
+            sink_url: None,
+            device: None,
+            selector: None,
+            expiry: None,
+            scope: ExternalEffectScope::Notify,
+            stance: WebhookStance::E3AtMostOnce,
+            signing: WebhookSigning::Ed25519,
+            operator: None,
+            infrastructure: None,
+            signing_handle: None,
+            include: Vec::new(),
+            ingest: Some(IngestProfile {
+                profile: "rtk.cap.webhook.ingest.standard-webhooks-v1/1"
+                    .parse()
+                    .unwrap(),
+                placement: IngestPlacement::I1,
+                verification_handle: Some(hook),
+                key: None,
+                domain: "localhost".into(),
+            }),
+            approval: None,
+            age_recipient: None,
+        };
+        b.daemon.call::<ops::WebhookRegister>(&request).await.reply
+    };
+    let registered = register().await;
+    let Reply::Completed { result: registered } = registered else {
+        panic!("{registered:?}")
+    };
+    let url = registered.callback_url.unwrap();
+    eventually("the listener for events", || async {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    })
+    .await;
+    let event = |id: &str, key: &[u8], text: &str| {
+        let sent = b.endpoint().now().as_millis() / 1000;
+        let body = serde_json::json!({"type": "alarm", "text": text}).to_string();
+        let mac = rtk_crypto::hmac_sha256(key, format!("{id}.{sent}.{body}").as_bytes());
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [
+            ("webhook-id", id.to_owned()),
+            ("webhook-timestamp", sent.to_string()),
+            (
+                "webhook-signature",
+                format!("v1,{}", data_encoding::BASE64.encode(&mac)),
+            ),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        rtk_testkit::provider::Callback {
+            headers,
+            body: body.into_bytes(),
+        }
+    };
+    let alarm = event("evt-1", &hook_key, "the freezer is warm");
+    assert_eq!(alarm.deliver(&world.ca, &url).await, 200);
+    let forged = event("evt-2", &[7; 32], "not from them");
+    assert_eq!(forged.deliver(&world.ca, &url).await, 401);
+    let taken_in = async || {
+        let mut events = Vec::new();
+        for row in a.endpoint().history(space).await.unwrap() {
+            if row.kind == rtk_types::Kind::External
+                && let Ok(view) = a.endpoint().bridge_message(row.message).await
+                && let Payload::External(external) = view.payload
+            {
+                events.push(String::from_utf8_lossy(&external.content).into_owned());
+            }
+        }
+        events
+    };
+    eventually("the event in the space", || async {
+        !taken_in().await.is_empty()
+    })
+    .await;
+    let events = taken_in().await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains("the freezer is warm"), "{events:?}");
+
     // Somebody starts an agent of this account without the launcher.
     let class_of_run = rtk_adapters::activation::RunClass::UNCONFINED;
     let list = rtk_api::Request::SpaceList(Default::default());
@@ -445,6 +594,20 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
         Err(Outcome::UnsupportedForRecipient)
     );
     assert_eq!(judged(within, 93, handle, &key).await, Ok(true.into()));
+    // The daemon's own uses end with the class, and no other webhook of the kind is let in.
+    let unjudged = event("evt-3", &hook_key, "it melts");
+    assert_ne!(unjudged.deliver(&world.ca, &url).await, 200);
+    let refused = register().await;
+    assert!(
+        matches!(
+            refused,
+            Reply::Reported {
+                outcome: Outcome::UnsupportedForRecipient,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
     // KT still says SC-2 to the giver, so this one is sealed. It is not taken in.
     let (late, _) = given(&a).await.unwrap();
     eventually("the late gift to arrive", || async {
@@ -469,6 +632,7 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
     })
     .await;
     assert_eq!(b.remaining(handle).await, Some(0));
+    worker.shutdown().await;
     for party in [a, b] {
         party.stop().await;
     }
@@ -499,7 +663,7 @@ async fn held_at<T: std::fmt::Debug>(
 /// §7.11, §12.9, §23.4: a recipient's yes stands on its consent manifest. Where that mechanism is
 /// withdrawn after the yes and before the value is sealed, nothing is sealed to somebody else's
 /// device: not by an activated import, not by an exchange, whose issuer is then not asked, and not
-/// by a relay, of which no use moves.
+/// by a relay, of which no use moves. A value that was sealed before stays here.
 #[test]
 fn nothing_is_sealed_to_somebody_whose_yes_was_withdrawn_meanwhile() {
     on_a_large_stack(withdrawn_meanwhile);
@@ -582,6 +746,8 @@ async fn withdrawn_meanwhile() {
     let mut metadata = credential(space, VALUE_LEN, &[(who(&b), 4)], &[]);
     let import = put(&person, metadata.clone()).await.unwrap();
     staged(&import, &value()).await;
+    let sealed = put(&person, metadata.clone()).await.unwrap();
+    staged(&sealed, &value()).await;
     metadata["origin"] = "exchange".into();
     let reply = person
         .daemon
@@ -618,19 +784,29 @@ async fn withdrawn_meanwhile() {
     let reserved_goes = held_at("secret.relay.reserved", &mut reserved).await;
     let mut import = Box::pin(confirm(&person, &phone, import.proposal.unwrap()));
     let import_goes = held_at(AGREED, &mut import).await;
+    // This one is sealed and has only to go out.
+    let mut sealed = Box::pin(confirm(&person, &phone, sealed.proposal.unwrap()));
+    let sealed_goes = held_at("secret.sealed", &mut sealed).await;
     // The exchange waits for the space to sequence its request and its claim.
     let mut exchange = Box::pin(confirm(&person, &phone, exchange.proposal.unwrap()));
     let exchange_goes = held_at("secret.exchange.claimed", &mut exchange).await;
     for party in [&person, &b] {
         party.member.withdraw_manifest(&world.pki).await;
     }
-    for go in [relay_goes, reserved_goes, import_goes, exchange_goes] {
+    for go in [
+        relay_goes,
+        reserved_goes,
+        import_goes,
+        sealed_goes,
+        exchange_goes,
+    ] {
         go.send(()).unwrap();
     }
-    let (relay, reserved, import, exchange) = tokio::join!(relay, reserved, import, exchange);
+    let (relay, reserved, import, sealed, exchange) =
+        tokio::join!(relay, reserved, import, sealed, exchange);
     let outcomes = [relay.map(drop), reserved.map(drop)]
         .into_iter()
-        .chain([import.1, exchange.1].map(|reply| match reply {
+        .chain([import.1, sealed.1, exchange.1].map(|reply| match reply {
             Reply::Completed { .. } => Ok(()),
             Reply::Reported { outcome, .. } => Err(outcome),
         }))
@@ -640,8 +816,8 @@ async fn withdrawn_meanwhile() {
     });
     assert_eq!(
         outcomes,
-        vec![refused; 4],
-        "a relay, a relay with its uses reserved, an import and an exchange"
+        vec![refused; 5],
+        "a relay, a relay with its uses reserved, an import, one sealed before and an exchange"
     );
     assert_eq!(b.remaining(passed).await, Some(8), "no use moved");
     for party in [person, b, d] {

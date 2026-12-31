@@ -161,6 +161,33 @@ impl Secret {
     }
 }
 
+/// The arguments of a use in which the custodian judges a webhook signed with `key`.
+pub fn judging(secret: &Secret, key: &[u8]) -> String {
+    let now = rtk_env::SystemClock.now();
+    let sent = now.as_millis() / 1000;
+    let body = br#"{"built":true}"#;
+    let signed = [format!("event-1.{sent}.").as_bytes(), body].concat();
+    let signature = data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(key, &signed));
+    let mut request = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request);
+    json!({
+        "space": secret.space,
+        "request": rtk_types::RequestId::from_bytes(request),
+        "handle": secret.handle,
+        "use_name": "bound:webhook-verify:verify",
+        "args": {
+            "parameters": {
+                "msg_id": "event-1",
+                "timestamp": sent,
+                "signature": format!("v1,{signature}"),
+            },
+            "content_base64": data_encoding::BASE64.encode(body),
+        },
+        "deadline": now.saturating_add(rtk_types::DurationMs::from_mins(5)),
+    })
+    .to_string()
+}
+
 /// The operator of an installed service.
 pub trait Operator {
     /// `rtk --json --service endpoint` with `arguments`, under the operator's account.
@@ -354,34 +381,7 @@ pub trait Operator {
     }
     /// Have the custodian judge a webhook signed with `key`.
     fn judge(&self, secret: &Secret, key: &[u8]) -> Value {
-        let now = rtk_env::SystemClock.now();
-        let sent = now.as_millis() / 1000;
-        let body = br#"{"built":true}"#;
-        let signed = [format!("event-1.{sent}.").as_bytes(), body].concat();
-        let signature = data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(key, &signed));
-        let mut request = [0; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request);
-        self.endpoint(&[
-            "secret",
-            "use",
-            "--args",
-            &json!({
-                "space": secret.space,
-                "request": rtk_types::RequestId::from_bytes(request),
-                "handle": secret.handle,
-                "use_name": "bound:webhook-verify:verify",
-                "args": {
-                    "parameters": {
-                        "msg_id": "event-1",
-                        "timestamp": sent,
-                        "signature": format!("v1,{signature}"),
-                    },
-                    "content_base64": data_encoding::BASE64.encode(body),
-                },
-                "deadline": now.saturating_add(rtk_types::DurationMs::from_mins(5)),
-            })
-            .to_string(),
-        ])
+        self.endpoint(&["secret", "use", "--args", &judging(secret, key)])
     }
     /// The service uses the secret: it tells what was signed with it from what was not.
     fn uses(&self, secret: &Secret) {

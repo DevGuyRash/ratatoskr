@@ -430,10 +430,22 @@ impl Endpoint {
         space: SpaceId,
     ) -> Result<Vec<rtk_custodian::follow::Moved>> {
         self.run(move |ctx| {
-            Ok(moves(ctx.tx, space)?
-                .into_iter()
-                .map_while(|step| step.proof)
-                .collect())
+            let shown = |space| -> Result<(usize, Vec<_>)> {
+                let taken = moves(ctx.tx, space)?;
+                let count = taken.len();
+                let shown = taken.into_iter().map_while(|step| step.proof);
+                Ok((count, shown.collect()))
+            };
+            // One that was opened in another's place: the way of that one, and then the opening.
+            if let Some((source, opening)) = fresh::opened(ctx, space)? {
+                let (count, mut steps) = shown(source)?;
+                if steps.len() != count {
+                    return Ok(Vec::new());
+                }
+                steps.push(opening);
+                return Ok(steps);
+            }
+            Ok(shown(space)?.1)
         })
         .await
     }
@@ -626,8 +638,9 @@ impl Endpoint {
                     .clone(),
                 previous,
                 successor: proposal.successor,
-                proof: crate::custody_evidence::take_page(ctx, space)?
-                    .map(|page| page.shown(proposal.clone(), policy, decision, installed.clone())),
+                proof: crate::custody_evidence::take_page(ctx, space)?.map(|page| {
+                    page.shown(proposal.clone(), policy, decision, installed.clone(), None)
+                }),
                 installed,
             });
             crate::evidence::install_appointment(

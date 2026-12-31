@@ -2,7 +2,7 @@
 
 The `rtkd` executable uses this crate to supervise process roles, classify platform guarantees, serve the local API and connect requests to endpoint operations (PRD §§5.1, 7.11, 12, 17.5 and 20.1). See [operation dispatch](src/ops/README.md) for the caller and response contracts.
 
-`platform::PLATFORM_TABLE` is the only class construction table. `platform::probe_host(&SandboxLauncher)` runs isolated syscall probes and the complete construction, observes container markers, cgroups, the root filesystem and PID 1, and checks writable cgroup delegation files without changing them. Overlay/VirtioFS roots and a PID 1 other than init/systemd conservatively select the container row; deployments with other container layouts must declare `InstallType::Container`. A probe result describes support; it never labels an ordinary same-user process X2. `classify(&HostProbe, ClassContext)` accepts a private receipt borrowed from a live `SandboxChild` to report X2/D1, and SC-2 for the Linux user-install construction. Linux system SC-2 additionally needs `ServiceSeparation::observe` over an authenticated IPC stream and the dedicated `rtk-custodian` account's private key-store directory; `custody::ServicePeer` adds the installation, conformance and KT checks below. Generated service units alone do not earn a class. Containers override the local-install row; nested X2 may succeed but a separate-container custodian is not built here. macOS, Windows and FreeBSD local constructions return `capability-absent`. Remote use-API custody and separate-device controller placement are explicitly declared deployment inputs, never attestation. Every class has basis `declared`; no vendor-root attestation implementation exists.
+`platform::PLATFORM_TABLE` is the only class construction table. `platform::probe_host(&SandboxLauncher)` runs isolated syscall probes and the complete construction, observes container markers, cgroups, the root filesystem and PID 1, and checks writable cgroup delegation files without changing them. Overlay/VirtioFS roots and a PID 1 other than init/systemd conservatively select the container row; deployments with other container layouts must declare `InstallType::Container`. A probe result describes support; it never labels an ordinary same-user process X2. `classify(&HostProbe, ClassContext)` accepts a private receipt borrowed from a live `SandboxChild` to report X2/D1, and SC-2 for the Linux user-install construction. Linux system SC-2 additionally needs `ServiceSeparation::observe` over an authenticated IPC stream and the dedicated `rtk-custodian` account's private key-store directory; `custody::ServicePeer` adds the installation, conformance and KT checks below. Generated service units alone do not earn a class. Containers override the local-install row; the [container section](#containers) says what separate containers earn. macOS, Windows and FreeBSD local constructions return `capability-absent`. Remote use-API custody and separate-device controller placement are explicitly declared deployment inputs, never attestation. Every class has basis `declared`; no vendor-root attestation implementation exists.
 
 `SandboxLauncher::launch(request, connected_gate)` re-executes the caller-selected signed daemon binary. That binary must call `sandbox::reexec_entry()` as its first statement in synchronous `main`, and exit on `Some(code)` before constructing Tokio. The first stage captures the outer UID/GID, unshares user/mount/PID/network namespaces plus an IPC namespace (so System V and POSIX message queues cannot reach host peers), writes the maps, and starts a second re-exec as PID 1. PID 1 makes mounts private, brings up loopback through the documented `/usr/bin/ip` helper, builds a tmpfs root exposing read-only system runtime files and `/program`, mounts a PID-scoped `/proc`, pivots away from and detaches the host root, installs Landlock ABI V5 with a checked `FullyEnforced` result, then installs seccomp. Seccomp denies process inspection, namespace escape, host-reaching socket families, descriptor import, keyrings, io_uring and related bypasses; clone namespace flags and x32 aliases are covered. IPv4/IPv6 loopback remains usable inside the empty network namespace for Part B’s tool proxy; no veth or external route exists. Only the connected gate survives into the target as fd 0/1/2 (`RTK_GATE_FD=0`). No host key directory or custodian socket is mounted. The optional operator-approved workspace is the sole persistent writable tree. It must contain no daemon keys, identity state or sockets, including on mounted volumes. PID 1 binds the runtime and workspace trees recursively. Before detaching the old root, it skips mounts directly covered at the same mount point and pins each remaining nested mount by descriptor and mount ID. It refuses another host mount of the same device with an equal, ancestor or descendant root. Disjoint subvolumes can share a device. Nested runtime mounts become read-only and nested workspace mounts retain their write restrictions. `/tmp` belongs to the disposable tmpfs root. The gate, workspace contents and executable are trusted launcher inputs. Safe wrappers are `nix`, `rustix`, `landlock`, `seccompiler` and `std::process::Command`; no first-party unsafe fork, pre-exec hook or ioctl is used.
 
@@ -95,13 +95,44 @@ SC-2 holds while all of this is observed. When one ends, the next use of a secre
 - The image is unchanged, and the release signers' record for `linux-separate-container` names this build.
 - Key transparency carries the custodian's statement.
 
-Give the volume `custody` and its backups to no other container. The two sides can't see a third one that has it.
+Give the volume `custody` and its backups to no other container. Nothing in these containers can see another one that has it, and `daemon status` says so while SC-2 is in force. `podman ps --all --filter volume=ratatoskr_custody` (or `docker`) lists every container that has it: only `custodian` and the ended `volumes` may be there.
 
-Run your agents in the endpoint's container, from an image of yours that starts `FROM localhost/ratatoskr`, as the account `operator`. They are confined (X2) only if the runtime lets them make user namespaces, which Docker's default profile refuses; `rtk adapter status` then says so, and tools that need a contained secret don't start.
+**Your confirming device.** A secret is used only after you confirmed it on a device that no agent here reaches. Link one as in a system install: `rtk --service endpoint enroll --add-device` in the endpoint's container prints what `rtkd device join` on your device takes. Only the last step here is another one, because no service's container has root:
+
+```sh
+podman compose --file packaging/container/compose.yaml run --rm -T administrator device admit --service endpoint --code CODE
+```
+
+It reads your device's answer from its input. `administrator device revoke --service endpoint --device ID` takes the admission back.
+
+**Agents.** Give each agent that messages wake a container of its own. It is confined (X2) by that container: it has no network, and its only way out is the endpoint's local API.
+
+1. Make an image with your agent's program and an `agents.toml` that says what a wake starts:
+
+   ```dockerfile
+   FROM localhost/ratatoskr
+   RUN apt-get update && apt-get install --yes --no-install-recommends YOUR-AGENTS-PACKAGES
+   COPY agents.toml /etc/ratatoskr/agents.toml
+   ```
+
+   ```toml
+   [agent]
+   command = ["your-agent", "--its-options"]
+   workspace = "/workspace"
+   ```
+
+2. Build it as `localhost/ratatoskr-agents`, or name yours in `RATATOSKR_AGENT_IMAGE`.
+3. Start it with the others: `podman compose --file packaging/container/compose.yaml --profile agent up --detach`. `rtk adapter status` then shows wake tier D, and X2 after the first run.
+
+For a further agent, add `[agents.NAME]` to `agents.toml` and a copy of the service `agent` to a compose file of yours, with volumes of its own in the place of `workspace` and `agent-runs` and `--agent NAME` at the end of its command.
+
+Before each run the first process of that container looks at what the container really has. It starts nothing if there is a network, if the processes are shared with another container, or if one of the services' volumes is there; `rtk adapter status` then names the reason, and the wake waits. The agent runs as `operator` without privileges, in `/workspace`, and whatever it leaves running ends with the run. A host folder in the place of the volume `workspace` has to belong to user 1000.
+
+An agent that you run in any other way, in the endpoint's container or in one of your own with the volume `endpoint-socket`, gets SC-3 and no S2 secret, because it shares a volume with the custodian or nobody saw that it doesn't. Tools that need a contained secret (`rtk run`) start only if the runtime lets the endpoint's container make user namespaces, which Docker's default profile refuses.
 
 **Upgrade.** Build the next image from the present one, with `--build-arg BASE=localhost/ratatoskr`. It then refuses a release that is older than the one it holds or that the signers withdrew. Stop the containers, copy the volumes, and start them with the new image. To go back, use the old image with the copies: a store that a new version has changed doesn't open in an old one.
 
-**Backup.** With the containers stopped, copy the volumes `custody`, `endpoint`, `seeds` and `operator` together, and keep the copy as safe as the keys that are in it. The other volumes are made again at the next start.
+**Backup.** With the containers stopped, copy the volumes `custody`, `endpoint`, `seeds`, `operator` and `administered` together, and keep the copy as safe as the keys that are in it. The other volumes are made again at the next start. The key files open only beside the machine's name in `administered`, so don't run a copy beside the original.
 
 ## macOS system install
 
@@ -189,7 +220,7 @@ For a system install, finish steps 1 through 4 before the first `rtk secret put`
 
 If the service has no admission for this principal, the custodian needs the organization's signed device declaration and current log evidence under the administrator's `--broker SERVICE=FILE` and `--kt-trust SERVICE=FILE` settings. If neither is available, `capability-absent` tells you to link a device or repeat step 3 with the original answer and code. Repeat only for the device you still use to decide. A local admission cannot authorize sharing or a reveal.
 
-If you lose or replace the device, run `rtkd device revoke --service NAME --device ID` as administrator on this installation too. That clears the local admission before contacting the daemon. The custodian has no independent notice of a recovery or revocation made elsewhere. If the command is interrupted, retry it to finish revoking the device.
+If you lose or replace the device, run `rtkd device revoke --service NAME --device ID` as administrator on this installation too. That clears the local admission before contacting the daemon. A recovery or revocation made elsewhere reaches the custodian through the log: with `--broker` and `--kt-trust` installed it accepts a confirmation only with evidence, at most an hour old, that the device and its controllers still stand. For the first hour after the admission it does without, because the log may not list the device yet. Without those two files the custodian has nobody but the daemon to ask, and only this command ends the admission there. If the command is interrupted, retry it to finish revoking the device.
 
 `rtkd device confirm` then shows any proposal `rtk proposal get` printed and signs the person's decision for `rtk confirm`. Each is shown in the words of the library that checks the confirmation, and a decision nobody could be shown is refused when it is proposed. The person answers with a code the device makes after it shows the decision; whatever was pasted with the proposal is dropped. A reveal is made for a key the device generates, so it has its own step: `rtkd device reveal` prints the key for `rtk secret reveal`, confirms the proposal that prints, and shows the value there alone. With one controller key it also signs the statement the person's devices can object to for 72 hours, and `rtkd device reveal --finish` shows the value [after that](../../docs/operations.md#controller-decisions). `rtkd device sign` shows a controller statement given as JSON in words and signs it. It refuses the three that name their subject by an ID alone and says where each is decided: an answer to a request on its proposal (`rtkd device confirm`), a veto with `rtk controller object`, and a reveal with `rtkd device reveal`. An agent that enrolls by device code is approved with `rtk enroll --approve-device-code` instead. That state directory serves no agent: `rtkd run` refuses it.
 

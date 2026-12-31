@@ -367,7 +367,7 @@ impl Custodian {
             Ok(Some(answer)) => answer,
             Ok(None) => refused(Outcome::Malformed, None),
             Err(e) if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) => {
-                refused(e.outcome, None)
+                self.in_doubt(e, &call.passport.statement).await
             }
             Err(e) => {
                 tracing::debug!(outcome = %e.outcome, reason = e.reason, "secret use refused");
@@ -379,6 +379,31 @@ impl Custodian {
                 refused(e.outcome, ledger)
             }
         }
+    }
+
+    /// While the installed verifiers are out, an earlier write of this custodian waits for them,
+    /// and every use stops there. That is in doubt only for the use that the write is about. Any
+    /// other never began, and its caller hears so (P8).
+    async fn in_doubt(&self, error: Error, request: &UseRequest) -> UseAnswer {
+        if error.reason == crate::commit::AWAITING_VERIFIERS {
+            let durable = self.inner.durable.lock().await;
+            let never_began = match self.inner.store.head(false).await {
+                Ok(Some(head)) => durable.never_began(
+                    self.keys(),
+                    head,
+                    request,
+                    bound(request).map(|bound| bound.key),
+                ),
+                _ => Ok(false),
+            };
+            if matches!(never_began, Ok(true)) {
+                return UseAnswer {
+                    before_call: true,
+                    ..refused(Outcome::SecretBudgetUnreachable, None)
+                };
+            }
+        }
+        refused(error.outcome, None)
     }
 
     pub(crate) async fn record_denial(
@@ -474,7 +499,7 @@ impl Custodian {
         match Box::pin(self.use_inner(&mut call, true, None)).await {
             Ok(answer) => Ok(answer),
             Err(e) if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) => {
-                Ok(Some(refused(e.outcome, None)))
+                Ok(Some(self.in_doubt(e, &call.passport.statement).await))
             }
             Err(e) => {
                 let ledger = self

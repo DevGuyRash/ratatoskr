@@ -837,7 +837,14 @@ impl Custodian {
                             )?;
                             old
                         }
-                        Some(old) if policy == old.bundle.policy => old,
+                        Some(mut old) if policy == old.bundle.policy => {
+                            // Its creator gave it again in the space that took the old one's place,
+                            // which this custodian followed there ([`Self::follow`]).
+                            if old.space == facts.space && self.followed(&facts.space).is_some() {
+                                old.authority = payload.authority.clone().or(old.authority);
+                            }
+                            old
+                        }
                         // One custodian holds one share of a secret. Taking this for the one it
                         // holds would lose the uses this one carries.
                         Some(old) if policy.generation == old.bundle.policy.generation => {

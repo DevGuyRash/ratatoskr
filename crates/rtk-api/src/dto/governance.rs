@@ -73,7 +73,7 @@ pub struct ClassReport {
     pub basis: ClassBasis,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub unavailable: Vec<CapabilityId>,
-    /// Platform guidance for a user installation that cannot provide S2 custody.
+    /// Why this installation gives no S2 custody, or what its custodian class does not cover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s2_guidance: Option<String>,
     /// Why X2 confinement is unavailable for this endpoint, even if a separate tool can run confined.

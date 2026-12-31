@@ -170,6 +170,8 @@ fn container_image() {
     let accounts = "root:x:0:0::/:/usr/bin/bash\nowner:x:1000:1000::/:/usr/bin/bash\n";
     std::fs::write(at("etc/passwd"), accounts).unwrap();
     std::fs::write(at("etc/group"), "owner:x:1000:\n").unwrap();
+    // A base that was once started has a name, which everybody with the image would share.
+    std::fs::write(at("etc/machine-id"), "0123\n").unwrap();
     let mut live = first.clone();
     live.root = "/".into();
     assert_eq!(outcome(live.apply()), Outcome::Malformed);
@@ -195,6 +197,8 @@ fn container_image() {
     ] {
         assert!(!at(absent).exists(), "{absent}");
     }
+    let named = std::fs::read_link(at("etc/machine-id")).unwrap();
+    assert_eq!(named, Path::new("/etc/ratatoskr/administered/machine-id"));
     next.container = false;
     assert_eq!(outcome(next.apply()), Outcome::PolicyDenied);
 }

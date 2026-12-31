@@ -96,7 +96,10 @@ mod local {
         TokenRegistry,
     };
     use serde::{Deserialize, Serialize};
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use std::{collections::BTreeMap, io::Read, process::Stdio};
     use tokio::{
         io::AsyncWriteExt,
@@ -221,7 +224,12 @@ mod local {
         }
     }
 
-    pub(crate) const PLATFORM_LIMIT: usize = 4;
+    /// How many uses run side by side, each for another destination. A service that answers slowly
+    /// holds one of them for as long as [`RestartPolicy::call_timeout`].
+    pub(crate) const PLATFORM_LIMIT: usize = 16;
+    /// How many calls may wait for a role. The upkeep of many spaces asks many small questions at
+    /// once, and leaves room here for the user's own.
+    const WAITING_CALLS: usize = 64;
     // One extra stream exclusively for local lifecycle operations.
     const CUSTODY_STREAMS: usize = PLATFORM_LIMIT + 1;
     pub struct RoleContext {
@@ -346,7 +354,15 @@ mod local {
         context: rtk_env::log::Context,
         payload: Zeroizing<Vec<u8>>,
         reply: Reply,
+        /// Set by whichever comes first: the call goes out, or its caller stops waiting for that.
+        taken: Arc<AtomicBool>,
         _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    }
+    impl Call {
+        /// Whether the call may still go out.
+        fn take(&self) -> bool {
+            !self.taken.swap(true, Ordering::AcqRel)
+        }
     }
     type Destinations =
         Arc<std::sync::Mutex<BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Semaphore>>>>;
@@ -502,6 +518,7 @@ mod local {
                 }
                 let (reply, received) = oneshot::channel();
                 let full = || Error::refused(Outcome::Overloaded, "role request queue");
+                let taken = Arc::new(AtomicBool::new(false));
                 // One running and one waiting per destination, including the
                 // input channel and replies that still have to be drained.
                 let permit = if let Some(key) = destination {
@@ -524,6 +541,7 @@ mod local {
                     context: rtk_env::log::Context::current(),
                     payload,
                     reply,
+                    taken: taken.clone(),
                     _permit: permit,
                 };
                 if end {
@@ -537,6 +555,10 @@ mod local {
                     tokio::time::timeout(self.deadline, received)
                         .await
                         .map_err(|_| {
+                            // A call that still waits here never reaches the custodian (P8).
+                            if !taken.swap(true, Ordering::AcqRel) {
+                                return full();
+                            }
                             Error::refused(
                                 Outcome::OutcomeUnknown { reason: None },
                                 "role deadline",
@@ -546,6 +568,9 @@ mod local {
                     received.await
                 };
                 result.map_err(|_| {
+                    if !taken.swap(true, Ordering::AcqRel) {
+                        return Error::refused(Outcome::TargetUnavailable, "role not reached");
+                    }
                     Error::refused(
                         Outcome::OutcomeUnknown { reason: None },
                         "role disconnected",
@@ -639,8 +664,8 @@ mod local {
                 };
                 let (enabled, desired) = watch::channel(true);
                 let (publish, state) = watch::channel(RoleState::Starting);
-                let (calls, receiver) = mpsc::channel(8);
-                let (platforms, platform_rx) = mpsc::channel(8);
+                let (calls, receiver) = mpsc::channel(WAITING_CALLS);
+                let (platforms, platform_rx) = mpsc::channel(PLATFORM_LIMIT);
                 let (ends, end_rx) = mpsc::channel(8);
                 let guard = PeerRequired::new();
                 handles.insert(
@@ -982,6 +1007,9 @@ mod local {
         if idle.is_empty() {
             return std::future::pending().await;
         }
+        // A destination has one call running and one waiting. This many places keep a call that
+        // could run from standing behind others that cannot.
+        let places = idle.len() + 8;
         let mut busy = std::collections::BTreeSet::new();
         let mut waiting = std::collections::VecDeque::<([u8; 32], Call)>::new();
         let mut running = futures::stream::FuturesUnordered::new();
@@ -993,6 +1021,9 @@ mod local {
                 let Some((key, call)) = waiting.remove(index) else {
                     break;
                 };
+                if !call.take() {
+                    continue;
+                }
                 let Some(mut stream) = idle.pop() else { break };
                 busy.insert(key);
                 running.push(async move {
@@ -1016,7 +1047,7 @@ mod local {
                     busy.remove(&key);
                     idle.push(stream);
                 }
-                Some(item) = rx.recv(), if waiting.len() < 8 => waiting.push_back(item),
+                Some(item) = rx.recv(), if waiting.len() < places => waiting.push_back(item),
                 else => return std::future::pending().await,
             }
         }
@@ -1118,6 +1149,9 @@ mod local {
                     let mut active = None;
                     let application = async {
                         while let Some(call) = calls.recv().await {
+                            if !call.take() {
+                                continue;
+                            }
                             active = Some(call.reply);
                             call.context
                                 .scope(exchange(

@@ -2026,6 +2026,128 @@ async fn the_gate_learns_which_end_of_a_tool_follows_a_request_refused_unchecked
     session.tasks.shutdown().await;
 }
 
+#[cfg(feature = "remote-custodian")]
+struct AppointmentFixture {
+    signed: SignedSpace,
+    policy: rtk_broker::SpacePolicy,
+    first: rtk_crypto::SigningKey,
+    former: rtk_crypto::VerifyingKey,
+    successor: rtk_crypto::VerifyingKey,
+}
+#[cfg(feature = "remote-custodian")]
+impl AppointmentFixture {
+    fn new(former: &rtk_crypto::SigningKey, successor: &rtk_crypto::SigningKey) -> Self {
+        use rtk_proto::BrokerId;
+        let mut signed = SignedSpace::default();
+        use rtk_broker::succession::Plan;
+        let first =
+            rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+        signed
+            .members
+            .retain(|id, _| *id == device_of(1) || *id == device_of(2));
+        signed.members.get_mut(&device_of(1)).unwrap().key = first.verifying_key();
+        signed.anchored_by = device_of(2);
+        signed.grants.devices = signed.members.keys().copied().collect();
+        let mut policy = rtk_broker::SpacePolicy::new_private(principal(1));
+        policy.lock = rtk_identity::MembershipLock::Pair {
+            first: principal(1),
+            second: principal(2),
+        };
+        let plan = Plan {
+            origin: former.verifying_key(),
+            brokers: [BrokerId::from_key(&successor.verifying_key())].into(),
+            group: None,
+            pair: None,
+        };
+        signed.grants.succession = Some(plan.custody_commitment(&policy.lock).unwrap());
+        policy.succession = Some(plan);
+        policy.custody = Some(signed.head(space(), None).anchor);
+        Self {
+            signed,
+            policy,
+            first,
+            former: former.verifying_key(),
+            successor: successor.verifying_key(),
+        }
+    }
+    fn follow(
+        &self,
+        query: &rtk_proto::endpoint_feeds::FeedQuery,
+        now: rtk_types::Timestamp,
+        page: &rtk_crypto::SigningKey,
+        to: &rtk_crypto::SigningKey,
+        voters: &[u8],
+        fresh: Option<(rtk_types::SpaceId, [u8; 32], [u8; 32])>,
+    ) -> rtk_custodian::protocol::GateCall {
+        use rtk_broker::succession::{Appointment, Installed, Proposal};
+        use rtk_custodian::{follow::Moved, protocol::GateCall};
+        use rtk_proto::BrokerId;
+        let (destination, opening, hash) = fresh
+            .map_or((space(), None, None), |(id, binding, hash)| {
+                (id, Some(binding), Some(hash))
+            });
+        let Self {
+            signed,
+            policy,
+            first,
+            former,
+            successor,
+        } = self;
+        let devices = signed
+            .members
+            .iter()
+            .map(|(&id, member)| (id, (member.principal, member.key)))
+            .collect();
+        let mut head = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space()));
+        head.generation = rtk_types::Generation(1);
+        let mut proposal = Proposal {
+            selection: rtk_delivery::VoterSelection {
+                voters: [principal(1), principal(2)].into(),
+                attempt: 1,
+            },
+            space: space(),
+            previous: BrokerId::from_key(former),
+            successor: *successor,
+            authority: head,
+            evidence: head,
+            history: vec![[9; 32]; 9],
+        };
+        let mut decision = proposal.statement(policy, &devices).unwrap();
+        if let Some(hash) = hash {
+            decision.anchor.hash = hash;
+        }
+        proposal.successor = to.verifying_key();
+        let vote = |voter: &u8| {
+            rtk_proto::Signed::sign(
+                rtk_delivery::BindingVote {
+                    device: device_of(*voter),
+                    decision: decision.clone(),
+                    retirement: None,
+                },
+                if *voter == 1 { first } else { &DEVICE },
+            )
+            .unwrap()
+        };
+        GateCall::Follow {
+            space: destination,
+            moves: vec![Moved {
+                page: signed.snapshot(query.clone(), page, now),
+                grants: signed.grants.clone(),
+                proposal,
+                policy: policy.clone(),
+                installed: Signed::sign(Installed(decision.clone(), now, to.verifying_key()), to)
+                    .unwrap(),
+                decision: Appointment {
+                    votes: voters.iter().map(vote).collect(),
+                    statement: decision,
+                    continuity: None,
+                },
+                opening,
+            }],
+        }
+    }
+}
+
 /// §18.4, §7.11. A space's server is replaced by its members' votes. The custodian, which was set up
 /// with the former one, takes no word for that but the votes of those the former server's last page
 /// names. The secret is then used on the successor's word, and never again on the former one's, also
@@ -2034,11 +2156,9 @@ async fn the_gate_learns_which_end_of_a_tool_follows_a_request_refused_unchecked
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     use rtk_custodian::{
-        follow::Moved,
         protocol::{GateAnswer, GateCall},
         serve::answer_gate,
     };
-    use rtk_proto::BrokerId;
     let env = Env::new();
     let ca = rtk_testkit::TestCa::new();
     let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
@@ -2053,42 +2173,16 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
         || rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
     let (former, successor, stranger) = (server(), server(), server());
     custodian.pin_feed(former.verifying_key()).unwrap();
-    let mut signed = SignedSpace::default();
-    use rtk_broker::succession::{Appointment, Installed, Plan, Proposal};
-    let first =
-        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
-    signed
-        .members
-        .retain(|id, _| *id == device_of(1) || *id == device_of(2));
-    signed.members.get_mut(&device_of(1)).unwrap().key = first.verifying_key();
-    signed.anchored_by = device_of(2);
-    signed.grants.devices = signed.members.keys().copied().collect();
-    let devices = signed
-        .members
-        .iter()
-        .map(|(&id, member)| (id, (member.principal, member.key)))
-        .collect();
-    let mut policy = rtk_broker::SpacePolicy::new_private(principal(1));
-    policy.lock = rtk_identity::MembershipLock::Pair {
-        first: principal(1),
-        second: principal(2),
-    };
-    let plan = Plan {
-        origin: former.verifying_key(),
-        brokers: [BrokerId::from_key(&successor.verifying_key())].into(),
-        group: None,
-        pair: None,
-    };
-    signed.grants.succession = Some(plan.custody_commitment(&policy.lock).unwrap());
-    policy.succession = Some(plan);
-    policy.custody = Some(signed.head(space(), None).anchor);
+    let appointment = AppointmentFixture::new(&former, &successor);
     let handle = p.handle;
     let read = async |custodian: &Custodian, server: &rtk_crypto::SigningKey| {
         let GateAnswer::Feed(query) = answer_gate(custodian, GateCall::Feed { handle }).await
         else {
             panic!("the custodian asks for a page")
         };
-        let page = signed.page(handle, query.clone(), server, env.now());
+        let page = appointment
+            .signed
+            .page(handle, query.clone(), server, env.now());
         (answer_gate(custodian, page).await, query)
     };
     let (answer, query) = read(&custodian, &former).await;
@@ -2103,52 +2197,7 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     let refused = GateAnswer::Refused(Outcome::SignatureInvalid);
     assert_eq!(read(&custodian, &successor).await.0, refused);
     let moved = |page: &rtk_crypto::SigningKey, to: &rtk_crypto::SigningKey, voters: &[u8]| {
-        let mut head = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space()));
-        head.generation = rtk_types::Generation(1);
-        let mut proposal = Proposal {
-            selection: rtk_delivery::VoterSelection {
-                voters: [principal(1), principal(2)].into(),
-                attempt: 1,
-            },
-            space: space(),
-            previous: BrokerId::from_key(&former.verifying_key()),
-            successor: successor.verifying_key(),
-            authority: head,
-            evidence: head,
-            history: vec![[9; 32]; 9],
-        };
-        let decision = proposal.statement(&policy, &devices).unwrap();
-        proposal.successor = to.verifying_key();
-        let vote = |voter: &u8| {
-            rtk_proto::Signed::sign(
-                rtk_delivery::BindingVote {
-                    device: device_of(*voter),
-                    decision: decision.clone(),
-                    retirement: None,
-                },
-                if *voter == 1 { &first } else { &DEVICE },
-            )
-            .unwrap()
-        };
-        GateCall::Follow {
-            space: space(),
-            moves: vec![Moved {
-                page: signed.snapshot(query.clone(), page, env.now()),
-                grants: signed.grants.clone(),
-                proposal,
-                policy: policy.clone(),
-                installed: Signed::sign(
-                    Installed(decision.clone(), env.now(), to.verifying_key()),
-                    to,
-                )
-                .unwrap(),
-                decision: Appointment {
-                    votes: voters.iter().map(vote).collect(),
-                    statement: decision,
-                    continuity: None,
-                },
-            }],
-        }
+        appointment.follow(&query, env.now(), page, to, voters, None)
     };
     for (what, call) in [
         ("a surplus vote", moved(&former, &successor, &[1, 2, 2])),
@@ -2193,6 +2242,35 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
         answer_gate(&custodian, moved(&former, &stranger, &[1, 2])).await,
         GateAnswer::Refused(Outcome::Fenced)
     );
+    // Nor to a space that nobody opened, though a step already taken is not judged again.
+    let opening = random32();
+    let (elsewhere, hash) = rtk_delivery::opened_space(&opening).unwrap();
+    for generation in [1, 2] {
+        let GateCall::Follow { mut moves, .. } = moved(&former, &successor, &[3]) else {
+            unreachable!()
+        };
+        let mut decision = moves[0].decision.statement.clone();
+        decision.generation = rtk_types::Generation(generation);
+        decision.anchor.hash = hash;
+        let vote = rtk_delivery::BindingVote {
+            device: device_of(3),
+            decision,
+            retirement: None,
+        };
+        moves[0].decision.statement = vote.decision.clone();
+        moves[0].decision.votes = vec![rtk_proto::Signed::sign(vote, &DEVICE).unwrap()];
+        moves[0].opening = Some(opening);
+        let call = GateCall::Follow {
+            space: elsewhere,
+            moves,
+        };
+        assert_eq!(
+            answer_gate(&custodian, call).await,
+            GateAnswer::Refused(Outcome::Fenced),
+            "generation {generation}"
+        );
+    }
+    assert_eq!(read(&custodian, &successor).await.0, GateAnswer::Done);
     session.tasks.shutdown().await;
     drop(session);
     drop(custodian);
@@ -2202,6 +2280,78 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     custodian.pin_feed(former.verifying_key()).unwrap();
     assert_eq!(read(&custodian, &former).await.0, refused);
     assert_eq!(read(&custodian, &successor).await.0, GateAnswer::Done);
+}
+
+/// §18.4. The log of a space has no common end, and its members open it again as another one. The
+/// custodian holds what was given in the old one there, on the same votes, and nowhere else.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_follows_its_space_to_the_one_its_members_opened_in_its_place() {
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (policy, _) = pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &policy, value.as_bytes(), env.now()).await;
+    let server =
+        || rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    let (former, successor) = (server(), server());
+    custodian.pin_feed(former.verifying_key()).unwrap();
+    let appointment = AppointmentFixture::new(&former, &successor);
+    let handle = policy.handle;
+    let asked = async |custodian: &Custodian| {
+        let answer = answer_gate(custodian, GateCall::Feed { handle }).await;
+        let GateAnswer::Feed(query) = answer else {
+            panic!("the custodian asks for a page: {answer:?}")
+        };
+        query
+    };
+    let query = asked(&custodian).await;
+    assert_eq!(query.spaces, [space()]);
+    let opening = random32();
+    let (opened, hash) = rtk_delivery::opened_space(&opening).unwrap();
+    let (elsewhere, _) = rtk_delivery::opened_space(&random32()).unwrap();
+    let opens = |space_named, opening, voters: &[u8]| {
+        appointment.follow(
+            &query,
+            env.now(),
+            &former,
+            &successor,
+            voters,
+            Some((space_named, opening, hash)),
+        )
+    };
+    let refused = GateAnswer::Refused(Outcome::SignatureInvalid);
+    for (what, call) in [
+        ("one vote of two", opens(opened, opening, &[1])),
+        (
+            "a space the votes don't name",
+            opens(elsewhere, opening, &[1, 2]),
+        ),
+        ("another opening", opens(opened, random32(), &[1, 2])),
+    ] {
+        assert_eq!(answer_gate(&custodian, call).await, refused, "{what}");
+    }
+    assert_eq!(asked(&custodian).await.spaces, [space()]);
+    let follow = opens(opened, opening, &[1, 2]);
+    for _ in 0..2 {
+        let answer = answer_gate(&custodian, follow.clone()).await;
+        assert_eq!(answer, GateAnswer::Done);
+        assert_eq!(asked(&custodian).await.spaces, [opened]);
+    }
+    drop(custodian);
+    // It starts with the same first server as ever.
+    let custodian = Custodian::open(env.config()).await.unwrap();
+    custodian.pin_feed(former.verifying_key()).unwrap();
+    assert_eq!(asked(&custodian).await.spaces, [opened]);
 }
 
 /// A pass-through session at `fake` that may also reach `other`, without the credential.
@@ -5891,6 +6041,57 @@ async fn installed_verifier_recovers_the_exact_internal_call_once() {
     verifier_outage(true).await;
 }
 
+/// A key store that can stop answering for keys, as a locked keyring does.
+struct Locking {
+    keys: Arc<dyn rtk_crypto::KeyStore>,
+    locked: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Locking {
+    fn open(&self) -> Result<&dyn rtk_crypto::KeyStore, rtk_crypto::KeyStoreError> {
+        if self.locked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("locked").into());
+        }
+        Ok(self.keys.as_ref())
+    }
+}
+impl rtk_crypto::KeyStore for Locking {
+    fn signing_key(
+        &self,
+        name: &str,
+    ) -> Result<Option<rtk_crypto::SigningKey>, rtk_crypto::KeyStoreError> {
+        self.open()?.signing_key(name)
+    }
+    fn agreement_key(
+        &self,
+        name: &str,
+    ) -> Result<Option<rtk_crypto::X25519Secret>, rtk_crypto::KeyStoreError> {
+        self.open()?.agreement_key(name)
+    }
+    fn put_signing_key(
+        &self,
+        name: &str,
+        key: &rtk_crypto::SigningKey,
+    ) -> Result<(), rtk_crypto::KeyStoreError> {
+        self.open()?.put_signing_key(name, key)
+    }
+    fn put_agreement_key(
+        &self,
+        name: &str,
+        key: &rtk_crypto::X25519Secret,
+    ) -> Result<(), rtk_crypto::KeyStoreError> {
+        self.open()?.put_agreement_key(name, key)
+    }
+    fn remove(&self, name: &str) -> Result<bool, rtk_crypto::KeyStoreError> {
+        self.open()?.remove(name)
+    }
+    fn state_counter(&self) -> u64 {
+        self.keys.state_counter()
+    }
+    fn advance_state_counter(&self) -> Result<u64, rtk_crypto::KeyStoreError> {
+        self.keys.advance_state_counter()
+    }
+}
+
 async fn verifier_outage(installed: bool) {
     use rtk_custodian::verifier::{
         AuthorizeRequest, AuthorizeVote, VerifierConfig, VerifierEndpoint,
@@ -5947,8 +6148,13 @@ async fn verifier_outage(installed: bool) {
         threshold: 1,
         bootstrap: true,
     };
+    let locked = Arc::new(AtomicBool::new(false));
     let make_config = || {
         let mut config = env.config();
+        config.key_store = Arc::new(Locking {
+            keys: config.key_store.clone(),
+            locked: locked.clone(),
+        });
         let net = network(&ca, &[&fake.origin], env.clock.clone());
         let tls = rtk_net::tls::ClientTls::new(net.roots, None, None, net.clock).unwrap();
         config.verifier = Some(if installed {
@@ -6043,6 +6249,15 @@ async fn verifier_outage(installed: bool) {
             refusal(&c.use_secret(call.clone()).await),
             Outcome::OutcomeUnknown { .. }
         ));
+        // Another use finds the first one's write still waiting. It began nothing, and says so.
+        let mut other = call.clone();
+        let mut statement = other.passport.statement.clone();
+        statement.nonce = random32();
+        other.passport = Signed::sign(statement, &cell.key).unwrap();
+        let never_began = c.use_secret(other).await;
+        assert_eq!(refusal(&never_began), Outcome::SecretBudgetUnreachable);
+        assert!(never_began.before_call);
+        assert!(!never_began.in_doubt());
         drop(c);
         offline.store(false, Ordering::SeqCst);
         let reopened = Custodian::open(make_config()).await.unwrap();
@@ -6070,6 +6285,48 @@ async fn verifier_outage(installed: bool) {
                 .budget_remaining(),
             Some(0)
         );
+
+        // A new custodian key waits for the verifiers as well. They answer again while the key
+        // store does not: that passes, and stops the custodian for no longer than it lasts.
+        let desk =
+            rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+        let device = rtk_types::DeviceId::from_bytes([9; 16]);
+        reopened
+            .provision_device(creator.principal, device, desk.verifying_key(), &[])
+            .await
+            .unwrap();
+        let old = reopened.identity().custodian_key;
+        let new = reopened.next_key().await.unwrap();
+        let certify = |custodian_key| {
+            Signed::sign(
+                rtk_proto::CustodianKeyCertificate {
+                    device,
+                    custodian_key,
+                    custodian_class: rtk_types::CustodianClass::Sc1,
+                    issued_at: env.now(),
+                },
+                &desk,
+            )
+            .unwrap()
+        };
+        let rotation = rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
+            old: certify(old),
+            new: certify(new),
+            device_key: desk.verifying_key(),
+        };
+        offline.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            reopened.rotate_key(&rotation).await.unwrap_err().outcome,
+            Outcome::OutcomeUnknown { .. }
+        ));
+        offline.store(false, Ordering::SeqCst);
+        locked.store(true, Ordering::SeqCst);
+        assert!(reopened.explain(p.handle).await.is_err());
+        assert_eq!(reopened.halted().await, None);
+        locked.store(false, Ordering::SeqCst);
+        reopened.explain(p.handle).await.unwrap();
+        assert_eq!(reopened.identity().custodian_key, new);
         return;
     }
     assert_eq!(refusal(&answer), Outcome::SecretBudgetUnreachable);

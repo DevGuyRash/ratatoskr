@@ -5,6 +5,10 @@
 #
 # SC-2 needs all of what is here: two accounts, two process namespaces, and the volume `custody` in
 # no container but the custodian's. The two sides check it on every call, and say what is missing.
+# They can't see a further container that has that volume: give it to none.
+#
+# An agent that messages wake has a container of its own too (X2), from an image of yours; the guide
+# is crates/rtkd-core/README.md, "Containers". Start it with `--profile agent up --detach`.
 name: ratatoskr
 
 x-service: &service
@@ -32,6 +36,7 @@ services:
       - endpoint-socket:/run/rtk-endpoint
       - custodian-seeds:/run/rtk-seeds/endpoint-custodian
       - endpoint-seeds:/run/rtk-seeds/endpoint
+      - administered:/etc/ratatoskr/administered
 
   custodian:
     <<: *service
@@ -45,6 +50,7 @@ services:
       - custody:/var/lib/rtk-custodian
       - custodian-socket:/run/rtk-custodian
       - custodian-seeds:/run/rtk-seeds/endpoint-custodian:ro
+      - administered:/etc/ratatoskr/administered:ro
 
   endpoint:
     <<: *service
@@ -62,6 +68,44 @@ services:
       - endpoint-socket:/run/rtk-endpoint
       - endpoint-seeds:/run/rtk-seeds/endpoint:ro
       - operator:/etc/ratatoskr/operator:ro
+      - administered:/etc/ratatoskr/administered:ro
+
+  # What only you decide, and no agent: `run --rm administrator device admit …` lets the device in that
+  # you confirm on, and `device revoke` puts it out. It ends with the command, and it has no network
+  # and not the custodian's keys.
+  administrator:
+    <<: *service
+    profiles: [administrator]
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    network_mode: none
+    volumes:
+      - seeds:/etc/ratatoskr/credentials:ro
+      - operator:/etc/ratatoskr/operator:ro
+      - custodian-socket:/run/rtk-custodian
+      - endpoint-socket:/run/rtk-endpoint
+      - administered:/etc/ratatoskr/administered
+
+  # One agent, whose only way out is the endpoint's socket: no network, and no other volume of the
+  # services. Its first process is root, with nothing but the right to start the agent under another
+  # account and to end it. For a further agent copy this service, give the copy volumes of its own in
+  # the place of `workspace` and `agent-runs`, and add `--agent NAME` to its command.
+  agent:
+    <<: *service
+    image: ${RATATOSKR_AGENT_IMAGE:-localhost/ratatoskr-agents}
+    profiles: [agent]
+    command: [agent-starter]
+    user: "0:0"
+    cap_add: [SETUID, SETGID, KILL]
+    network_mode: none
+    restart: unless-stopped
+    depends_on:
+      endpoint:
+        condition: service_started
+    volumes:
+      - endpoint-socket:/run/rtk-endpoint:ro
+      - agent-runs:/var/lib/rtk-agents
+      - workspace:/workspace
 
 volumes:
   seeds:
@@ -72,3 +116,6 @@ volumes:
   endpoint-socket:
   custodian-seeds:
   endpoint-seeds:
+  administered:
+  agent-runs:
+  workspace:

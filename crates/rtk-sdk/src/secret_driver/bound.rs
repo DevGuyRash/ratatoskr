@@ -185,6 +185,62 @@ pub async fn approved(
     Ok(ready)
 }
 
+/// Requests that a person was asked to approve and nobody claimed yet, by what they are for and
+/// their identity. A cancelled run and a restarted daemon leave them behind, and the same run finds
+/// the answer there.
+const ASKED: &str = "secret-approval-asked";
+
+fn asked_key(purpose: &[u8; 32], request: RequestId) -> [u8; 48] {
+    let mut key = [0; 48];
+    key[..32].copy_from_slice(purpose);
+    key[32..].copy_from_slice(request.as_bytes());
+    key
+}
+
+/// Keep `request` for whoever asks for the same `purpose` again before its deadline.
+pub async fn keep_asked(
+    endpoint: &Endpoint,
+    purpose: [u8; 32],
+    request: RequestId,
+    deadline: Timestamp,
+) -> Result<()> {
+    endpoint
+        .run(move |ctx| {
+            ctx.tx
+                .put(ASKED, &asked_key(&purpose, request), &(request, deadline))
+        })
+        .await
+}
+
+/// `request` is about to be claimed: it serves this once.
+pub async fn forget_asked(
+    endpoint: &Endpoint,
+    purpose: [u8; 32],
+    request: RequestId,
+) -> Result<()> {
+    endpoint
+        .run(move |ctx| ctx.tx.delete(ASKED, &asked_key(&purpose, request)))
+        .await
+}
+
+/// The requests kept for `purpose`. Those past their deadline go, whatever they were for.
+pub async fn asked(endpoint: &Endpoint, purpose: [u8; 32]) -> Result<Vec<(RequestId, Timestamp)>> {
+    endpoint
+        .run(move |ctx| {
+            let now = ctx.now;
+            let mut kept = Vec::new();
+            for (key, (request, deadline)) in ctx.tx.scan::<(RequestId, Timestamp)>(ASKED, &[])? {
+                if deadline <= now {
+                    ctx.tx.delete(ASKED, &key)?;
+                } else if key.starts_with(&purpose) {
+                    kept.push((request, deadline));
+                }
+            }
+            Ok(kept)
+        })
+        .await
+}
+
 /// Whether every use in `space` needs an approval of its own (§6.9), and with it a request of its own.
 pub async fn asks_approval(endpoint: &Endpoint, space: SpaceId) -> Result<bool> {
     endpoint

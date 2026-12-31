@@ -249,7 +249,10 @@ impl Endpoint {
                     .and_then(|a| a.last().copied()),
             )
         } else {
-            let answer = system.perform(UseEffect::Internal).await?;
+            let answer = system
+                .perform(UseEffect::Internal)
+                .await
+                .map_err(|error| system.stopped(error))?;
             match answer.result {
                 UseResult::Done { output, .. } => (output.to_vec(), None),
                 UseResult::Refused(outcome) => return Err(outcome.into()),
@@ -313,6 +316,10 @@ impl<G: Gate + Send> Use<'_, G> {
         let answer = self.invoke(effect, &key, attestation).await;
         let _ = self.gate.ask(GateCall::DestroyCell { cell }).await;
         let answer = answer?;
+        if answer.before_call {
+            // The custodian began nothing, whatever becomes of its record of the refusal.
+            self.attempted.store(false, Ordering::Release);
+        }
         if let Some(ledger) = &answer.ledger {
             let id = queue_ledger(self.endpoint, self.delivery.space(), ledger)
                 .await
@@ -412,8 +419,24 @@ impl<G: Gate + Send> Use<'_, G> {
         match self.gate.ask(GateCall::Use(Box::new(call))).await {
             Ok(GateAnswer::Use(answer)) => Ok(answer),
             Ok(GateAnswer::Refused(outcome)) => Err(outcome.into()),
+            Err(error) if error.outcome() == Outcome::Overloaded => {
+                // No place in the queue to the custodian: the call never left this process.
+                self.attempted.store(false, Ordering::Release);
+                Err(error)
+            }
             _ => Err(unknown()),
         }
+    }
+
+    /// Why a use did not happen. A step before it may have ended unknown, such as the registration
+    /// of its cell. The use itself then certainly did not begin (P8).
+    fn stopped(&self, error: SdkError) -> SdkError {
+        if !self.attempted.load(Ordering::Acquire)
+            && matches!(error.outcome(), Outcome::OutcomeUnknown { .. })
+        {
+            return Outcome::TargetUnavailable.into();
+        }
+        error
     }
 }
 
@@ -457,7 +480,7 @@ impl<G: Gate + Send> ExternalSystem for Use<'_, G> {
                 }
                 UseResult::Refused(outcome) => outcome,
             },
-            Err(error) => error.outcome(),
+            Err(error) => self.stopped(error).outcome(),
         };
         match outcome {
             Outcome::OutcomeUnknown { .. } => CallResult::Ambiguous(response(Vec::new())),
