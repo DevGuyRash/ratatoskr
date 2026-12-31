@@ -1815,6 +1815,144 @@ async fn twin_gated_reads_release_only_matching_fields_and_are_uncharged() {
     );
 }
 
+/// Appendix G from one end to the other, at one destination and on one key: the exchanged pair, a
+/// hundred reads at ten a minute, forty-eight probes of the declared predicate and the
+/// forty-ninth that is never sent, then a fresh pair in place of the first.
+#[tokio::test]
+async fn appendix_g_runs_from_the_exchanged_pair_to_its_replacement() {
+    let world = World::start(true).await;
+    let read_name = "bound:acme-http:get_order";
+    let (mut primary, mut twin, _, mut spec) = pair_request(&world);
+    primary.uses[0].rate = Some(rtk_secrets::budget::Rate {
+        count: 10,
+        per: rtk_types::DurationMs::from_mins(1),
+    });
+    primary.uses.push(predicate(world.fake.destination()));
+    let put = async |primary: &UsePolicy, spec: &ExchangeSpec| {
+        let now = world.env.now();
+        let request = world
+            .creator
+            .request(primary, IngestOrigin::Exchange, world.key(), 0, now);
+        let answer = world
+            .custodian
+            .exchange(&world.creator.context(), request, spec.clone())
+            .await;
+        world
+            .custodian
+            .accept(sealed(answer), world.creator.facts(IngestOrigin::Exchange))
+            .await
+            .unwrap();
+    };
+    put(&primary, &spec).await;
+    let handle = primary.handle;
+    let shown = async || world.custodian.explain(handle).await.unwrap();
+    let first = shown().await;
+    assert_eq!((first.cap, first.spent_bits), (48, 0.0));
+
+    // The agent's one cell holds no veiled value, so nothing but the probes is ever charged.
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let ask = async |policy: &UsePolicy, name: &str, parameter: (&str, &str)| {
+        let call = cell.call(
+            &world.creator,
+            policy,
+            name,
+            &params(&[(parameter.0, text(parameter.1))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        );
+        world.custodian.use_secret(call).await
+    };
+    for minute in 0..10 {
+        if minute > 0 {
+            world
+                .env
+                .clock
+                .advance(rtk_types::DurationMs::from_secs(61));
+        }
+        for n in 0..10 {
+            let order = format!("o{}", 10 * minute + n);
+            let answer = ask(&primary, read_name, ("order", &order)).await;
+            assert_eq!(
+                json_of(&done(&answer)),
+                json!({"id": order, "status": "paid", "total_cents": 4200})
+            );
+        }
+        refusal(&ask(&primary, read_name, ("order", "one-too-many")).await);
+    }
+    let reads: Vec<_> = world
+        .fake
+        .seen()
+        .into_iter()
+        .filter(|seen| seen.path.starts_with("/v1/orders/"))
+        .collect();
+    assert_eq!(reads.len(), 200, "each of the hundred under both keys");
+    assert!(reads.iter().all(|read| !read.path.contains("one-too-many")));
+    assert_eq!(shown().await.spent_bits, 0.0);
+    let (mut recorded, mut after) = (0, 0);
+    loop {
+        let page = world.custodian.ledger(primary.handle, after).await.unwrap();
+        let Some(last) = page.last() else { break };
+        after = last.statement.seq + 1;
+        recorded += page
+            .iter()
+            .filter(|entry| {
+                entry.statement.event == LedgerEvent::Use
+                    && entry.statement.use_name == read_name
+                    && entry.statement.outcome.is_none()
+            })
+            .count();
+    }
+    assert_eq!(recorded, 100);
+
+    let probe_name = "bound:acme-http:verify_key_prefix";
+    for k in 1..=48u32 {
+        let answer = ask(&primary, probe_name, ("prefix", &format!("{k:02x}"))).await;
+        done(&answer);
+        assert_eq!(shown().await.spent_bits, f64::from(k));
+        assert_eq!(probes(&world.fake), k as usize);
+    }
+    let answer = ask(&primary, probe_name, ("prefix", "31")).await;
+    assert_eq!(refusal(&answer), Outcome::SecretBudgetExhausted);
+    assert_eq!(probes(&world.fake), 48, "the destination never sees it");
+    assert_eq!(shown().await.spent_bits, 48.0);
+
+    // The issuer mints a fresh pair: a budget of its own, and the first key stays in the sum.
+    let now = world.env.now();
+    world.acme.lock().unwrap().issued = [0, 1]
+        .map(|n| format!("acme_{n}{}", data_encoding::HEXLOWER.encode(&random16())))
+        .to_vec();
+    for policy in [&mut primary, &mut twin] {
+        policy.generation = Generation(2);
+        policy.lineage = rtk_types::LineageId::from_bytes(random16());
+    }
+    twin.expires = now.saturating_add(rtk_types::DurationMs::from_mins(10));
+    primary.uses[0].twin = Some(rtk_custodian::ingest::version_id(
+        twin.handle,
+        twin.generation,
+    ));
+    twin.uses[0].twin = Some(rtk_custodian::ingest::version_id(
+        primary.handle,
+        primary.generation,
+    ));
+    spec.ext_key = ExtKey(random32());
+    spec.attempt_id = AttemptId::from_bytes(random16());
+    spec.twin.as_mut().unwrap().request =
+        world
+            .creator
+            .request(&twin, IngestOrigin::Exchange, world.key(), 0, now);
+    put(&primary, &spec).await;
+    let second = shown().await;
+    assert_eq!((second.cap, second.spent_bits), (48, 0.0));
+    let labels = second.handle.labels().join("\n");
+    assert!(
+        labels.contains("(v2), independent; previous key unevidenced")
+            && labels.contains("2^−80 + 2^−128"),
+        "{labels}"
+    );
+    done(&ask(&primary, read_name, ("order", "o1")).await);
+}
+
 /// R10-2 (§7.11 scrubbing and fixed schema refusal): both twin executions scan their own
 /// credential, including raw fields discarded by projection. Either or both schema rejections
 /// remain `failed`, with either execution's echo in the signed use record. Successful pairs

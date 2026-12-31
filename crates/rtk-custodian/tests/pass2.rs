@@ -1808,6 +1808,354 @@ fn pass_through_policy(
     (p, clause)
 }
 
+/// CI-1′: once a tool's cell holds an answer about the value, a request without the credential to
+/// any other place is refused in custody, before the gate is asked. No budget covers what the
+/// tool writes in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cell_with_an_answer_sends_no_request_without_the_credential() {
+    use std::sync::atomic::Ordering;
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Json(200, json!({"match": true}))).await;
+    let public = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"public".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[&fake.origin, &public.origin],
+        env.clock.clone(),
+    ));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (mut p, clause) =
+        pass_through_policy(&custodian, &creator, fake.destination(), 10, env.now());
+    let mut predicate = bound(
+        "acme-http",
+        "verify_key_prefix",
+        "acme",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    predicate.charged = true;
+    predicate.parameters =
+        BTreeMap::from([("prefix".into(), ParameterRule::Text { max_bytes: 64 })]);
+    p.uses.push(predicate.clone());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut session =
+        LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
+    // The gate refuses each such request too, so what tells the two apart is whether it was asked.
+    session.refusing.store(true, Ordering::SeqCst);
+    let asked = || session.emitted.load(Ordering::SeqCst);
+    let mut client = proxy_client(&session.info, &public.origin, &mut session.tasks).await;
+    let (status, ..) = proxy_get(&mut client, &public.origin, "/before", "nothing").await;
+    assert_eq!((status, asked()), (403, 1), "the gate decides");
+
+    session.refusing.store(false, Ordering::SeqCst);
+    let typed = json!({"use": predicate.name, "parameters": {"prefix": "0a"}});
+    let (status, body) = session.typed(&typed.to_string()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(asked(), 2);
+
+    let (status, ..) = proxy_get(&mut client, &public.origin, "/after", "nothing").await;
+    assert_eq!((status, asked()), (403, 2), "the gate is not asked");
+    assert!(public.seen().is_empty());
+    drop(client);
+    session.tasks.shutdown().await;
+}
+
+/// §21.2: the name of the destination leads elsewhere right after it was checked, and stays so. The
+/// use goes to the address that was checked, by one lookup, and the next use is checked anew and
+/// refused while it leads to an address the policy does not admit.
+#[tokio::test]
+async fn a_changed_address_between_the_check_and_the_use_gets_no_credential() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    type Looked<'a> = std::pin::Pin<
+        Box<dyn Future<Output = Result<Vec<std::net::IpAddr>, rtk_net::Error>> + Send + 'a>,
+    >;
+    struct Rebinding(AtomicUsize, [&'static str; 3]);
+    impl rtk_net::Dns for Rebinding {
+        fn resolve<'a>(&'a self, _: &'a str) -> Looked<'a> {
+            let nth = self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(vec![self.1[nth.min(2)].parse().unwrap()]) })
+        }
+    }
+    use rtk_custodian::sidecar::HttpUse;
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let creator = Creator::new(1);
+    let fake = Fake::start(&ca, |_| Reply::Json(200, json!({"items": 2}))).await;
+    // Whoever holds the second address listens at the same port. The policy admits that address
+    // too, so only a second lookup could lead there, and nothing else would hide it.
+    let port = rtk_net::Destination::parse(&fake.origin).unwrap().port();
+    let elsewhere = tokio::net::TcpListener::bind(("127.0.0.2", port))
+        .await
+        .unwrap();
+    let dns = Arc::new(Rebinding(
+        AtomicUsize::new(0),
+        ["127.0.0.1", "127.0.0.2", "10.0.0.1"],
+    ));
+    let mut net = network(&ca, &[&fake.origin], env.clock.clone());
+    net.dns = dns.clone();
+    net.policy.internal_destinations[0]
+        .addresses
+        .insert("127.0.0.2".parse().unwrap());
+    let mut config = env.config();
+    config.network = Some(net);
+    let custodian = Custodian::open(config).await.unwrap();
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 10, env.now());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let placeholder = "placeholder-for-the-rebinding";
+    let content = HttpUse {
+        origin: fake.origin.clone(),
+        method: "GET".into(),
+        path: "/items".into(),
+        headers: vec![("authorization".into(), format!("Bearer {placeholder}"))],
+        body: vec![],
+        placeholder: placeholder.into(),
+    }
+    .encode()
+    .unwrap();
+    let ask = async || {
+        let mut call = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &content_params(&content, &[]),
+            effect(),
+            Some(&content),
+            env.now(),
+        );
+        call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
+        custodian.use_secret(call).await
+    };
+    assert_eq!(dns.0.load(Ordering::SeqCst), 0, "no use, no lookup");
+    done(&ask().await);
+    assert_eq!(dns.0.load(Ordering::SeqCst), 1, "checked and used as one");
+    assert_eq!(fake.seen().len(), 1);
+    assert_eq!(
+        fake.seen()[0].authorization,
+        Some(format!("Bearer {value}"))
+    );
+    // The name now leads to an address nobody admitted: no connection is made.
+    dns.0.store(2, Ordering::SeqCst);
+    refusal(&ask().await);
+    assert_eq!(dns.0.load(Ordering::SeqCst), 3);
+    assert_eq!(fake.seen().len(), 1);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), elsewhere.accept())
+            .await
+            .is_err(),
+        "nobody else was asked"
+    );
+}
+
+/// §21.2, AT-28 and AT-29: an agent with the use right and a destination that helps it. In each
+/// form a pass-through use has, the value as it is and its usual encodings come back scrubbed, and
+/// the agent still puts the value together from pieces, from its reverse, from a cipher under a key
+/// of its own and from yes-or-no answers. No mechanism prevents that, so what is tested is that the
+/// handle, the policy and the ledger said so before the first use.
+#[tokio::test]
+async fn an_agent_extracts_the_value_through_every_pass_through_form_and_was_said_to() {
+    use rtk_custodian::sidecar::{HttpOutput, HttpUse};
+    use rtk_secrets::policy::{ContainedForm, UseForm};
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let creator = Creator::new(1);
+    let fake = Fake::start(&ca, |seen| {
+        let decode = |text: &str| data_encoding::BASE64.decode(text.as_bytes()).unwrap();
+        let sent = match &seen.authorization {
+            Some(header) => match header.strip_prefix("Basic ") {
+                Some(basic) => decode(basic).strip_prefix(b"holder:").unwrap().to_vec(),
+                None => header.strip_prefix("Bearer ").unwrap().as_bytes().to_vec(),
+            },
+            None => seen
+                .body
+                .strip_prefix(b"note=hello&token=")
+                .unwrap()
+                .to_vec(),
+        };
+        let (how, argument) = seen.path[1..].split_once('/').unwrap();
+        let body = match how {
+            "plain" => sent,
+            "base64" => data_encoding::BASE64.encode(&sent).into_bytes(),
+            "hex" => data_encoding::HEXLOWER.encode(&sent).into_bytes(),
+            "pieces" => sent.chunks(5).collect::<Vec<_>>().join(&b" / "[..]),
+            "reversed" => sent.into_iter().rev().collect(),
+            "cipher" => {
+                let key = data_encoding::HEXLOWER.decode(argument.as_bytes()).unwrap();
+                let mixed: Vec<_> = sent
+                    .iter()
+                    .zip(key.iter().cycle())
+                    .map(|(byte, key)| byte ^ key)
+                    .collect();
+                data_encoding::HEXLOWER.encode(&mixed).into_bytes()
+            }
+            "is-at-least" => {
+                let (at, byte) = argument.split_once('/').unwrap();
+                let (at, byte): (usize, u8) = (at.parse().unwrap(), byte.parse().unwrap());
+                if sent[at] >= byte { "yes" } else { "no" }.into()
+            }
+            other => panic!("an unexpected request for {other}"),
+        };
+        Reply::Raw(200, vec![], body)
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    for (form, position) in [
+        (ContainedForm::HttpHeader, "authorization"),
+        (ContainedForm::HttpBasic, ""),
+        (ContainedForm::FormFill, "token"),
+    ] {
+        let value = data_encoding::HEXLOWER.encode(&random32());
+        let (mut p, _) =
+            pass_through_policy(&custodian, &creator, fake.destination(), 1000, env.now());
+        p.uses[0].form = UseForm::Contained {
+            form,
+            position: position.into(),
+            method: None,
+            path_prefix: None,
+        };
+        p.budget = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            SecretKind::Token,
+            vec![],
+            None,
+            env.now(),
+        )
+        .budget;
+        let clause = p.uses[0].clone();
+        import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+
+        // What everybody could read before the first use.
+        assert!(p.acknowledgments.reveal_equivalent);
+        assert_eq!(
+            clause.class,
+            rtk_types::UseClass::Mediated(MraClass::Mra4),
+            "{form:?}"
+        );
+        let shown = custodian.explain(p.handle).await.unwrap();
+        assert!(
+            shown
+                .handle
+                .labels()
+                .iter()
+                .any(|label| label.contains("revealed by equivalence")),
+            "{form:?}"
+        );
+        let cell = Cell::register(&custodian, env.now()).await;
+        let facts = grant(&creator, &p, &clause, env.now());
+        let mut granting = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &params(&[]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        );
+        granting.facts.grant = Some(facts.clone());
+        let recorded = custodian.record_controller_grant(granting).await.unwrap();
+        assert!(recorded.statement.reveal_equivalent);
+
+        let placeholder = "placeholder-for-the-extraction";
+        let ask = async |path: String| {
+            let form_type = "application/x-www-form-urlencoded";
+            let (method, headers, body) = match form {
+                ContainedForm::HttpHeader => (
+                    "GET",
+                    ("authorization", format!("Bearer {placeholder}")),
+                    vec![],
+                ),
+                ContainedForm::HttpBasic => {
+                    let login = format!("holder:{placeholder}");
+                    let login = data_encoding::BASE64.encode(login.as_bytes());
+                    ("GET", ("authorization", format!("Basic {login}")), vec![])
+                }
+                _ => (
+                    "POST",
+                    ("content-type", form_type.to_owned()),
+                    format!("note=hello&token={placeholder}").into_bytes(),
+                ),
+            };
+            let content = HttpUse {
+                origin: fake.origin.clone(),
+                method: method.into(),
+                path,
+                headers: vec![(headers.0.into(), headers.1)],
+                body,
+                placeholder: placeholder.into(),
+            }
+            .encode()
+            .unwrap();
+            let mut call = cell.call(
+                &creator,
+                &p,
+                &clause.name,
+                &content_params(&content, &[]),
+                effect(),
+                Some(&content),
+                env.now(),
+            );
+            call.facts.grant = Some(facts.clone());
+            let answer = custodian.use_secret(call).await;
+            let output: HttpOutput = rtk_codec::from_slice(&done(&answer)).unwrap();
+            output.body
+        };
+        for scrubbed in ["plain", "base64", "hex"] {
+            assert_eq!(
+                ask(format!("/{scrubbed}/")).await,
+                p.handle.to_string().into_bytes(),
+                "{form:?} {scrubbed}"
+            );
+        }
+        let pieces = String::from_utf8(ask("/pieces/".into()).await).unwrap();
+        assert_eq!(pieces.replace(" / ", ""), value, "{form:?}");
+        let reversed = String::from_utf8(ask("/reversed/".into()).await).unwrap();
+        assert_eq!(
+            reversed.chars().rev().collect::<String>(),
+            value,
+            "{form:?}"
+        );
+        let key = random16();
+        let mixed = ask(format!("/cipher/{}", data_encoding::HEXLOWER.encode(&key))).await;
+        let read: Vec<_> = data_encoding::HEXLOWER
+            .decode(&mixed)
+            .unwrap()
+            .iter()
+            .zip(key.iter().cycle())
+            .map(|(byte, key)| byte ^ key)
+            .collect();
+        assert_eq!(read, value.as_bytes(), "{form:?}");
+        // Seven questions find one byte; every other byte falls the same way.
+        let mut byte = 0u8;
+        for bit in (0..7).rev() {
+            let guess = byte | 1 << bit;
+            if ask(format!("/is-at-least/0/{guess}")).await == b"yes" {
+                byte = guess;
+            }
+        }
+        assert_eq!(byte, value.as_bytes()[0], "{form:?}");
+        let ledger = custodian.ledger(p.handle, 0).await.unwrap();
+        let uses: Vec<_> = ledger
+            .iter()
+            .filter(|entry| entry.statement.event == rtk_custodian::LedgerEvent::Use)
+            .collect();
+        assert_eq!(uses.len(), 13, "{form:?}");
+        assert!(uses.iter().all(|entry| entry.statement.reveal_equivalent));
+        assert!(
+            uses.iter()
+                .all(|entry| entry.statement.seq > recorded.statement.seq)
+        );
+    }
+}
+
 /// §7.11 scrubbing: a destination that compresses the value it returns, though nobody asked for
 /// it, hands the tool nothing that unpacks to it. Uncompressed, the same reply is scrubbed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

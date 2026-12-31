@@ -344,6 +344,22 @@ async fn run_secret(backend: common::Backend) {
     );
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].handle.decode().unwrap().id(), handle);
+    // §21.2: what the program says of a value that was really used, its ledger and its diagram
+    // included, never holds the value.
+    let explained = fixture
+        .daemon
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Secret(handle),
+            diagram: true,
+        })
+        .await;
+    let said = serde_json::to_vec(&explained).unwrap();
+    assert!(scanner.scan(&said).is_empty());
+    let explained = completed(explained);
+    let trace = explained.secret.unwrap();
+    assert_eq!(trace.handle.decode().unwrap().id(), handle);
+    assert_eq!(trace.uses.len(), 1, "the use is in the explanation");
+    assert!(explained.mermaid.is_some());
     // The second use spends the slice's last unit. The third is refused by the custodian and
     // the run reports that exact outcome, not a generic failure (§7.11 partitioned budgets).
     let use_once = "printf 'CREDENTIAL=%s\\n' \"$CREDENTIAL\"; curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
@@ -413,6 +429,8 @@ async fn run_secret(backend: common::Backend) {
     checked(&scanner, fixture.daemon.state.path());
     checked(&scanner, fixture.second.path());
     checked(&scanner, fixture.env.dir.path());
+    // The diagnostic log of every program above.
+    checked(&scanner, &rtk_testkit::test_logs());
     checked(&metadata, &fixture.env.path("secret-broker"));
     if let Some(pg) = &fixture.env.pg {
         checked(&scanner, pg.cluster.primary().data_dir());

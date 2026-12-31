@@ -518,6 +518,44 @@ mod tests {
         }
     }
 
+    /// What a bound use asks of the daemon, for the endpoint in `state`.
+    fn context(state: &std::path::Path, runtime: EndpointRuntime) -> DispatchContext {
+        let pool = rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap());
+        DispatchContext {
+            endpoint: Some(Arc::new(runtime)),
+            config: crate::config::ConfigStore::open(
+                state.join("daemon.toml"),
+                Default::default(),
+                Arc::new(pool.unwrap()),
+            )
+            .unwrap(),
+            classes: rtk_api::dto::ClassReport {
+                construction_id: None,
+                enforcement: EnforcementClass::X0,
+                custodian: CustodianClass::Sc3,
+                controller: ControllerSeparation::Cc3,
+                delegate: DelegateClass::D2,
+                basis: rtk_api::dto::ClassBasis::Declared,
+                s2_guidance: None,
+                x2_unavailable: None,
+                unavailable: vec![],
+            },
+            running: vec![],
+            peers: vec![],
+            custodian: None,
+            state_dir: state.to_owned(),
+            embedded_broker: false,
+            gateway: Default::default(),
+            delegates: Default::default(),
+            join_driver: Default::default(),
+            changes: tokio::sync::watch::channel(0).0,
+            tokens: rtk_ipc::TokenRegistry::new(),
+            agents: Default::default(),
+            caller: None,
+            lifecycle: Default::default(),
+        }
+    }
+
     /// §17.5: the form of a use decides, and not what it is called. Another endpoint gets past this
     /// rule to the next one: the secret is of a space it is not in, so it is over.
     #[tokio::test]
@@ -540,40 +578,7 @@ mod tests {
                 runtime.endpoint().now(),
             );
             secret_state::save_received(state.path(), &secret).unwrap();
-            let pool = rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap());
-            let context = DispatchContext {
-                endpoint: Some(Arc::new(runtime)),
-                config: crate::config::ConfigStore::open(
-                    state.path().join("daemon.toml"),
-                    Default::default(),
-                    Arc::new(pool.unwrap()),
-                )
-                .unwrap(),
-                classes: rtk_api::dto::ClassReport {
-                    construction_id: None,
-                    enforcement: EnforcementClass::X0,
-                    custodian: CustodianClass::Sc3,
-                    controller: ControllerSeparation::Cc3,
-                    delegate: DelegateClass::D2,
-                    basis: rtk_api::dto::ClassBasis::Declared,
-                    s2_guidance: None,
-                    x2_unavailable: None,
-                    unavailable: vec![],
-                },
-                running: vec![],
-                peers: vec![],
-                custodian: None,
-                state_dir: state.path().to_owned(),
-                embedded_broker: false,
-                gateway: Default::default(),
-                delegates: Default::default(),
-                join_driver: Default::default(),
-                changes: tokio::sync::watch::channel(0).0,
-                tokens: rtk_ipc::TokenRegistry::new(),
-                agents: Default::default(),
-                caller: None,
-                lifecycle: Default::default(),
-            };
+            let context = context(state.path(), runtime);
             let call = BoundUses::default()
                 .call(
                     &context,
@@ -589,5 +594,56 @@ mod tests {
                 .await;
             assert_eq!(call.err().unwrap().outcome(), refused, "{who:?}");
         }
+    }
+
+    /// Registers what it is asked to and remembers the cells it was told to destroy.
+    #[derive(Default)]
+    struct Registry(std::sync::Mutex<(Vec<rtk_secrets::CellId>, Vec<rtk_secrets::CellId>)>);
+    impl UseGate for Registry {
+        async fn ask(&self, call: GateCall) -> Result<GateAnswer> {
+            let (made, ended) = &mut *self.0.lock().unwrap();
+            Ok(match call {
+                GateCall::RegisterCell { .. } => {
+                    let cell = rtk_secrets::CellId([made.len() as u8; 16]);
+                    made.push(cell);
+                    GateAnswer::Cell {
+                        cell,
+                        attestation: cell.0.to_vec(),
+                    }
+                }
+                GateCall::DestroyCell { cell } => {
+                    ended.push(cell);
+                    GateAnswer::Done
+                }
+                call => panic!("{call:?}"),
+            })
+        }
+    }
+
+    /// CI-1′, CI-2: an answer nobody certified never comes into the cell of the other uses, which
+    /// is still the same one afterwards, and every cell ends with its owner.
+    #[tokio::test]
+    async fn an_uncertified_answer_gets_a_cell_of_its_own() {
+        let state = rtk_testkit::private_tempdir().unwrap();
+        let runtime = EndpointRuntime::open_as(state.path(), &EnrollAs::Agent)
+            .await
+            .unwrap();
+        let now = runtime.endpoint().now();
+        let context = context(state.path(), runtime);
+        let (gate, uses) = (Registry::default(), BoundUses::default());
+        let mut cells = Vec::new();
+        for uncertified in [false, true, false, true] {
+            let (key, attestation) = uses.cell(&context, &gate, now, uncertified).await.unwrap();
+            cells.push((key.verifying_key().to_bytes(), attestation));
+        }
+        assert_eq!(cells[0], cells[2], "certified answers share one");
+        assert_ne!(cells[1], cells[0]);
+        assert_ne!(cells[3], cells[0]);
+        assert_ne!(cells[3], cells[1], "each uncertified one is apart");
+        uses.finish(&gate).await;
+        let (made, mut ended) = gate.0.into_inner().unwrap();
+        ended.sort();
+        assert_eq!(made.len(), 3);
+        assert_eq!(ended, made);
     }
 }

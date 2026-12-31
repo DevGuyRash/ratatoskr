@@ -269,6 +269,24 @@ pub(super) fn adapters(
             closed,
         ));
     }
+    // Each operation again, now as a request its grammar admits: a credential that shows in any
+    // one projected field is a broken condition for that field.
+    for m in harness::manifests() {
+        let adapter = harness::compiled(m.id).ok_or(Error::Malformed)?;
+        let rehearsed = harness::reflecting_fields(adapter.as_ref(), source);
+        if m.id == "acme-http" {
+            checks.push(check(
+                "every operation of the reference adapter is rehearsed with an admitted request",
+                rehearsed.len() == m.operations.len(),
+            ));
+        }
+        for (operation, missed) in rehearsed {
+            checks.push(check(
+                &format!("{}:{operation} reports a reflection in each field", m.id),
+                missed.is_none(),
+            ));
+        }
+    }
     let adapter = harness::compiled("acme-http").ok_or(Error::Malformed)?;
     let mut clause = source.clone();
     clause.name = "bound:acme-http:create_order".into();
