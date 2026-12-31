@@ -17,8 +17,8 @@ use rtk_proto::{
 };
 use rtk_sdk::{BrokerClient, Compose, HistoryStatus, InboxState, SdkError, SpaceKind};
 use rtk_types::{
-    BurnClass, BurnTrigger, DurationMs, Generation, HasOutcome, Kind, OpClass, Outcome, RequestId,
-    RetentionClass, WakeLevel,
+    BurnClass, BurnTrigger, DurationMs, Generation, HasOutcome, Kind, MessageRef, OpClass, Outcome,
+    RequestId, RetentionClass, WakeLevel,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -723,6 +723,53 @@ where
                 .unwrap()
                 .is_none()
         );
+    }
+    // A reference to another message than the one at that position, or to one that comes later:
+    // the reply arrives, flagged, and its excerpt is not shown although the held message holds
+    // those words (§6.7 rule 7).
+    let elsewhere = MessageRef {
+        header_digest: message.header_digest,
+        ..source
+    };
+    let later = MessageRef {
+        seq: rtk_types::Seq(source.seq.0 + 1_000),
+        ..source
+    };
+    for (key, target) in [(45, elsewhere), (46, later)] {
+        let request_id = RequestId::from_bytes([key; 16]);
+        let header = PublicHeader {
+            request_id,
+            ancestry_digest: AncestryDigest::root(&space, &request_id),
+            idempotency_key: IdempotencyKey([key; 16]),
+            ..header_template.clone()
+        };
+        let mut body = SealedBody::new(
+            Payload::Text(TextPayload {
+                text: "pointed at another message".into(),
+                supersedes: None,
+            }),
+            raw.franking(),
+        );
+        body.reply_to = Some(target);
+        let excerpt = rtk_proto::Excerpt::Text("actual source words".into());
+        body.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let send = raw.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reply = accepted.annotation.statement.message_ref();
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.inbox_entry(reply).await.unwrap().is_some()
+            })
+            .await;
+            assert_eq!(
+                member.endpoint.reply_state(reply).await.unwrap(),
+                rtk_sdk::ReplyState::TargetMismatch
+            );
+        }
     }
     // A malicious member bypasses the sender's projection checks. The receiver must
     // bound even a validly signed manifest before writing its per-source indexes.

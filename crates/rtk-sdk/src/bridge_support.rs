@@ -370,7 +370,12 @@ impl Endpoint {
             let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let body = SealedBody::from_plaintext(&plaintext)?;
-            if body.derivative_policy.webhook != rtk_proto::DerivativeValue::Allow {
+            // Their controller's exception for this message counts here as on every other path
+            // (§12.9).
+            let author = crate::reshare::decides(&body, held.sender)?;
+            let exception = crate::derivation::relaxed(ctx, message, author, None)?;
+            let policy = exception.as_ref().unwrap_or(&body.derivative_policy);
+            if policy.webhook != rtk_proto::DerivativeValue::Allow {
                 return Err(Outcome::PolicyDenied.into());
             }
             crate::derivation::author_consent(

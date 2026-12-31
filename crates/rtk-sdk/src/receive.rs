@@ -638,7 +638,11 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
             return Err(Outcome::QuoteNotInTarget.into());
         }
         if let Some(target) = body.reply_to {
-            let held = message(ctx.tx, target.space, target.seq)?;
+            // A reference to some other message than the one held at this position, or to a later
+            // one: the reply stays readable, flagged and without its quote (§6.7 rule 7).
+            let reply = opened.annotation().statement.seq;
+            let held = message(ctx.tx, target.space, target.seq)?
+                .filter(|held| held.reference() == target && target.seq < reply);
             // A target whose content burned has no body to check the quote against, and its
             // excerpt is not shown. One that this endpoint holds and cannot read is a fault of
             // its storage: the quote is not taken as valid for want of a body.
@@ -647,9 +651,6 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                 _ => None,
             };
             if let (Some(held), Some(target_body)) = (&held, &target_body) {
-                if held.reference() != target {
-                    return Err(Outcome::TargetMismatch.into());
-                }
                 let feed = ctx
                     .tx
                     .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, record.space.as_bytes())?
@@ -1129,7 +1130,9 @@ fn quote_weakens_target(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) ->
     if target.space != record.space {
         return Ok(false);
     }
-    let Some(held) = message(ctx.tx, target.space, target.seq)? else {
+    let Some(held) =
+        message(ctx.tx, target.space, target.seq)?.filter(|held| held.reference() == target)
+    else {
         return Ok(false);
     };
     // As the sender knew the rules: a lower ceiling since then makes no honest quote a weaker one.
@@ -3587,7 +3590,6 @@ fn take_opened(
                     Outcome::HeaderMismatch
                         | Outcome::QuoteWeakensClass
                         | Outcome::QuoteNotInTarget
-                        | Outcome::TargetMismatch
                 )
                 && !matches!(record.policy.reporting(), crate::Reporting::Off)
             {

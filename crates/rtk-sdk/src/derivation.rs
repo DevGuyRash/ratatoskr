@@ -4707,6 +4707,7 @@ pub(crate) fn quote_consent(
     author: PrincipalId,
     body: &SealedBody,
 ) -> Result<()> {
+    let author = crate::reshare::decides(body, author)?;
     if relaxed(ctx, reference, author, None)?
         .as_ref()
         .unwrap_or(&body.derivative_policy)
@@ -4715,7 +4716,6 @@ pub(crate) fn quote_consent(
     {
         return Err(Outcome::QuoteDeniedByAuthor.into());
     }
-    let author = crate::reshare::decides(body, author)?;
     let record = crate::space::load(ctx.tx, reference.space)?;
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .ok_or(Outcome::NotFound)?;

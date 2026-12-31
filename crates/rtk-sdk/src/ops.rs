@@ -4181,10 +4181,13 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         _ => None,
     };
     let sequencer = crate::sequencer::key_at(ctx, target.space, target.seq)?;
-    let relaxed = match &target_held {
-        Some(source) => crate::derivation::relaxed(ctx, target, source.sender, Some(reply.seq))?
-            .map(|policy| policy.quote),
-        None => None,
+    let relaxed = match (&target_held, &target_body) {
+        (Some(source), Some(body)) => {
+            let author = crate::reshare::decides(body, source.sender)?;
+            crate::derivation::relaxed(ctx, target, author, Some(reply.seq))?
+                .map(|policy| policy.quote)
+        }
+        _ => None,
     };
     let rendering = rtk_retention::derivatives::render_quote_with_relaxation(
         rtk_retention::derivatives::QuoteContext {
@@ -4217,9 +4220,9 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetBurned)) => {
             ReplyState::TargetBurned
         }
-        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetMismatch)) => {
-            ReplyState::TargetMismatch
-        }
+        // A reply that names a later message than itself is refused by the check, not hidden.
+        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetMismatch))
+        | Err(rtk_retention::Error::Refused(Outcome::TargetMismatch)) => ReplyState::TargetMismatch,
         Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetUnavailable)) => {
             ReplyState::TargetUnavailable(None)
         }
