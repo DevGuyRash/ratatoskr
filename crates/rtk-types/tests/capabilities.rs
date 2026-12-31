@@ -90,6 +90,7 @@ fn the_prd_example_identifiers_are_registered() {
         "controller.set",
         "bridge.email.relay-sealed.hp",
         "bridge.notify.fixed",
+        "bridge.platforms/1",
         "journal.authority.first",
         "call.sframe",
         "store.postgres.fenced",

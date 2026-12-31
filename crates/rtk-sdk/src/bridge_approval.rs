@@ -106,6 +106,7 @@ impl BridgeAttachment {
                     kept.push(' ');
                     kept.push_str(files);
                 }
+                kept.push_str(COUNTS);
                 ("mirror", kept)
             }
             // Notify attaches no bridge to a space.
@@ -132,6 +133,9 @@ impl BridgeAttachment {
         ))
     }
 }
+/// What whoever has only the platform can have the bridge add there (PRD §17.6 "See updates").
+const COUNTS: &str =
+    " People there can ask for summaries that count new people, new messages and open requests.";
 /// How long an event counts once, and with it the oldest one a bridge takes (PRD §25 E4).
 const ONCE: &str = "Each event is taken once, and a copy is known for 30 days; none says when its platform stops sending again.";
 /// How a bridge judges what its platform sends: the verifier, who holds the secret, what identifies
@@ -197,6 +201,14 @@ fn platform(name: &str) -> Result<(&'static str, OutboundKind)> {
         "telegram" => ("Telegram", BridgeChat),
         _ => return Err(Outcome::CapabilityAbsent.into()),
     })
+}
+/// What a member's build has to support to know the platform registered as `name`. A platform added
+/// later gets an identifier of its own.
+pub(crate) fn platform_capability(name: &str) -> Result<rtk_types::CapabilityId> {
+    platform(name)?;
+    rtk_types::capabilities::BRIDGE_PLATFORMS
+        .parse()
+        .map_err(|_| crate::store::corrupt("platform capability"))
 }
 /// The name a person is shown for the platform registered as `name`.
 pub fn platform_display(name: &str) -> Result<&'static str> {
@@ -527,7 +539,11 @@ pub(crate) fn can_answer(
             decidable::<BridgeAttachment>(request, asker, member, ctx.now)
                 && !ctx.tx.exists(ANNOUNCED, &row_key(space, made))?
         }
-        EGRESS_OP => decidable::<EgressWebhook>(request, asker, member, ctx.now),
+        EGRESS_OP => {
+            let made = RegistrationId::from_bytes(*request.request.as_bytes());
+            decidable::<EgressWebhook>(request, asker, member, ctx.now)
+                && !crate::egress::webhook_declared(ctx, space, asker, made)?
+        }
         _ => match crate::request::load(ctx.tx, space, request.request)? {
             Some(held) => {
                 held.requester != member && held.result.is_none() && ctx.now < held.deadline
@@ -1175,7 +1191,7 @@ pub(crate) fn ended_for(
     space: SpaceId,
     member: &DeviceCertificate,
 ) -> Result<bool> {
-    let let_in = crate::let_in::of(ctx.tx, space, member.device)?;
+    let let_in = crate::let_in::of(ctx.tx, space, member.device, ctx.now)?;
     let Some((registration, mut over)) =
         let_in.and_then(|let_in| Some((let_in.attachment?, let_in.over)))
     else {

@@ -623,6 +623,23 @@ impl Endpoint {
         .await
     }
 
+    /// The members whose build does not say that it knows `platform` (PRD §23.4): each of them
+    /// would refuse the attachment that the others accept, and the space would stop for them.
+    pub async fn members_without_platform(
+        &self,
+        space: SpaceId,
+        platform: &str,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        let capability = crate::bridge_approval::platform_capability(platform)?;
+        self.run(move |ctx| {
+            let without = crate::endpoint::with_mls_read(ctx, |p, v| {
+                Ok(rtk_mls::Group::from_space(space).devices_without(p, v, &capability)?)
+            })?;
+            Ok(without.into_iter().map(|device| device.principal).collect())
+        })
+        .await
+    }
+
     /// Whether the space's policy allows webhooks (PRD §17.3 "Who can register").
     pub async fn webhooks_allowed(&self, space: SpaceId) -> Result<bool> {
         self.run(move |ctx| {

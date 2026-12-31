@@ -3,7 +3,19 @@
 use super::CapabilityDef;
 use super::CapabilityKind::Optional;
 
+/// The platforms a member's build knows, each with its effect stance. A member that does not know a
+/// platform refuses an attachment to it that the others accept, so a new platform, or another
+/// stance of one, comes with a new identifier.
+pub const BRIDGE_PLATFORMS: &str = "bridge.platforms/1";
+
 pub(super) const ENTRIES: &[CapabilityDef] = &[
+    CapabilityDef {
+        id: BRIDGE_PLATFORMS,
+        kind: Optional,
+        semantics: "Members judge an attachment to email, slack, github, discord, sms, teams, voice, matrix or telegram alike, each with the effect stance its declared class gives it (§10.6, §17.6).",
+        bounds: &[],
+        withdrawn: false,
+    },
     CapabilityDef {
         id: "bridge.notify.fixed",
         kind: Optional,

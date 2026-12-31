@@ -1646,6 +1646,8 @@ pub struct SpaceInfo {
     pub name: String,
     /// The space.
     pub space: SpaceId,
+    /// Who made it and signed its policy.
+    pub creator: PrincipalId,
     /// Its kind.
     pub kind: SpaceKind,
     /// Its template.
@@ -3259,6 +3261,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
             .collect::<Result<_>>()?,
         name: record.shown_name(),
         space,
+        creator: record.policy.creator,
         kind: record.policy.kind,
         template: record.policy.template,
         template_policy: record.policy.policy.clone(),

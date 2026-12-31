@@ -1,8 +1,8 @@
 //! Signed member declarations, sequenced growth holds, and standing paths (PRD §7.5, §3.5).
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError, endpoint::Ctx};
 use rtk_labels::inventory::{
-    DestinationId, DestinationKind, EgressDeclaration, OrgEgressAttestation, Placement,
-    SequencedDeclaration,
+    Destination, DestinationId, DestinationKind, EgressDeclaration, OrgEgressAttestation,
+    Placement, SequencedDeclaration,
 };
 use rtk_proto::{ControlPayload, Payload, Signed};
 use rtk_types::{DeviceId, HasOutcome, Outcome, Seq, SpaceId};
@@ -40,7 +40,6 @@ pub(crate) fn with_diagnostics(
     mut d: EgressDeclaration,
     attested: bool,
 ) -> Result<EgressDeclaration> {
-    use rtk_labels::inventory::Destination;
     let mut recipient = Destination {
         id: DestinationId([0; 16]),
         name: rtk_env::log::NOTICE.into(),
@@ -238,6 +237,36 @@ pub(crate) fn applied(
         record_growth(ctx, space, event)?;
     }
     Ok(())
+}
+
+/// Whether `member` ever declared the sink of their egress webhook `registration` in `space`, which
+/// they do once it is registered. A removal takes the declaration back and does not undo this.
+pub(crate) fn webhook_declared(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    member: rtk_types::PrincipalId,
+    registration: rtk_types::RegistrationId,
+) -> Result<bool> {
+    let named = format!("webhook {registration} (");
+    let is_it = |dest: &Destination| {
+        dest.kind == DestinationKind::EgressWebhook && dest.name.starts_with(&named)
+    };
+    let grown: Vec<(Vec<u8>, EgressGrowth)> = ctx
+        .tx
+        .scan("egress-growth-notification", space.as_bytes())?;
+    if grown
+        .iter()
+        .any(|(_, event)| event.member == member && event.added.values().any(is_it))
+    {
+        return Ok(true);
+    }
+    // Whoever joined later was handed the declarations and not how they grew.
+    let declared = ctx
+        .tx
+        .scan::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", space.as_bytes())?;
+    Ok(declared.iter().any(|(_, (_, held))| {
+        held.statement.member == member && held.statement.destinations.iter().any(is_it)
+    }))
 }
 
 fn offer(a: &crate::BridgeAttachment) -> String {

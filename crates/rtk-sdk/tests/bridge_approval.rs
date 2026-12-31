@@ -177,6 +177,7 @@ where
         "Platform: Slack.",
         "Operator: \"Acme Bridges\", as the attacher declares.",
         "Slack: this platform keeps what it receives.",
+        "summaries that count new people, new messages and open requests",
         // Who judges what comes in, who holds the secret, what is an event and how long it counts.
         "What comes in: events over a connection the bridge opens",
         "HMAC-SHA256 signature. Slack and the bridge's custody hold that secret",
