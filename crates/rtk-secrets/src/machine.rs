@@ -517,7 +517,7 @@ impl UseState {
         ledger: &LeakageLedger,
         now: Timestamp,
     ) -> Result<()> {
-        self.preflight(policy, passport, context, ledger, now)
+        self.preflight(policy, passport, context, ledger, now, false)
             .map(|_| ())
     }
 
@@ -528,6 +528,7 @@ impl UseState {
         context: &UseContext<'_>,
         ledger: &LeakageLedger,
         now: Timestamp,
+        spends: bool,
     ) -> Result<AdmissionPlan> {
         let p = policy.policy();
         let request = passport.request();
@@ -748,7 +749,10 @@ impl UseState {
                 if !context.veiled_cell_available {
                     return Err(Outcome::CapabilityAbsent.into());
                 }
-                ledger.require_veiled()?;
+                // A retry returns the bytes its use already paid for, the last ones included.
+                if spends {
+                    ledger.require_veiled()?;
+                }
                 charged = true;
             }
         }
@@ -777,7 +781,9 @@ impl UseState {
             ));
         }
         match (context.operation_effect, request.effect) {
-            (EffectClass::E1, UseEffect::Internal) => {}
+            // A caller may journal a use without an external effect: its key then names the
+            // release, whose stored bytes a retry gets.
+            (EffectClass::E1, UseEffect::Internal | UseEffect::Journaled { .. }) => {}
             (
                 EffectClass::E2,
                 UseEffect::Journaled {
@@ -873,7 +879,7 @@ impl UseState {
             write_residual,
             candidates,
             output,
-        } = self.preflight(policy, passport, context, ledger, now)?;
+        } = self.preflight(policy, passport, context, ledger, now, true)?;
         let p = policy.policy();
         let request = passport.request();
         let nonce = (request.cell_key.to_bytes(), request.nonce);

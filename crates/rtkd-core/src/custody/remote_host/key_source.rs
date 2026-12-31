@@ -72,12 +72,7 @@ impl KeySource {
 mod linux {
     use super::*;
     use rtk_types::Outcome;
-    use std::{
-        io::{IsTerminal, Read},
-        os::unix::fs::OpenOptionsExt,
-        process::Stdio,
-        time::Duration,
-    };
+    use std::{io::IsTerminal, process::Stdio, time::Duration};
     use tokio::{io::AsyncReadExt, process::Command};
     use zeroize::Zeroizing;
 
@@ -137,38 +132,6 @@ mod linux {
         .map_err(|_| unavailable(FAILURE))?
     }
 
-    // Walk from the root so an untrusted directory cannot redirect a later lookup.
-    // Require a direct path, including for modules installed behind symlinks.
-    fn check_module(module: &Path) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-        let own = nix::unistd::geteuid().as_raw();
-        let denied = || {
-            Error::denied(
-                "PKCS#11 module and parent directories must be owned by root or the custodian, without symlinks or group or other write access",
-            )
-        };
-        let mut path = PathBuf::new();
-        for part in module.components() {
-            if part == std::path::Component::ParentDir {
-                return Err(denied());
-            }
-            path.push(part);
-            let metadata = std::fs::symlink_metadata(&path)
-                .map_err(|_| unavailable("check the PKCS#11 module path"))?;
-            if (metadata.uid() != 0 && metadata.uid() != own)
-                || metadata.mode() & 0o022 != 0
-                || if path == module {
-                    !metadata.is_file()
-                } else {
-                    !metadata.is_dir()
-                }
-            {
-                return Err(denied());
-            }
-        }
-        Ok(())
-    }
-
     pub(super) async fn token(
         files: &Path,
         module: &Path,
@@ -177,67 +140,30 @@ mod linux {
     ) -> Result<Passphrase> {
         const FAILURE: &str =
             "PKCS#11 unlock unavailable. Check the module, token, key and PIN before retrying";
-        check_module(module)?;
         if std::io::stdin().is_terminal() {
             return Err(Error::denied(
                 "supply the PKCS#11 PIN through a private pipe on standard input",
             ));
         }
-        // OpenSC reads the PIN directly from stdin but requires a terminal for the prompt
-        // on stdout. Discard that terminal's output. Only the MAC enters the private FIFO.
-        let terminal =
-            nix::pty::openpty(None, None).map_err(|_| Error::absent("PKCS#11 login terminal"))?;
-        let work = tempfile::tempdir_in(files)?;
-        let challenge = work.path().join("challenge");
-        let reply = work.path().join("mac");
         let mut input = b"ratatoskr.remote-custodian.unlock/1".to_vec();
         input.extend_from_slice(&rtk_crypto::sha256(&std::fs::read(
             files.join(super::super::AUTHORITY),
         )?));
-        std::fs::write(&challenge, input)?;
-        nix::unistd::mkfifo(
-            &reply,
-            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        let mut mac = Zeroizing::new([0u8; 32]);
+        rtk_custodian::device::sign(
+            files,
+            rtk_custodian::device::Key { module, token, id },
+            "SHA256-HMAC",
+            &input,
+            Stdio::inherit(),
+            &mut mac[..],
         )
-        .map_err(|_| Error::absent("PKCS#11 private response pipe"))?;
-        let mut reader = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(&reply)?;
-        let mut child = Command::new("/usr/bin/pkcs11-tool")
-            .arg("--module")
-            .arg(module)
-            .args([
-                "--token-label",
-                token,
-                "--id",
-                id,
-                "--login",
-                "--sign",
-                "--mechanism",
-                "SHA256-HMAC",
-            ])
-            .arg("--input-file")
-            .arg(challenge)
-            .arg("--output-file")
-            .arg(reply)
-            .stdin(Stdio::inherit())
-            .stdout(std::fs::File::from(terminal.slave))
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| {
-                Error::absent("install OpenSC's pkcs11-tool on the custodian's machine")
-            })?;
-        let status = tokio::time::timeout(WAIT, child.wait())
-            .await
-            .map_err(|_| unavailable(FAILURE))?;
-        let mut mac = Zeroizing::new([0u8; 33]);
-        if !status.is_ok_and(|status| status.success())
-            || reader.read(mac.as_mut()).ok() != Some(32)
-        {
-            return Err(unavailable(FAILURE));
-        }
-        Ok(Passphrase::new(data_encoding::HEXLOWER.encode(&mac[..32])))
+        .await
+        .map_err(|error| match error.outcome {
+            Outcome::SecretUseDenied { .. } => Error::refused(Outcome::PolicyDenied, error.reason),
+            Outcome::TargetUnavailable => unavailable(FAILURE),
+            outcome => Error::refused(outcome, error.reason),
+        })?;
+        Ok(Passphrase::new(data_encoding::HEXLOWER.encode(&mac[..])))
     }
 }

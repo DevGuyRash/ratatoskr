@@ -74,6 +74,9 @@ pub(super) async fn own_custodian(
     }))
 }
 
+/// What its creator can do instead (§7.11): carry it onward (S1), or let it be read (S3).
+pub(crate) const ALTERNATIVES: &str = "can't be given a secret to use: its agent could read the value, or its uses pass no gate. If it only has to carry the secret to somebody else, name that person or agent as the recipient, and let this one pass the sealed message on with `rtk secret forward`. It could never read it. If it may read the value, its controller can choose that, and you can send it as an ordinary message. Advisory, no bound: being told not to read a value is an instruction, not a control.";
+
 /// Whether `recipient` meets the custody floor of every use of
 /// `policy`: `unsupported-for-recipient` otherwise (§7.11: never to X0 or SC-3).
 pub(crate) fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
@@ -88,7 +91,13 @@ pub(crate) fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<(
             basis: ClassBasis::Declared,
         },
     )
-    .map_err(|error| Error::refused(error.outcome(), "secret recipient custody class"))
+    .map_err(|error| match error.outcome() {
+        Outcome::UnsupportedForRecipient => Error::Explained {
+            outcome: Outcome::UnsupportedForRecipient,
+            reason: format!("{} {ALTERNATIVES}", recipient.principal),
+        },
+        outcome => Error::refused(outcome, "secret recipient custody class"),
+    })
 }
 
 /// Whether each recipient's custody and enforcement allow a secret of `policy`, and then, by its
@@ -371,7 +380,7 @@ pub(super) async fn activation_evidence(
             || !matches!(
                 creation_origin(record)?,
                 IngestOrigin::Import | IngestOrigin::ImportFromDevice
-            )
+            ) && !super::creation::mints(record)?
         {
             // The administrator may have admitted this device long ago. The log says whether it
             // still stands, and the custodian decides what follows from its silence.

@@ -15,7 +15,7 @@ use rtk_secrets::CellId;
 use rtk_secrets::policy::{ControllerGrant, UsePolicy};
 use rtk_types::{
     ControllerSeparation, EnforcementClass, Generation, Outcome, PrincipalId, SecretHandle,
-    SecretHandleId, Seq, Timestamp,
+    SecretHandleId, Seq, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -206,7 +206,15 @@ pub enum AttemptReport {
     },
     /// The destination refused a use or exchange and nothing took effect.
     Refused(Outcome),
-    /// This custodian does not know, or knows no such call.
+    /// A charged answer is stored here. Whoever asked for it gets the same bytes by making the
+    /// call again under its key, and nothing more is charged (§7.11 CI-4′).
+    Kept {
+        /// When the secret's policy ends, and with it every release.
+        until: rtk_types::Timestamp,
+    },
+    /// This custodian has not admitted a call of this principal under the key.
+    Absent,
+    /// This custodian does not know.
     Unknown,
 }
 
@@ -375,6 +383,28 @@ pub struct GateFacts {
     pub revocation_as_of: Timestamp,
     /// A controller grant for pass-through or a high-value write, with its evidence.
     pub grant: Option<GrantFacts>,
+    /// The [`AuthorityChange::digest`] that a person confirmed for this one request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<[u8; 32]>,
+}
+
+/// A request that changes who may do what at its destination (§7.11 ORP b): everything in it that
+/// decides what it does. A person confirms exactly this, once for each request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityChange {
+    /// The operation's name in the service's published model.
+    pub operation: String,
+    pub method: String,
+    pub path: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub body: String,
+}
+impl AuthorityChange {
+    /// More than a person can read is not put before one.
+    pub const MAX: usize = 32 * 1024;
+    pub fn digest(&self) -> Result<[u8; 32], rtk_proto::ProtoError> {
+        rtk_proto::tagged_digest("ratatoskr.secret.authority-change/1", self)
+    }
 }
 
 /// A controller grant and the identity facts that authenticate its signer.
@@ -498,6 +528,8 @@ pub struct RelayCall {
     pub facts: GateFacts,
     /// The recipient's consent to receive it (§12.9).
     pub consent: bool,
+    /// Who approved exactly this relay, where the policy names who may (§6.9).
+    pub approved_by: Option<PrincipalId>,
     /// Verified current role membership when the target is a role.
     pub role_membership_verified: bool,
     /// The recipient custodian's class and basis, from its KT conformance (§25 F2).
@@ -674,6 +706,18 @@ pub enum GateCall {
         generation: rtk_types::Generation,
         creator: rtk_types::PrincipalId,
         client_id: Option<String>,
+        /// Try the old value at every destination it had until all of them have refused it for
+        /// this long, the time the issuer says a revocation takes to spread.
+        propagation: Option<rtk_types::DurationMs>,
+        /// The space the secret lives in and its policy now: whoever reads its ledger is told what
+        /// the issuer confirmed.
+        tell: Option<Box<(SpaceId, UsePolicy)>>,
+    },
+    /// What the creator's custodian, whose statement key this is, signed of the issuer's word about
+    /// a generation that was held here ([`crate::LedgerEvent::IssuerConfirmed`]).
+    IssuerConfirmed {
+        entry: Box<Signed<UseLedgerEntry>>,
+        key: VerifyingKey,
     },
     Recovery {
         handle: rtk_types::SecretHandleId,
@@ -1029,7 +1073,7 @@ pub enum GateAnswer {
         ledger: Signed<UseLedgerEntry>,
     },
     /// What `rtk explain secret` shows.
-    Explained(crate::lifecycle::Explanation),
+    Explained(Box<crate::lifecycle::Explanation>),
     /// Use-ledger entries.
     Ledger(Vec<Signed<UseLedgerEntry>>),
     /// The conformance statement.

@@ -229,8 +229,9 @@ impl Custodian {
             .attempts
             .iter()
             .filter_map(|(id, attempt)| {
-                (attempt.use_name == crate::settle::EXCHANGE
-                    && matches!(attempt.stage, crate::state::AttemptStage::Done { .. }))
+                (attempt.created.is_some()
+                    || attempt.use_name == crate::settle::EXCHANGE
+                        && matches!(attempt.stage, crate::state::AttemptStage::Done { .. }))
                 .then_some((*id, attempt))
             })
             .map(|(id, attempt)| (id, attempt.clone()))
@@ -247,10 +248,14 @@ impl Custodian {
                 let old = keys.custodian_key();
                 let (mut handles, mut pending, mut issuance) = held;
                 // A burned secret has no envelope: there is nothing of it to carry over.
-                handles.retain(|_, record| record.envelope.is_some());
+                handles
+                    .retain(|_, record| record.envelope.is_some() || !record.replaced.is_empty());
                 for record in handles.values_mut() {
                     if let Some(envelope) = &mut record.envelope {
                         *envelope = reseal(keys, envelope, &record.bundle.policy, next)?;
+                    }
+                    for old in record.replaced.values_mut() {
+                        old.envelope = reseal(keys, &old.envelope, &old.policy, next)?;
                     }
                 }
                 for import in pending.values_mut() {
@@ -288,7 +293,7 @@ impl Custodian {
                     }
                     Ok(())
                 };
-                for issued in issuance.pending.values_mut() {
+                for issued in issuance.quarantined.values_mut() {
                     carry(&mut issued.payload)?;
                 }
                 for held in deferred.values_mut() {
@@ -298,7 +303,12 @@ impl Custodian {
                     held.envelope = reseal(keys, &held.envelope, &held.policy, next)?;
                 }
                 for (_, attempt) in &mut exchanges {
-                    if let crate::state::AttemptStage::Done { output, .. } = &mut attempt.stage {
+                    let answer = match (&mut attempt.created, &mut attempt.stage) {
+                        (Some(created), _) => Some(&mut **created),
+                        (None, crate::state::AttemptStage::Done { output, .. }) => Some(output),
+                        _ => None,
+                    };
+                    if let Some(output) = answer {
                         let mut answer =
                             rtk_codec::from_slice::<crate::protocol::IngestAnswer>(output)
                                 .map_err(Error::unreadable)?;
@@ -331,7 +341,7 @@ impl Custodian {
             for (handle, import) in pending {
                 txn.put_pending(handle, import);
             }
-            if !issuance.pending.is_empty() || !issuance.deliveries.is_empty() {
+            if !issuance.quarantined.is_empty() || !issuance.deliveries.is_empty() {
                 *txn.issuance_mut() = issuance;
             }
             txn.meta_mut().custodian = next;

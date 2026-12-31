@@ -370,6 +370,11 @@ pub struct SecretPutRequest {
     /// it never passes through the endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange: Option<SecretExchangeInput>,
+    /// With `origin: exchange`, the key the custodian has a cloud provider issue the new token
+    /// with (§7.11 "exchange"). Nothing is uploaded, so `value_len` is 0. A person confirms each
+    /// token on their separate device: the provider can neither list nor revoke it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mint: Option<SecretMintInput>,
     /// Rotate this handle (§7.11 "rotate"): the new value takes the same handle ID under the
     /// next policy generation, and custodians use the newest generation they hold. Use counts
     /// start afresh unless the policy carries a partitioned budget. An imported value keeps the lineage and its spent bits, a generated one
@@ -394,6 +399,16 @@ pub struct SecretExchangeInput {
     /// without an answer"). The daemon then settles such an exchange by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_url: Option<String>,
+}
+
+/// The key a cloud provider's token is issued with. Its policy names the issuer, the account and the
+/// scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretMintInput {
+    /// A secret of the caller in the same space, with the use `bound:assertion-exchange:exchange`.
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub key: SecretHandleId,
 }
 
 /// What `generate` creates inside the custodian (§7.11 "generate").

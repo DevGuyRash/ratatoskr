@@ -171,6 +171,12 @@ impl LineageRegistry {
     pub fn version(&self, id: VersionId) -> Option<&VersionRecord> {
         self.versions.get(&id)
     }
+    /// Whether the issuer confirmed that a value `slot` had before is revoked.
+    pub fn issuer_confirmed(&self, slot: SecretHandleId) -> bool {
+        self.versions
+            .values()
+            .any(|v| v.slot == slot && v.death == Death::IssuerConfirmed)
+    }
     /// Receipt registers the actual value before a delivered envelope is usable.
     pub fn receipt_command(
         &self,
@@ -624,6 +630,25 @@ impl LineageRegistry {
             r.active = false;
         }
         Ok(())
+    }
+    /// Whether an independent new value may join `slot`, asked before an issuer is: the creator saw
+    /// exactly this recovery sum, or the slot is below its limit of live values.
+    pub fn admits_replacement(
+        &self,
+        slot: SecretHandleId,
+        shown: Option<crate::registry::RecoveryDisclosure>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let recovery = self.recovery(slot, now);
+        match shown {
+            Some(shown) if shown != recovery.disclosure() => {
+                Err(rtk_types::Outcome::PolicyInputStale.into())
+            }
+            None if recovery.unevidenced_live_values as u64 >= self.live_limit => {
+                Err(Error::bound(Param::UnevidencedLiveValuesPerSlot))
+            }
+            _ => Ok(()),
+        }
     }
     pub fn recovery(&self, slot: SecretHandleId, now: Timestamp) -> Recovery {
         let mut terms: Vec<(VersionId, f64, Death)> = vec![];

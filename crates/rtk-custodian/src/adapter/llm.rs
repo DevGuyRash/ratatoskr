@@ -53,6 +53,7 @@ impl BoundAdapter for Adapter {
                 anthropic::Operation::parse(input.operation.name, input.params)?;
             (p.model, p.max_tokens, p.reservation_sha256)
         };
+        let conversation = conversation(input)?;
         let reservation = input
             .model_reservation
             .ok_or_else(|| Error::from(Outcome::BudgetDenied))?;
@@ -63,7 +64,6 @@ impl BoundAdapter for Adapter {
         if limit == 0 {
             return Err(Outcome::BudgetDenied.into());
         }
-        let conversation = conversation(input)?;
         let messages: Vec<_> = conversation
             .messages
             .into_iter()

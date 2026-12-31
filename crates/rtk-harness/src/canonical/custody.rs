@@ -60,6 +60,7 @@ impl Custody {
             mode: BudgetMode::Partitioned,
             count: Some(LIMIT),
             carry: None,
+            grown: None,
             slices: vec![SliceGrant {
                 id: slices[0],
                 custodian: owners[0],
@@ -244,7 +245,7 @@ impl<B: PrimaryFixture> World<B> {
                 None if request.method == http::Method::GET
                     && request.path == "/v1/orders/ord-7" =>
                 {
-                    r#"{"id":"ord-7","status":"paid","total_cents":4200,"request_id":"fixture"}"#
+                    r#"{"id":"ord-7","status":"paid","total_cents":4200,"items":["sku-1"],"request_id":"fixture"}"#
                 }
                 Some(k)
                     if operation.effect == EffectClass::E2
@@ -276,7 +277,7 @@ impl<B: PrimaryFixture> World<B> {
             if key.is_some() {
                 output == serde_json::json!({"applied":true})
             } else {
-                output == serde_json::json!({"id":"ord-7","status":"paid","total_cents":4200})
+                output == serde_json::json!({"id":"ord-7","status":"paid","total_cents":4200,"items":["sku-1"]})
             },
         );
         self.capture_bytes("bound-http-projection", projection);

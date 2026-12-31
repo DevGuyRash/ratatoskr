@@ -195,6 +195,49 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
             "{what}"
         );
     }
+    // The refusal says what the creator can do instead, S1 or S3 in its own words.
+    let metadata = credential(space, 64, &[(shared.member.principal, 1)], &[]);
+    let refused = person
+        .daemon
+        .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
+            source: Default::default(),
+            metadata: serde_json::from_value(metadata).unwrap(),
+            generate: None,
+            exchange: None,
+            rotates: None,
+        })
+        .await
+        .reply;
+    let Reply::Reported {
+        reason: Some(reason),
+        ..
+    } = refused
+    else {
+        panic!("the refusal is explained: {refused:?}")
+    };
+    for told in ["rtk secret forward", "Advisory, no bound"] {
+        assert!(reason.contains(told), "{told}: {reason}");
+    }
+    // And who looks at the member sees it before giving it anything.
+    let shown = person
+        .daemon
+        .call::<ops::SpaceGet>(&SpaceRequest { space })
+        .await
+        .reply;
+    let Reply::Completed { result } = shown else {
+        panic!("the space: {shown:?}")
+    };
+    let member = result
+        .member_classes
+        .iter()
+        .find(|row| row.principal == shared.member.principal)
+        .unwrap();
+    assert_eq!(member.declared_custody, Some(CustodianClass::Sc3));
+    assert_eq!(
+        member.secret_custody.as_deref(),
+        Some("secret custody: none")
+    );
     assert!(
         !person.state.path().join("secret-policies").exists(),
         "a refused put leaves nothing behind"
@@ -753,6 +796,7 @@ async fn withdrawn_meanwhile() {
     let reply = person
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: None,
@@ -1037,7 +1081,41 @@ async fn giving_and_ending() {
     // A run borrows the very principal that holds secret:create and
     // authored this message. None of its requests can end the gift.
     let message = message_of(&person, space, handle).await;
+
+    // §21.2: what the recipient's agent is shown of the gift, by every way that shows it. The
+    // values are looked for in it below, once all of them are known.
+    let mut seen_by_agent = vec![briefing];
+    let read = MessageRequest { message };
+    let read = b.daemon.call::<ops::MessageRead>(&read).await.reply;
+    assert!(matches!(read, Reply::Completed { .. }), "{read:?}");
+    seen_by_agent.push(serde_json::to_string(&read).unwrap());
+    let page = PageRequest {
+        space: Some(space),
+        cursor: None,
+        limit: 16,
+    };
+    let list = b.daemon.call::<ops::SecretList>(&page).await.reply;
+    assert!(matches!(list, Reply::Completed { .. }), "{list:?}");
+    seen_by_agent.push(serde_json::to_string(&list).unwrap());
+    let get = SecretRequest { handle };
+    let get = b.daemon.call::<ops::SecretGet>(&get).await.reply;
+    assert!(matches!(get, Reply::Completed { .. }), "{get:?}");
+    seen_by_agent.push(serde_json::to_string(&get).unwrap());
+    let explain = ExplainRequest {
+        target: ExplainTarget::Secret(handle),
+        diagram: true,
+    };
+    let explain = b.daemon.call::<ops::Explain>(&explain).await.reply;
+    assert!(matches!(explain, Reply::Completed { .. }), "{explain:?}");
+    seen_by_agent.push(serde_json::to_string(&explain).unwrap());
+    // Each of them does name the gift, some in its canonical bytes: the same search finds that.
+    let name = [handle.to_string().into_bytes(), handle.as_bytes().to_vec()];
+    let name = CanaryScanner::new(name.map(|form| Canary::new(form).unwrap())).unwrap();
+    for answer in &seen_by_agent {
+        assert!(!name.scan(answer.as_bytes()).is_empty(), "{answer}");
+    }
     let rotation = SecretPutRequest {
+        mint: None,
         source: Default::default(),
         metadata: serde_json::from_value(credential(
             space,
@@ -1341,6 +1419,15 @@ async fn giving_and_ending() {
     assert_eq!(d.remaining(passed).await, None);
     assert_eq!(b.remaining(passed).await, Some(5));
     assert_eq!(b.relay(passed, who(&d), 3, 12).await, Ok(3));
+    // §21.1: whoever passed it on sees to whom, in the ledger that says so.
+    let explain = ExplainRequest {
+        target: ExplainTarget::Secret(passed),
+        diagram: false,
+    };
+    let Reply::Completed { result } = b.daemon.call::<ops::Explain>(&explain).await.reply else {
+        panic!("the relayed gift is explained")
+    };
+    assert_eq!(result.secret.unwrap().relays, [who(&d)]);
     eventually("the transferred partition", || async {
         b.remaining(passed).await == Some(5) && d.remaining(passed).await == Some(3)
     })
@@ -1367,6 +1454,105 @@ async fn giving_and_ending() {
         ended(&b_custodian, passed).await && ended(&d_custodian, passed).await
     })
     .await;
+
+    // ---- More uses for the same recipient: beyond as many as it first got, on two signatures ----
+    let metadata = |add: u64| {
+        let mut metadata = credential(space, VALUE_LEN, &[(who(&b), 4)], &[]);
+        if add != 0 {
+            metadata["policy"]["budget"] = serde_json::json!({
+                "mode": "carry", "add": [{"recipient": who(&b), "size": add}],
+            });
+        }
+        metadata
+    };
+    let plan = put(&person, metadata(0)).await.unwrap();
+    let topped = give(&person, &phone, plan, &fresh()).await;
+    eventually("the first four uses", || async {
+        b.remaining(topped).await == Some(4)
+    })
+    .await;
+    let plan = replace(&person, metadata(4), Some(topped)).await.unwrap();
+    give(&person, &phone, plan, &fresh()).await;
+    eventually("four more on one signature", || async {
+        b.remaining(topped).await == Some(8)
+    })
+    .await;
+    let plan = replace(&person, metadata(1), Some(topped)).await.unwrap();
+    staged(&plan, &fresh()).await;
+    let (_, alone) = confirm(&person, &phone, plan.proposal.unwrap()).await;
+    assert_eq!(alone.outcome(), Some(&Outcome::PolicyDenied), "{alone:?}");
+    assert_eq!(b.remaining(topped).await, Some(8));
+    let both = sdk::controller_keys(who(&person));
+    let (_, seconded) = confirm_with(&person, &phone, plan.proposal.unwrap(), &both).await;
+    assert!(matches!(seconded, Reply::Completed { .. }), "{seconded:?}");
+    eventually("the ninth use on two signatures", || async {
+        b.remaining(topped).await == Some(9)
+    })
+    .await;
+    assert!(matches!(
+        revoke(&person, topped).await,
+        Reply::Completed { .. }
+    ));
+
+    // ---- The policy names who approves a relay (§6.9): the person does, on their other device ----
+    confer(&person, &person, space, &["approval:sign"]).await;
+    let mut metadata = credential(space, VALUE_LEN, &[(who(&b), 8)], &[who(&d)]);
+    metadata["policy"]["relay_approvers"] = serde_json::json!([who(&person)]);
+    let plan = put(&person, metadata).await.unwrap();
+    let guarded = give(&person, &phone, plan, &fresh()).await;
+    eventually("the gift that waits for approvals", || async {
+        b.remaining(guarded).await == Some(8)
+    })
+    .await;
+    let asks = async || {
+        let page = PageRequest {
+            space: Some(space),
+            cursor: None,
+            limit: 16,
+        };
+        match person.daemon.call::<ops::ApprovalList>(&page).await.reply {
+            Reply::Completed { result } => result.items,
+            reply => panic!("{reply:?}"),
+        }
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            b.relay(guarded, who(&d), 3, 15).await,
+            Err(Outcome::PolicyDenied)
+        );
+    }
+    eventually("the person to be asked", || async {
+        asks().await.len() == 1
+    })
+    .await;
+    let asked = asks().await.remove(0);
+    assert_eq!(asked.requester, who(&b));
+    for shown in [
+        guarded.to_string(),
+        who(&d).to_string(),
+        "3 of the uses".into(),
+    ] {
+        assert!(asked.rendered.contains(&shown), "{}", asked.rendered);
+    }
+    approve(&person, &phone, asked.message).await;
+    // The approval is of that relay. Two uses under another request are asked for again.
+    assert_eq!(
+        b.relay(guarded, who(&d), 2, 16).await,
+        Err(Outcome::PolicyDenied)
+    );
+    assert_eq!(b.remaining(guarded).await, Some(8));
+    eventually("the approval to reach the relayer", || async {
+        b.relay(guarded, who(&d), 3, 15).await == Ok(3)
+    })
+    .await;
+    eventually("the approved uses", || async {
+        b.remaining(guarded).await == Some(5) && d.remaining(guarded).await == Some(3)
+    })
+    .await;
+    assert!(matches!(
+        revoke(&person, guarded).await,
+        Reply::Completed { .. }
+    ));
 
     // ---- Revoked with the broker out of reach, while a rotation waits for its activation ----
     let away = given(&person, &[(who(&c), 4)], None).await;
@@ -1510,6 +1696,7 @@ async fn giving_and_ending() {
         .daemon
         .call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Secret(SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: serde_json::from_value(proposal.clone()).unwrap(),
                 generate: None,
@@ -1630,6 +1817,9 @@ async fn giving_and_ending() {
     }
     supervisor.shutdown().await.unwrap();
     let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
+    for answer in &seen_by_agent {
+        assert!(scanner.scan(answer.as_bytes()).is_empty(), "{answer}");
+    }
     for root in stored
         .iter()
         .flat_map(|(member, state)| [member.dir.path(), state.path()])

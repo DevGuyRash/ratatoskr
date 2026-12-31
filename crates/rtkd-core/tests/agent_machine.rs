@@ -74,6 +74,7 @@ exec bwrap --unshare-user --unshare-pid {network} --uid 0 --gid 0 --cap-drop ALL
         let bootstrap = ToolBootstrap {
             environment,
             files: BTreeMap::new(),
+            input: None,
         };
         let mut connections = machine.connections().unwrap();
         let mut gate = machine.release(&bootstrap).await.unwrap();

@@ -170,6 +170,15 @@ impl Custodian {
         self.inner
             .designations
             .require_signed_version(state, child)?;
+        if !record
+            .bundle
+            .policy
+            .relay
+            .as_ref()
+            .is_some_and(|relay| relay.approved(call.approved_by))
+        {
+            return Err(Error::denied("nobody the policy names approved this relay"));
+        }
         let observed = self.held_capabilities(state, record);
         let winner = match &record.spend {
             Some(log) => log.winner(&child.digest()?),
@@ -431,17 +440,14 @@ impl Custodian {
                             .collect(),
                         (child.budget.mode != BudgetMode::None).then_some(decided.transferred),
                         child.expires,
-                        vec![
-                            rtk_secrets::labels::count_claim(
-                                child.budget.mode,
-                                self.inner.adapters.reviews().custody(),
-                            )
-                            .to_owned(),
-                            rtk_secrets::custody::KindBasis::observed(record.recognized)
-                                .label()
-                                .to_owned(),
-                            crate::ingest::creation_label(record.origin, record.importer),
-                        ],
+                        self.published_labels(
+                            &durable.state,
+                            &bundle,
+                            record.version,
+                            record.origin,
+                            record.importer,
+                            rtk_secrets::custody::KindBasis::observed(record.recognized),
+                        ),
                     ),
                     envelopes: vec![envelope],
                     policy: bundle.encode()?,

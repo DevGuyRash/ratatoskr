@@ -44,6 +44,9 @@ pub struct PendingUse {
     pub content_digest: Option<[u8; 32]>,
     /// Journal binding across runs. Only the designated credential slot is run-specific.
     pub approval_digest: Option<[u8; 32]>,
+    /// Set where a person has to confirm this very request: the one part of a request that leaves
+    /// custody, because somebody has to read it.
+    pub change: Option<crate::protocol::AuthorityChange>,
     /// A typed use's parameters, as the confined tool asked (§7.11 `secret.use{handle, use,
     /// parameters}`); `None` for an intercepted request, whose parameters are the gate's.
     pub parameters: Option<crate::adapter::ParamMap>,
@@ -207,6 +210,45 @@ impl Session {
             self.refused().unchecked = Some(outcome.clone());
         }
         Err(outcome.into())
+    }
+
+    /// The adapter's own grammar, before the gate journals an attempt or a use is spent.
+    fn check_grammar(
+        &self,
+        clause: &rtk_secrets::policy::UseClause,
+        parameters: &crate::adapter::ParamMap,
+        content: Option<&[u8]>,
+    ) -> Result<()> {
+        crate::adapter::check_grammar(
+            clause,
+            parameters,
+            content,
+            self.custodian.now(),
+            self.expires,
+        )
+    }
+
+    /// A request without the credential is made of the tool's own bytes. No budget covers them
+    /// once the cell holds a projection that no one certified (CI-1′).
+    async fn require_unpriced(&self) -> Result<()> {
+        self.custodian
+            .read(|state, _| {
+                let (id, cell) = state
+                    .cells
+                    .iter()
+                    .find(|(_, cell)| cell.key == self.cell_key && !cell.destroyed)
+                    .ok_or_else(|| Error::denied("proxy cell ended"))?;
+                state.releases.supply(
+                    *id,
+                    cell.fence,
+                    rtk_secrets::ReleaseId([0; 16]),
+                    None,
+                    &Default::default(),
+                    &mut Default::default(),
+                )?;
+                Ok(())
+            })
+            .await
     }
 
     /// Hand a request to the gate. One for the credential takes the place of any refused before
@@ -1016,18 +1058,43 @@ async fn request_use(
     } else {
         request.encode()?
     };
-    if credential_required && !resigned {
+    if credential_required {
         let clause = session
             .uses
             .get(&session.use_name)
             .ok_or_else(crate::adapter::schema::outside)?;
-        if let Err(error) = super::check_request(&content, clause) {
+        let checked = if resigned {
+            let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&content));
+            let signed = std::collections::BTreeMap::from([(
+                "content_sha256".to_owned(),
+                rtk_secrets::policy::Parameter::Text(digest),
+            )]);
+            session.check_grammar(clause, &signed, Some(&content))
+        } else {
+            super::check_request(&content, clause)
+        };
+        if let Err(error) = checked {
             session.refused().unchecked = Some(error.outcome.clone());
             return Err(session.deny(&session.use_name, error).await);
         }
+    } else {
+        session.require_unpriced().await?;
     }
     let content_digest = rtk_crypto::sha256(&content);
-    let approval_digest = if resigned {
+    let change = if resigned {
+        authority_change(&content)?
+    } else {
+        None
+    };
+    // A Tier L value is compared with no request, so nothing of one may be shown.
+    if change.is_some() && session.tier_l {
+        return Err(Error::denied(
+            "a change of who may do what with a guessable value",
+        ));
+    }
+    let approval_digest = if let Some(change) = &change {
+        change.digest()?
+    } else if resigned {
         content_digest
     } else {
         let slot = if credential_required {
@@ -1037,7 +1104,10 @@ async fn request_use(
         };
         // Invalid slots still follow the normal use refusal path. They cannot
         // match a normalized approval.
-        request.approval_digest(slot).unwrap_or(content_digest)
+        let slot = slot.map(|(form, position)| request.slot(*form, position));
+        slot.transpose()
+            .and_then(|slot| request.approval_digest(slot.as_ref()))
+            .unwrap_or(content_digest)
     };
     let original = request;
     let (authorize, permit) = oneshot::channel();
@@ -1051,6 +1121,7 @@ async fn request_use(
             content: Some(content.clone()),
             content_digest: Some(content_digest),
             approval_digest: Some(approval_digest),
+            change,
             parameters: None,
             credential_required,
             authorize,
@@ -1283,8 +1354,11 @@ async fn typed_use(
             Parameter::Text(data_encoding::HEXLOWER.encode(digest)),
         );
     }
-    if let Err(error) = clause.validate_before_reservation(&signed) {
-        let error = Error::from(error);
+    let grammar = clause
+        .validate_before_reservation(&signed)
+        .map_err(Error::from)
+        .and_then(|()| session.check_grammar(clause, &signed, content.as_deref()));
+    if let Err(error) = grammar {
         session.refused().unchecked = Some(error.outcome.clone());
         return Err(session.deny(&typed.use_name, error).await);
     }
@@ -1300,6 +1374,7 @@ async fn typed_use(
             content: content.clone(),
             content_digest,
             approval_digest: content_digest,
+            change: None,
             parameters: Some(parameters),
             credential_required: true,
             authorize,
@@ -1344,7 +1419,8 @@ async fn typed_use(
             let output = if session.veiled {
                 veiled_reply(&output)?
             } else {
-                output
+                crate::adapter::readable(clause, &output)
+                    .ok_or_else(|| Error::unknown("a charged answer that names no result"))?
             };
             hyper::Response::builder()
                 .header(http::header::CONTENT_TYPE, "application/json")
@@ -1450,6 +1526,15 @@ fn a_repeated_request_that_is_signed_again_is_the_same_request() {
         first,
         sent("Thu, 01 Jan 2026 00:00:00 GMT", "one", b"other")
     );
+}
+
+#[cfg(feature = "adapter-aws")]
+fn authority_change(content: &[u8]) -> Result<Option<crate::protocol::AuthorityChange>> {
+    crate::adapter::aws::change(&rtk_codec::from_slice(content)?)
+}
+#[cfg(not(feature = "adapter-aws"))]
+fn authority_change(_: &[u8]) -> Result<Option<crate::protocol::AuthorityChange>> {
+    Ok(None)
 }
 #[cfg(not(feature = "adapter-aws"))]
 fn adapter_request(_: &HttpUse) -> Result<Vec<u8>> {

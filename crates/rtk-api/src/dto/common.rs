@@ -324,6 +324,11 @@ pub struct ReplacementRequest {
     /// identifier to ask the issuing service to revoke this generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// How many seconds a revocation takes to spread, as the issuer documents it. The custodian
+    /// then tries the old value at all its destinations until each has refused it for that long.
+    /// Leave `client_id` out with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub propagation_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -104,7 +104,7 @@ biscuit-auth = { version = "7.0.0", default-features = false }
 age = { version = "0.11", default-features = false }
 bech32 = { version = "0.9", default-features = false }
 pgp = { version = "0.23.1", default-features = false }
-ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecdsa", "ed25519"] }
+ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecdsa", "ed25519", "encryption"] }
 opaque-ke = { version = "3", default-features = false, features = ["ristretto255-voprf"] }
 rsa = { version = "0.10.0", default-features = false }
 # Async, HTTP, WebSocket, TLS.
@@ -167,6 +167,7 @@ rustc-demangle = { version = "0.1.28", default-features = false }
 windows-permissions = { version = "0.2.4", default-features = false }
 windows-dpapi = { version = "0.2.0", default-features = false }
 windows-service = { version = "0.8.1", default-features = false }
+winapi-util = { version = "0.1.11", default-features = false }
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 widestring = { version = "1.2.1", default-features = false, features = ["alloc"] }
 nix = { version = "0.31", default-features = false, features = ["user", "socket"] }

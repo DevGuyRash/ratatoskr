@@ -22,6 +22,10 @@ pub struct IssuanceProtocol {
     pub revocable_with_evidence: bool,
     pub scope_confined: bool,
     pub authority_lifetime: Option<DurationMs>,
+    /// The longest any authority of this issuer lives, whatever was asked of it. An outcome that
+    /// nobody can reconcile is evidenced dead once it has passed.
+    #[serde(default)]
+    pub longest_lifetime: Option<DurationMs>,
 }
 impl IssuanceProtocol {
     pub fn validate(&self, ceremony: bool) -> Result<()> {
@@ -82,7 +86,9 @@ pub struct AuthorityConfinement {
     pub sidecar_generated_authenticators: bool,
     pub authority_parameters_sidecar_bound: bool,
     pub external_principal_in_named_set: bool,
-    pub human_ceremony: bool,
+    /// The person's decision this one issuance rests on, by the digest of what they confirmed.
+    /// `None` where nobody was asked.
+    pub human_ceremony: Option<[u8; 32]>,
     pub issuer_scope_within_operation_set: bool,
 }
 impl AuthorityConfinement {
@@ -94,7 +100,7 @@ impl AuthorityConfinement {
         {
             return Err(Error::denied("AF1 AF2 AF4 or issuer scope refusal"));
         }
-        if !self.external_principal_in_named_set && !self.human_ceremony {
+        if !self.external_principal_in_named_set && self.human_ceremony.is_none() {
             return Err(Outcome::CeremonyRequired.into());
         }
         Ok(())
@@ -150,6 +156,27 @@ struct Instance {
     terminal: bool,
     closure: IssuanceId,
     policy_digest: [u8; 32],
+    /// What a person confirmed for it. It serves this instance alone, unless the issuer says that
+    /// it issued nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ceremony: Option<[u8; 32]>,
+    /// A session of the credential itself ([`IssuanceBook::start_session`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    session: bool,
+}
+impl Instance {
+    /// When authority of a step without a known answer, a crashed one included, is dead at the
+    /// issuer. `None` while no such step is open; `Some(None)` where the issuer names no bound.
+    fn orphaned_until(&self) -> Option<Option<Timestamp>> {
+        (!self.terminal && self.in_flight.is_some() && self.protocol.orphan_possible()).then(|| {
+            self.protocol
+                .longest_lifetime
+                .map(|longest| self.started.saturating_add(longest))
+        })
+    }
+    fn open(&self, now: Timestamp) -> bool {
+        !self.terminal && !matches!(self.orphaned_until(), Some(Some(dead)) if now >= dead)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EmittedHandle {
@@ -184,18 +211,88 @@ impl IssuanceBook {
         now: Timestamp,
     ) -> Result<()> {
         confinement.validate()?;
-        protocol.validate(confinement.human_ceremony)?;
+        protocol.validate(confinement.human_ceremony.is_some())?;
+        if let Some(ceremony) = confinement.human_ceremony
+            && self
+                .instances
+                .values()
+                .any(|instance| instance.ceremony == Some(ceremony))
+        {
+            // One decision, one issuance (§7.11 AF5: a human ceremony per use).
+            return Err(Outcome::CeremonyRequired.into());
+        }
         if self.admissions.contains(&admitted.release)
             || admitted.lineage != intent.lineage
             || admitted.policy_digest != policy_digest
             || self.instances.contains_key(&intent.instance)
             || intent.issuer != protocol.issuer
             || protocol.idempotency && intent.idempotency_key.as_ref().is_none_or(|k| k.is_empty())
-            || admitted.reveal_equivalent
         {
             return Err(Error::denied("issuance intent binding"));
         }
         self.admissions.insert(admitted.release);
+        self.open(
+            intent,
+            protocol,
+            policy_digest,
+            confinement.human_ceremony,
+            false,
+            now,
+        );
+        Ok(())
+    }
+    /// A session that a credential opens for the calls its own policy allows (§7.11, "downstream
+    /// artifacts … inherit the parent's policy and stay sealed"). It is no authority beyond the
+    /// credential's and never leaves custody, so no person decides about each one. It has to
+    /// expire at its issuer. Earlier sessions of the credential that are dead there go: a bridge
+    /// opens them for as long as it runs.
+    pub fn start_session(
+        &mut self,
+        intent: Intent,
+        protocol: IssuanceProtocol,
+        policy_digest: [u8; 32],
+        now: Timestamp,
+    ) -> Result<()> {
+        protocol.validate(true)?;
+        if protocol.authority_lifetime.is_none()
+            || protocol.longest_lifetime.is_none()
+            || self.instances.contains_key(&intent.instance)
+            || intent.issuer != protocol.issuer
+        {
+            return Err(Error::denied("issuance intent binding"));
+        }
+        let dead: Vec<_> = self
+            .instances
+            .iter()
+            .filter(|(id, i)| {
+                i.session
+                    && i.intent.lineage == intent.lineage
+                    && i.closure == **id
+                    && self
+                        .closures
+                        .get(id)
+                        .is_some_and(|closure| closure.records.len() == 1)
+                    && matches!(self.closure_open(**id, now), Ok(false))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dead {
+            self.instances.remove(&id);
+            self.closures.remove(&id);
+            self.owners.retain(|_, owner| *owner != id);
+        }
+        self.open(intent, protocol, policy_digest, None, true, now);
+        Ok(())
+    }
+    fn open(
+        &mut self,
+        intent: Intent,
+        protocol: IssuanceProtocol,
+        policy_digest: [u8; 32],
+        ceremony: Option<[u8; 32]>,
+        session: bool,
+        now: Timestamp,
+    ) {
         let id = intent.instance;
         self.instances.insert(
             id,
@@ -210,6 +307,8 @@ impl IssuanceBook {
                 terminal: false,
                 closure: id,
                 policy_digest,
+                ceremony,
+                session,
             },
         );
         self.closures.insert(
@@ -219,7 +318,6 @@ impl IssuanceBook {
                 handles: BTreeMap::new(),
             },
         );
-        Ok(())
     }
     pub fn intent(&self, id: IssuanceId) -> Option<&Intent> {
         self.instances.get(&id).map(|i| &i.intent)
@@ -279,6 +377,19 @@ impl IssuanceBook {
         }
         i.unknown = true;
         Ok(())
+    }
+    /// The issuer answered that it issued nothing: the record ends with no authority in it.
+    pub fn rejected(&mut self, id: IssuanceId) -> Result<Phase> {
+        let i = self
+            .instances
+            .get_mut(&id)
+            .ok_or_else(|| Error::denied("unknown issuance"))?;
+        if i.in_flight.take().is_none() || i.unknown {
+            return Err(Error::denied("no answered issuance step"));
+        }
+        i.terminal = true;
+        i.ceremony = None;
+        Ok(Phase::Rejected)
     }
     pub fn reconcile(&mut self, id: IssuanceId, result: Reconciled) -> Result<IssuanceAction> {
         let i = self
@@ -518,7 +629,7 @@ impl IssuanceBook {
             .ok_or_else(|| Error::denied("missing closure"))?;
         Ok(c.records
             .iter()
-            .any(|id| self.instances.get(id).is_none_or(|i| !i.terminal))
+            .any(|id| self.instances.get(id).is_none_or(|i| i.open(now)))
             || c.handles.values().any(|h| {
                 (h.authority || h.declared_type.is_none())
                     && !h.confirmed_revoked
@@ -568,6 +679,7 @@ impl IssuanceBook {
                     revocable_with_evidence: false,
                     scope_confined: false,
                     authority_lifetime: None,
+                    longest_lifetime: None,
                 },
                 intent: detection,
                 state: detected,
@@ -578,6 +690,8 @@ impl IssuanceBook {
                 terminal: true,
                 closure: id,
                 policy_digest,
+                ceremony: None,
+                session: false,
             },
         );
         self.closures.insert(
@@ -608,6 +722,15 @@ impl IssuanceBook {
     }
     pub fn targets_closure(&self, handle: AuthorityHandleId) -> bool {
         self.owners.contains_key(&handle)
+    }
+    /// Whether an exchange for this lineage may have left authority that nobody holds, and until
+    /// when at the latest, where the issuer's bound says.
+    pub fn orphan(&self, lineage: LineageId, now: Timestamp) -> Option<Option<Timestamp>> {
+        self.instances
+            .values()
+            .filter(|i| i.intent.lineage == lineage && i.open(now))
+            .filter_map(Instance::orphaned_until)
+            .max_by_key(|until| until.map_or(u64::MAX, Timestamp::as_millis))
     }
     pub fn orphan_possible(&self, id: IssuanceId) -> Result<bool> {
         self.instances

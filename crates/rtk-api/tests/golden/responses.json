@@ -7729,9 +7729,8 @@
           "creation_path": "generate",
           "echo_records": [
             {
-              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-              "seq": 7,
-              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+              "at": 1700000000000,
+              "attempt": null
             }
           ],
           "handle": "BwJpZCFzZWNyZXQ6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUEa2luZAV0b2tlbgR1c2VzAQMEbmFtZRVib3VuZDpodHRwOmdldC1yZWNvcmQFY2xhc3MFTVJBLTELZW5mb3JjZW1lbnQCWDEGZXhwaXJ5iCcGbGFiZWxzAAxkaXNwbGF5X25hbWUHc2VydmljZRBidWRnZXRfcmVtYWluaW5nAQU=",
@@ -9110,7 +9109,10 @@
     "reply": {
       "result": {
         "advisory": true,
-        "aggregate_rate": 2,
+        "aggregate_rate": {
+          "per": 3600000,
+          "uses": 2
+        },
         "approval_required": true,
         "burn_conflicts": [
           "burn-conflicts-retention-floor"

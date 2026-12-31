@@ -127,7 +127,7 @@ async fn github_actions_dispatches_reads_and_cancels_only_the_pinned_workflow() 
         env.now(),
     );
     import(&custodian, &creator, &policy, token.as_bytes(), env.now()).await;
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let call = |operation: &str, params, effect| {
         cell.call(
             &creator,

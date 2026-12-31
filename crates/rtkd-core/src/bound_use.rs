@@ -111,6 +111,8 @@ pub(crate) struct BoundUses {
     /// A cell is registered for one principal, whose uses alone it performs, and apart for its confined
     /// agents and for everybody else.
     cells: tokio::sync::Mutex<BTreeMap<(rtk_types::PrincipalId, bool), Cell>>,
+    /// The cells of single uses whose answers nobody certified (CI-2).
+    apart: tokio::sync::Mutex<Vec<Cell>>,
     /// The generations the custodian was handed in this process; it keeps them across restarts.
     held: tokio::sync::Mutex<BTreeSet<(SecretHandleId, rtk_types::Generation)>>,
 }
@@ -140,7 +142,7 @@ impl BoundUses {
         if let (Some(_), Some(peer)) = (context.confined().await, &context.custodian) {
             // An ordinary install takes S2 only in a cell that its keys are kept from.
             let now = context.endpoint()?.endpoint().now();
-            let cell = self.cell(context, gate, now).await?;
+            let cell = self.cell(context, gate, now, false).await?;
             peer.accept_in_cell(payload, record.facts.clone(), cell.id)
                 .await?;
             held.insert(generation);
@@ -167,35 +169,56 @@ impl BoundUses {
     /// The endpoint's execution cell, registered with the custodian and renewed before it
     /// lapses. The custodian rates it by who asks (PRD §17.5): one for an agent that the launcher
     /// confined is isolated, and one for any other program is not.
+    ///
+    /// An answer nobody certified gets a cell of its own: kept in the shared one, it would price
+    /// every byte a later use supplies (CI-1′, CI-2).
     async fn cell(
         &self,
         context: &DispatchContext,
         gate: &impl UseGate,
         now: Timestamp,
+        uncertified: bool,
     ) -> Result<Cell> {
         let principal = context.endpoint()?.principal();
         let confined = context.confined().await;
         let whose = (principal, confined.is_some());
+        if uncertified {
+            let cell = Self::register(context, gate, now, confined).await?;
+            let mut apart = self.apart.lock().await;
+            apart.retain(|cell| now < cell.valid_until);
+            apart.push(cell.clone());
+            return Ok(cell);
+        }
         let mut cells = self.cells.lock().await;
         if let Some(cell) = cells.get(&whose)
             && now.saturating_add(DurationMs::from_mins(1)) < cell.valid_until
         {
             return Ok(cell.clone());
         }
+        let cell = Self::register(context, gate, now, confined).await?;
+        cells.insert(whose, cell.clone());
+        Ok(cell)
+    }
+
+    async fn register(
+        context: &DispatchContext,
+        gate: &impl UseGate,
+        now: Timestamp,
+        confined: Option<crate::custody::Confined>,
+    ) -> Result<Cell> {
+        let principal = context.endpoint()?.principal();
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let valid_until = now.saturating_add(CELL_LIFETIME);
         if let (Some(confined), Some(peer)) = (confined, &context.custodian) {
             let (id, attestation) = peer
-                .isolated_cell(confined, principal, key.verifying_key(), valid_until)
+                .isolated_cell(confined, principal, key.verifying_key(), valid_until, 0)
                 .await?;
-            let cell = Cell {
+            return Ok(Cell {
                 id,
                 key,
                 attestation,
                 valid_until,
-            };
-            cells.insert(whose, cell.clone());
-            return Ok(cell);
+            });
         }
         let answer = gate
             .ask(GateCall::RegisterCell {
@@ -213,14 +236,12 @@ impl BoundUses {
                 _ => Error::malformed("execution cell reply"),
             });
         };
-        let cell = Cell {
+        Ok(Cell {
             id: cell,
             key,
             attestation,
             valid_until,
-        };
-        cells.insert(whose, cell.clone());
-        Ok(cell)
+        })
     }
 
     /// A direct use owns these cells until its last possible release. Their
@@ -228,7 +249,8 @@ impl BoundUses {
     #[cfg_attr(not(feature = "notify"), expect(dead_code))]
     pub(crate) async fn finish(&self, gate: &impl UseGate) {
         let cells = std::mem::take(&mut *self.cells.lock().await);
-        for cell in cells.into_values() {
+        let apart = std::mem::take(&mut *self.apart.lock().await);
+        for cell in cells.into_values().chain(apart) {
             if !matches!(
                 gate.ask(GateCall::DestroyCell { cell: cell.id }).await,
                 Ok(GateAnswer::Done)
@@ -337,7 +359,14 @@ impl BoundUses {
         let now = endpoint.now();
         let Cell {
             key, attestation, ..
-        } = self.cell(context, gate, now).await?;
+        } = self
+            .cell(
+                context,
+                gate,
+                now,
+                clause.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra3),
+            )
+            .await?;
         let mut nonce = [0; 32];
         rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
         let (space, request_id) = space.unwrap_or_else(|| {
@@ -477,6 +506,7 @@ mod tests {
                 depth: 0,
                 budget: BudgetPolicy {
                     carry: None,
+                    grown: None,
                     mode: BudgetMode::None,
                     count: None,
                     slices: Vec::new(),
@@ -527,6 +557,44 @@ mod tests {
         }
     }
 
+    /// What a bound use asks of the daemon, for the endpoint in `state`.
+    fn context(state: &std::path::Path, runtime: EndpointRuntime) -> DispatchContext {
+        let pool = rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap());
+        DispatchContext {
+            endpoint: Some(Arc::new(runtime)),
+            config: crate::config::ConfigStore::open(
+                state.join("daemon.toml"),
+                Default::default(),
+                Arc::new(pool.unwrap()),
+            )
+            .unwrap(),
+            classes: rtk_api::dto::ClassReport {
+                construction_id: None,
+                enforcement: EnforcementClass::X0,
+                custodian: CustodianClass::Sc3,
+                controller: ControllerSeparation::Cc3,
+                delegate: DelegateClass::D2,
+                basis: rtk_api::dto::ClassBasis::Declared,
+                s2_guidance: None,
+                x2_unavailable: None,
+                unavailable: vec![],
+            },
+            running: vec![],
+            peers: vec![],
+            custodian: None,
+            state_dir: state.to_owned(),
+            embedded_broker: false,
+            gateway: Default::default(),
+            delegates: Default::default(),
+            join_driver: Default::default(),
+            changes: tokio::sync::watch::channel(0).0,
+            tokens: rtk_ipc::TokenRegistry::new(),
+            agents: Default::default(),
+            caller: None,
+            lifecycle: Default::default(),
+        }
+    }
+
     /// §17.5: the form of a use decides, and not what it is called. Another endpoint gets past this
     /// rule to the next one: the secret is of a space it is not in, so it is over.
     #[tokio::test]
@@ -549,40 +617,7 @@ mod tests {
                 runtime.endpoint().now(),
             );
             secret_state::save_received(state.path(), &secret).unwrap();
-            let pool = rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap());
-            let context = DispatchContext {
-                endpoint: Some(Arc::new(runtime)),
-                config: crate::config::ConfigStore::open(
-                    state.path().join("daemon.toml"),
-                    Default::default(),
-                    Arc::new(pool.unwrap()),
-                )
-                .unwrap(),
-                classes: rtk_api::dto::ClassReport {
-                    construction_id: None,
-                    enforcement: EnforcementClass::X0,
-                    custodian: CustodianClass::Sc3,
-                    controller: ControllerSeparation::Cc3,
-                    delegate: DelegateClass::D2,
-                    basis: rtk_api::dto::ClassBasis::Declared,
-                    s2_guidance: None,
-                    x2_unavailable: None,
-                    unavailable: vec![],
-                },
-                running: vec![],
-                peers: vec![],
-                custodian: None,
-                state_dir: state.path().to_owned(),
-                embedded_broker: false,
-                gateway: Default::default(),
-                delegates: Default::default(),
-                join_driver: Default::default(),
-                changes: tokio::sync::watch::channel(0).0,
-                tokens: rtk_ipc::TokenRegistry::new(),
-                agents: Default::default(),
-                caller: None,
-                lifecycle: Default::default(),
-            };
+            let context = context(state.path(), runtime);
             let call = BoundUses::default()
                 .call(
                     &context,
@@ -598,5 +633,56 @@ mod tests {
                 .await;
             assert_eq!(call.err().unwrap().outcome(), refused, "{who:?}");
         }
+    }
+
+    /// Registers what it is asked to and remembers the cells it was told to destroy.
+    #[derive(Default)]
+    struct Registry(std::sync::Mutex<(Vec<rtk_secrets::CellId>, Vec<rtk_secrets::CellId>)>);
+    impl UseGate for Registry {
+        async fn ask(&self, call: GateCall) -> Result<GateAnswer> {
+            let (made, ended) = &mut *self.0.lock().unwrap();
+            Ok(match call {
+                GateCall::RegisterCell { .. } => {
+                    let cell = rtk_secrets::CellId([made.len() as u8; 16]);
+                    made.push(cell);
+                    GateAnswer::Cell {
+                        cell,
+                        attestation: cell.0.to_vec(),
+                    }
+                }
+                GateCall::DestroyCell { cell } => {
+                    ended.push(cell);
+                    GateAnswer::Done
+                }
+                call => panic!("{call:?}"),
+            })
+        }
+    }
+
+    /// CI-1′, CI-2: an answer nobody certified never comes into the cell of the other uses, which
+    /// is still the same one afterwards, and every cell ends with its owner.
+    #[tokio::test]
+    async fn an_uncertified_answer_gets_a_cell_of_its_own() {
+        let state = rtk_testkit::private_tempdir().unwrap();
+        let runtime = EndpointRuntime::open_as(state.path(), &EnrollAs::Agent)
+            .await
+            .unwrap();
+        let now = runtime.endpoint().now();
+        let context = context(state.path(), runtime);
+        let (gate, uses) = (Registry::default(), BoundUses::default());
+        let mut cells = Vec::new();
+        for uncertified in [false, true, false, true] {
+            let cell = uses.cell(&context, &gate, now, uncertified).await.unwrap();
+            cells.push((cell.key.verifying_key().to_bytes(), cell.attestation));
+        }
+        assert_eq!(cells[0], cells[2], "certified answers share one");
+        assert_ne!(cells[1], cells[0]);
+        assert_ne!(cells[3], cells[0]);
+        assert_ne!(cells[3], cells[1], "each uncertified one is apart");
+        uses.finish(&gate).await;
+        let (made, mut ended) = gate.0.into_inner().unwrap();
+        ended.sort();
+        assert_eq!(made.len(), 3);
+        assert_eq!(ended, made);
     }
 }

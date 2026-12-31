@@ -1184,6 +1184,24 @@ One production destination raises the entire secret to SC-1 unless the creator s
 
 On a handle, `kind: creator-declared` means custody could not corroborate the declared kind from the value's format. Only a format that identifies a single kind counts as corroboration. A corroborated format alone establishes neither the issuer's permissions nor hardware attestation. A refused operation can appear as `unknown-use` in the use ledger. A refusal before journaling carries no attempt ID or spend stamp.
 
+## Use a smartcard or an HSM with a PIN in custody
+
+On Linux, a custodian built with `adapter-pkcs11` can keep the PIN of a card and let the card's own key sign files for an agent, which never sees the PIN.
+
+1. On the custodian's machine, install OpenSC (`/usr/bin/pkcs11-tool`) and the vendor's module. The module and every folder above it must belong to root or to the custodian's account, without symlinks and without write access for others.
+2. Allow the module in `custody-policy.json`, for example `"devices": ["/usr/lib/vendor/pkcs11.so"]`, and restart the custodian. No policy or request can name another path.
+3. Put the PIN with a bound use of `pkcs11` and its operation `sign`. Fix `namespace`, `token` (the token's label), `key_id` (in hexadecimal) and `public_key` (an OpenSSH line, P-256 or Ed25519) to one value each. The destination is an executable with the module's SHA-256 as `digest` and no arguments. After an update of the module, put the PIN again with the new digest.
+
+The answer is an OpenSSH signature that verified under `public_key`, so `ssh-keygen -Y verify` checks it. If the card refuses the PIN, the custodian doesn't try that PIN again until it restarts, because a card locks after a few wrong ones. Put the right PIN instead.
+
+## Put a key that a passphrase protects
+
+`rtk secret put --value-file KEYFILE --passphrase` asks for the passphrase and gives both to the custodian, which opens the OpenSSH key and keeps the bare Ed25519 key under its own handle. The passphrase is not kept. A wrong one answers `decrypt-failed`.
+
+## Give a tool its placeholder in a file or on its input
+
+`rtk run --secret-file NAME=HANDLE@ORIGIN` puts the placeholder into a file in the tool's own cell and that file's path into the variable `NAME`. `--secret-stdin HANDLE@ORIGIN` puts the placeholder on the tool's standard input. Use them for a program that reads its password there instead of from a variable. The secret's policy still decides where the value goes in the request: a header, basic authentication or a form field.
+
 ## Paired exchange
 
 A reviewed twin read requires two different authorization codes for the same subject and scope. Upload both directly to the custodian in one message, each as a code optionally followed by LF and its PKCE verifier. Separate the two entries with two LF bytes. Leave off the trailing newline. The ordinary single-code format stays unchanged. No production operation currently has the required signed release review.
@@ -1198,11 +1216,27 @@ To keep the same partitioned limit across rotations, set `policy.budget` to `{"m
 
 ### Revoking a replaced key
 
-On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","generation":1}'` to record a report about a frozen generation. It stays in the sum as “claimed revoked”. For an exchange with a [settlement endpoint](#when-an-exchange-ends-without-an-answer), add `"client_id":"PUBLIC_CLIENT_ID"` to ask that issuer to revoke the old credential. This closes both keys of an exchanged pair. Only an authenticated answer for the original issuance or an enforced issuer expiry removes a term. A failed request can be retried. Check the count in the result and the remaining terms with `rtk secret get --args '{"handle":"HANDLE"}'` or `rtk explain secret HANDLE`. The new generation stays in use.
+On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","generation":1}'` to record a report about a frozen generation. It stays in the sum as “claimed revoked”. For an exchange with a [settlement endpoint](#when-an-exchange-ends-without-an-answer), add `"client_id":"PUBLIC_CLIENT_ID"` to ask that issuer to revoke the old credential. This closes both keys of an exchanged pair. Once the issuer has confirmed that, your handle and those of everybody the secret was shared with say so. If the issuer has no such endpoint, revoke the old credential there yourself, look up how long the issuer says that takes to spread, and add `"propagation_seconds":SECONDS` instead of `client_id`. Your custodian then sends the old value, at times nobody can predict, to every destination it had, always with a read it was used for before. Once all of them have answered 401 without a break for that time, the term shows “probe-evidenced, not issuer-confirmed”. It stays in the sum, because a destination could tell such a try from a real use. A destination without a read that the custodian can repeat makes the request fail. Only an authenticated answer for the original issuance or an enforced issuer expiry removes a term. A failed request can be retried. Check the count in the result and the remaining terms with `rtk secret get --args '{"handle":"HANDLE"}'` or `rtk explain secret HANDLE`. The new generation stays in use.
 
 ## Ending a shared credential
 
 Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.
+
+## Have a cloud provider issue a token
+
+A build with `adapter-cloud`, as the released one is, keeps the private key of a Google Cloud service account or a Microsoft Entra application in custody and has the provider issue access tokens with it. Neither provider can list or revoke such a token ([what they document](notes/cloud-token-issuers.md)), so a person confirms each one on their separate device.
+
+1. **Put the key.** Import it as a `signing-key` in DER with one bound use: adapter `assertion-exchange`, operation `exchange`, the provider's token endpoint as `destination`, and exactly one value for each of `profile` (`gcp` or `azure`), `token_path`, `client_id`, `scope` and `kid`. The operator pins that origin like every other destination. Confirm the import. For another account or scope put the key again.
+2. **Ask for a token.** Run `rtk secret put` with `origin` `exchange`, `kind` `token`, `value_len` 0 and `"mint": {"key": "KEY"}` beside the metadata. Its policy is the new secret's own: who may use it, where and how often. It ends within 59 minutes. The answer is `ceremony-required` with a proposal. No token exists yet.
+3. **Confirm the proposal.** The separate device shows the provider, the account, the scope and what the token may be used for. It signs a grant to use the key for this one token. The custodian checks the confirmation and only then asks the provider.
+
+The token stays in custody and works like any other secret. `secret use` on the key itself is refused and names this way. Ending the secret drops the copy in custody. The token itself lives until it expires at the provider.
+
+If the answer is lost, the daemon fetches the sealed token from the custodian by itself. If the custodian doesn't know the outcome either, a token may exist that nobody holds. It expires by itself within 28 hours. Settle the request as `abandoned` with `rtk reconcile` and put a new secret.
+
+## A token that works only with its key
+
+When the custodian redeems an authorization code, it offers the issuer a key of its own (DPoP, RFC 9449). An issuer that supports this binds the token to that key. The key stays in custody with the token, and each use proves it, so the token alone is of no use to whoever finds it. There is nothing to set up. The key is offered if every use of the secret sends the token as `Authorization: Bearer`: a bound use whose adapter does so, or a contained use in the `authorization` header. A policy with any other use gets an ordinary token, because that use could not show a proof.
 
 ## When an exchange ends without an answer
 

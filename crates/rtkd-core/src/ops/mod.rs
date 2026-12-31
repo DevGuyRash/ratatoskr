@@ -1151,6 +1151,10 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             comparison: row.comparison.as_ref().map(|state| comparison_view(state).0),
             principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,
             declared_enforcement: row.declared_enforcement, declared_wake_tier: row.declared_wake_tier,
+            declared_custody: row.declared_custody,
+            secret_custody: row.declared_custody
+                .and_then(rtk_labels::platform::custody_warning)
+                .map(str::to_owned),
         }).collect(),
         retention: info.retention,
         auditor: info.auditor,

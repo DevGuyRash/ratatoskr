@@ -42,6 +42,7 @@ pub(super) fn run(
     policy.relay = Some(RelayPolicy {
         targets: vec![target.clone()],
         maximum_depth: 1,
+        approvers: Default::default(),
     });
     let source = &policy.budget.slices[0];
     let cell = SigningKey::generate(rng, KeyClass::Session);
@@ -304,6 +305,7 @@ pub(super) fn run(
         mode: BudgetMode::Partitioned,
         count: Some(1),
         carry: None,
+        grown: None,
         slices: vec![grant.clone()],
     };
     let input = RelayContext {

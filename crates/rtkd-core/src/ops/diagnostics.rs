@@ -627,8 +627,19 @@ async fn explain(
             let mut result = metadata_result(input.target.clone());
             let revocation = published_end(&runtime, *id).await;
             let Some(mut panel) = held_page(context, *id, after).await? else {
+                let mut classes = None;
                 let gift = match crate::secret_state::load(&context.state_dir, *id) {
-                    Ok(record) if record.payload.is_some() => Some(record.gift()?),
+                    Ok(record) if record.payload.is_some() => {
+                        classes = Some(
+                            record
+                                .policy
+                                .uses
+                                .iter()
+                                .map(|u| u.class)
+                                .collect::<Vec<_>>(),
+                        );
+                        Some(record.gift()?)
+                    }
                     Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
                     _ => endpoint
                         .secret_given(*id)
@@ -654,7 +665,9 @@ async fn explain(
                     "expires": gift.expires,
                     "recovery": super::secret::recovery_labels(context, gift).await?,
                     "end": crate::secret_ends::note(context, &runtime, *id).await?.map(|note| note.text),
-                    "advice": super::secret::END_ADVICE
+                    "advice": super::secret::END_ADVICE,
+                    // Without the ledger the limits are the same ones.
+                    "limits": rtk_labels::catalog::secret_disclosures(classes.as_deref()),
                 });
                 if let Some(id) = revocation {
                     detail["revocation"] = serde_json::json!(id);
@@ -687,7 +700,11 @@ async fn explain(
                         rtk_api::dto::SecretBudgetMode::Sequenced
                     }
                 },
-                spending: panel.performed,
+                // Without a budget nothing is charged, and the uses performed are all there is.
+                spending: match panel.policy.budget.mode {
+                    rtk_secrets::budget::BudgetMode::None => panel.performed,
+                    _ => panel.spent,
+                },
                 policy: format!(
                     "Owner-signed use policy. See detail for metadata and the signed use ledger.\n{limits}"
                 ),
@@ -706,9 +723,21 @@ async fn explain(
                             })
                     })
                     .collect(),
-                relays: vec![],
+                relays: relayed(&panel)
+                    .map(|(to, ..)| to)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
                 creation_path: panel.creation,
-                echo_records: vec![],
+                echo_records: panel
+                    .ledger
+                    .iter()
+                    .filter(|entry| entry.statement.echo_detected)
+                    .map(|entry| rtk_api::dto::SecretEchoTrace {
+                        at: entry.statement.at,
+                        attempt: entry.statement.attempt,
+                    })
+                    .collect(),
             });
             if panel.policy.creator == runtime.principal()
                 && let Ok(record) = crate::secret_state::load(&context.state_dir, *id)
@@ -1346,7 +1375,7 @@ async fn held_page(
             if panel.policy.creator == runtime.principal()
                 || panel.held_for == runtime.principal() =>
         {
-            Ok(Some(panel))
+            Ok(Some(*panel))
         }
         rtk_custodian::protocol::GateAnswer::Explained(_) => {
             Err(Error::refused(Outcome::NotFound, "secret metadata access"))
@@ -2670,6 +2699,7 @@ async fn preflight_other(
     let mut withheld_unknown = Vec::new();
     let mut registration_error = None;
     let mut secrets = Vec::new();
+    let mut rates = None;
     let mut custody_unknown = Vec::<String>::new();
     let mut use_effect = None;
     let mut held_snapshot = None;
@@ -3007,6 +3037,7 @@ async fn preflight_other(
             let evidence = if let Some(peer) = peer
                 && let Ok(uses) = super::secret::use_clauses(&metadata.policy, None)
             {
+                rates = aggregate_rate(&uses, metadata.recipients.len())?;
                 super::secret::classify(peer, metadata, &uses).await?
             } else {
                 custody_unknown.push("organization custody floor".into());
@@ -3058,7 +3089,13 @@ async fn preflight_other(
                         )
                         .map_err(|error| error.outcome())
                     });
+                    let outcome = grammar
+                        .clone()
+                        .or(result.err())
+                        .or_else(|| (principal != me).then_some(Outcome::Unknown));
                     secrets.push(SecretPrediction {
+                        alternative: (outcome == Some(Outcome::UnsupportedForRecipient))
+                            .then(|| super::secret::recipients::ALTERNATIVES.to_owned()),
                         principal,
                         mode: *mode,
                         use_class: *class,
@@ -3066,10 +3103,7 @@ async fn preflight_other(
                             == Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
                         // A use that can be nobody's here is refused before anything about who
                         // would receive it, as the import refuses it.
-                        outcome: grammar
-                            .clone()
-                            .or(result.err())
-                            .or_else(|| (principal != me).then_some(Outcome::Unknown)),
+                        outcome,
                     });
                 }
             }
@@ -3132,6 +3166,7 @@ async fn preflight_other(
                     (record.policy, None)
                 }
             };
+            rates = aggregate_rate(&policy.uses, policy.recipients.len())?;
             let clause = policy
                 .uses
                 .iter()
@@ -3167,6 +3202,7 @@ async fn preflight_other(
                 reveal_equivalent: clause.class
                     == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4),
                 outcome: outcome.or(limit),
+                alternative: None,
             });
             (
                 "secret.use".into(),
@@ -3313,6 +3349,7 @@ async fn preflight_other(
     }
     result.unknown.extend(custody_unknown);
     result.secrets = secrets;
+    result.aggregate_rate = rates;
     crate::api::completed(operation, result)
 }
 
@@ -3363,6 +3400,46 @@ pub(super) async fn authority_pages(
         }
     }
     Ok(entries)
+}
+
+/// The relays in this page of the ledger: to whom, when, and how many uses went along.
+fn relayed(
+    panel: &rtk_custodian::lifecycle::Explanation,
+) -> impl Iterator<Item = (rtk_types::PrincipalId, rtk_types::Timestamp, u64)> + '_ {
+    panel.ledger.iter().filter_map(|entry| {
+        let rtk_custodian::LedgerEvent::Relay { transferred, .. } = entry.statement.event else {
+            return None;
+        };
+        // The ledger names the recipient in its canonical form.
+        let to = entry.statement.destination.parse().ok()?;
+        Some((to, entry.statement.at, transferred))
+    })
+}
+
+fn use_rate(rate: rtk_secrets::budget::Rate) -> rtk_explain::UseRate {
+    rtk_explain::UseRate {
+        uses: rate.count,
+        per: rate.per,
+    }
+}
+
+/// What preflight says of the rates of a secret that `custodians` hold.
+fn aggregate_rate(
+    uses: &[rtk_secrets::policy::UseClause],
+    custodians: usize,
+) -> Result<Option<rtk_api::dto::SecretUseRate>> {
+    let total = rtk_secrets::budget::Rate::total(uses.iter().map(|clause| clause.rate), custodians)
+        .map_err(domain)?;
+    total
+        .map(|rate| {
+            Ok(rtk_api::dto::SecretUseRate {
+                uses: u32::try_from(rate.count).map_err(|_| {
+                    Error::refused(Outcome::PolicyDenied, "aggregate rate overflow")
+                })?,
+                per: rate.per,
+            })
+        })
+        .transpose()
 }
 
 fn secret_item(
@@ -3416,11 +3493,19 @@ fn secret_item(
             attempt: entry.attempt,
         });
     }
-    let opacity = if panel.mode == rtk_secrets::custody::CarryMode::S2Contained {
-        "secrets-opacity-pass-through"
-    } else {
-        "secrets-shared-basis"
+    let mut opacity = Vec::new();
+    for clause in &policy.uses {
+        let id = rtk_labels::guarantees::secret_opacity(clause.class);
+        if !opacity.contains(&id) {
+            opacity.push(id);
+        }
+    }
+    let rate = |custodians| {
+        rtk_secrets::budget::Rate::total(policy.uses.iter().map(|clause| clause.rate), custodians)
+            .map(|rate| rate.map(use_rate))
+            .map_err(domain)
     };
+    let each = rate(1)?;
     Ok(Item::Secret(Box::new(SecretReport {
         handle: panel.handle.clone(),
         mode: match panel.mode {
@@ -3440,8 +3525,17 @@ fn secret_item(
             count: policy.budget.count,
             spent: panel.spent,
             remaining_as_of: now,
-            rates: vec![],
-            aggregate_rate: None,
+            rates: policy
+                .recipients
+                .iter()
+                .filter_map(|recipient| {
+                    Some(CustodianRate {
+                        custodian: recipient.device?,
+                        rate: each?,
+                    })
+                })
+                .collect(),
+            aggregate_rate: rate(policy.recipients.len())?,
         },
         policy: SecretPolicy {
             generation: policy.generation,
@@ -3470,12 +3564,20 @@ fn secret_item(
             },
         },
         uses,
-        relays: vec![],
+        relays: relayed(panel)
+            .map(|(to, at, transferred)| SecretRelay {
+                to,
+                at,
+                transferred_uses: (policy.budget.mode != rtk_secrets::budget::BudgetMode::None)
+                    .then_some(transferred),
+                depth: policy.depth + 1,
+            })
+            .collect(),
         creation: panel.creation,
         importer: panel.importer,
         echoes,
         containment: guarantee("secrets-containment")?,
-        opacity: guarantee(opacity)?,
+        opacity: opacity.into_iter().map(guarantee).collect::<Result<_>>()?,
         use_policy_and_pinning: guarantee("secrets-use-policy-and-destination-pinning")?,
         budget_guarantee: guarantee("secrets-budgets")?,
     })))

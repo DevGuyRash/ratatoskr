@@ -41,6 +41,21 @@ pub struct BudgetPolicy {
         deserialize_with = "deserialize_carry"
     )]
     pub carry: Option<BTreeMap<SliceId, u64>>,
+    /// What was added to a carried count, once anything was.
+    pub grown: Option<Growth>,
+}
+
+/// The uses added to a carried count (§7.11 zero-trust table: "two-signer for large use-count
+/// top-ups"). A top-up is large where it brings what was added since the last addition two people or
+/// controllers signed above the number of uses the secret was first given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Growth {
+    /// The number of uses the secret was first given.
+    pub first: u64,
+    /// The uses added on one signature since the last addition that had two.
+    pub alone: u64,
+    /// The uses this generation adds, where they need a second signature. Otherwise zero.
+    pub seconded: u64,
 }
 // JSON object keys cannot be byte arrays. Render ordered pairs for
 // confirmation and explanation while preserving the signed RCE map.
@@ -77,9 +92,64 @@ fn deserialize_carry<'de, D: serde::Deserializer<'de>>(
 }
 
 impl BudgetPolicy {
+    /// What `added` more uses make of the growth of this count.
+    pub fn grow(&self, added: u64) -> Result<Option<Growth>> {
+        let first = self.count.ok_or_else(|| Error::policy("count required"))?;
+        let before = self.grown.unwrap_or(Growth {
+            first,
+            alone: 0,
+            seconded: 0,
+        });
+        if added == 0 {
+            return Ok(self.grown.map(|_| Growth {
+                seconded: 0,
+                ..before
+            }));
+        }
+        let alone = before
+            .alone
+            .checked_add(added)
+            .ok_or_else(|| Error::policy("added uses overflow"))?;
+        Ok(Some(if alone > before.first {
+            Growth {
+                first: before.first,
+                alone: 0,
+                seconded: added,
+            }
+        } else {
+            Growth {
+                first: before.first,
+                alone,
+                seconded: 0,
+            }
+        }))
+    }
+    /// Whether this budget says of itself what it adds to `before`, the one of the generation
+    /// right before it. A policy that hides a large top-up is none its creator's endpoint signs.
+    pub fn follows(&self, before: &Self) -> Result<()> {
+        if self.carry.is_none() || self.mode != BudgetMode::Partitioned {
+            return Ok(());
+        }
+        let added = match (self.count, before.count) {
+            (Some(now), Some(then)) => now.saturating_sub(then),
+            _ => return Err(Error::policy("count required")),
+        };
+        if self.grown != before.grow(added)? {
+            return Err(Error::policy("the policy does not state the uses it adds"));
+        }
+        Ok(())
+    }
     pub fn validate(&self, custodians: &BTreeSet<CustodianId>) -> Result<()> {
         if custodians.is_empty() {
             return Err(Error::policy("no recipient custodians"));
+        }
+        if self.grown.is_some_and(|grown| {
+            self.carry.is_none()
+                || self.mode != BudgetMode::Partitioned
+                || grown.alone > grown.first
+                || grown.seconded != 0 && grown.alone != 0
+        }) {
+            return Err(Error::policy("added uses without a carried count"));
         }
         match self.mode {
             BudgetMode::None
@@ -605,6 +675,32 @@ impl Rate {
     }
     pub fn narrows(self, parent: Self) -> bool {
         self.per == parent.per && self.count <= parent.count
+    }
+    /// The most uses `custodians` together allow in the longest of the windows of `clauses`: the
+    /// sum of their rates (§7.11), because each custodian counts its own. `None` where one clause
+    /// has no rate, for then nothing bounds the sum.
+    pub fn total(
+        clauses: impl IntoIterator<Item = Option<Self>>,
+        custodians: usize,
+    ) -> Result<Option<Self>> {
+        let Some(clauses) = clauses.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let Some(per) = clauses.iter().map(|rate| rate.per).max() else {
+            return Ok(None);
+        };
+        let mut count = 0u64;
+        for rate in clauses {
+            rate.validate()?;
+            // Every window that a stretch of `per` touches can be used up within it.
+            let windows = per.as_millis().div_ceil(rate.per.as_millis());
+            count = rate
+                .count
+                .checked_mul(windows)
+                .and_then(|uses| count.checked_add(uses))
+                .ok_or_else(|| Error::policy("aggregate rate overflow"))?;
+        }
+        Self { count, per }.aggregate(custodians).map(Some)
     }
 }
 

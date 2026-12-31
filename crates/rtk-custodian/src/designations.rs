@@ -14,6 +14,8 @@ pub struct Designations {
     minting: BTreeSet<String>,
     production: BTreeSet<String>,
     minting_scopes: BTreeMap<String, BTreeSet<String>>,
+    /// The PKCS#11 modules a held PIN may go to.
+    devices: BTreeSet<std::path::PathBuf>,
 }
 
 impl Designations {
@@ -48,6 +50,22 @@ impl Designations {
             return Err(Error::malformed("individual scope in custody-policy.json"));
         }
         Ok(policy)
+    }
+
+    /// The installed module a policy names by its SHA-256. Which code a device's program loads is
+    /// this custodian's operator's to say and no policy's.
+    #[cfg(all(feature = "adapter-pkcs11", target_os = "linux"))]
+    pub(crate) fn device(&self, digest: &[u8; 32]) -> Result<&std::path::Path> {
+        for module in &self.devices {
+            crate::device::check_module(module)?;
+            if std::fs::read(module).is_ok_and(|code| rtk_crypto::sha256(&code) == *digest) {
+                return Ok(module);
+            }
+        }
+        Err(Error::new(
+            rtk_types::Outcome::CapabilityAbsent,
+            "this custodian's operator installed no such device module",
+        ))
     }
 
     pub(crate) fn classify(&self, uses: &[UseClause], evidence: &mut CapabilityEvidence) {

@@ -101,6 +101,14 @@ A person who has looked into one records the verdict as a JSON list in `reflecti
 
 A verdict stays in force when the file is removed. It can only take away, so it needs no release signature.
 
+## Reviewed adapters (§22.4 and §25 D3)
+
+A use of an adapter nobody independent reviewed counts as pass-through (MRA-4). That rules it out for a high-value secret, and for a key that decrypts or issues credentials. An accepted review changes that for exactly the build it names: the class comes from the adapter's manifest when a secret is created, and each custodian checks its own build again at every use.
+
+A high-value secret that a reviewed adapter sends to write something needs a controller's grant for each such use, which names the residual "write side effects: reviewed, not tested (T-ORP-CHANNEL)". The handle keeps saying so from then on. Its answers are always charged.
+
+A build with the fixture feature `adapter-reference` also takes the adapter names in `custodian/reviewed-adapters` for reviewed. Releases refuse that feature.
+
 ## Paired bearer reads (§7.11 and §25 D3)
 
 No production read is accepted yet. A twin request returns `capability-absent` until the build includes both the release trust set and log in `src/adapter/twin-signers.json` and a matching threshold-signed independent review in `twin-reviews.json`. The signatures cover the tagged review, including the adapter build, operation, HTTPS destination and exact token URL. Keep them outside the source digest they attest to. An adapter setting cannot supply them. The Appendix G loopback fixture uses test signers only for its reference operation.

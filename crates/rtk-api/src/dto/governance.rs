@@ -1893,11 +1893,31 @@ pub struct RunRequest {
     pub budget: Option<Rce<rtk_delivery::BudgetId>>,
 }
 
+/// Where a tool reads the placeholder of its credential.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretPlacement {
+    #[default]
+    Environment,
+    File,
+    Stdin,
+}
+impl SecretPlacement {
+    fn is_environment(&self) -> bool {
+        *self == Self::Environment
+    }
+}
+
 /// A handle mounted only toward its declared adapter/origin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretMount {
+    /// The variable that holds the run's placeholder, or the path of the file that does.
     pub environment_name: String,
+    /// Where the tool reads its placeholder (§7.11 "Process forms"). A policy that grants a
+    /// variable, a file or the standard input decides it itself.
+    #[serde(default, skip_serializing_if = "SecretPlacement::is_environment")]
+    pub placement: SecretPlacement,
     #[schemars(with = "Via<SecretHandleId>")]
     pub handle: SecretHandleId,
     pub destination: String,

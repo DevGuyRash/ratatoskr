@@ -97,6 +97,7 @@ pub(super) fn projections(
         output.matches(&text).count() == 4 && canary.scan(output.as_bytes()).is_ok(),
     ));
     let meta = SecretPutRequest {
+        mint: None,
         source: Default::default(),
         metadata: SecretMetadataInput {
             recipient_devices: Default::default(),
@@ -113,6 +114,7 @@ pub(super) fn projections(
                 veiled_uses: vec![],
                 relay_to: vec![],
                 max_relay_depth: 0,
+                relay_approvers: vec![],
                 budget: SecretBudgetInput::None {},
                 expiry: deadline,
                 reveal: Default::default(),
@@ -268,6 +270,24 @@ pub(super) fn adapters(
             ),
             closed,
         ));
+    }
+    // Each operation again, now as a request its grammar admits: a credential that shows in any
+    // one projected field is a broken condition for that field.
+    for m in harness::manifests() {
+        let adapter = harness::compiled(m.id).ok_or(Error::Malformed)?;
+        let rehearsed = harness::reflecting_fields(adapter.as_ref(), source);
+        if m.id == "acme-http" {
+            checks.push(check(
+                "every operation of the reference adapter is rehearsed with an admitted request",
+                rehearsed.len() == m.operations.len(),
+            ));
+        }
+        for (operation, missed) in rehearsed {
+            checks.push(check(
+                &format!("{}:{operation} reports a reflection in each field", m.id),
+                missed.is_none(),
+            ));
+        }
     }
     let adapter = harness::compiled("acme-http").ok_or(Error::Malformed)?;
     let mut clause = source.clone();

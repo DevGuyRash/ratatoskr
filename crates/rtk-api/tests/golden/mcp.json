@@ -4083,10 +4083,15 @@
               "type": "string"
             },
             "environment_name": {
+              "description": "The variable that holds the run's placeholder, or the path of the file that does.",
               "type": "string"
             },
             "handle": {
               "$ref": "#/$defs/SecretHandleId"
+            },
+            "placement": {
+              "$ref": "#/$defs/SecretPlacement",
+              "description": "Where the tool reads its placeholder (§7.11 \"Process forms\"). A policy that grants a\nvariable, a file or the standard input decides it itself."
             }
           },
           "required": [
@@ -4095,6 +4100,15 @@
             "destination"
           ],
           "type": "object"
+        },
+        "SecretPlacement": {
+          "description": "Where a tool reads the placeholder of its credential.",
+          "enum": [
+            "environment",
+            "file",
+            "stdin"
+          ],
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.run/5:request",
@@ -18545,6 +18559,13 @@
               "additionalProperties": false,
               "description": "Keep the previous partitioned allocation and debit all prior spending.",
               "properties": {
+                "add": {
+                  "description": "More uses for these recipients. More than the secret was first given, counted since the\nlast addition with two signatures, need a second one (§7.11): another controller's of\nyours, or that of somebody who may share secrets in the space, who is asked.",
+                  "items": {
+                    "$ref": "#/$defs/SecretBudgetSlice"
+                  },
+                  "type": "array"
+                },
                 "mode": {
                   "const": "carry",
                   "type": "string"
@@ -18879,6 +18900,20 @@
           ],
           "type": "object"
         },
+        "SecretMintInput": {
+          "additionalProperties": false,
+          "description": "The key a cloud provider's token is issued with. Its policy names the issuer, the account and the\nscope.",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/SecretHandleId",
+              "description": "A secret of the caller in the same space, with the use `bound:assertion-exchange:exchange`."
+            }
+          },
+          "required": [
+            "key"
+          ],
+          "type": "object"
+        },
         "SecretParameterRule": {
           "description": "Policy rules supported by the custodian; no caller-supplied patterns or schema references.",
           "oneOf": [
@@ -19026,6 +19061,13 @@
                 "null"
               ]
             },
+            "relay_approvers": {
+              "description": "Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the\nsecret's space. Empty: nobody has to.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "relay_to": {
               "default": [],
               "items": {
@@ -19089,6 +19131,17 @@
             },
             "metadata": {
               "$ref": "#/$defs/SecretMetadataInput"
+            },
+            "mint": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretMintInput"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "With `origin: exchange`, the key the custodian has a cloud provider issue the new token\nwith (§7.11 \"exchange\"). Nothing is uploaded, so `value_len` is 0. A person confirms each\ntoken on their separate device: the provider can neither list nor revoke it."
             },
             "rotates": {
               "anyOf": [
@@ -24863,6 +24916,13 @@
               "additionalProperties": false,
               "description": "Keep the previous partitioned allocation and debit all prior spending.",
               "properties": {
+                "add": {
+                  "description": "More uses for these recipients. More than the secret was first given, counted since the\nlast addition with two signatures, need a second one (§7.11): another controller's of\nyours, or that of somebody who may share secrets in the space, who is asked.",
+                  "items": {
+                    "$ref": "#/$defs/SecretBudgetSlice"
+                  },
+                  "type": "array"
+                },
                 "mode": {
                   "const": "carry",
                   "type": "string"
@@ -25248,6 +25308,13 @@
                 "integer",
                 "null"
               ]
+            },
+            "relay_approvers": {
+              "description": "Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the\nsecret's space. Empty: nobody has to.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
             },
             "relay_to": {
               "default": [],
@@ -27408,6 +27475,13 @@
               "additionalProperties": false,
               "description": "Keep the previous partitioned allocation and debit all prior spending.",
               "properties": {
+                "add": {
+                  "description": "More uses for these recipients. More than the secret was first given, counted since the\nlast addition with two signatures, need a second one (§7.11): another controller's of\nyours, or that of somebody who may share secrets in the space, who is asked.",
+                  "items": {
+                    "$ref": "#/$defs/SecretBudgetSlice"
+                  },
+                  "type": "array"
+                },
                 "mode": {
                   "const": "carry",
                   "type": "string"
@@ -27742,6 +27816,20 @@
           ],
           "type": "object"
         },
+        "SecretMintInput": {
+          "additionalProperties": false,
+          "description": "The key a cloud provider's token is issued with. Its policy names the issuer, the account and the\nscope.",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/SecretHandleId",
+              "description": "A secret of the caller in the same space, with the use `bound:assertion-exchange:exchange`."
+            }
+          },
+          "required": [
+            "key"
+          ],
+          "type": "object"
+        },
         "SecretParameterRule": {
           "description": "Policy rules supported by the custodian; no caller-supplied patterns or schema references.",
           "oneOf": [
@@ -27889,6 +27977,13 @@
                 "null"
               ]
             },
+            "relay_approvers": {
+              "description": "Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the\nsecret's space. Empty: nobody has to.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "relay_to": {
               "default": [],
               "items": {
@@ -27952,6 +28047,17 @@
             },
             "metadata": {
               "$ref": "#/$defs/SecretMetadataInput"
+            },
+            "mint": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretMintInput"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "With `origin: exchange`, the key the custodian has a cloud provider issue the new token\nwith (§7.11 \"exchange\"). Nothing is uploaded, so `value_len` is 0. A person confirms each\ntoken on their separate device: the provider can neither list nor revoke it."
             },
             "rotates": {
               "anyOf": [
@@ -28124,6 +28230,17 @@
         },
         "metadata": {
           "$ref": "#/$defs/SecretMetadataInput"
+        },
+        "mint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretMintInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "With `origin: exchange`, the key the custodian has a cloud provider issue the new token\nwith (§7.11 \"exchange\"). Nothing is uploaded, so `value_len` is 0. A person confirms each\ntoken on their separate device: the provider can neither list nor revoke it."
         },
         "rotates": {
           "anyOf": [
@@ -28659,6 +28776,13 @@
               "additionalProperties": false,
               "description": "Keep the previous partitioned allocation and debit all prior spending.",
               "properties": {
+                "add": {
+                  "description": "More uses for these recipients. More than the secret was first given, counted since the\nlast addition with two signatures, need a second one (§7.11): another controller's of\nyours, or that of somebody who may share secrets in the space, who is asked.",
+                  "items": {
+                    "$ref": "#/$defs/SecretBudgetSlice"
+                  },
+                  "type": "array"
+                },
                 "mode": {
                   "const": "carry",
                   "type": "string"
@@ -28960,6 +29084,13 @@
                 "integer",
                 "null"
               ]
+            },
+            "relay_approvers": {
+              "description": "Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the\nsecret's space. Empty: nobody has to.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
             },
             "relay_to": {
               "default": [],
@@ -29407,7 +29538,7 @@
   },
   {
     "name": "secret_retire",
-    "description": "Record a claim about a replaced generation, or supply its public client ID to revoke it at the issuer.",
+    "description": "Record a claim about a replaced generation, supply its public client ID to revoke it at the issuer, or have it tried until every destination refuses it.",
     "inputSchema": {
       "$defs": {
         "Generation": {
@@ -29431,6 +29562,16 @@
             },
             "handle": {
               "$ref": "#/$defs/SecretHandleId"
+            },
+            "propagation_seconds": {
+              "description": "How many seconds a revocation takes to spread, as the issuer documents it. The custodian\nthen tries the old value at all its destinations until each has refused it for that long.\nLeave `client_id` out with it.",
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
@@ -29460,6 +29601,16 @@
         },
         "handle": {
           "$ref": "#/$defs/SecretHandleId"
+        },
+        "propagation_seconds": {
+          "description": "How many seconds a revocation takes to spread, as the issuer documents it. The custodian\nthen tries the old value at all its destinations until each has refused it for that long.\nLeave `client_id` out with it.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

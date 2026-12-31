@@ -2520,6 +2520,38 @@ fn veiled(api: &CredentialApi, value: &str) {
         concurrent.join().unwrap();
     });
     assert_eq!(spent(), 6.0);
+    // The endpoint dies while the cell runs. The custodian finishes the release and keeps it, and
+    // the same request gets those bytes: once charged, once computed (CI-4′).
+    let request = random_request();
+    let ask = || secret_use_as(&request, space, &handle, "veiled-0", json!({}));
+    std::thread::scope(|scope| {
+        let lost = scope.spawn(ask);
+        eventually("the custodian reserved the charge", || {
+            let bits = spent();
+            (bits == 8.0).then_some(()).ok_or_else(|| bits.to_string())
+        });
+        systemctl(&["kill", "--signal=SIGKILL", "rtkd-run.service"]);
+        let answer = lost.join().unwrap();
+        assert_ne!(answer["reply"]["status"], "completed", "{answer}");
+    });
+    eventually("the endpoint runs again", || {
+        let (status, ..) =
+            run(Command::new("/usr/bin/systemctl").args(["is-active", "rtkd-run.service"]));
+        status
+            .success()
+            .then_some(())
+            .ok_or_else(|| status.to_string())
+    });
+    earns_sc2("endpoint");
+    let recovered = eventually("the kept answer", || {
+        let answer = ask();
+        (answer["reply"]["status"] == "completed")
+            .then(|| answer["reply"]["result"].clone())
+            .ok_or_else(|| answer.to_string())
+    });
+    assert_eq!(recovered["output"], json!({"symbol": 2}));
+    assert_eq!(result(ask())["output"], json!({"symbol": 2}));
+    assert_eq!(spent(), 8.0, "nothing was charged again");
     // Hold the image read open until the space has applied a stop. Opening the
     // write end nonblocking succeeds only once a reader has reached startup.
     let stop = |raised: bool| {
@@ -2591,7 +2623,7 @@ fn veiled(api: &CredentialApi, value: &str) {
     }
     for (answer, bits) in answers {
         refused(&answer, "policy-denied");
-        assert_eq!(bits, 6.0, "{answer}");
+        assert_eq!(bits, 8.0, "{answer}");
     }
     assert_eq!(api.authorized(), before);
 }
@@ -2816,11 +2848,23 @@ fn use_once(service: &str, api: &CredentialApi, handle: &SecretHandleId) {
 }
 /// The operator's `rtk secret use` at the endpoint service, in the principal's own space.
 fn secret_use(space: &Value, handle: &SecretHandleId, name: &str, args: Value) -> Value {
+    secret_use_as(&random_request(), space, handle, name, args)
+}
+fn random_request() -> rtk_types::RequestId {
     let mut request = [0; 16];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request);
+    rtk_types::RequestId::from_bytes(request)
+}
+fn secret_use_as(
+    request: &rtk_types::RequestId,
+    space: &Value,
+    handle: &SecretHandleId,
+    name: &str,
+    args: Value,
+) -> Value {
     let ask = json!({
         "space": space,
-        "request": rtk_types::RequestId::from_bytes(request),
+        "request": request,
         "handle": handle,
         "use_name": name,
         "args": args,

@@ -515,6 +515,9 @@ pub struct SecretAnswer {
     pub bits_spent: f64,
     pub bits_remaining: f64,
     pub lifetime_cap: u32,
+    /// The custodian's signed statement of that ledger, base64 of its canonical encoding. A later
+    /// one of the same lineage never shows less spent.
+    pub leak_ledger: String,
     /// The handle's own normative statements, one for every class of use it allows.
     pub statements: Vec<String>,
     pub use_ledger: Vec<SecretUseEntry>,
@@ -1004,7 +1007,7 @@ impl SecurityAnswer {
         ));
         for member in &answer.roster {
             text.push_str(&format!(
-                "\n- {} on {}: admitted by {}{}; key {}",
+                "\n- {} on {}: admitted by {}{}; key {}{}",
                 member.principal,
                 member.device,
                 member.admission,
@@ -1014,6 +1017,9 @@ impl SecurityAnswer {
                     ""
                 },
                 member.key_custody,
+                crate::platform::custody_warning(member.custodian_class)
+                    .map(|warning| format!("; {warning}"))
+                    .unwrap_or_default(),
             ));
         }
         text.push_str("\nOperator statement: ");

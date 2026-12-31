@@ -305,6 +305,31 @@ async fn journey(carry: bool) {
             args: json!({"parameters":{"owner":"acme","repo":"widgets","run_id":42}}),
             deadline: b.endpoint().now().saturating_add(DurationMs::from_mins(3)),
         };
+        // What the creator's limits, the operation's parameters or the adapter's own grammar
+        // cannot express leaves nothing behind: no use is spent and no attempt is kept, so the
+        // same request ID is still free for the call that is meant.
+        let typed = json!({"owner":"acme","repo":"widgets","run_id":42});
+        for args in [
+            json!({"parameters":{"owner":"acme","repo":"widgets","run_id":101}}),
+            json!({"parameters":{"owner":"acme","repo":"gadgets","run_id":42}}),
+            json!({"parameters":{"owner":"acme","repo":"widgets","run_id":42,"force":true}}),
+            json!({"parameters":typed,"content_base64":"aGVsbG8="}),
+        ] {
+            let outside = SecretUseRequest { args, ..request(1) };
+            let refused = b.daemon.call::<ops::SecretUse>(&outside).await.reply;
+            assert!(
+                matches!(
+                    refused,
+                    Reply::Reported {
+                        outcome: Outcome::SecretUseDenied { .. },
+                        ..
+                    }
+                ),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(b.remaining(handle).await, Some(8));
+        assert!(!server.is_finished(), "nothing was sent");
         let used = b.daemon.call::<ops::SecretUse>(&request(1)).await.reply;
         assert!(matches!(used, Reply::Completed { .. }), "{used:?}");
         tokio::time::timeout(sdk::WAIT, server)

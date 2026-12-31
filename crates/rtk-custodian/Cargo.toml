@@ -15,7 +15,7 @@ default = []
 # live in `adapters/http/`.
 adapter-http = []
 egress-proxy = ["adapter-http", "dep:rcgen", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:rustls", "dep:tokio-rustls", "dep:url"]
-remote-custodian = ["dep:rustls", "dep:tokio-rustls"]
+remote-custodian = ["dep:rustls", "dep:tokio-rustls", "dep:nix", "dep:tempfile"]
 adapter-cloud = ["adapter-http", "dep:rustls"]
 adapter-aws = ["adapter-http", "dep:url", "rtk-net/sigv4"]
 adapter-llm = ["adapter-http"]
@@ -24,6 +24,8 @@ adapter-registry = ["adapter-http"]
 # CI runners, GitHub Actions first (§25 E1 queue 7).
 adapter-ci = ["adapter-http"]
 adapter-ssh = ["dep:russh"]
+# A PIN for a smartcard or an HSM beside the custodian, through OpenSC.
+adapter-pkcs11 = ["dep:ssh-key", "dep:nix", "dep:tempfile"]
 adapter-postgres = ["dep:pbkdf2", "dep:sha2", "dep:stringprep", "dep:subtle"]
 adapter-platform = ["dep:url"]
 adapter-platform-email = ["adapter-platform"]
@@ -63,7 +65,7 @@ rtk-identity.workspace = true
 rtk-broker.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
-rtk-crypto.workspace = true
+rtk-crypto = { workspace = true, features = ["sshsig"] }
 rtk-proto.workspace = true
 rtk-policy.workspace = true
 rtk-secrets.workspace = true
@@ -87,6 +89,7 @@ async-trait = { workspace = true, optional = true }
 ruma = { workspace = true, optional = true }
 http.workspace = true
 data-encoding.workspace = true
+aws-lc-rs.workspace = true
 ed25519-dalek.workspace = true
 url = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }

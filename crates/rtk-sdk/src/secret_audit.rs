@@ -20,6 +20,9 @@ const HOLDERS: &str = "counted-secret-holders";
 const WAITING: &str = "unverified-secret-spend";
 const SPENT: &str = "verified-secret-spend";
 const CONFLICT: &str = "secret-spend-conflict";
+const CONFIRMED: &str = "issuer-confirmed-secret";
+/// A custodian's word that the issuer revoked a value, and the key KT lists for that custodian.
+type Confirmed = (Signed<UseLedgerEntry>, VerifyingKey);
 
 #[derive(Serialize, Deserialize)]
 struct Holder {
@@ -214,7 +217,7 @@ pub(crate) fn receive(
         return Ok(());
     };
     let entry = &signed.statement;
-    let (Some(scope), Some(stamp)) = (entry.scope, entry.stamp) else {
+    let Some(scope) = entry.scope else {
         return Ok(());
     };
     if scope.space != message.space
@@ -225,6 +228,22 @@ pub(crate) fn receive(
         return Ok(());
     }
     let id = budget(message.space, entry.handle, scope.generation);
+    if entry.event == LedgerEvent::IssuerConfirmed {
+        // Whether `sender` made the secret, whoever reads this for one of theirs says.
+        let key = [id.as_slice(), sender.as_bytes()].concat();
+        let records = verdict(crate::identity_journal::custody(ctx, sender))?.ok();
+        let signer = records.as_ref().and_then(|(records, _)| {
+            let mut stated = records.custodians.values();
+            stated.find(|stated| signed.verify(&stated.statement_key).is_ok())
+        });
+        return match signer {
+            Some(stated) => ctx.tx.put(CONFIRMED, &key, &(signed, stated.statement_key)),
+            None => wait(ctx, sender, message),
+        };
+    }
+    let Some(stamp) = entry.stamp else {
+        return Ok(());
+    };
     let Some((creator, holders)) = ctx.tx.get::<(PrincipalId, Vec<Holder>)>(HOLDERS, &id)? else {
         return Ok(());
     };
@@ -302,17 +321,43 @@ pub(crate) fn receive(
             return compare(ctx, message.space, creator, &prefix, (start, end), debit);
         }
     }
-    // Space and identity journals can arrive independently. Keep a pointer
-    // into the original history, never a second copy of unauthenticated bytes.
     if unknown {
-        let key = [
-            sender.as_bytes().as_slice(),
-            &seq_key(message.space, message.seq),
-        ]
-        .concat();
-        ctx.tx.put(WAITING, &key, &message)?;
+        wait(ctx, sender, message)?;
     }
     Ok(())
+}
+
+/// Space and identity journals can arrive independently. Keep a pointer into the original history,
+/// never a second copy of unauthenticated bytes.
+fn wait(ctx: &mut Ctx<'_>, sender: PrincipalId, message: MessageRef) -> Result<()> {
+    let key = [
+        sender.as_bytes().as_slice(),
+        &seq_key(message.space, message.seq),
+    ]
+    .concat();
+    ctx.tx.put(WAITING, &key, &message)
+}
+
+impl crate::Endpoint {
+    /// What the custodian of `gift`'s creator signed of the issuer's word that the value of an
+    /// earlier generation is revoked, with the key KT has for that custodian.
+    pub async fn issuer_confirmed(&self, gift: SecretGift) -> Result<Vec<Confirmed>> {
+        self.run(move |ctx| {
+            let of = [gift.space.as_bytes().as_slice(), gift.handle.as_bytes()].concat();
+            let held: Vec<(Vec<u8>, Confirmed)> = ctx.tx.scan(CONFIRMED, &of)?;
+            let by_creator = |(entry, _): &Confirmed| {
+                entry.statement.scope.is_some_and(|scope| {
+                    scope.principal == gift.creator && scope.generation <= gift.generation
+                })
+            };
+            Ok(held
+                .into_iter()
+                .map(|(_, said)| said)
+                .filter(by_creator)
+                .collect())
+        })
+        .await
+    }
 }
 
 pub(crate) fn retry(ctx: &mut Ctx<'_>, principal: PrincipalId) -> Result<()> {

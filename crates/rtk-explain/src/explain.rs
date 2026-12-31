@@ -754,7 +754,8 @@ pub struct SecretReport {
     pub echoes: Vec<EchoRecord>,
     /// The four claims stay separate; evidence gating is performed by rtk-labels.
     pub containment: rtk_labels::GuaranteeView,
-    pub opacity: rtk_labels::GuaranteeView,
+    /// One for each class the policy's uses have, in the order of the uses.
+    pub opacity: Vec<rtk_labels::GuaranteeView>,
     pub use_policy_and_pinning: rtk_labels::GuaranteeView,
     pub budget_guarantee: rtk_labels::GuaranteeView,
 }

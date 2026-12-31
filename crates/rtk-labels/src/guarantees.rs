@@ -905,6 +905,21 @@ pub const BURN_GUARANTEES: [&str; 3] = ["burn-and-expiry", "burn-receipts", "bur
 pub fn catalog() -> impl Iterator<Item = &'static CatalogEntry> {
     GUARANTEES.iter()
 }
+/// The opacity a use of `class` has (§7.11). One secret can have uses of several classes, and
+/// what holds for one of them says nothing about another.
+pub fn secret_opacity(class: rtk_types::UseClass) -> &'static str {
+    use rtk_types::{MraClass, UseClass};
+    match class {
+        UseClass::Veiled => "secrets-opacity-veiled",
+        UseClass::Mediated(MraClass::Mra1) => "secrets-opacity-mediated-key-bound",
+        UseClass::Mediated(MraClass::Mra2) => "secrets-opacity-mediated-bearer-read-twin-gated",
+        UseClass::Mediated(MraClass::Mra3) => {
+            "secrets-opacity-mediated-bearer-write-or-twinless-read"
+        }
+        UseClass::Mediated(MraClass::Mra4) => "secrets-opacity-pass-through",
+        UseClass::Mediated(MraClass::Mra5) => "secrets-shared-basis",
+    }
+}
 pub fn lookup(id: &str) -> Option<&'static CatalogEntry> {
     catalog().find(|g| g.id == id)
 }

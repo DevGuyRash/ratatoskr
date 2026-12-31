@@ -30,7 +30,9 @@ impl SecretGateState {
     }
 }
 
-/// Whether every core operation that `right` authorizes runs without a named approval.
+/// Whether every core operation that `right` authorizes runs without a named approval. Passing on
+/// a secret, or adding many uses to it, needs one only where its own policy says so, and a request
+/// that changes who may do what needs one of its own. There it is asked for.
 fn approvals_satisfied(right: &str) -> bool {
     let Ok(right) = rtk_policy::Right::new(right) else {
         return false;
@@ -38,7 +40,11 @@ fn approvals_satisfied(right: &str) -> bool {
     static CORE: std::sync::LazyLock<rtk_policy::OperationRegistry> =
         std::sync::LazyLock::new(rtk_policy::OperationRegistry::core);
     CORE.descriptors().all(|operation| {
-        !operation.required_rights.contains(&right) || !operation.approval_required
+        !operation.required_rights.contains(&right)
+            || !operation.approval_required
+            || operation.op_name == crate::bridge_approval::RELAY_OP
+            || operation.op_name == crate::bridge_approval::TOP_UP_OP
+            || operation.op_name == crate::bridge_approval::CHANGE_OP
     })
 }
 

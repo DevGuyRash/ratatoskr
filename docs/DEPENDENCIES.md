@@ -304,7 +304,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** SSH keys and `sshsig` signatures (§22.6 A-15) for external-key role bindings and the bound-use SSH adapter; `rtk-custodian`'s signing adapters (feature `adapter-crypto`) produce `sshsig` signatures and git commit signatures with it, and `rtkd-core`'s identity tests sign the external direction of an SSH key's attestation with it (dev-dependency).
 - **Alternatives considered:** `osshkeys`/`thrussh-keys` (less maintained); shelling out to `ssh-keygen -Y verify` (a process boundary for every verification).
 - **Attack surface:** privileged position — parses keys and signatures supplied by users and platforms, may hold private keys; unsafe/native — none in its own source; reachable code — OpenSSH key and signature encodings; publishers — 82 crates beneath it (the `ecdsa` default pulls the NIST curves); maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `alloc`, `ed25519`, `ecdsa`. `ecdsa` only lets an ECDSA key line parse so that `rtk-crypto` refuses it as `UnsupportedAlgorithm` instead of `Malformed`; no ECDSA verification code is enabled (that needs `p256`, `p384` or `p521`). The default `rand_core` and `std` are unused.
+- **Features:** `default-features = false`; `alloc`, `ed25519`, `ecdsa`, `encryption`. `encryption` opens an imported key that a passphrase protects (bcrypt-pbkdf and the ciphers of `ssh-keygen`), only inside the custodian. `ecdsa` only lets an ECDSA key line parse so that `rtk-crypto` refuses it as `UnsupportedAlgorithm` instead of `Malformed`; no ECDSA verification code is enabled (that needs `p256`, `p384` or `p521`). The default `rand_core` and `std` are unused.
 
 ### `opaque-ke`
 
@@ -376,9 +376,9 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 ### `aws-lc-rs`
 
 - **Version · license:** 1.18.1 · `ISC AND (Apache-2.0 OR ISC)` (existing lockfile version, beneath `rustls`).
-- **Why:** `rtk-crypto`'s `smime` feature encrypts relay-sealed mail to an S/MIME key with it (§17.6): AES-256-GCM, ephemeral-static ECDH on P-256, P-384 and P-521 with AES key wrap, and RSAES-OAEP. `rtk-testkit` reads such mail with it.
-- **Alternatives considered:** RustCrypto's `p256`, `p384`, `p521`, `aes-gcm` and `aes-kw` (five more direct dependencies for what the TLS provider here already does); `cms`'s own builder (RSA with PKCS #1 v1.5 and CBC, which this mail must not use).
-- **Attack surface:** as `rustls`, whose provider it is; reachable code — public-key operations on the attacher's own certificate, which the bridge accepts only for the key a live binding names.
+- **Why:** `rtk-crypto`'s `smime` feature encrypts relay-sealed mail to an S/MIME key with it (§17.6): AES-256-GCM, ephemeral-static ECDH on P-256, P-384 and P-521 with AES key wrap, and RSAES-OAEP. `rtk-testkit` reads such mail with it. The custodian uses the same library to generate P-256 keys and sign DPoP proofs for issuer-bound tokens (RFC 9449).
+- **Alternatives considered:** RustCrypto's `p256`, `p384`, `p521`, `aes-gcm` and `aes-kw` (five more direct dependencies for what the TLS provider here already does); `cms`'s own builder (RSA with PKCS #1 v1.5 and CBC, which this mail must not use). For DPoP, the `rustls` signer produces ASN.1 signatures where JWS needs fixed-width fields.
+- **Attack surface:** as `rustls`, whose provider it is; reachable code — public-key operations on the attacher's own certificate, which the bridge accepts only for the key a live binding names. The custodian generates and parses its own PKCS#8 keys and signs with them.
 - **Features:** `default-features = false`; `alloc`, `aws-lc-sys`.
 
 ### `cms`
@@ -1002,6 +1002,14 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Alternatives considered:** Direct calls to the Windows pipe creation API would require unsafe Rust in the IPC crate. Tokio's safe listener constructor lacks an ACL parameter.
 - **Attack surface:** Windows handle ownership, security descriptor conversion and overlapped I/O. The listener rejects remote clients. The client opens its handle with identification-only impersonation rights.
 - **Features:** Only `tokio`, on Windows. Defaults disabled.
+
+### `winapi-util`
+
+- **Version · license:** 0.1.11 · Unlicense OR MIT.
+- **Why:** Switches off the echo of a Windows console while a person types a secret value, and puts the former mode back. Other packages already bring it in.
+- **Alternatives considered:** A direct `windows-sys` call needs `unsafe`, which the workspace forbids. `rpassword` and `crossterm` keep the typed value in memory that they do not clear.
+- **Attack surface:** Two calls, `GetConsoleMode` and `SetConsoleMode`, on the process's own standard input ([Microsoft's description](https://learn.microsoft.com/en-us/windows/console/setconsolemode), read on 2026-12-31).
+- **Features:** Windows only. It has none.
 
 ### `windows-permissions`
 

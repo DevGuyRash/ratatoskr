@@ -24,6 +24,7 @@ pub fn matrix_reviewed() -> bool {
     }
 }
 
+pub(crate) mod minted;
 mod socket;
 pub mod staged;
 mod telegram;
@@ -538,8 +539,13 @@ pub struct PlatformPlan {
     gateway_pin: [u8; 32],
     request: Request,
     effect: Option<rtk_proto::ExtKey>,
+    /// The credential this serves, once its use is prepared.
+    parent: Option<Box<minted::Parent>>,
 }
 impl PlatformPlan {
+    pub(crate) fn serve(&mut self, parent: minted::Parent) {
+        self.parent = Some(Box::new(parent));
+    }
     pub(crate) fn duplicate_tolerant(&self) -> bool {
         let kind = match &self.request {
             Request::Notify { .. } => rtk_delivery::OutboundKind::NotifyNotice,
@@ -657,6 +663,7 @@ impl BoundAdapter for Adapter {
             gateway_pin: pin.try_into().map_err(|_| outside())?,
             request,
             effect: input.ext_key,
+            parent: None,
         }))
     }
     fn finish(&self, _: &PlanInput<'_>, _: StepResult<'_>) -> Result<Finish> {
@@ -699,7 +706,7 @@ struct Slot {
 #[derive(Default)]
 pub(crate) struct Sessions(
     Mutex<SessionRegistry>,
-    tokio::sync::Mutex<transfer::Tokens>,
+    tokio::sync::Mutex<minted::Tokens>,
     #[cfg(feature = "adapter-platform-matrix")] tokio::sync::Mutex<()>,
 );
 #[derive(Default)]
@@ -752,7 +759,7 @@ impl Sessions {
         );
         Ok((session, stopped))
     }
-    pub(crate) async fn retire(&self, handle: SecretHandleId, through: Generation) -> Result<()> {
+    async fn retire(&self, handle: SecretHandleId, through: Generation) -> Result<()> {
         let sessions = {
             let mut registry = self
                 .0
@@ -776,9 +783,6 @@ impl Sessions {
         for slot in &sessions {
             slot.stop.send_replace(true);
         }
-        // An access token minted from a retired credential is not kept past it. Another
-        // credential's next use mints its own again.
-        self.1.lock().await.clear();
         for slot in sessions {
             if let Some(session) = slot.session.lock().await.take() {
                 match session {

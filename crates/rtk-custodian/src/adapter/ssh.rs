@@ -1,7 +1,9 @@
 //! SSH user authentication and git service proxying (DEC-E1-SSH). The custodian is the
 //! SSH client. Only it sees the key; no SSH agent protocol or forwarding API is exposed.
 //! The key signs the adopted client's own session transcript, on ComputePool, after host
-//! authentication. Shells and unclassified token-returning commands are outside the grammar.
+//! authentication. A shell command is an operation of its own: whoever may run one has the
+//! account's authority on that host, so it takes the creator's separate pass-through grant and
+//! promises nothing about what comes back (MRA-4).
 use super::schema::{AdapterManifest, fixed_error, outside, ssh};
 use super::{BoundAdapter, Finish, Plan, PlanInput, Projection, StepResult};
 use crate::value::SecretValue;
@@ -39,12 +41,9 @@ impl BoundAdapter for Adapter {
                 ),
                 ssh::Operation::HostExec(p) => (
                     p.username,
-                    match p.command.as_str() {
-                        "uname" => "uname -s",
-                        "uptime" => "uptime",
-                        _ => return Err(outside()),
-                    }
-                    .into(),
+                    Some(p.command)
+                        .filter(|command| !command.trim().is_empty())
+                        .ok_or_else(outside)?,
                     Vec::new(),
                 ),
             };

@@ -170,6 +170,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         mode: BudgetMode::Partitioned,
         count: Some(1),
         carry: None,
+        grown: None,
         slices: vec![SliceGrant {
             id: slice,
             custodian,

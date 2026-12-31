@@ -332,6 +332,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         command: vec!["/usr/bin/true".into()],
         secrets: vec![SecretMount {
             environment_name: "CREDENTIAL".into(),
+            placement: Default::default(),
             handle: kept,
             destination: "https://example.org".into(),
         }],

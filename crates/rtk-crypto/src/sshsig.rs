@@ -32,6 +32,39 @@ const USER_PRESENT: u8 = 0x01;
 /// The FIDO authenticator-data flag for user verification.
 const USER_VERIFIED: u8 = 0x04;
 
+/// The Ed25519 seed inside an OpenSSH private key that `passphrase` protects.
+///
+/// Its own file states how often bcrypt runs, so a number far above what `ssh-keygen` writes is
+/// refused before the work.
+pub fn unwrap_ssh_key(
+    passphrase: &[u8],
+    key: &[u8],
+) -> Result<zeroize::Zeroizing<[u8; 32]>, CryptoError> {
+    const MAX_ROUNDS: u32 = 256;
+    if key.len() > MAX_TEXT {
+        return Err(CryptoError::Malformed);
+    }
+    let text = std::str::from_utf8(key).map_err(|_| CryptoError::Malformed)?;
+    let wrapped = ssh_key::PrivateKey::from_openssh(text).map_err(|_| CryptoError::Malformed)?;
+    match wrapped.kdf() {
+        ssh_key::Kdf::Bcrypt { rounds, .. } if *rounds <= MAX_ROUNDS => {}
+        ssh_key::Kdf::Bcrypt { .. } => return Err(CryptoError::ExcessiveWorkFactor),
+        _ => return Err(CryptoError::Malformed),
+    }
+    if wrapped.algorithm() != Algorithm::Ed25519 {
+        return Err(CryptoError::UnsupportedAlgorithm);
+    }
+    let opened = wrapped
+        .decrypt(passphrase)
+        .map_err(|_| CryptoError::DecryptionFailed)?;
+    match opened.key_data() {
+        ssh_key::private::KeypairData::Ed25519(pair) => {
+            Ok(zeroize::Zeroizing::new(pair.private.to_bytes()))
+        }
+        _ => Err(CryptoError::UnsupportedAlgorithm),
+    }
+}
+
 /// An SSH public key on the allowed list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshPublicKey(PublicKey);

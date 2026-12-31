@@ -1785,6 +1785,8 @@ pub struct MemberClasses {
     pub endpoint_reach: rtk_types::ReachClass,
     pub declared_enforcement: Option<rtk_types::EnforcementClass>,
     pub declared_wake_tier: Option<rtk_types::WakeTier>,
+    /// Whether its agent can read the keys of the custodian that would hold its secrets (§7.11).
+    pub declared_custody: Option<rtk_types::CustodianClass>,
 }
 
 pub(crate) fn declared_classes(
@@ -1819,7 +1821,11 @@ fn member_classes(
     member: &DeviceCertificate,
 ) -> Result<MemberClasses> {
     let declaration = declared_classes(ctx, member.principal, member.device, &member.device_key)?;
+    let custody = crate::posture::declared(ctx.tx, &ctx.inner.trust, member.device, ctx.clock)?
+        .filter(|posture| posture.principal == member.principal)
+        .map(|posture| posture.declaration.custodian);
     Ok(MemberClasses {
+        declared_custody: custody,
         join_notice: crate::contact::join_notice(ctx, record.space, member.device)?,
         since: seen_since(
             ctx.tx,

@@ -123,6 +123,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
             veiled_uses: vec![],
             relay_to: vec![],
             max_relay_depth: 0,
+            relay_approvers: vec![],
             budget: SecretBudgetInput::Partitioned {
                 uses: 5,
                 slices: vec![SecretBudgetSlice {
@@ -144,6 +145,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
     };
     let record = metadata;
     assert_request(Request::SecretPut(SecretPutRequest {
+        mint: None,
         source: Default::default(),
         metadata: record.clone(),
         generate: None,
@@ -151,6 +153,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
         rotates: None,
     }));
     assert_request(Request::SecretPut(SecretPutRequest {
+        mint: None,
         source: Default::default(),
         metadata: record.clone(),
         generate: Some(SecretGenerateInput::Token { bytes: 32 }),

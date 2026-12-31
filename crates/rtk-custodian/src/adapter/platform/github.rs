@@ -39,9 +39,9 @@ pub(super) fn account(account: &str) -> Result<(&str, Option<&str>)> {
     Ok((repository, Some(app)))
 }
 
-/// GitHub ends an installation token after an hour; it is not used in its last five minutes.
+/// GitHub ends an installation token after an hour.
 #[cfg(feature = "adapter-platform-github")]
-const TOKEN: DurationMs = DurationMs::from_mins(55);
+const TOKEN: DurationMs = DurationMs::from_mins(60);
 
 /// What the bridge does in a repository: comments, on pull requests too, and the files of messages.
 #[cfg(feature = "adapter-platform-github")]
@@ -96,14 +96,20 @@ impl Custodian {
             return Ok(None);
         };
         let repository = transfer::repo(&plan.account)?;
+        let asked = rtk_net::SendProgress::default();
+        let minting = asked.clone();
         let exchange = async {
             let assertion = self.app_assertion(app, value).await?;
-            let app: Registration = self.as_app(api, &assertion, received, "/app", None).await?;
+            let app: Registration = self
+                .as_app(api, &assertion, received, "/app", None, Default::default())
+                .await?;
             let path = format!("/repos/{repository}/installation");
             let Installation {
                 id,
                 mut permissions,
-            } = self.as_app(api, &assertion, received, &path, None).await?;
+            } = self
+                .as_app(api, &assertion, received, &path, None, Default::default())
+                .await?;
             if self.custody().class != rtk_types::CustodianClass::Sc1
                 && (mints_lasting(&app.permissions) || mints_lasting(&permissions))
             {
@@ -123,7 +129,7 @@ impl Custodian {
             let path = format!("/app/installations/{id}/access_tokens");
             let only = serde_json::json!({ "repositories": [name], "permissions": permissions });
             let Granted { token } = self
-                .as_app(api, &assertion, received, &path, Some(&only))
+                .as_app(api, &assertion, received, &path, Some(&only), minting)
                 .await?;
             let token = Zeroizing::new(token);
             if token.is_empty() || token.len() > 16 * 1024 {
@@ -131,7 +137,16 @@ impl Custodian {
             }
             Ok::<_, Error>((token, TOKEN))
         };
-        let token = self.minted(plan, api, value, exchange).await?;
+        let Destination::Origin { origin, .. } = api else {
+            return Err(outside());
+        };
+        let kind = minted::Kind {
+            issuer: origin.clone(),
+            name: "installation-token",
+            longest: TOKEN,
+            ends_at: Some(api.clone()),
+        };
+        let token = self.minted(plan, api, value, kind, asked, exchange).await?;
         Ok(Some(SecretValue::new(Zeroizing::new(
             token.as_bytes().to_vec(),
         ))))
@@ -170,47 +185,15 @@ impl Custodian {
         received: &crate::usepath::Received,
         path: &str,
         body: Option<&serde_json::Value>,
+        progress: rtk_net::SendProgress,
     ) -> Result<T> {
-        let Destination::Origin {
-            origin,
-            identity_pin,
-        } = api
-        else {
-            return Err(outside());
-        };
-        let destination =
-            rtk_net::Destination::parse(&format!("{}{path}", origin.trim_end_matches('/')))?;
-        if destination.protocol() != rtk_net::Protocol::Https {
-            return Err(outside());
-        }
         let (method, body) = match body {
             Some(body) => (http::Method::POST, transfer::json_bytes(body)?),
             None => (http::Method::GET, Vec::new()),
         };
-        let mut request = rtk_net::HttpRequest::new(method, destination, Zeroizing::new(body));
-        let mut bearer =
-            http::HeaderValue::from_str(&Zeroizing::new(format!("Bearer {assertion}")))
-                .map_err(|_| outside())?;
-        bearer.set_sensitive(true);
-        request.headers.insert(http::header::AUTHORIZATION, bearer);
-        request.headers.insert(
-            http::header::ACCEPT,
-            http::HeaderValue::from_static("application/vnd.github+json"),
-        );
-        request.headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/json"),
-        );
         let response = self
-            .network(Some(*identity_pin))
-            .ok_or(Error::from(Outcome::CapabilityAbsent))?
-            .send(
-                request,
-                rtk_net::Limits::default(),
-                rtk_net::SendProgress::default(),
-            )
-            .await
-            .map_err(|e| Error::new(rtk_types::HasOutcome::outcome(&e), crate::net::NOT_SENT))?;
+            .github_api(api, assertion, method, path, body, progress)
+            .await?;
         received.keep_reply(&response.headers, &response.body);
         let status = response.status.as_u16();
         if response.status.is_client_error()
@@ -225,6 +208,67 @@ impl Custodian {
             return Err(unanswered());
         }
         serde_json::from_slice(&response.body).map_err(|_| unanswered())
+    }
+
+    /// An installation token ends itself: `DELETE /installation/token` answers 204.
+    pub(super) async fn end_token(&self, api: &Destination, token: &str) -> Result<()> {
+        let response = self
+            .github_api(
+                api,
+                token,
+                http::Method::DELETE,
+                "/installation/token",
+                Vec::new(),
+                Default::default(),
+            )
+            .await?;
+        if response.status == http::StatusCode::NO_CONTENT {
+            Ok(())
+        } else {
+            Err(unanswered())
+        }
+    }
+
+    async fn github_api(
+        &self,
+        api: &Destination,
+        credential: &str,
+        method: http::Method,
+        path: &str,
+        body: Vec<u8>,
+        progress: rtk_net::SendProgress,
+    ) -> Result<rtk_net::HttpResponse> {
+        let Destination::Origin {
+            origin,
+            identity_pin,
+        } = api
+        else {
+            return Err(outside());
+        };
+        let destination =
+            rtk_net::Destination::parse(&format!("{}{path}", origin.trim_end_matches('/')))?;
+        if destination.protocol() != rtk_net::Protocol::Https {
+            return Err(outside());
+        }
+        let mut request = rtk_net::HttpRequest::new(method, destination, Zeroizing::new(body));
+        let mut bearer =
+            http::HeaderValue::from_str(&Zeroizing::new(format!("Bearer {credential}")))
+                .map_err(|_| outside())?;
+        bearer.set_sensitive(true);
+        request.headers.insert(http::header::AUTHORIZATION, bearer);
+        request.headers.insert(
+            http::header::ACCEPT,
+            http::HeaderValue::from_static("application/vnd.github+json"),
+        );
+        request.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        self.network(Some(*identity_pin))
+            .ok_or(Error::from(Outcome::CapabilityAbsent))?
+            .send(request, rtk_net::Limits::default(), progress)
+            .await
+            .map_err(|e| Error::new(rtk_types::HasOutcome::outcome(&e), crate::net::NOT_SENT))
     }
 }
 

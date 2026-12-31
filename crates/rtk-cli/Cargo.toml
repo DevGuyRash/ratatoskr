@@ -66,6 +66,9 @@ age.workspace = true
 rtk-testkit.workspace = true
 tokio-rustls.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["signal"] }
 seccompiler.workspace = true

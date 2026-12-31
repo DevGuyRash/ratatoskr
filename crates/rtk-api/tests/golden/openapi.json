@@ -13361,6 +13361,16 @@
             ],
             "description": "Status of the comparison with this device. Null for the local device."
           },
+          "declared_custody": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustodianClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "declared_enforcement": {
             "anyOf": [
               {
@@ -13397,6 +13407,13 @@
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "secret_custody": {
+            "description": "\"secret custody: none\" for a device that no secret is given to (§7.11).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "since": {
             "default": 0,
@@ -16668,13 +16685,15 @@
             "type": "boolean"
           },
           "aggregate_rate": {
-            "format": "uint64",
-            "maximum": 18446744073709551615,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretUseRate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most uses all recipients' custodians together allow in the longest window: the sum of\ntheir rates (§7.11). Null when a use has no rate or it is not a secret's preview."
           },
           "andons": {
             "description": "The andons in force in the action's space (§14.5), which consent does not lift.",
@@ -18382,6 +18401,16 @@
           },
           "handle": {
             "$ref": "#/components/schemas/SecretHandleId"
+          },
+          "propagation_seconds": {
+            "description": "How many seconds a revocation takes to spread, as the issuer documents it. The custodian\nthen tries the old value at all its destinations until each has refused it for that long.\nLeave `client_id` out with it.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -33970,6 +33999,10 @@
           "handle": {
             "type": "string"
           },
+          "leak_ledger": {
+            "description": "The custodian's signed statement of that ledger, base64 of its canonical encoding. A later\none of the same lineage never shows less spent.",
+            "type": "string"
+          },
           "lifetime_cap": {
             "format": "uint32",
             "maximum": 4294967295,
@@ -34011,6 +34044,7 @@
           "bits_spent",
           "bits_remaining",
           "lifetime_cap",
+          "leak_ledger",
           "statements",
           "use_ledger",
           "revoked",
@@ -34093,6 +34127,13 @@
             "additionalProperties": false,
             "description": "Keep the previous partitioned allocation and debit all prior spending.",
             "properties": {
+              "add": {
+                "description": "More uses for these recipients. More than the secret was first given, counted since the\nlast addition with two signatures, need a second one (§7.11): another controller's of\nyours, or that of somebody who may share secrets in the space, who is asked.",
+                "items": {
+                  "$ref": "#/components/schemas/SecretBudgetSlice"
+                },
+                "type": "array"
+              },
               "mode": {
                 "const": "carry",
                 "type": "string"
@@ -34273,6 +34314,28 @@
             "type": "object"
           }
         ]
+      },
+      "SecretEchoTrace": {
+        "description": "The value or an encoding of it came back from a use and was withheld; never its bytes.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttemptId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "at"
+        ],
+        "type": "object"
       },
       "SecretExchangeInput": {
         "additionalProperties": false,
@@ -34529,6 +34592,20 @@
         ],
         "type": "object"
       },
+      "SecretMintInput": {
+        "additionalProperties": false,
+        "description": "The key a cloud provider's token is issued with. Its policy names the issuer, the account and the\nscope.",
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/SecretHandleId",
+            "description": "A secret of the caller in the same space, with the use `bound:assertion-exchange:exchange`."
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
       "SecretMode": {
         "enum": [
           "S1",
@@ -34546,10 +34623,15 @@
             "type": "string"
           },
           "environment_name": {
+            "description": "The variable that holds the run's placeholder, or the path of the file that does.",
             "type": "string"
           },
           "handle": {
             "$ref": "#/components/schemas/SecretHandleId"
+          },
+          "placement": {
+            "$ref": "#/components/schemas/SecretPlacement",
+            "description": "Where the tool reads its placeholder (§7.11 \"Process forms\"). A policy that grants a\nvariable, a file or the standard input decides it itself."
           }
         },
         "required": [
@@ -34644,6 +34726,15 @@
           }
         ]
       },
+      "SecretPlacement": {
+        "description": "Where a tool reads the placeholder of its credential.",
+        "enum": [
+          "environment",
+          "file",
+          "stdin"
+        ],
+        "type": "string"
+      },
       "SecretPolicyInput": {
         "additionalProperties": false,
         "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets and acknowledgments before the creator's endpoint signs the initial policy\n(ceremony where §20.1 requires one). Relaying custodians enforce attenuation.",
@@ -34706,6 +34797,13 @@
               "null"
             ]
           },
+          "relay_approvers": {
+            "description": "Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the\nsecret's space. Empty: nobody has to.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
           "relay_to": {
             "default": [],
             "items": {
@@ -34762,6 +34860,13 @@
       "SecretPrediction": {
         "description": "Recipient-specific use mode and refusal, never a value.",
         "properties": {
+          "alternative": {
+            "description": "What the creator can do instead where this recipient can't be given a secret to use.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mode": {
             "$ref": "#/components/schemas/SecretMode"
           },
@@ -34827,6 +34932,17 @@
           },
           "metadata": {
             "$ref": "#/components/schemas/SecretMetadataInput"
+          },
+          "mint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretMintInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `origin: exchange`, the key the custodian has a cloud provider issue the new token\nwith (§7.11 \"exchange\"). Nothing is uploaded, so `value_len` is 0. A person confirms each\ntoken on their separate device: the provider can neither list nor revoke it."
           },
           "rotates": {
             "anyOf": [
@@ -35022,7 +35138,7 @@
           },
           "echo_records": {
             "items": {
-              "$ref": "#/components/schemas/MessageRef"
+              "$ref": "#/components/schemas/SecretEchoTrace"
             },
             "type": "array"
           },
@@ -76376,7 +76492,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Record a claim about a replaced generation, or supply its public client ID to revoke it at the issuer.",
+        "summary": "Record a claim about a replaced generation, supply its public client ID to revoke it at the issuer, or have it tried until every destination refuses it.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.secret.retire/1",
         "x-rtk-outcome-families": [

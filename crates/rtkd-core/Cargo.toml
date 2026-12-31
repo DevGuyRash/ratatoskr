@@ -41,7 +41,8 @@ notify = [
 ]
 egress-proxy = ["rtk-custodian/egress-proxy"]
 adapter-aws = ["rtk-custodian/adapter-aws"]
-adapter-cloud = ["rtk-custodian/adapter-cloud"]
+# A token is issued by a use of a held key, which the daemon makes as `notify` does (§7.11).
+adapter-cloud = ["rtk-custodian/adapter-cloud", "notify"]
 adapter-crypto = ["rtk-custodian/adapter-crypto"]
 adapter-decrypt = ["rtk-custodian/adapter-decrypt"]
 adapter-git = ["rtk-custodian/adapter-git"]
@@ -52,6 +53,7 @@ remote-custodian = ["rtk-custodian/remote-custodian"]
 # T-CELL veiled cells on Linux KVM hosts (§7.11); `rtk-cell-init` ships beside `rtkd`.
 cell-hypervisor = ["rtk-custodian/cell-hypervisor"]
 adapter-ssh = ["rtk-custodian/adapter-ssh"]
+adapter-pkcs11 = ["rtk-custodian/adapter-pkcs11"]
 adapter-postgres = ["rtk-custodian/adapter-postgres"]
 adapter-llm = ["rtk-custodian/adapter-llm"]
 adapter-reference = ["rtk-custodian/adapter-reference"]

@@ -83,6 +83,9 @@ pub(crate) struct Inner {
     conformance_withheld: std::sync::atomic::AtomicBool,
     /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
     pub(crate) apart: std::sync::atomic::AtomicBool,
+    /// The device the service administrator admitted for its own decisions, where one is.
+    #[cfg(feature = "adapter-cloud")]
+    pub(crate) import_device: std::sync::RwLock<Option<crate::ingest::ImportDevice>>,
     /// Installed by the process owner before serving the daemon.
     pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
     pub partners: std::sync::OnceLock<crate::feed::Partners>,
@@ -100,6 +103,11 @@ pub(crate) struct Inner {
     #[cfg(feature = "test-support")]
     recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
+    /// The PINs their device refused. Held while a device is logged in to.
+    #[cfg(all(feature = "adapter-pkcs11", target_os = "linux"))]
+    pub refused_pins: tokio::sync::Mutex<
+        std::collections::BTreeSet<(rtk_types::SecretHandleId, rtk_types::Generation)>,
+    >,
     pub designations: crate::Designations,
     pub adapters: Registry,
     pub bounds: rtk_types::SecurityBounds,
@@ -258,6 +266,8 @@ impl Custodian {
                     platform_staged: Default::default(),
                     #[cfg(feature = "adapter-reference")]
                     test_read: Default::default(),
+                    #[cfg(all(feature = "adapter-pkcs11", target_os = "linux"))]
+                    refused_pins: Default::default(),
                     verifier,
                     keys: Arc::new(keys),
                     key_store: counter_store,
@@ -270,6 +280,8 @@ impl Custodian {
                     conformance,
                     conformance_withheld: Default::default(),
                     apart: Default::default(),
+                    #[cfg(feature = "adapter-cloud")]
+                    import_device: Default::default(),
                     bridge: Default::default(),
                     #[cfg(feature = "remote-custodian")]
                     remote_backup: Default::default(),
@@ -338,6 +350,8 @@ impl Custodian {
             platform_staged: Default::default(),
             #[cfg(feature = "adapter-reference")]
             test_read: Default::default(),
+            #[cfg(all(feature = "adapter-pkcs11", target_os = "linux"))]
+            refused_pins: Default::default(),
             verifier,
             keys: Arc::new(keys),
             key_store: counter_store,
@@ -350,6 +364,8 @@ impl Custodian {
             conformance,
             conformance_withheld: Default::default(),
             apart: Default::default(),
+            #[cfg(feature = "adapter-cloud")]
+            import_device: Default::default(),
             bridge: Default::default(),
             #[cfg(feature = "remote-custodian")]
             remote_backup: Default::default(),
@@ -444,7 +460,7 @@ impl Custodian {
             custodian.settle_open_releases().await?;
             custodian.settle_open_uses().await?;
             custodian.settle_pending_twins().await?;
-            Box::pin(custodian.recover_issued()).await?;
+            custodian.discard_closed_issuance().await?;
         }
         Ok(custodian)
     }
@@ -471,87 +487,18 @@ impl Custodian {
         self.transact(|txn, durable| {
             let state = &durable.state.issuance;
             let mut removed = 0;
-            for (handle, issued) in &state.pending {
-                if issued.aborted
-                    && state
-                        .book
-                        .closure_closed_for(issued_authority(handle)?, now)
+            for handle in state.quarantined.keys() {
+                if state
+                    .book
+                    .closure_closed_for(issued_authority(handle)?, now)
                 {
-                    txn.issuance_mut().pending.remove(handle);
+                    txn.issuance_mut().quarantined.remove(handle);
                     removed += 1;
                 }
             }
             Ok(removed)
         })
         .await
-    }
-
-    /// Finish local acceptance of a sealed issuer result after a crash. The issuance book
-    /// and envelope were committed together; quarantined/revoked results remain sealed.
-    pub(crate) async fn recover_issued(&self) -> Result<()> {
-        let pending = self
-            .read(|state, _| {
-                Ok(state
-                    .issuance
-                    .pending
-                    .values()
-                    .filter(|p| !p.aborted)
-                    .cloned()
-                    .collect::<Vec<_>>())
-            })
-            .await?;
-        for issued in pending {
-            let handle = issued.payload.handle.id();
-            let usable = self
-                .read(|state, _| {
-                    // A restored snapshot may predate acceptance and spending of this child.
-                    // Reaccepting it would create a fresh count slice; keep its sealed artifact
-                    // quarantined until authority recovery establishes an unspent allocation.
-                    Ok(state.meta.restored_at.is_none()
-                        && state.handles.get(&issued.parent).is_some_and(|p| {
-                            !p.revoked
-                                && p.bundle.policy.digest().ok() == Some(issued.parent_policy)
-                        })
-                        && crate::PolicyBundle::decode(&issued.payload.policy)?
-                            .policy
-                            .expires
-                            > self.now())
-                })
-                .await?;
-            if !usable {
-                self.transact(|txn, _| {
-                    if let Some(p) = txn.issuance_mut().pending.get_mut(&handle) {
-                        p.aborted = true;
-                    }
-                    Ok(())
-                })
-                .await?;
-                continue;
-            }
-            self.accept(
-                issued.payload,
-                crate::protocol::AcceptFacts {
-                    repair: None,
-                    standing: None,
-                    creator_root: issued.creator_root,
-                    space: issued.space,
-                    sequencer: None,
-                    origin: rtk_proto::IngestOrigin::Exchange,
-                    relay_signers: vec![],
-                    activation: None,
-                    recipient_root: None,
-                    held_before: false,
-                },
-            )
-            .await?;
-            self.transact(|txn, _| {
-                txn.issuance_mut().pending.remove(&handle);
-                Ok(())
-            })
-            .await?;
-        }
-        self.discard_closed_issuance().await?;
-        Ok(())
     }
 
     /// The custodian's public identity.
@@ -622,6 +569,17 @@ impl Custodian {
         self.inner
             .apart
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The device the service administrator admitted ([`Custodian::activate_delivery`]), for the
+    /// decisions this custodian checks inside a use. Only the installed service may supply it.
+    #[cfg(feature = "adapter-cloud")]
+    pub fn admit_import_device(&self, device: Option<crate::ingest::ImportDevice>) {
+        *self
+            .inner
+            .import_device
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = device;
     }
 
     /// Take the keys this custodian's endpoint names for theirs, as a test's fixtures stand for
