@@ -523,8 +523,7 @@ pub(crate) fn listed<'a, P, J>(
 }
 
 /// PRD §§10.2–10.3, 18.4. The archive actor cannot settle work.
-/// Only a positive observation by its original executor
-/// with continuing reconciliation rights can append a resolution here.
+/// Require an executor’s positive E2 observation or a separate signed decision.
 pub(crate) async fn settle<P, J>(
     shared: &std::sync::Arc<crate::context::Shared<P, J>>,
     caller: &crate::context::Caller,
@@ -542,9 +541,6 @@ where
     if shared.appointed != Some(dest)
         || journals.mode() != ServingMode::Serving
         || record.reconciler != caller.device
-        || record.resolution != rtk_proto::Resolution::ConfirmedDone
-        || record.next_attempt_epoch.is_some()
-        || record.ceremony.is_some()
     {
         return Err(denied());
     }
@@ -576,21 +572,29 @@ where
         }
     }
     let original = fresh::original_work(&journals.evidence, cut.evidence, &cut.plan).await?;
-    let attempt = original
-        .attempts
-        .iter()
-        .rev()
-        .find(|a| a.request == record.request_id)
-        .ok_or_else(denied)?;
-    if attempt.digest != request.attempt_digest
-        || attempt.effect != record.effect_id
-        || attempt.attempt != record.attempt_id
+    let attempt = original.attempts.iter().find(|a| a.request == record.request_id
+        && a.effect == record.effect_id && a.attempt == record.attempt_id
+        && a.digest == request.attempt_digest).ok_or_else(denied)?;
+    if let Some(proof) = &record.ceremony {
+        let device = proof.confirmation.statement.device;
+        let (person, key) = cut.devices.get(&device).ok_or_else(denied)?;
+        if attempt.class != rtk_types::EffectClass::E3 || *person != caller.principal || proof.destination != Some(dest)
+            || proof.previous != attempt.resolution
+            || journals.is_revoked(*person, device).await?
+            || record.next_attempt_epoch != (record.resolution == rtk_proto::Resolution::ConfirmedNotDone)
+                .then(|| attempt.epoch.checked_add(1).ok_or_else(fenced)).transpose()? {
+            return Err(denied());
+        }
+        check_removal(journals, *person, device).await?;
+        record.verify_ceremony(space, key).map_err(|_| denied())?;
+    } else if record.resolution != rtk_proto::Resolution::ConfirmedDone
+        || record.next_attempt_epoch.is_some()
         || attempt.executor != caller.device
         || attempt.class != rtk_types::EffectClass::E2
         || attempt.resolution.is_some()
-        || attempt
-            .recorded
-            .is_some_and(|s| s != rtk_proto::OutcomeStatus::Unknown)
+        || attempt.recorded.is_some_and(|s| s != rtk_proto::OutcomeStatus::Unknown)
+        || original.attempts.iter().rev().find(|a| a.request == record.request_id)
+            .is_none_or(|last| last.digest != attempt.digest)
     {
         return Err(denied());
     }
@@ -621,6 +625,7 @@ where
     {
         return Err(fenced());
     }
+    rtk_env::log::note!(Info, rtk_env::log::Step::Broker, "recorded a decision for one retired attempt without authorizing another call", space = space, request = record.request_id);
     rtk_env::failpoint!("succession.settlement_applied").map_err(|_| fenced())?;
     let commit = rtk_proto::ReconciliationCommit {
         space,

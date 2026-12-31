@@ -238,7 +238,7 @@ pub(super) async fn dispatch(
             }
             // What becomes of a request without evidence is recorded only as a person decided it.
             if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(gap) = &decision {
-                let client = endpoint.sequencer_for(gap.space).await?;
+                let client = endpoint.sequencer_for(gap.destination.unwrap_or(gap.space)).await?;
                 let settled = rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
                     .reconcile_evidence_gap(&client, input.proposal, confirmation)
                     .await;

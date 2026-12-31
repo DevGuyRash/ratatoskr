@@ -489,6 +489,15 @@ async fn recover(
                 },
             )
         }
+        SpaceRecoverRequest::ResolveAttempt { space, request, attempt, resolution, work } => {
+            runtime.require_succession_route()?;
+            let report = parse(&work, "Give the original operator’s signed work report.")?;
+            let proposal = rtk_sdk::EffectRunner::new(endpoint.clone())
+                .review_original(space, request, attempt, resolution, report)
+                .await.map_err(fresh_error)?;
+            crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal),
+                Some("Check the original evidence for this attempt. Confirm the decision separately. No call will be repeated."))
+        }
         SpaceRecoverRequest::Reconcile {
             space,
             request,

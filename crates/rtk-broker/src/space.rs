@@ -8515,7 +8515,7 @@ where
                 outcome.statement.attempt_id
             }
             EvidenceEvent::Reconciliation(resolution) => {
-                if resolution.statement.reconciler != caller.device {
+                if resolution.statement.reconciler != caller.device || resolution.statement.ceremony.as_ref().is_some_and(|p| p.destination.is_some()) {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 let role_rights = self.rights_at(caller.principal, now);
