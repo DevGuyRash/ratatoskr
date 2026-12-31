@@ -498,15 +498,17 @@ where
     let epoch = roster.epoch;
     let body = if let Some(point) = &query.point {
         let report = point.verify(&caller.key)?;
+        let mut seen = std::collections::BTreeSet::new();
         if report.space != space
             || report.epoch != epoch
             || report.certificate != member.certificate.statement
             || report.members.len() != roster.members.len()
             || !report.members.iter().all(|m| {
-                roster
-                    .members
-                    .get(&m.device)
-                    .is_some_and(|held| held.certificate.statement == *m)
+                seen.insert(m.device)
+                    && roster
+                        .members
+                        .get(&m.device)
+                        .is_some_and(|held| held.certificate.statement == *m)
             })
         {
             rtk_env::log::note!(
@@ -537,7 +539,11 @@ where
         rtk_codec::to_vec(&())?
     } else {
         let mut found = None;
-        for (device, peer) in &roster.members {
+        // Prefer the returning device's own signed copy, then peers who
+        // joined earliest and are most likely to be in its saved roster.
+        let mut peers: Vec<_> = roster.members.iter().collect();
+        peers.sort_by_key(|(device, peer)| (**device != caller.device, peer.joined_at));
+        for (device, peer) in peers {
             if let Some(bytes) = primary
                 .state(
                     JournalKind::Authority,

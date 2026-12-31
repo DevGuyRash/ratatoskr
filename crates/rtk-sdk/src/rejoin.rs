@@ -424,6 +424,7 @@ const PUBLIC_GROUP: &str = "external-rejoin-group-info";
 /// Only a public signed checkpoint survives a restore. Save it atomically with the epoch.
 pub(crate) fn checkpoint(ctx: &mut crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<()> {
     if !space::load(ctx.tx, space)?.group.external_rejoin {
+        ctx.tx.delete(PUBLISH_GROUP, space.as_bytes())?;
         return ctx.tx.delete(PUBLIC_GROUP, space.as_bytes());
     }
     let keys = ctx.inner.keys();
