@@ -199,6 +199,7 @@ impl Org {
             panic!("the principal is not in the log");
         };
         KeyEvidence {
+            rotations: Vec::new(),
             acceptance: None,
             authority: IdentityAuthorityKeyCertificate::sign(
                 self.id,
@@ -2136,7 +2137,11 @@ async fn an_admitted_device_that_was_revoked_elsewhere_confirms_nothing() {
     let phone = Device::new(3, None);
     let controller = key(KeyClass::Controller);
     let mut org = Org::new();
-    custodian.pin_keys(org.pins());
+    let signer = key(KeyClass::IdentityAuthority);
+    let signers = rtk_identity::OrgSigners::new(vec![signer.verifying_key()], 1).unwrap();
+    let mut pins = org.pins();
+    pins.root = pins.root.pinned(0, Some(signers.clone())).unwrap();
+    custodian.pin_keys(pins);
     let admission = rtk_custodian::ingest::ImportDevice {
         principal: creator.principal,
         device: phone.id,
@@ -2191,7 +2196,42 @@ async fn an_admitted_device_that_was_revoked_elsewhere_confirms_nothing() {
     );
     let now = env.now();
     org.publish(creator.principal, &[&laptop, &phone], &controller, now);
-    let standing = org.names(creator.principal, &phone, &[&controller], now);
+    let earlier = org.names(creator.principal, &phone, &[&controller], now);
+    let old = std::mem::replace(&mut org.root, key(KeyClass::OrgRoot));
+    org.authority = key(KeyClass::IdentityAuthority);
+    let mut standing = org.names(creator.principal, &phone, &[&controller], now);
+    let mut rotation = rtk_identity::SignedOrgRootRotation::sign(
+        rtk_identity::OrgRootRotation {
+            org: org.id,
+            old_root: old.verifying_key(),
+            new_root: org.root.verifying_key(),
+            generation: 1,
+            issued_at: START,
+            agreed_by: signers.clone(),
+            signers,
+            authorities: vec![standing.authority.clone()],
+        },
+        &old,
+        &org.root,
+    )
+    .unwrap();
+    standing.rotations = vec![rtk_identity::OrgRootStatement::Rotation {
+        rotation: rotation.clone(),
+    }];
+    assert!(matches!(
+        activate(&policy, vec![standing.clone()]).await,
+        IngestAnswer::Refused(_)
+    ));
+    rotation.add_signer(&signer).unwrap();
+    standing.rotations = vec![rtk_identity::OrgRootStatement::Rotation { rotation }];
+    sealed(activate(&policy, vec![standing.clone()]).await);
+
+    let policy = import().await;
+    assert!(matches!(
+        activate(&policy, vec![earlier]).await,
+        IngestAnswer::Refused(_)
+    ));
+    standing.rotations.clear();
     sealed(activate(&policy, vec![standing]).await);
 
     let policy = import().await;

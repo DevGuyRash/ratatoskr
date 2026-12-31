@@ -637,6 +637,18 @@ impl Endpoint {
         self.run(move |ctx| root(ctx, org)).await
     }
 
+    /// The current pin and its signed chain for an independently pinned custodian (§18.6).
+    pub async fn org_root_with_rotations(
+        &self,
+        org: OrgId,
+    ) -> Result<(OrgRoot, Vec<OrgRootStatement>)> {
+        self.run(move |ctx| {
+            let held = live(ctx.tx, &ctx.inner.trust, org)?;
+            Ok((held.root, held.rotations))
+        })
+        .await
+    }
+
     /// A verified rotation seen in a space or during synchronization
     /// that still requires an independent pin under the live declaration.
     pub async fn covered_rotation(

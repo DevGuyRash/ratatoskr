@@ -19,6 +19,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+type RotatedRoots = BTreeMap<rtk_types::OrgId, (VerifyingKey, rtk_identity::OrgRoot)>;
 type PartnerHeads = BTreeMap<rtk_types::OrgId, (u64, [u8; 32])>;
 
 /// The custodian's own facts.
@@ -43,6 +44,9 @@ pub(crate) struct Meta {
     pub log_head: Option<(u64, [u8; 32])>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub partner_heads: PartnerHeads,
+    /// Installation pin and the latest root independently verified from it (§18.6).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rotated_roots: RotatedRoots,
     /// The spaces that left this organization's server for a successor.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub followed: crate::follow::Spaces,
@@ -63,6 +67,8 @@ impl<'de> Deserialize<'de> for Meta {
             #[serde(default)]
             partner_heads: compat::Newer<PartnerHeads>,
             #[serde(default)]
+            rotated_roots: compat::Newer<RotatedRoots>,
+            #[serde(default)]
             followed: compat::Newer<crate::follow::Spaces>,
             #[serde(default)]
             log_head: compat::Newer<Option<(u64, [u8; 32])>>,
@@ -76,6 +82,7 @@ impl<'de> Deserialize<'de> for Meta {
             ledger_seq: fields.ledger_seq,
             log_head: fields.log_head.0,
             partner_heads: fields.partner_heads.0,
+            rotated_roots: fields.rotated_roots.0,
             followed: fields.followed.0,
         })
     }
@@ -664,6 +671,7 @@ impl State {
                 ledger_seq: 0,
                 log_head: None,
                 partner_heads: Default::default(),
+                rotated_roots: Default::default(),
                 followed: Default::default(),
                 certifier: None,
             },
