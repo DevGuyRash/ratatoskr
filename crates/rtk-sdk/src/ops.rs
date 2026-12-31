@@ -244,11 +244,7 @@ pub(crate) fn standing_notices(
 }
 
 /// Keep how many notices this device was not given, to say so (§14.7).
-pub(crate) fn keep_left_out(
-    tx: &Tx<'_>,
-    space: SpaceId,
-    left_out: Option<LeftOut>,
-) -> Result<()> {
+pub(crate) fn keep_left_out(tx: &Tx<'_>, space: SpaceId, left_out: Option<LeftOut>) -> Result<()> {
     match left_out {
         Some(left_out) => {
             rtk_env::log::note!(
@@ -3607,7 +3603,6 @@ impl Endpoint {
         .await
     }
 
-    /// The notices in force in a space: not expired, not cancelled, not burned.
     /// How many notices in force in `space` this device was not given when it came, because they quote
     /// what was said before or have a file that ends by itself. Whoever posted one can post it again.
     pub async fn notices_left_out(&self, space: SpaceId) -> Result<u32> {
@@ -3620,6 +3615,7 @@ impl Endpoint {
         .await
     }
 
+    /// The notices in force in a space: not expired, not cancelled, not burned.
     pub async fn notices(&self, space: SpaceId) -> Result<Vec<NoticeView>> {
         self.run_changed(move |ctx| active_notices(ctx, space))
             .await

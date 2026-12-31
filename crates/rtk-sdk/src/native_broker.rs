@@ -459,14 +459,11 @@ fn apply_notice_payload(
             check_policy_notice(annotation.space, old.as_ref(), policy)?;
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
-            let sealed = crate::space::load(ctx.tx, annotation.space)?
-                .policy
-                .generation;
-            crate::space::note_sealed_generation(
+            crate::space::broker_generation_began(
                 ctx.tx,
                 annotation.space,
                 policy.generation,
-                sealed,
+                annotation.seq,
             )?;
         }
         rtk_broker::wire::Notice::Burn(burn) => {

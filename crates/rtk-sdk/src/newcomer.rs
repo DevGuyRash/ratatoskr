@@ -226,6 +226,9 @@ struct Handoff {
     /// How many notices in force could not be handed over with it (§14.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notices_left_out: Option<crate::ops::LeftOut>,
+    /// What threads have in place of the space's defaults (§8.2), without their titles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    threads: Vec<crate::space_management::ThreadRules>,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -521,6 +524,7 @@ pub(crate) fn epoch_started(
         removes,
         &group.members,
     )?;
+    crate::org_handles::members_changed(ctx, space, at, adds, removes, &group.members)?;
     crate::succession::consume(
         ctx.tx,
         space,
@@ -691,6 +695,7 @@ fn mandatory(
             labels,
             roots,
             notices_left_out,
+            threads: crate::space_management::thread_rules(ctx.tx, space)?,
             restrictions: None,
             missed: missed::stated(ctx.tx, space, u64::MAX)?,
             hole: missed::hole(ctx.tx, space)?,
@@ -916,6 +921,7 @@ pub(crate) fn accept(
     install(ctx, space, &state)?;
     crate::ops::install_notices(ctx, space, commit, &notices)?;
     crate::ops::keep_left_out(ctx.tx, space, handoff.notices_left_out)?;
+    crate::space_management::install_thread_rules(ctx.tx, space, &handoff.threads)?;
     crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
     for (&device, &binding) in &state.bridge_admissions {

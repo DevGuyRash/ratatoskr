@@ -71,6 +71,7 @@ pub(crate) fn derived(
         crate::effect::replay::burned(tx, &body.payload);
     }
     crate::consent_ask::forget(tx, message)?;
+    crate::set_aside::forget(tx, message)?;
     crate::attachment::clear_cache(tx, message)?;
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;
@@ -269,6 +270,7 @@ fn redact(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) 
     let key = seq_key(reply.space, reply.seq);
     // A redacted opening cannot be reported. Discard the entire quarantined copy.
     tx.delete(crate::reporting::EVIDENCE, &key)?;
+    crate::set_aside::quote_burned(tx, reply)?;
     let mut record = tx.get::<MessageRecord>(kind::MESSAGE, &key)?;
     if let Some(record) = &mut record
         && in_the_clear(record)

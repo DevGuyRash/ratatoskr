@@ -295,6 +295,7 @@ pub mod secret_gate;
 mod secret_proof;
 mod secret_standing;
 mod secret_word;
+mod set_aside;
 mod space;
 mod space_close;
 pub use removal::{Removal, RemovalCause, SignedRemoval};

@@ -26,7 +26,7 @@ use rtk_proto::{
     SignedAnnotation, SignedHeader,
 };
 use rtk_types::{
-    Kind, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId, Timestamp,
+    DeviceId, Kind, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId, Timestamp,
 };
 
 use crate::endpoint::{Ctx, Endpoint};
@@ -286,6 +286,45 @@ pub(crate) fn record(
         )?;
     }
     Ok(())
+}
+
+/// The device that a shared message is signed with, if this endpoint knows its author and not yet the
+/// device. Nothing tells a forgery from a device that is only new here, so the copy waits until the
+/// device is known. It goes with what it is a copy of meanwhile.
+pub(crate) fn unknown_author(
+    ctx: &Ctx<'_>,
+    annotation: &SignedAnnotation,
+    body: &SealedBody,
+) -> Result<Option<DeviceId>> {
+    let Some(original) = original(body)? else {
+        return Ok(None);
+    };
+    let device = original.header.statement.sender_device;
+    if crate::facts::principal_of(ctx.tx, device)?.is_some()
+        || crate::facts::load(ctx.tx, original.author)?.is_none()
+    {
+        return Ok(None);
+    }
+    let copy = annotation.statement.message_ref();
+    let source = original.annotation.statement.message_ref();
+    let Ok(inner) = original.committed() else {
+        return Ok(None);
+    };
+    let mut sources = vec![source];
+    sources.extend(quoted(copy.space, &inner));
+    for source in &sources {
+        // [`record`] refuses it now.
+        if source.space != copy.space
+            || source.seq >= copy.seq
+            || crate::facts::withdrawn(ctx, source.space, source.seq)?
+        {
+            return Ok(None);
+        }
+    }
+    for source in sources {
+        crate::derivation::record_copy(ctx, source, copy)?;
+    }
+    Ok(Some(device))
 }
 
 /// Whether the copy keeps every limit its author set. The member who shares it writes its header

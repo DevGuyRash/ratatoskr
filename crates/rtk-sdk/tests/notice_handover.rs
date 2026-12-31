@@ -107,7 +107,10 @@ async fn a_newcomer_gets_the_notices_in_force_and_hears_of_the_rest() {
     assert_eq!(bob.endpoint.notices_left_out(space).await.unwrap(), 0);
 
     let (carol, c) = world::second_member(&board.world, space, 15_402).await;
-    assert_eq!(board.board_of(&carol).await, ["has a file", "names a message"]);
+    assert_eq!(
+        board.board_of(&carol).await,
+        ["has a file", "names a message"]
+    );
     assert_eq!(carol.endpoint.notices_left_out(space).await.unwrap(), 1);
     assert!(carol.endpoint.body(said).await.is_err());
     c.close().await;

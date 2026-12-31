@@ -235,7 +235,13 @@ pub(super) async fn dispatch(
             items.sort_by_key(|item| (item.at, item.message.space, item.message.seq));
             let page = super::thread::page(items, &input)?;
             if left_out > 0 {
-                return crate::api::done_but(operation, page, &format!("Notices from before this device came that are in force and are not in this list: {left_out}. They quote what was said before, or have a file that ends by itself, so nobody could hand them over. Whoever posted one can post it again."));
+                return crate::api::done_but(
+                    operation,
+                    page,
+                    &format!(
+                        "Notices from before this device came that are in force and are not in this list: {left_out}. They quote what was said before, or have a file that ends by itself, so nobody could hand them over. Whoever posted one can post it again."
+                    ),
+                );
             }
             crate::api::completed(operation, page)
         }

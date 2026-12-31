@@ -1975,6 +1975,7 @@ pub(crate) fn shown(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Sign
 /// Try again the items that waited for their time. A driver calls this periodically.
 pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
     crate::consent_ask::settle(ctx)?;
+    crate::set_aside::settle(ctx)?;
     for (key, (position, deadline)) in ctx.tx.scan::<(Seq, Timestamp)>(REQUEST_WAIT, &[])? {
         if deadline <= ctx.clock {
             let space = SpaceId::from_bytes(crate::store::exact(&key, "waiting request space")?);
@@ -3264,6 +3265,20 @@ pub(crate) fn finish_ask(
         )?;
         return queue_report(ctx, &report);
     }
+    judge_withheld(ctx, held, plaintext, bundle)
+}
+
+/// Judge a message that was withheld until now, as if it had just come.
+pub(crate) fn judge_withheld(
+    ctx: &mut Ctx<'_>,
+    held: MessageRecord,
+    plaintext: &[u8],
+    bundle: Option<crate::InboxState>,
+) -> Result<()> {
+    if held.status != MessageStatus::Withheld {
+        return Err(Outcome::NotVisible.into());
+    }
+    let record = space::load(ctx.tx, held.reference().space)?;
     let sender = held.sender_certificate.ok_or(Outcome::NotAdmitted)?;
     let deliver = Deliver {
         annotation: held.annotation,
@@ -3295,6 +3310,46 @@ pub(crate) fn finish_ask(
 fn brings_admission(payload: &Payload) -> bool {
     matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
         if name == space::ADMISSION_CONTROL)
+}
+
+/// Keep the place of a message whose content waits elsewhere, for an answer or for what this device
+/// has to learn first. [`judge_withheld`] goes on with it.
+fn withhold(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    annotation: SignedAnnotation,
+    header: SignedHeader,
+    mls: Vec<u8>,
+    sender: &DeviceCertificate,
+    receipts: Vec<Signed<Receipt>>,
+) -> Result<Processed> {
+    let message = annotation.statement.message_ref();
+    let at = annotation.statement.delivered_at;
+    ctx.tx.put(
+        kind::MESSAGE,
+        &seq_key(message.space, message.seq),
+        &MessageRecord {
+            annotation,
+            bundled: crate::bundle::protect(ctx, &header, &mls)?,
+            joined: 0,
+            header,
+            mls,
+            sender: sender.principal,
+            sender_certificate: Some(sender.clone()),
+            status: MessageStatus::Withheld,
+            authority_generation: Some(record.policy.authority_generation()),
+            received_at: ctx.now,
+            superseded_by: None,
+            refused_at: None,
+            roles: Some(sender_roles(&record.policy, sender.principal, at)),
+        },
+    )?;
+    Ok(Processed::Done(DeliveryReport {
+        message,
+        receipts,
+        denial: None,
+        expired_undelivered: false,
+    }))
 }
 
 /// Steps 2–5 for an opened message, and its effects: it joins the history, or is refused.
@@ -3436,31 +3491,7 @@ fn take_opened(
             .min(at.saturating_add(ctx.operational()?.airlock_window));
         if ctx.clock < until {
             crate::consent_ask::hold(ctx, inquiry, until, bundle_state, Some(plaintext))?;
-            ctx.tx.put(
-                kind::MESSAGE,
-                &seq_key(message.space, message.seq),
-                &MessageRecord {
-                    annotation,
-                    bundled: crate::bundle::protect(ctx, &header, &mls)?,
-                    joined: 0,
-                    header,
-                    mls,
-                    sender: sender.principal,
-                    sender_certificate: Some(sender.clone()),
-                    status: MessageStatus::Withheld,
-                    authority_generation: Some(record.policy.authority_generation()),
-                    received_at: ctx.now,
-                    superseded_by: None,
-                    refused_at: None,
-                    roles: Some(sender_roles(&record.policy, sender.principal, at)),
-                },
-            )?;
-            return Ok(Processed::Done(DeliveryReport {
-                message,
-                receipts,
-                denial: None,
-                expired_undelivered: false,
-            }));
+            return withhold(ctx, record, annotation, header, mls, sender, receipts);
         }
     }
     // Step 5 may discard the opening. A refused child still inherits its foreign parent's limits.
@@ -3528,6 +3559,22 @@ fn take_opened(
                 &parent_constraints,
             )?;
             return Ok(Processed::Done(report));
+        }
+        // The quote may keep to rules that this device has not seen (§6.7 rule 8, §8.3).
+        Err(Rejection::Step(3, Outcome::QuoteWeakensClass))
+            if crate::missed::any(ctx.tx, record.space)? =>
+        {
+            crate::set_aside::put(
+                ctx,
+                message,
+                crate::set_aside::Awaits::Changes,
+                bundle_state,
+                plaintext,
+            )?;
+            let body = crate::store::stored_body(plaintext)?;
+            let taken = withhold(ctx, record, annotation, header, mls, sender, receipts)?;
+            crate::burn::track_quote(ctx.tx, message, &body)?;
+            return Ok(taken);
         }
         Err(Rejection::Step(step, outcome)) => {
             // Step 1 already verified the opening. Keep evidence away from all normal
@@ -3600,6 +3647,16 @@ fn take_opened(
             Outcome::DependencyMissing,
             receipts,
         )?));
+    }
+    if let Some(device) = crate::reshare::unknown_author(ctx, &annotation, validated.body())? {
+        crate::set_aside::put(
+            ctx,
+            message,
+            crate::set_aside::Awaits::Device(device),
+            bundle_state,
+            plaintext,
+        )?;
+        return withhold(ctx, record, annotation, header, mls, sender, receipts);
     }
     ctx.tx.raw().execute_batch("SAVEPOINT received_apply")?;
     ctx.tx.put_with_secret(
