@@ -1397,16 +1397,16 @@ async fn decided_removal(env: Env) {
         compromised_since: None,
         requested_at: now(),
     };
-    let confirmed = |signer: &Identity, removed: &Identity, decision, channel| {
+    let signed_until = |signer: &Identity, removed: &Identity, decision, channel, expiry| {
         let proposal = Proposal {
             id: rtk_types::ProposalId::from_bytes(random16()),
             class: CeremonyClass::DeviceLinking,
             principal,
             decision: Vec::new(),
             created_at: now(),
-            expiry: now(),
+            expiry,
         };
-        let shown = render_device_removal(principal, removed.device);
+        let shown = render_device_removal(principal, removed.device, expiry);
         let confirmation = CeremonyConfirmation {
             proposal: proposal.id,
             class: proposal.class,
@@ -1415,9 +1415,23 @@ async fn decided_removal(env: Env) {
             channel,
             // Whoever signs says that it is the device to be removed.
             device: phone.device,
-            confirmed_at: now(),
+            confirmed_at: now()
+                .checked_sub(rtk_types::DurationMs::from_mins(1))
+                .unwrap(),
         };
-        RemovalGround::Confirmed(Box::new(Signed::sign(confirmation, &signer.key).unwrap()))
+        RemovalGround::Confirmed {
+            confirmation: Box::new(Signed::sign(confirmation, &signer.key).unwrap()),
+            expiry,
+        }
+    };
+    let confirmed = |signer: &Identity, removed: &Identity, decision, channel| {
+        signed_until(
+            signer,
+            removed,
+            decision,
+            channel,
+            now().saturating_add(rtk_types::DurationMs::from_mins(5)),
+        )
     };
     let (yes, apart) = (CeremonyDecision::Confirm, CeremonyChannel::SeparateDevice);
     let mut stolen = Client::connect(broker.addr, &env.ca, &further).await;
@@ -1440,7 +1454,14 @@ async fn decided_removal(env: Env) {
         })
         .await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
+    let expired = signed_until(&phone, &phone, yes, apart, now());
+    let mut extended = expired.clone();
+    if let RemovalGround::Confirmed { expiry, .. } = &mut extended {
+        *expiry = now().saturating_add(rtk_types::DurationMs::from_mins(5));
+    }
     for ground in [
+        expired,
+        extended,
         // The principal did not begin on it, so no administrator speaks through it.
         RemovalGround::Administrator,
         // Its own key under the phone's name, and the phone's word about something else.

@@ -502,9 +502,10 @@ const LINKED_BY: &str = "This is that installation's own word: a daemon that run
 
 /// What a person reads before they remove `device` of their principal `owner` (§4.6). The broker
 /// that records the removal knows by these words that exactly this was confirmed.
-pub fn render_device_removal(owner: PrincipalId, device: DeviceId) -> String {
+pub fn render_device_removal(owner: PrincipalId, device: DeviceId, expiry: Timestamp) -> String {
     format!(
-        "Remove device {device} of principal {owner}. It leaves every space the principal belongs to and cannot come back; only a new link admits it again. If it is the device you decide on, nothing can be decided for this principal afterwards except through its recovery code.\n"
+        "Remove device {device} of principal {owner}. It leaves every space the principal belongs to and cannot come back; only a new link admits it again. If it is the device you decide on, nothing can be decided for this principal afterwards except through its recovery code. This confirmation expires at {}.\n",
+        expiry.rfc3339()
     )
 }
 

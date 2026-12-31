@@ -938,7 +938,11 @@ pub struct DecidedRemoval {
 #[serde(rename_all = "kebab-case")]
 pub enum RemovalGround {
     /// Its person, on that device itself.
-    Confirmed(Box<Signed<rtk_proto::CeremonyConfirmation>>),
+    Confirmed {
+        confirmation: Box<Signed<rtk_proto::CeremonyConfirmation>>,
+        /// Included in the text the device signed.
+        expiry: Timestamp,
+    },
     /// The administrator of an installed service, on the word of that service: the device whose
     /// statement of itself is the first in the principal's identity journal.
     Administrator,

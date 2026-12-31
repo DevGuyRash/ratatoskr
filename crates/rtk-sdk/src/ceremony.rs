@@ -482,9 +482,11 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::Identity(
             decision @ crate::identity_ops::IdentityDecision::RemoveDevice { .. },
         ) => {
-            return decision.render(proposal.principal);
+            return decision.render(proposal.principal, proposal.expiry);
         }
-        TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
+        TypedDecision::Identity(decision) => {
+            text.push_str(&decision.render(proposal.principal, proposal.expiry)?)
+        }
         TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {
             text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. {} The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. ", proposal.principal, hex(&key.to_bytes()), rtk_labels::ux::recovery_loss("this code")));
             text.push_str(&match recipient {

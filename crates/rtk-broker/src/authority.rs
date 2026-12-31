@@ -330,6 +330,7 @@ where
         return Ok(());
     };
     let standings = crate::identity::standings(shared, principal).await?;
+    let clock = shared.clone();
     let devices: Vec<_> = entry.devices.iter().map(|held| held.device).collect();
     crate::space::run_compute(shared, move || {
         let mut records = rtk_identity::CustodyRecords::default();
@@ -354,7 +355,10 @@ where
             Some(RemovalGround::RecoveryCode) => {
                 recoveries.through(caller).is_none() && recoveries.settled.contains(&device)
             }
-            Some(RemovalGround::Confirmed(confirmation)) => {
+            Some(RemovalGround::Confirmed {
+                confirmation,
+                expiry,
+            }) => {
                 let said = &confirmation.statement;
                 let shown = rtk_proto::rendered_digest(
                     &rtk_proto::Proposal {
@@ -363,11 +367,17 @@ where
                         principal,
                         decision: Vec::new(),
                         created_at: said.confirmed_at,
-                        expiry: said.confirmed_at,
+                        expiry: *expiry,
                     },
-                    &rtk_identity::render_device_removal(principal, device),
+                    &rtk_identity::render_device_removal(principal, device, *expiry),
                 );
-                said.device == device
+                let now = clock.now();
+                now < *expiry
+                    && said.confirmed_at < *expiry
+                    && !said.confirmed_at.is_ahead_of(now)
+                    && *expiry <= said.confirmed_at.saturating_add(DurationMs::from_days(1))
+                    && said.class == rtk_proto::CeremonyClass::DeviceLinking
+                    && said.device == device
                     && said.decision == rtk_proto::CeremonyDecision::Confirm
                     && said.channel == rtk_proto::CeremonyChannel::SeparateDevice
                     && shown.is_ok_and(|shown| shown == said.rendered)
@@ -375,8 +385,22 @@ where
             }
         };
         if decided {
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Admission,
+                "controller device removal authorized",
+                principal,
+                device
+            );
             Ok(())
         } else {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "controller device removal lacks a live decision",
+                principal,
+                device
+            );
             Err(BrokerError::refused(Outcome::SeparationRequired))
         }
     })
