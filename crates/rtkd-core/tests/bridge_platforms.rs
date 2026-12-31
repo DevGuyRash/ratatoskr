@@ -41,7 +41,7 @@ use rtk_testkit::{
     TestCa,
     provider::{Fault, Provider, ProviderFake, known},
 };
-use rtk_types::{MessageRef, Outcome, ProposalId, SpaceId};
+use rtk_types::{CustodianClass, MessageRef, Outcome, ProposalId, SpaceId};
 use rtkd_core::{
     bridge_role::{BridgeConfig, BridgeServiceWorker, Role},
     bridge_worker::BridgeWorker,
@@ -232,6 +232,41 @@ struct Running {
     _fresh: world::Fresh,
 }
 
+/// The bridge of `principal` as the operator of a custodian on another machine names it there.
+#[cfg(feature = "remote-custodian")]
+fn served(
+    terms: &Terms,
+    principal: rtk_types::PrincipalId,
+    destinations: &[String],
+) -> rtk_custodian::ServedBridge {
+    rtk_custodian::ServedBridge::new(
+        principal,
+        terms.platform.name(),
+        [terms.account()],
+        destinations.to_vec(),
+    )
+    .unwrap()
+}
+
+/// Serve `role` as a daemon whose configuration names `named` as its remote custodian. The uses go
+/// to `holder`, the one that has the credential.
+#[cfg(feature = "remote-custodian")]
+async fn serve_remotely(
+    daemon: &Daemon,
+    named: &Custody,
+    holder: &Custody,
+    role: &Role,
+) -> BridgeServiceWorker {
+    use rtkd_core::custody::CustodianPeer;
+    let mut context = (*daemon.context).clone();
+    let files = context.state_dir.clone();
+    let connect = async |custody: &Custody| {
+        CustodianPeer::Remote(Arc::new(custody.remote(&files, true).await))
+    };
+    context.custodian = Some(connect(named).await);
+    BridgeServiceWorker::start(Arc::new(context), connect(holder).await, role.clone()).unwrap()
+}
+
 fn key_store(state: &std::path::Path) -> Arc<rtk_crypto::FileKeyStore> {
     let machine = rtk_crypto::MachineId::detect().unwrap();
     let machine_key = rtk_crypto::MachineKey::load_or_create(&state.join("machine.key")).unwrap();
@@ -326,13 +361,21 @@ impl Running {
         Self::start_on(Arc::new(rtk_env::SystemClock), terms, shipped).await
     }
     async fn start_on(clock: Arc<dyn rtk_env::Clock>, terms: &Terms, shipped: bool) -> Self {
-        Self::start_with_keys(clock, terms, shipped, None).await
+        Self::start_with_keys(clock, terms, shipped, None, CustodianClass::Sc2).await
+    }
+    /// The same, with the credential in a custodian on another machine that its operator set up for
+    /// this bridge alone (PRD §17.5).
+    #[cfg(feature = "remote-custodian")]
+    async fn start_held_elsewhere(terms: &Terms) -> Self {
+        let clock = Arc::new(rtk_env::SystemClock);
+        Self::start_with_keys(clock, terms, false, None, CustodianClass::Sc1).await
     }
     async fn start_with_keys(
         clock: Arc<dyn rtk_env::Clock>,
         terms: &Terms,
         shipped: bool,
         peer: Option<serde_json::Value>,
+        custodian: CustodianClass,
     ) -> Self {
         let relay = peer.is_some();
         let base = Base::build_for(clock, terms.platform).await;
@@ -355,7 +398,13 @@ impl Running {
             origins.push(fake.gateway().0);
         }
         origins.dedup();
-        let custody = Custody::start(&ca, &origins).await;
+        let custody = Custody::claiming(custodian, &ca, &origins).await;
+        #[cfg(feature = "remote-custodian")]
+        if custodian == CustodianClass::Sc1 {
+            custody
+                .custodian
+                .serve_only(served(terms, base.member.principal, &origins));
+        }
         let state = rtk_testkit::private_tempdir().unwrap();
         let keys = key_store(state.path());
         // The operator provisions the credential in a space the bridge itself administers.
@@ -421,6 +470,14 @@ impl Running {
             platform: terms.role,
             config,
         };
+        #[cfg(feature = "remote-custodian")]
+        let service = if custodian == CustodianClass::Sc1 {
+            serve_remotely(&bridge_daemon, &custody, &custody, &role).await
+        } else {
+            BridgeServiceWorker::start(bridge_daemon.context.clone(), custody.gate(), role.clone())
+                .unwrap()
+        };
+        #[cfg(not(feature = "remote-custodian"))]
         let service =
             BridgeServiceWorker::start(bridge_daemon.context.clone(), custody.gate(), role.clone())
                 .unwrap();
@@ -2869,6 +2926,40 @@ async fn start_talking() {
     r.close().await;
 }
 
+/// PRD §17.5, §17.6: a bridge posts with a credential that only a custodian on another machine
+/// holds. Where the custodian it is configured with was set up for another bridge, it serves
+/// nothing, even though the credential would still work.
+#[cfg(feature = "remote-custodian")]
+#[test]
+fn a_bridge_posts_through_the_remote_custodian_that_names_it_and_through_no_other() {
+    world::on_large_stack(remote_custodian);
+}
+#[cfg(feature = "remote-custodian")]
+async fn remote_custodian() {
+    let _serial = SERIAL.lock().await;
+    let mut r = Running::start_held_elsewhere(&TELEGRAM).await;
+    r.bob_says("from another machine").await;
+    r.shows("from another machine").await;
+
+    r.service.shutdown().await;
+    let origins = [r.fake.url(), r.fake.media_url()];
+    let others = Custody::claiming(CustodianClass::Sc1, &r.ca, &origins).await;
+    let another = rtk_types::PrincipalId::from_bytes([9; 16]);
+    others
+        .custodian
+        .serve_only(served(&TELEGRAM, another, &origins));
+    r.service = serve_remotely(&r.bridge_daemon, &others, &r.custody, &r.role).await;
+    r.bob_says("waits for its own custodian").await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.posted(), ["from another machine"]);
+
+    r.service.shutdown().await;
+    r.service = serve_remotely(&r.bridge_daemon, &r.custody, &r.custody, &r.role).await;
+    r.shows("waits for its own custodian").await;
+    r.close().await;
+    others.close().await;
+}
+
 #[test]
 fn a_telegram_group_is_bridged_both_ways_and_survives_what_telegram_does() {
     world::on_large_stack(telegram);
@@ -4405,6 +4496,7 @@ async fn encrypted_matrix() {
         &MATRIX,
         cfg!(target_os = "linux"),
         Some(json!([keys, publish(&leaving).await])),
+        CustodianClass::Sc2,
     )
     .await;
     awaited("the bridge to publish its public device keys", || async {
@@ -4565,6 +4657,25 @@ async fn encrypted_matrix() {
             .matrix_shares()
             .contains(&"@leaving:matrix.example".to_owned())
     );
+    // With a second person in the room the code would not reach the account alone, so nothing is said.
+    let asked = r
+        .bob
+        .call::<ops::BridgeLink>(&BridgeLinkRequest {
+            principal: r.base.bob.principal,
+            registration: r.view.registration,
+            platform_account: format!("{}/{peer}", known::HOMESERVER),
+            proposal: None,
+            code: None,
+            confirmation: None,
+        })
+        .await;
+    assert!(
+        matches!(asked.reply, Reply::Reported { .. }),
+        "{:?}",
+        asked.reply
+    );
+    assert_eq!(r.fake.matrix_ciphertexts().len(), 2);
+    assert!(r.fake.matrix_shares().is_empty());
     r.fake.matrix_peer(json!([keys]));
     #[cfg(target_os = "linux")]
     r.person
