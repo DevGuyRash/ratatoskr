@@ -8,8 +8,9 @@ use std::process::ExitCode;
 
 use xtask::ci::{ALL_FEATURES_PACKAGES, Part, Share};
 use xtask::{
-    ci, claims, contracts, deps, evidence, forbid_unsafe, inventory, layouts, license, minimal,
-    notices, package, provenance, reproduce, results, sans_io, secrets, supply, tiers, workspace,
+    ci, claims, contracts, deps, evidence, forbid_unsafe, fuzz, inventory, layouts, license,
+    minimal, notices, package, provenance, reproduce, results, sans_io, secrets, supply, tiers,
+    workspace,
 };
 
 const USAGE: &str = "usage: cargo xtask <command>
@@ -55,7 +56,10 @@ commands:
            scanners flag, PEM private keys)
   contracts [commit]  check operation revisions against main or a specified commit
   layouts  what the last release stored or signed is still read: no type changed its encoding
-  minimal  rtkd --no-default-features builds and carries no optional surface";
+  minimal  rtkd --no-default-features builds and carries no optional surface
+  fuzz [<target> [<minutes>]]
+           list the parser targets, or run a campaign with coverage feedback against one
+           (cargo-afl required; docs/FUZZING.md)";
 
 type Step = Result<(), String>;
 
@@ -81,6 +85,10 @@ fn main() -> ExitCode {
         (Some("deps"), None) => check_deps(),
         (Some("secrets"), None) => check_secrets(),
         (Some("minimal"), None) => check_minimal(),
+        (Some("fuzz"), target) => match (args.next(), args.next()) {
+            (minutes, None) => fuzz::run(target.as_deref(), minutes.as_deref()),
+            _ => Err(USAGE.to_owned()),
+        },
         (Some("license"), None) => check_license(),
         (Some("dco"), Some(baseline)) if args.next().is_none() => check_dco(&baseline),
         (Some("sans-io"), None) => check_sans_io(),

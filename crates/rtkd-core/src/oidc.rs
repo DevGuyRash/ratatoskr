@@ -519,6 +519,33 @@ mod tests {
         }
     }
 
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// §22.8: the provider's token passes through a browser. Whatever it holds, nothing
+        /// panics, and no claim of another issuer, party or person's sign-in is taken.
+        #[test]
+        fn hostile_claims_never_panic_or_sign_anyone_in(
+            field in prop::sample::select(vec!["iss", "sub", "aud", "azp", "nonce", "iat", "exp"]),
+            value in prop_oneof![
+                Just(serde_json::json!(null)),
+                Just(serde_json::json!({})),
+                Just(serde_json::json!([])),
+                (201_u64..).prop_map(|time| serde_json::json!(time)),
+                "é.{0,300}".prop_map(|text| serde_json::json!(text)),
+            ],
+            raw in prop::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let mut claims: serde_json::Value = serde_json::from_str(GOOD).unwrap();
+            claims[field] = value.clone();
+            // An absent `azp` is allowed, and a later expiry is a valid one.
+            let allowed = (field == "azp" && value.is_null()) || (field == "exp" && value.is_u64());
+            prop_assert_eq!(check(&claims.to_string(), HEADER), allowed);
+            prop_assert!(!check(GOOD, &raw));
+            prop_assert!(!check(&String::from_utf8_lossy(&raw), HEADER));
+        }
+    }
+
     #[tokio::test]
     async fn unused_starts_leave_room_for_another_sign_in() {
         let state = rtk_testkit::private_tempdir().unwrap();

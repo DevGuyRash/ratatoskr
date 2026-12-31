@@ -8,7 +8,7 @@ PRD §22.2 assesses every first-party component on the same six dimensions as a 
 - **Maintenance health.** The code dates from October 2026 and has not been released. It has no record of security updates yet. [SECURITY.md](../SECURITY.md) sets the patch window it will be held to.
 - **Ownership.** The repository's owner is accountable for every component. No component has a second maintainer, which is the largest maintenance risk here.
 - **Unsafe code.** `#![forbid(unsafe_code)]` holds in every crate except `rtk-ffi`, and `cargo xtask unsafe` checks it. No first-party crate contains C or assembly.
-- **Fuzzing.** Property tests feed arbitrary and mutated input to the parsers named below, at every `cargo test`. No parser has had a coverage-guided fuzzing campaign, which §22.8 can be read to ask for.
+- **Fuzzing.** Property tests feed arbitrary and mutated input to the parsers named below, at every `cargo test`. [FUZZING.md](FUZZING.md) lists every parser with the target that feeds it and says how to run a campaign with coverage feedback. No campaign has been run yet.
 
 ## Per component
 

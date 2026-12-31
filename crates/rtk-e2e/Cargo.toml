@@ -27,9 +27,41 @@ rtk-ipc.workspace = true
 rtkd-core = { workspace = true, features = ["lan", "notify", "remote-custodian", "test-support"] }
 rtk-gateway.workspace = true
 rtk-calls.workspace = true
-rtk-custodian = { workspace = true, features = ["test-support", "postgres"] }
+rtk-custodian = { workspace = true, features = [
+    "test-support",
+    "postgres",
+    # Every adapter that reads a provider's answer, for the parser targets.
+    "adapter-aws",
+    "adapter-ci",
+    "adapter-cloud",
+    "adapter-crypto",
+    "adapter-decrypt",
+    "adapter-git",
+    "adapter-llm",
+    "adapter-platform-discord",
+    "adapter-platform-email",
+    "adapter-platform-github",
+    "adapter-platform-slack",
+    "adapter-platform-sms",
+    "adapter-platform-teams",
+    "adapter-platform-telegram",
+    "adapter-platform-voice",
+    "adapter-registry",
+    "egress-proxy",
+] }
+rtk-adapters.workspace = true
+rtk-mcp.workspace = true
 rtk-webhooks.workspace = true
-rtk-bridges = { workspace = true, features = ["slack"] }
+rtk-bridges = { workspace = true, features = [
+    "discord",
+    "email",
+    "github",
+    "openpgp",
+    "slack",
+    "sms",
+    "teams",
+    "voice",
+] }
 hmac.workspace = true
 age.workspace = true
 rtk-testkit.workspace = true
@@ -40,7 +72,7 @@ rtk-broker = { workspace = true, features = ["postgres", "raft"] }
 rtk-types.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
-rtk-crypto = { workspace = true, features = ["opaque", "openpgp"] }
+rtk-crypto = { workspace = true, features = ["opaque", "openpgp", "smime", "sshsig", "webauthn"] }
 pgp.workspace = true
 ed25519-dalek.workspace = true
 rtk-proto.workspace = true
@@ -109,6 +141,11 @@ harness = false
 [[test]]
 name = "system_install_windows"
 path = "tests/system_install_windows.rs"
+harness = false
+
+[[test]]
+name = "parsers"
+path = "tests/parsers/main.rs"
 harness = false
 
 [[test]]

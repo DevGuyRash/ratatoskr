@@ -1580,3 +1580,43 @@ pub(super) fn effect_id(plan: &PlatformPlan) -> Result<String> {
             .0,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// §22.8: what a platform answers is untrusted. Only a true `ok` is Slack's consent, and
+        /// only a file under the bridge's own directory can be named again.
+        #[test]
+        fn a_platforms_answer_never_panics_or_names_a_foreign_file(
+            ok in prop_oneof![
+                Just(json!(true)), Just(json!(false)), Just(json!("true")), Just(json!(1)),
+            ],
+            id in prop_oneof![
+                any::<i64>().prop_map(|id| json!(id)),
+                ".{0,32}".prop_map(|id| json!(id)),
+                Just(json!(null)),
+            ],
+            part in prop_oneof![
+                ".{0,64}",
+                "\\.ratatoskr/attachments/[a-z./%@-]{0,32}@[0-9a-f]{0,8}",
+            ],
+            raw in prop::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let reply = json_bytes(&json!({"ok": ok, "id": id, "error": part})).unwrap();
+            prop_assert_eq!(slack_response(&reply).is_ok(), ok == json!(true));
+            for body in [&reply, &raw] {
+                let _ = slack_response(body);
+                let _ = object(200, body).map(|value| field(&value, "/id"));
+                let _ = whole(body, std::slice::from_ref(&part));
+                let _ = file_parts(body, "/id", &[json!({"id": part})], |file| field(file, "/id"));
+            }
+            if let Ok((path, blob)) = kept_file(&part) {
+                prop_assert!(path.starts_with(KEPT_FILES) && !path.contains("/../"));
+                prop_assert!(!path.ends_with("/..") && !blob.is_empty());
+            }
+        }
+    }
+}

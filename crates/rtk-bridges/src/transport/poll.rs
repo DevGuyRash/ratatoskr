@@ -587,4 +587,39 @@ mod tests {
         assert_eq!(known.admit_active(&newer, Some("s2"), 2).unwrap(), "s3");
         assert!(known.rooms.iter().all(|r| r.from == "s2"));
     }
+
+    proptest::proptest! {
+        /// §22.8: a homeserver's sync is untrusted. The queue never grows past its bound, holds
+        /// each room once, and keeps the end token a scan began with.
+        #[test]
+        fn a_hostile_sync_never_panics_or_overfills_the_queue(
+            pages in proptest::collection::vec(
+                (
+                    "[a-z]{0,4}",
+                    proptest::collection::vec("[a-f]{0,2}", 0..12),
+                    proptest::prelude::any::<bool>(),
+                ),
+                1..6,
+            ),
+            capacity in 0_usize..6,
+        ) {
+            let mut known = Known::default();
+            for (next, active, odd) in pages {
+                let scan = known.scan.clone();
+                let mut active: Vec<_> = active.into_iter().map(Value::from).collect();
+                if odd {
+                    active.push(json!(7));
+                }
+                let sync = json!({"next_batch": next, "active": active});
+                let admitted = known.admit_active(&sync, Some("start"), capacity);
+                proptest::prop_assert_eq!(admitted.is_err(), odd);
+                if let (Ok(end), Some((_, kept))) = (&admitted, &scan) {
+                    proptest::prop_assert_eq!(end, kept);
+                }
+                let rooms: BTreeSet<_> = known.rooms.iter().map(|room| &room.id).collect();
+                proptest::prop_assert_eq!(rooms.len(), known.rooms.len());
+                proptest::prop_assert!(known.rooms.len() <= capacity);
+            }
+        }
+    }
 }
