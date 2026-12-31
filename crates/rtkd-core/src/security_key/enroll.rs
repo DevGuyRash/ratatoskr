@@ -249,7 +249,7 @@ fn wanted(
             let first = controllers.first().ok_or_else(|| {
                 Error::refused(
                     Outcome::SeparationRequired,
-                    "a controller has to vouch for the new key: plug in a security key that is one already. If you have none left, use your recovery code",
+                    "a controller has to vouch for the new key: plug in a security key that is one already. If you have none left, `rtk enroll --recover-device` and your recovery code make another device decide for you",
                 )
             })?;
             ask(
@@ -409,7 +409,7 @@ async fn carry(
         None => "Your security key decides for this principal now, and no controller key is left on this computer.".to_owned(),
     };
     if set.is_single_key() && waits.is_none() {
-        note.push_str(" It is your only controller. If you lose it, only your recovery code gives this principal back to you, so keep that code. Better: plug in both this key and a second one and run the command again.");
+        note.push_str(" It is your only controller. If you lose it, only your recovery code and `rtk enroll --recover-device` give this principal back to you, so keep that code. Better: plug in both this key and a second one and run the command again, or let a device of yours decide too with `rtk enroll --add-device`.");
     }
     note.push(' ');
     note.push_str(&crate::ceremony::touch_means(runtime).await?);

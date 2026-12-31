@@ -154,21 +154,31 @@ impl Answer {
             Some((set, replaced)) => (set.version(), replaced.as_slice()),
             None => (0, [].as_slice()),
         };
-        if self.changes.len() != replaced.len() {
+        // Each names the key it takes the place of, or, beside security keys, none.
+        let places: Vec<_> = match &invitation.controllers {
+            Some((set, _)) if decided_by_touch(set) => vec![None],
+            _ => replaced.iter().map(Some).collect(),
+        };
+        if self.changes.len() != places.len() {
             return Err(denied("second device controller changes"));
         }
-        for ((change, replaced), version) in self.changes.iter().zip(replaced).zip(version..) {
+        for ((change, place), version) in self.changes.iter().zip(places).zip(version..) {
             let ControllerStatementBody::ControllerChange {
                 base_version,
-                change: ControllerSetChange::ReplaceKey { old, new },
+                change: asked,
                 ..
             } = &change.statement.body
             else {
                 return Err(denied("second device controller changes"));
             };
+            let (old, new) = match asked {
+                ControllerSetChange::ReplaceKey { old, new } => (Some(old), new),
+                ControllerSetChange::AddKey(new) => (None, new),
+                _ => return Err(denied("second device controller changes")),
+            };
             if change.statement.principal != principal
                 || *base_version != version
-                || old != replaced
+                || old != place
                 || !standing.holds(new)
             {
                 return Err(denied(
@@ -184,7 +194,8 @@ impl Answer {
             .iter()
             .filter_map(|change| match &change.statement.body {
                 ControllerStatementBody::ControllerChange {
-                    change: ControllerSetChange::ReplaceKey { new, .. },
+                    change:
+                        ControllerSetChange::ReplaceKey { new, .. } | ControllerSetChange::AddKey(new),
                     ..
                 } => Some(new),
                 _ => None,
@@ -273,16 +284,33 @@ pub(crate) fn id(key: &SigningKey) -> Result<ControllerKeyId> {
     material(key).id().map_err(domain)
 }
 
+/// Whether security keys alone decide for a principal with the controllers `set`. They let a second
+/// device decide beside them: this machine has no key to hand over, and signs nothing for them.
+fn decided_by_touch(set: &ControllerSet) -> bool {
+    !set.keys().is_empty()
+        && set
+            .keys()
+            .iter()
+            .all(|key| matches!(key, KeyMaterial::Passkey { .. }))
+}
+
 /// On the daemon: the invitation to carry to the second device.
 pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     let endpoint = runtime.endpoint();
-    if endpoint.had_separate_device().await.map_err(domain)? {
+    let set = match endpoint.controller_set().await {
+        Ok(set) => Some(set),
+        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => None,
+        Err(error) => return Err(domain(error)),
+    };
+    if !set.as_ref().is_some_and(decided_by_touch)
+        && endpoint.had_separate_device().await.map_err(domain)?
+    {
         if endpoint.touch_separation().await.map_err(domain)?
             != rtk_types::ControllerSeparation::Cc3
         {
             return Err(Error::Explained {
                 outcome: Outcome::SeparationRequired,
-                reason: "your security key decides for this principal, or a device of yours does. Link a further computer with `rtk computer add`, and confirm it with `rtk confirm PROPOSAL --security-key` in your own account, or on that device (PRD §20.1)".to_owned(),
+                reason: "your security key and a device of yours decide for this principal. Link a further computer with `rtk computer add`, and confirm it with `rtk confirm PROPOSAL --security-key` in your own account, or on that device (PRD §20.1)".to_owned(),
             });
         }
         // On an installed service root decides beside that device; elsewhere nobody does.
@@ -298,17 +326,15 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
             ),
         });
     }
-    let controllers = match endpoint.controller_set().await {
-        Ok(set) => {
+    let controllers = set
+        .map(|set| {
             let replaced = held_in(runtime, &set)?
                 .iter()
                 .map(id)
                 .collect::<Result<Vec<_>>>()?;
-            Some((set, replaced))
-        }
-        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => None,
-        Err(error) => return Err(domain(error)),
-    };
+            Ok::<_, Error>((set, replaced))
+        })
+        .transpose()?;
     let invitation = Invitation {
         installed: runtime.is_installed(),
         link: endpoint.link_invitation().await.map_err(domain)?,
@@ -434,7 +460,12 @@ async fn make_answer(
     let mut changes = Vec::new();
     let mut made = Vec::new();
     if let Some((set, replaced)) = &shown.controllers {
-        for ((old, new), version) in replaced.iter().zip(&keys).zip(set.version()..) {
+        let places: Vec<_> = if decided_by_touch(set) {
+            vec![None]
+        } else {
+            replaced.iter().copied().map(Some).collect()
+        };
+        for ((old, new), version) in places.into_iter().zip(&keys).zip(set.version()..) {
             let now = endpoint.now();
             changes.push(
                 SignedControllerStatement::sign_ed25519(
@@ -442,9 +473,12 @@ async fn make_answer(
                         principal,
                         body: ControllerStatementBody::ControllerChange {
                             base_version: version,
-                            change: ControllerSetChange::ReplaceKey {
-                                old: *old,
-                                new: material(new),
+                            change: match old {
+                                Some(old) => ControllerSetChange::ReplaceKey {
+                                    old,
+                                    new: material(new),
+                                },
+                                None => ControllerSetChange::AddKey(material(new)),
                             },
                             proposed_at: now,
                         },
@@ -913,6 +947,15 @@ async fn link(runtime: &EndpointRuntime, proposed: LinkProposal) -> Result<LinkA
         LinkProposal::Approved(approval) => return Ok(*approval),
         LinkProposal::Pending(proposal) => proposal,
     };
+    // A security key that decides apart from the agents decides this too.
+    if endpoint.touch_separation().await.map_err(domain)? != rtk_types::ControllerSeparation::Cc3 {
+        return Err(Error::Explained {
+            outcome: Outcome::CeremonyRequired,
+            reason: format!(
+                "your security key decides whether this device is linked: run `rtk --service endpoint confirm {proposal} --security-key` in your own account, and then repeat this admission with the same answer and code"
+            ),
+        });
+    }
     let rendered = endpoint.proposal(proposal).await.map_err(domain)?;
     let key = device_key(runtime)?;
     let confirmation = Signed::sign(
@@ -939,6 +982,35 @@ async fn link(runtime: &EndpointRuntime, proposed: LinkProposal) -> Result<LinkA
     }
 }
 
+/// Where the change stands by which security keys let the new device decide beside them. Nobody here
+/// can sign it: the person does, by touching one, and hands in the statement.
+async fn by_touch(
+    runtime: &EndpointRuntime,
+    body: ControllerStatementBody,
+) -> Result<(String, Option<rtk_types::Timestamp>)> {
+    let endpoint = runtime.endpoint();
+    if let Some(until) = endpoint
+        .waits_for_objections(body.clone())
+        .await
+        .map_err(domain)?
+    {
+        return Ok((
+            format!(
+                "The device is linked. That it decides for you waits out its objection window until {}; repeat this step then. Until then only your security key decides.",
+                until.rfc3339()
+            ),
+            Some(until),
+        ));
+    }
+    let proposal = endpoint.ask_controllers(body).await.map_err(domain)?;
+    Err(Error::Explained {
+        outcome: Outcome::CeremonyRequired,
+        reason: format!(
+            "the device is linked and does not decide yet: your security key has to say so. Plug in a second one of yours as well if you have it: one key alone waits out an objection window. Run `rtk confirm {proposal} --security-key` in your own account (on a system install with `--service endpoint` after `rtk`), write what it prints to a file, hand that in with `rtk controller change --args @FILE`, and then repeat this admission with the same answer and code"
+        ),
+    })
+}
+
 async fn change_controllers(
     runtime: &EndpointRuntime,
     client: &rtk_sdk::BrokerClient,
@@ -949,7 +1021,8 @@ async fn change_controllers(
     crate::identity_authority::adopt(runtime).await?;
     for change in changes {
         let ControllerStatementBody::ControllerChange {
-            change: ControllerSetChange::ReplaceKey { new, .. },
+            change:
+                asked @ (ControllerSetChange::ReplaceKey { new, .. } | ControllerSetChange::AddKey(new)),
             ..
         } = &change.statement.body
         else {
@@ -958,6 +1031,9 @@ async fn change_controllers(
         let set = endpoint.controller_set().await.map_err(domain)?;
         if set.keys().contains(new) {
             continue;
+        }
+        if matches!(asked, ControllerSetChange::AddKey(_)) {
+            return by_touch(runtime, change.statement.body.clone()).await;
         }
         // Each change may replace one of our signers. Drop the temporary keys before
         // submission and select again from the set in force for the next change.
@@ -993,6 +1069,20 @@ async fn change_controllers(
                 ));
             }
         }
+    }
+    if changes.iter().any(|change| {
+        matches!(
+            &change.statement.body,
+            ControllerStatementBody::ControllerChange {
+                change: ControllerSetChange::AddKey(_),
+                ..
+            }
+        )
+    }) {
+        return Ok((
+            "The device is linked and decides for you beside your security keys. This machine still decides nothing by itself.".to_owned(),
+            None,
+        ));
     }
     drop_replaced(runtime).await?;
     let mut note = "The device is linked, by a comparison made in this machine's shell. The controllers of this principal are keys made on it, and the ones on this machine are destroyed.".to_owned();
