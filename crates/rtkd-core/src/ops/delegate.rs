@@ -462,7 +462,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             space(input.space)?;
             handed(live, input.handle)?;
             let context = live.asking(context.clone());
-            let using = super::secret::use_secret(input, context.clone(), Some(live.clone()));
+            let using = super::secret::use_secret(input, context.clone(), Some(live.clone()), None);
             context.delegates.carry_through(live, using).await
         }
         Request::Run(input) => {

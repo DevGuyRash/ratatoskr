@@ -471,8 +471,8 @@ fn matches_admission(admitted: &Admitted, context: &rtk_wasm::EffectContext) -> 
 }
 
 /// Use a credential for the guest through the custodian's gate, as this device's principal would
-/// (§7.11, §16.1): under the secret's own policy, class and counts, journaled as an effect of its
-/// own. The guest gets the projection, never the value. A repeated invocation of the request reads
+/// (§7.11, §16.1): under the secret's own policy, class and counts, journaled under the invocation’s
+/// own claim when it has an external effect. The guest gets the projection, never the value. A repeated invocation of the request reads
 /// how a journaled use ended and makes no second one.
 pub(crate) async fn use_secret(
     context: &std::sync::Arc<crate::ops::DispatchContext>,
@@ -508,7 +508,7 @@ async fn gated(
     if !admitted.holds(&wanted, endpoint.now()) {
         return Err(Outcome::PolicyDenied);
     }
-    endpoint
+    let held = endpoint
         .verified_request(space, request)
         .await
         .map_err(|error| error.outcome())?;
@@ -525,21 +525,22 @@ async fn gated(
     } else {
         serde_json::from_slice(&call.secret.parameters).map_err(|_| Outcome::Malformed)?
     };
-    let digest = rtk_proto::tagged_digest("ratatoskr.extension.secret-use/1", &request)
-        .map_err(|error| error.outcome())?;
-    let mut id = [0; 16];
-    id.copy_from_slice(&digest[..16]);
     let input = rtk_api::dto::SecretUseRequest {
         space,
-        request: RequestId::from_bytes(id),
+        request,
         handle: call.secret.handle,
         use_name: call.secret.use_name.clone(),
         args,
         deadline: grant.expires_at,
     };
-    let used = crate::ops::secret::use_secret(input, context.clone(), None)
-        .await
-        .map_err(|error| error.outcome())?;
+    let used = crate::ops::secret::use_secret(
+        input,
+        context.clone(),
+        None,
+        Some((admitted.origin.clone(), held)),
+    )
+    .await
+    .map_err(|error| error.outcome())?;
     let output = used
         .pointer("/reply/result/output")
         // A person has to confirm the use, or the gate said no.

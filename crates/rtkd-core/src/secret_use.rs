@@ -230,6 +230,7 @@ struct Asked {
     journaled: Option<Call>,
 }
 struct Call {
+    operation: String,
     generation: Generation,
     arguments: Vec<u8>,
     target: String,
@@ -333,6 +334,7 @@ impl Asked {
                     .map_err(domain)?
             };
             Some(Call {
+                operation: OPERATION.into(),
                 generation: record.policy.generation,
                 intent,
                 arguments,
@@ -415,6 +417,7 @@ pub(crate) async fn use_secret(
     input: SecretUseRequest,
     context: Arc<DispatchContext>,
     behalf: Option<Arc<Live>>,
+    extension: Option<(rtk_proto::ExtensionOrigin, rtk_sdk::VerifiedRequest)>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
     let separate = separate(&context).await;
@@ -429,20 +432,25 @@ pub(crate) async fn use_secret(
         )
     };
     let request = input.request;
-    let runner = EffectRunner::new(endpoint.endpoint().clone());
+    let runner = match &extension {
+        Some((origin, _)) => {
+            EffectRunner::for_extension(endpoint.endpoint().clone(), origin.clone())
+        }
+        None => EffectRunner::new(endpoint.endpoint().clone()),
+    };
     // The same call, once it may have reached the destination, reads how that ended: nothing that
     // changed since, the secret's policy and the call's deadline included, can make it one that
     // did not happen. Only this endpoint's own records can show that it did not.
     let named = Named::read(&input, behalf.as_deref());
     let earlier = match &named {
-        Ok(named) => endpoint
+        Ok(named) if extension.is_none() => endpoint
             .endpoint()
             .request_submission(input.space, request, named.intent)
             .await
             .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?,
-        Err(_) => None,
+        _ => None,
     };
-    let begun = earlier.is_some()
+    let begun = (earlier.is_some() || extension.is_some())
         && rtk_sdk::secret_driver::bound::begun(&runner, input.space, request).await;
     let asked = Asked::read(&input, named, &context).await;
     if begun && !matches!(&asked, Ok(asked) if asked.journaled.is_some()) {
@@ -526,7 +534,19 @@ pub(crate) async fn use_secret(
         }
         custodian.refusal(outcome)
     };
-    let custody = SecretUse::new(context.clone(), custodian.clone()).on_behalf_of(behalf.clone());
+    let mut custody =
+        SecretUse::new(context.clone(), custodian.clone()).on_behalf_of(behalf.clone());
+    custody.request = Some((record.space, request));
+    // An extension has already submitted and claimed its operation. The attempt opens those
+    // arguments and separately commits to the exact adapter parameters via Journaled::uses.
+    let mut journaled = journaled;
+    if let (Some((origin, held)), Some(call)) = (&extension, &mut journaled) {
+        if held.operation != origin.operation.to_string() || held.effect_class != clause.effect {
+            return Err(Error::denied("extension credential effect class"));
+        }
+        call.operation = held.operation.clone();
+        call.arguments = held.arguments.to_vec();
+    }
     let release = async |ended: rtk_sdk::EffectOutcome| {
         // Recheck only a successful result. Loss of authority must not
         // replace a destination's definite failure or an existing unknown.
@@ -617,44 +637,51 @@ pub(crate) async fn use_secret(
         };
     };
     let mut use_ = Journaled::new(&custody, &custodian, handle, wanted, &call);
-    let outbox = match earlier {
-        Some((outbox, _)) => outbox,
-        None => {
-            let main = endpoint
-                .endpoint()
-                .space_position(record.space)
+    if extension.is_none() {
+        let outbox = match earlier {
+            Some((outbox, _)) => outbox,
+            None => {
+                let main = endpoint
+                    .endpoint()
+                    .space_position(record.space)
+                    .await
+                    .map_err(domain)?
+                    .main_thread;
+                let thread = behalf
+                    .as_ref()
+                    .map_or(main, |live| live.journal_thread(main));
+                rtk_sdk::secret_driver::bound::submit(
+                    endpoint.endpoint(),
+                    endpoint.principal(),
+                    delegated,
+                    record.space,
+                    thread,
+                    request,
+                    deadline,
+                    call.arguments.clone(),
+                    call.intent,
+                )
                 .await
-                .map_err(domain)?
-                .main_thread;
-            let thread = behalf
-                .as_ref()
-                .map_or(main, |live| live.journal_thread(main));
-            rtk_sdk::secret_driver::bound::submit(
-                endpoint.endpoint(),
-                endpoint.principal(),
-                delegated,
-                record.space,
-                thread,
-                request,
-                deadline,
-                call.arguments.clone(),
-                call.intent,
-            )
+                .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?
+            }
+        };
+        client
+            .wait_accepted(outbox, WAIT)
             .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?
-        }
-    };
-    client
-        .wait_accepted(outbox, WAIT)
-        .await
-        .map_err(|error| Error::refused(error.outcome(), "secret effect request acceptance"))?;
-    if !rtk_sdk::secret_driver::bound::approved(endpoint.endpoint(), &client, record.space, request)
+            .map_err(|error| Error::refused(error.outcome(), "secret effect request acceptance"))?;
+        if !rtk_sdk::secret_driver::bound::approved(
+            endpoint.endpoint(),
+            &client,
+            record.space,
+            request,
+        )
         .await
         .map_err(domain)?
-    {
-        return Err(Error::denied(
-            "the space requires approval of this external use; repeat the same request after approval",
-        ));
+        {
+            return Err(Error::denied(
+                "the space requires approval of this external use; repeat the same request after approval",
+            ));
+        }
     }
     if let Some((operation, ledger)) = provider {
         let UseForm::Bound { adapter, .. } = &clause.form else {
@@ -673,9 +700,13 @@ pub(crate) async fn use_secret(
         use_.provider = Some((endpoint.endpoint(), budget));
     }
     // An earlier call may have claimed the request and stopped there.
-    let claimed = runner
-        .claim(&client, record.space, request, Generation(1))
-        .await;
+    let claimed = if extension.is_some() {
+        Ok(())
+    } else {
+        runner
+            .claim(&client, record.space, request, Generation(1))
+            .await
+    };
     let output = match claimed {
         Err(error) if earlier.is_none() => {
             Err(Error::refused(error.outcome(), "secret effect claim"))
@@ -791,6 +822,7 @@ struct Journaled<'a> {
     custodian: &'a crate::custody::CustodianPeer,
     handle: rtk_types::SecretHandleId,
     wanted: BoundUse,
+    operation: String,
     generation: Generation,
     arguments: Vec<u8>,
     target: String,
@@ -811,6 +843,7 @@ impl<'a> Journaled<'a> {
             custodian,
             handle,
             wanted,
+            operation: call.operation.clone(),
             generation: call.generation,
             arguments: call.arguments.clone(),
             target: call.target.clone(),
@@ -833,7 +866,7 @@ impl ExternalSystem for Journaled<'_> {
         self.wanted.digest(self.handle)
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
-        if op != OPERATION || args != self.arguments {
+        if op != self.operation || args != self.arguments {
             return CallResult::NotSent;
         }
         *self.attempt.lock().unwrap_or_else(PoisonError::into_inner) = Some(permit.attempt);

@@ -4998,7 +4998,10 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
     // A valid cell signature cannot omit or change the journaled claim fence.
     for fence in [None, Some(Generation(2))] {
         let mut wrong = judged.proven();
-        let UseEffect::Journaled { claim_generation, .. } = &mut wrong.passport.statement else {
+        let UseEffect::Journaled {
+            claim_generation, ..
+        } = &mut wrong.passport.statement
+        else {
             unreachable!()
         };
         *claim_generation = fence;

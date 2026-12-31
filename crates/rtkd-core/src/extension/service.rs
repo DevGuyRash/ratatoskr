@@ -838,7 +838,11 @@ impl Extensions {
             live.declaration.generation,
         )
         .await?;
-        let runner = EffectRunner::new(endpoint.clone());
+        let origin = rtk_proto::ExtensionOrigin {
+            operation: operation.clone(),
+            module: Some((live.declaration.module_hash, live.declaration.generation)),
+        };
+        let runner = EffectRunner::for_extension(endpoint.clone(), origin.clone());
         let current = endpoint
             .request_snapshot(space, request)
             .await
@@ -876,10 +880,6 @@ impl Extensions {
         // nothing a request presented can authorize another, and a grant revoked afterwards is
         // never found alive. Other requests keep running: nothing is revoked here.
         let until = endpoint.now().saturating_add(GRANT_WINDOW);
-        let origin = rtk_proto::ExtensionOrigin {
-            operation: operation.clone(),
-            module: Some((live.declaration.module_hash, live.declaration.generation)),
-        };
         let admitted = Admitted {
             origin: origin.clone(),
             instance: instance.id,
@@ -939,7 +939,7 @@ impl Extensions {
             _ => return Err(Error::malformed("extension invoke reply")),
         }
         let mut performed = false;
-        // A use of a credential is an effect of its own, journaled under a request of its own.
+        // The same claim backs either host call. A local credential operation has no external attempt.
         let mut used = false;
         // The invocation's wall clock covers the time it is blocked in a host call (§16.3). The
         // child enforces it on the guest; this is the same bound on the work done for the guest
@@ -994,6 +994,11 @@ impl Extensions {
                     Response::SecretUse { request: id, call } if id == request => {
                         let answer = if performed || std::mem::replace(&mut used, true) {
                             EffectAnswer::Refused(Outcome::PolicyDenied)
+                        } else if let Err(error) = self
+                            .begin_effect(endpoint, &instance, admitted.generation, request)
+                            .await
+                        {
+                            EffectAnswer::Refused(error.outcome())
                         } else {
                             tokio::select! {
                                 biased;
@@ -1036,13 +1041,21 @@ impl Extensions {
         // However the invocation ended, the record of its effect is brought up to date: it
         // stays while the journal does not show the effect finished, so a refusal or a lost
         // process does not lose it.
-        if performed {
+        if performed || used {
             self.settle_effect(endpoint, &instance, request).await;
-            // The guest had no answer to work with, so what it made of that is not the request's.
-            if let Some(completion) = endpoint
-                .result_without_answer(space, request)
-                .await
-                .map_err(domain)?
+            if used {
+                performed = runner
+                    .journaled_attempt(space, request)
+                    .await
+                    .map_err(domain)?
+                    .is_some();
+            }
+            // A private projection is absent from the posted result even when the guest got it.
+            if (!used || !matches!(&finished, Ok(Ok(_))))
+                && let Some(completion) = endpoint
+                    .result_without_answer(space, request)
+                    .await
+                    .map_err(domain)?
             {
                 self.checkpoint(endpoint, &instance).await?;
                 return Ok(Invocation {

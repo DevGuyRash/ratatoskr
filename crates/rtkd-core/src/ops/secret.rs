@@ -100,7 +100,7 @@ pub(super) async fn dispatch(
             }
         }
         Request::Run(input) => crate::secret_run::run(input, context, None).await,
-        Request::SecretUse(input) => use_secret(input, context, None).await,
+        Request::SecretUse(input) => use_secret(input, context, None, None).await,
         Request::SecretRetire(input) => {
             use rtk_custodian::protocol::{GateAnswer, GateCall};
             context.require_secret_owner().await?;
@@ -223,12 +223,14 @@ pub(crate) async fn use_secret(
     input: rtk_api::dto::SecretUseRequest,
     context: Arc<DispatchContext>,
     behalf: Option<Arc<crate::delegates::Live>>,
+    extension: Option<(rtk_proto::ExtensionOrigin, rtk_sdk::VerifiedRequest)>,
 ) -> Result<Value> {
     #[cfg(feature = "notify")]
     {
         // Its type goes deeper than a crate that builds on this one lets the compiler follow.
-        let using: futures::future::BoxFuture<'static, Result<Value>> =
-            Box::pin(crate::secret_use::use_secret(input, context, behalf));
+        let using: futures::future::BoxFuture<'static, Result<Value>> = Box::pin(
+            crate::secret_use::use_secret(input, context, behalf, extension),
+        );
         match using.await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(
@@ -241,7 +243,7 @@ pub(crate) async fn use_secret(
     }
     #[cfg(not(feature = "notify"))]
     {
-        let _ = (input, context, behalf);
+        let _ = (input, context, behalf, extension);
         crate::api::reported(
             OperationId::SecretUse,
             Outcome::CapabilityAbsent,

@@ -325,6 +325,7 @@ pub(crate) struct SecretUse<G> {
     context: Arc<DispatchContext>,
     pub(crate) gate: Arc<G>,
     uses: BoundUses,
+    pub(crate) request: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
     behalf: Option<Arc<crate::delegates::Live>>,
 }
 /// Verification uses that found no valid signature, since the space was last told of any. Anyone who
@@ -399,6 +400,7 @@ impl<G: Gate> SecretUse<G> {
             context,
             gate,
             uses: Default::default(),
+            request: None,
             behalf: None,
         }
     }
@@ -952,7 +954,9 @@ impl<G: Gate> SecretUse<G> {
             handle,
             wanted,
             effect,
-            permit.map(|permit| (permit.space, permit.request)),
+            permit
+                .map(|permit| (permit.space, permit.request))
+                .or(self.request),
         )
         .await
     }
