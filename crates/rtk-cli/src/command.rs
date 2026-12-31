@@ -7066,6 +7066,8 @@ mod tests {
         assert!(
             parse_secret_mounts(&RunArgs {
                 secrets: vec!["NAME=secret:aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()],
+                secret_files: Vec::new(),
+                secret_stdin: None,
                 enforcement: "X0".to_owned(),
                 budget: None,
                 args: None,
