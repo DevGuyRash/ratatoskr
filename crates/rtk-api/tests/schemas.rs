@@ -31,6 +31,18 @@ fn openapi_and_mcp_golden() {
 }
 
 #[test]
+fn recovery_reports_an_incomplete_spend_register() {
+    let spec = ops::SpaceRecover::spec();
+    let response = json!({"operation": "space.recover", "schema": spec.schema_id(), "reply": {
+        "status": "reported", "outcome": "secret-budget-unreachable", "result": null,
+        "proposal_id": null, "retry_after": null, "reason": null
+    }});
+    assert!(spec.allows(&Outcome::SecretBudgetUnreachable));
+    spec.validate_response(&serde_json::to_vec(&response).unwrap())
+        .unwrap();
+}
+
+#[test]
 fn managed_derivatives_and_reservations_keep_source_refusals_typed() {
     // PRD §6.6, §8.8 and §14.3: a source read/burn refusal must survive API encoding.
     for id in [

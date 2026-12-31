@@ -419,7 +419,8 @@ impl OperationSpec {
             result.extend([F::TargetBurned, F::NotVisible, F::TargetMismatch]);
         }
         if self.id == SpaceRecover {
-            result.push(F::TargetBurned);
+            // The recipient custodian needs every spend-register entry up to the agreed cut.
+            result.extend([F::TargetBurned, F::SecretBudgetUnreachable]);
         }
         if matches!(self.id, ReportRead | ReportPreserve) {
             result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]);

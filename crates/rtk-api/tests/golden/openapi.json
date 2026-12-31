@@ -79409,6 +79409,7 @@
           "policy-input-stale",
           "policy-stale",
           "prohibited-combination",
+          "secret-budget-unreachable",
           "separation-required",
           "signature-invalid",
           "target-burned",
