@@ -302,7 +302,7 @@ impl OperationSpec {
                 F::TargetMismatch,
             ]),
             // A contact's keys come from a verified lookup in its organization's log.
-            KeyList => result.push(F::SignatureInvalid),
+            KeyList | TemplateGet => result.push(F::SignatureInvalid),
             // What the log or a card says about the name can fail its proof.
             HandleResolve => result.extend([F::HandleRetired, F::SignatureInvalid]),
             // The request to decide on is itself a message that can burn before it is read.
