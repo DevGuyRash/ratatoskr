@@ -533,9 +533,7 @@ async fn direct_notify_from_the_cli_is_visible_to_the_other_person() {
     let space = owner
         .endpoint()
         .create_space(
-            owner
-                .release_template(rtk_policy::SpaceTemplate::Direct)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct),
             rtk_sdk::SpaceKind::Direct {
                 peer: peer.principal(),
             },
