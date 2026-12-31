@@ -280,8 +280,8 @@ async fn scenario(env: Env) {
     };
     let state = Signed::sign(state, &identity.key).unwrap();
     let frame = client.corr_frame(Frame {
-        cap: "link.l3".parse().unwrap(),
-        op: "gateway.register".into(),
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.register".into(),
         corr: 0,
         body: rtk_codec::to_vec(&state).unwrap(),
     });
@@ -297,8 +297,8 @@ async fn scenario(env: Env) {
     )
     .unwrap();
     let frame = client.corr_frame(Frame {
-        cap: "link.l3".parse().unwrap(),
-        op: "gateway.register".into(),
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.register".into(),
         corr: 0,
         body: rtk_codec::to_vec(&stale).unwrap(),
     });
@@ -312,8 +312,8 @@ async fn scenario(env: Env) {
     )
     .unwrap();
     let frame = client.corr_frame(Frame {
-        cap: "link.l3".parse().unwrap(),
-        op: "gateway.startup".into(),
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.startup".into(),
         corr: 0,
         body: rtk_codec::to_vec(&query).unwrap(),
     });
@@ -332,8 +332,8 @@ async fn scenario(env: Env) {
     )
     .unwrap();
     let frame = client.corr_frame(Frame {
-        cap: "link.l3".parse().unwrap(),
-        op: "gateway.evidence".into(),
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.evidence".into(),
         corr: 0,
         body: rtk_codec::to_vec(&query).unwrap(),
     });
@@ -358,8 +358,8 @@ async fn scenario(env: Env) {
     )
     .unwrap();
     let frame = client.corr_frame(Frame {
-        cap: "link.l3".parse().unwrap(),
-        op: "gateway.evidence".into(),
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.evidence".into(),
         corr: 0,
         body: rtk_codec::to_vec(&query).unwrap(),
     });
@@ -477,8 +477,8 @@ async fn scenario(env: Env) {
     )
     .unwrap();
     let frame = outsider_client.corr_frame(Frame {
-        cap: "link.l3".parse().unwrap(),
-        op: "gateway.evidence".into(),
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.evidence".into(),
         corr: 0,
         body: rtk_codec::to_vec(&outsider_evidence).unwrap(),
     });
@@ -784,8 +784,8 @@ async fn post_scenario(env: Env) {
     )
     .unwrap();
     let frame = client.corr_frame(Frame {
-        cap: "link.l3".parse().unwrap(),
-        op: "gateway.evidence".into(),
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.evidence".into(),
         corr: 0,
         body: rtk_codec::to_vec(&query).unwrap(),
     });

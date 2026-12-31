@@ -53,16 +53,7 @@ where
         shared: OnceLock::new(),
         posters,
     });
-    for op in [
-        READ,
-        POST,
-        STANDING,
-        CREATE,
-        INSPECT,
-        "gateway.register",
-        "gateway.startup",
-        "gateway.evidence",
-    ] {
+    for op in [READ, POST, STANDING, CREATE, INSPECT] {
         router.register(
             CAPABILITY
                 .parse()
@@ -92,15 +83,6 @@ where
         shared.journals.require_not_fail_closed()?;
         if shared.caller_revoked(&request.caller).await? {
             return Err(BrokerError::not_found());
-        }
-        if matches!(
-            request.frame.op.as_str(),
-            "gateway.register" | "gateway.startup"
-        ) {
-            return crate::endpoint_state::handle(&shared, &request.caller, &request.frame).await;
-        }
-        if request.frame.op == "gateway.evidence" {
-            return sync_evidence(&shared, request).await;
         }
         let (space, link) = match request.frame.op.as_str() {
             READ => {
@@ -342,18 +324,6 @@ where
 pub use crate::endpoint_state::{DeviceState, EpochObservation, StartupEvidence, StartupQuery};
 
 pub use crate::endpoint_evidence::{EvidenceHead, EvidencePage, SyncRequest, evidence_event};
-
-async fn sync_evidence<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    request: &ServiceRequest,
-) -> BrokerResult<Frame>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    crate::endpoint_evidence::handle(shared, &request.caller, &request.frame, &Default::default())
-        .await
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LinkLookup {
