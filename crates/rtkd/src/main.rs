@@ -2579,7 +2579,10 @@ async fn new_custodian(
         windows
     )))]
     let _ = service;
-    Err(Error::absent("installed services on this system"))
+    Err(Error::refused(
+        Outcome::CapabilityAbsent,
+        "installed services on this system",
+    ))
 }
 
 #[cfg(feature = "remote-custodian")]
