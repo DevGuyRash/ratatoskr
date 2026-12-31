@@ -561,6 +561,18 @@ fn shared_from(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
 pub(crate) fn any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.values().any(|gap| !gap.agreed))
 }
+/// A missing whole-audience change identified in the original handoff.
+/// A return can ask explicitly for a state that covers this position.
+pub(crate) fn inherited_gap(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
+    Ok(gaps(tx, space)?.into_iter().find_map(|(seq, gap)| {
+        (gap.epoch == 0 && !gap.agreed && gap.unread.is_some()).then_some(seq)
+    }))
+}
+
+pub(crate) fn still_missing(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
+    Ok(tx.get::<Gap>(MISSED, &seq_key(space, seq))?.is_some_and(|gap| !gap.agreed))
+}
+
 /// Whether this device keeps the state from before a missing control, to go back to.
 pub(crate) fn goes_back(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(BEFORE, space.as_bytes())

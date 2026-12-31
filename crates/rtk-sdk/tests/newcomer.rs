@@ -7531,10 +7531,9 @@ fn all_of<'a>(t: &'a Team, mallory: &'a Member, others: &'a [Member]) -> Vec<&'a
 
 /// Everybody is honest. Alice lacks what Bob did, which took nothing from anybody, and he is away. She
 /// lets Carol in before anybody could give her a copy. So Carol was handed another state than Bob
-/// holds. When he speaks she stops, and asks neither of them by herself. Alice takes her out and invites
-/// her anew, and Carol's person agrees to that.
+/// holds. When he speaks she asks for a handoff covering the disclosed gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_newcomer_whose_honest_admitter_lacked_a_control_comes_back_on_a_persons_word() {
+async fn a_newcomer_asks_its_admitter_for_a_state_covering_the_disclosed_gap() {
     let clock = clock_at(-3 * 60 * 60 * 1000);
     let mut t = team_on(Pki::new(clock.clone()), 11_261).await;
     let spare = t.alice_away(11_266).await;
@@ -7549,10 +7548,10 @@ async fn a_newcomer_whose_honest_admitter_lacked_a_control_comes_back_on_a_perso
     t.contradicted(&carol).await;
     let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
     assert_eq!(reasons, ["missing-control"]);
-    for by in [&t.alice, &t.bob] {
-        let asked = carol.endpoint.rejoin_request(t.space, by.principal).await;
-        assert_eq!(asked.map(drop).unwrap_err().outcome(), Outcome::NotAdmitted);
-    }
+    let asked = carol.endpoint.rejoin_request(t.space, t.alice.principal).await.unwrap();
+    assert_eq!(asked.missing, Some(missing));
+    let early = t.alice.endpoint.readmit(asked).await;
+    assert_eq!(early.map(drop).unwrap_err().outcome(), Outcome::PolicyInputStale);
     // Alice comes back through Bob, and holds what he does.
     common::confirm_growth(&t.bob, t.space).await;
     t.ask(&[(&t.alice, &t.a)]).await;
@@ -7568,20 +7567,9 @@ async fn a_newcomer_whose_honest_admitter_lacked_a_control_comes_back_on_a_perso
     let welcome = returning(&t, &t.alice, (&t.bob, b)).await;
     t.alice.endpoint.accept_welcome(welcome).await.unwrap();
 
-    let removal = t.alice.endpoint.remove_device(t.space, carol.device).await;
-    t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
     t.confirmed(&t.alice).await;
     t.caught_up(&[&t.alice, &t.bob]).await;
-    let invitation = t.invitation(&carol).await;
-    let considered = carol.endpoint.consider_invitation(invitation).await;
-    assert!(
-        matches!(considered.unwrap(), JoinDecision::Held { .. }),
-        "her person decides"
-    );
-    let offer = common::accept_from_airlock(&carol, t.space).await;
-    let pending = t.alice.endpoint.admit(offer).await.unwrap();
-    t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
-    let welcome = t.alice.endpoint.welcome(pending).await.unwrap();
+    let welcome = returning(&t, &carol, (&t.alice, &t.a)).await;
     carol.endpoint.accept_welcome(welcome).await.unwrap();
     t.confirmed(&carol).await;
     assert!(!t.held(&carol).await);

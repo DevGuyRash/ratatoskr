@@ -1074,8 +1074,14 @@ fn judge_anchor(
             && missed::hole(ctx.tx, space)?.is_none()
             && missed::came_back(ctx.tx, space)?.is_none()
         {
-            for party in sources(&open, mine).into_iter().chain([sender]) {
-                crate::contradiction::concerns(ctx, space, party)?;
+            if let Some(seq) = missed::inherited_gap(ctx.tx, space)? {
+                // The signed handoff already disclosed the missing frame.
+                // Ask for a replacement covering it, then require confirmation.
+                rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "requesting readmission for a disclosed gap in the handoff", space, seq);
+            } else {
+                for party in sources(&open, mine).into_iter().chain([sender]) {
+                    crate::contradiction::concerns(ctx, space, party)?;
+                }
             }
             return space::contradict_with(ctx, space, missed::BEHIND);
         }
