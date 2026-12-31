@@ -2388,7 +2388,15 @@
             "type": "string"
           },
           "mode": {
-            "$ref": "#/components/schemas/BridgeMode"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BridgeMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Without it, mail to a person whose OpenPGP or S/MIME key is bound is relay-sealed, and\neverything else is mirrored (PRD §17.6)."
           },
           "operator": {
             "type": "string"
@@ -2400,7 +2408,7 @@
             "$ref": "#/components/schemas/PrincipalId"
           },
           "relay_certificate": {
-            "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6). It\nneeds an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with\nonly NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.",
+            "description": "For relay-sealed mail, the caller's armored OpenPGP certificate, or their S/MIME one as\nPEM. The bridge encrypts only to the key the caller's live mail-encryption binding names in\nit (PRD §4.11, §17.6). An S/MIME key is one on P-256, P-384 or P-521 for key agreement, or\nan RSA one of at least 3072 bits for key encipherment. An OpenPGP certificate needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with\nonly NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.",
             "maxLength": 1048576,
             "type": [
               "string",
@@ -2418,7 +2426,6 @@
           "space",
           "principal",
           "platform",
-          "mode",
           "operator",
           "infrastructure",
           "stance"
@@ -11120,6 +11127,17 @@
           "profile": {
             "$ref": "#/components/schemas/CapabilityId"
           },
+          "sender": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WebhookSenderProfile"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The profile that another Ratatoskr deployment published for its egress webhook, for a Standard\nWebhooks sender. With it an event older than those this endpoint remembers is refused."
+          },
           "verification_handle": {
             "anyOf": [
               {
@@ -14424,6 +14442,13 @@
               }
             ],
             "description": "The typed content of a kind that carries more than prose; absent for `text`."
+          },
+          "conversation": {
+            "description": "Who else reads the conversation this message is in, where it goes through a bridge\n(PRD §6.11). Absent for every other space, and in a link's snapshot, which says nothing of\nthe space it was taken from.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "copy_attribution": {
             "anyOf": [
@@ -36804,6 +36829,17 @@
           "confirmation": {
             "$ref": "#/components/schemas/SpaceConfirmation"
           },
+          "creator": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who made the space and signed its policy. A bridge's operator names them beside the ID.\nOlder daemons omit it."
+          },
           "default_burn": {
             "default": [],
             "items": {
@@ -39045,6 +39081,25 @@
         ],
         "type": "object"
       },
+      "WebhookSenderProfile": {
+        "additionalProperties": false,
+        "description": "How a deployment signs, identifies and repeats its events, signed by the endpoint that sends\nthem (§17.3, §25 E4).",
+        "properties": {
+          "signed": {
+            "description": "The signed profile as unpadded base64url.",
+            "type": "string"
+          },
+          "signer": {
+            "$ref": "#/components/schemas/WebhookPublicKey",
+            "description": "The key it is signed with. Whoever gave you the profile vouches for it."
+          }
+        },
+        "required": [
+          "signed",
+          "signer"
+        ],
+        "type": "object"
+      },
       "WebhookSigning": {
         "enum": [
           "ed25519",
@@ -39276,6 +39331,17 @@
               "string",
               "null"
             ]
+          },
+          "sender_profile": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WebhookSenderProfile"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For the sink of an egress webhook that is itself a Ratatoskr deployment: what its ingest\nregistration takes as `sender`. Absent where the events are encrypted to the sink's key."
           },
           "signing_keys": {
             "description": "The keys deliveries are signed with, for the sink to pin: the one in force first, then\nthose a rotation is retiring. For an ingest registration, the provider keys it accepts.",

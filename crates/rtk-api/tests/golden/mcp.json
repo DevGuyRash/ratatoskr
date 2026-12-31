@@ -16774,7 +16774,15 @@
               "type": "string"
             },
             "mode": {
-              "$ref": "#/$defs/BridgeMode"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BridgeMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Without it, mail to a person whose OpenPGP or S/MIME key is bound is relay-sealed, and\neverything else is mirrored (PRD §17.6)."
             },
             "operator": {
               "type": "string"
@@ -16786,7 +16794,7 @@
               "$ref": "#/$defs/PrincipalId"
             },
             "relay_certificate": {
-              "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6). It\nneeds an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with\nonly NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.",
+              "description": "For relay-sealed mail, the caller's armored OpenPGP certificate, or their S/MIME one as\nPEM. The bridge encrypts only to the key the caller's live mail-encryption binding names in\nit (PRD §4.11, §17.6). An S/MIME key is one on P-256, P-384 or P-521 for key agreement, or\nan RSA one of at least 3072 bits for key encipherment. An OpenPGP certificate needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with\nonly NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.",
               "maxLength": 1048576,
               "type": [
                 "string",
@@ -16804,7 +16812,6 @@
             "space",
             "principal",
             "platform",
-            "mode",
             "operator",
             "infrastructure",
             "stance"
@@ -17276,6 +17283,17 @@
                   "type": "null"
                 }
               ]
+            },
+            "sender": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebhookSenderProfile"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The profile that another Ratatoskr deployment published for its egress webhook, for a Standard\nWebhooks sender. With it an event older than those this endpoint remembers is refused."
             }
           },
           "required": [
@@ -19786,6 +19804,25 @@
           "required": [
             "space",
             "kind"
+          ],
+          "type": "object"
+        },
+        "WebhookSenderProfile": {
+          "additionalProperties": false,
+          "description": "How a deployment signs, identifies and repeats its events, signed by the endpoint that sends\nthem (§17.3, §25 E4).",
+          "properties": {
+            "signed": {
+              "description": "The signed profile as unpadded base64url.",
+              "type": "string"
+            },
+            "signer": {
+              "$ref": "#/$defs/WebhookPublicKey",
+              "description": "The key it is signed with. Whoever gave you the profile vouches for it."
+            }
+          },
+          "required": [
+            "signed",
+            "signer"
           ],
           "type": "object"
         },
@@ -29291,6 +29328,17 @@
                   "type": "null"
                 }
               ]
+            },
+            "sender": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebhookSenderProfile"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The profile that another Ratatoskr deployment published for its egress webhook, for a Standard\nWebhooks sender. With it an event older than those this endpoint remembers is refused."
             }
           },
           "required": [
@@ -29483,6 +29531,25 @@
           "required": [
             "space",
             "kind"
+          ],
+          "type": "object"
+        },
+        "WebhookSenderProfile": {
+          "additionalProperties": false,
+          "description": "How a deployment signs, identifies and repeats its events, signed by the endpoint that sends\nthem (§17.3, §25 E4).",
+          "properties": {
+            "signed": {
+              "description": "The signed profile as unpadded base64url.",
+              "type": "string"
+            },
+            "signer": {
+              "$ref": "#/$defs/WebhookPublicKey",
+              "description": "The key it is signed with. Whoever gave you the profile vouches for it."
+            }
+          },
+          "required": [
+            "signed",
+            "signer"
           ],
           "type": "object"
         },
@@ -30075,7 +30142,15 @@
               "type": "string"
             },
             "mode": {
-              "$ref": "#/$defs/BridgeMode"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BridgeMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Without it, mail to a person whose OpenPGP or S/MIME key is bound is relay-sealed, and\neverything else is mirrored (PRD §17.6)."
             },
             "operator": {
               "type": "string"
@@ -30087,7 +30162,7 @@
               "$ref": "#/$defs/PrincipalId"
             },
             "relay_certificate": {
-              "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6). It\nneeds an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with\nonly NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.",
+              "description": "For relay-sealed mail, the caller's armored OpenPGP certificate, or their S/MIME one as\nPEM. The bridge encrypts only to the key the caller's live mail-encryption binding names in\nit (PRD §4.11, §17.6). An S/MIME key is one on P-256, P-384 or P-521 for key agreement, or\nan RSA one of at least 3072 bits for key encipherment. An OpenPGP certificate needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with\nonly NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.",
               "maxLength": 1048576,
               "type": [
                 "string",
@@ -30105,7 +30180,6 @@
             "space",
             "principal",
             "platform",
-            "mode",
             "operator",
             "infrastructure",
             "stance"
@@ -30172,7 +30246,15 @@
           "type": "string"
         },
         "mode": {
-          "$ref": "#/$defs/BridgeMode"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BridgeMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Without it, mail to a person whose OpenPGP or S/MIME key is bound is relay-sealed, and\neverything else is mirrored (PRD §17.6)."
         },
         "operator": {
           "type": "string"
@@ -30184,7 +30266,7 @@
           "$ref": "#/$defs/PrincipalId"
         },
         "relay_certificate": {
-          "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6). It\nneeds an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with\nonly NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.",
+          "description": "For relay-sealed mail, the caller's armored OpenPGP certificate, or their S/MIME one as\nPEM. The bridge encrypts only to the key the caller's live mail-encryption binding names in\nit (PRD §4.11, §17.6). An S/MIME key is one on P-256, P-384 or P-521 for key agreement, or\nan RSA one of at least 3072 bits for key encipherment. An OpenPGP certificate needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with\nonly NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.",
           "maxLength": 1048576,
           "type": [
             "string",
@@ -30202,7 +30284,6 @@
         "space",
         "principal",
         "platform",
-        "mode",
         "operator",
         "infrastructure",
         "stance"
