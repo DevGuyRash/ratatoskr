@@ -796,6 +796,10 @@ Each of you runs `rtk checkpoint --args '{"space":"SPACE_ID"}'` with the same sp
 
 In the full template policy supplied to `space.create` or `space.update`, set `"checkpoint_before":["approval","secret","billing.transfer"]` to require a separate exchange before each approval, secret message or request whose operation is exactly `billing.transfer`. Use the content kind `request` for every request or `text` for every text message. An empty list clears this rule. Until a peer signs a matching view that covers the new question, the send waits with `verification-stale`, even when the previous agreement is recent. A space without another member cannot complete such a send. The rule covers sending content, so maintenance controls can still get through.
 
+### After a restore that lost part of the record of work
+
+A device remembers the end of each space’s record of work with outside effects. If a restored server shows a record without that end, the device stops the space, and `rtk space recovery SPACE_ID` shows the evidence `evidence-journal-conflict`. It cannot tell an honest restore from a replaced record, so tell your members on another channel that you restored the server. Each of them then runs `rtk space recover --args '{"step":"acknowledge-contradiction","space":"SPACE_ID"}'` and confirms it. The space goes on there. Work that only the lost record showed stays `outcome-unknown: evidence-gap`.
+
 ### Prepare recovery after a member contradicts itself
 
 The default is manual. To prepare a replacement automatically when a person confirms `acknowledge-contradiction`, put `propose_after_contradiction = true` at the top of `daemon.toml` and restart that daemon. Choose one proposer among the members. When a member’s own signatures prove the conflict, the proposer’s device prepares a plan excluding the proven offenders and carrying no history. A broker conflict still needs a new sequencer. For an unattributed dispute, people choose who goes on.

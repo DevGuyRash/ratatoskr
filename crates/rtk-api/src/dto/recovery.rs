@@ -120,7 +120,9 @@ pub struct RecoveredFromView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SpaceRecoverRequest {
-    /// Record that the human knows the space is contradicted. It stays stopped.
+    /// Record that the human knows the space is contradicted. It stays stopped, except where the
+    /// only evidence is `evidence-journal-conflict`: then this takes the server's present record
+    /// and the space goes on.
     AcknowledgeContradiction {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
