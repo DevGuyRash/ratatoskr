@@ -350,6 +350,10 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
         );
         assert_eq!(report.sc.class, CustodianClass::Sc3);
         assert_eq!(report.x.class, EnforcementClass::X1);
+        // §25 B3: a security key's touch can separate only where an installation holds the accounts
+        // of the person and of their agents apart.
+        assert!(!row.person_apart || row.install == InstallType::System);
+        assert!(!row.person_apart || row.platform != Platform::Windows);
         assert!(
             report
                 .unmediated_paths

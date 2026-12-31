@@ -40,6 +40,8 @@ rtk install --system --operator alice --release-trust release-trust.rce --execut
 
 This first command runs as root whatever `rtk` and `rtkd` are, before anything has checked them. Take both from the signed distribution into a directory only root can write to, check them there, and run them by that path. A copy on your own `PATH` is one your agents can replace.
 
+Add `--person bob` when a person at this computer has an account of their own, apart from the agents that run under `alice`. The daemon tells the two apart by the kernel's word about the peer of the socket. `bob` reads the operator token from a file of their own, and the custodian signs for the identity journal that no agent reaches their session. It signs that only while the accounts differ, neither is root and `alice` is in no administrative group. With it, [a security key's touch](../../docs/operations.md#controller-decisions) counts as CC-2. Windows refuses the option.
+
 From then on root has its own executable. Upgrade and remove with that one; it takes the same options, and only reads the files they name:
 
 ```sh

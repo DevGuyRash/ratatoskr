@@ -116,7 +116,11 @@ pub(crate) const SHARED_MEANS: &str = "An answer in this shell counts as made wi
 
 /// How a person decides apart from their agents, for whoever was told `separation-required`.
 #[cfg(any(unix, windows))]
+#[cfg(not(windows))]
 const WAYS_OUT: &str = "There are two ways. On a second device: `rtk enroll --add-device` here, `rtkd device join` there, and then `rtkd device confirm` there. On this computer with a security key: `sudo rtkd install --system --operator AGENTS --person YOU` keeps your agents in another account than yours, and `rtk enroll --security-key` in yours makes the key your controller";
+/// Windows has no installation that keeps agents apart from a person by their accounts.
+#[cfg(windows)]
+const WAYS_OUT: &str = "There is one way on Windows: a second device. Run `rtk enroll --add-device` here, `rtkd device join` there, and then `rtkd device confirm` there";
 
 /// What the touch of a security key is worth here, for whoever is asked for one (§25 B3).
 #[cfg(any(unix, windows))]
