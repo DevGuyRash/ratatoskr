@@ -27,7 +27,15 @@ fn decode(bytes: &[u8]) -> Result<Vec<TemplateDocument>> {
                 "organization template publisher or duplicate name",
             ));
         }
-        document.validate().map_err(domain)?;
+        document.validate().map_err(|error| {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Policy,
+                "the organization catalog contains an invalid template policy",
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
+            domain(error)
+        })?;
     }
     Ok(documents)
 }

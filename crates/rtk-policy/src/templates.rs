@@ -314,6 +314,15 @@ fn default_leave_window(value: &u16) -> bool {
 }
 
 impl TemplatePolicy {
+    /// Bounds on the operations named by the checkpoint rule, for both the
+    /// publisher's document and a member's edited policy.
+    pub fn valid_checkpoint_names(&self) -> bool {
+        self.checkpoint_before.len() <= 256
+            && self.checkpoint_before.iter().all(|name| {
+                !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_whitespace)
+            })
+    }
+
     /// A space commits departures within one minute to one day.
     pub fn leave_window(&self) -> Result<rtk_types::DurationMs, PolicyError> {
         if !(1..=1440).contains(&self.leave_window_minutes) {
@@ -591,7 +600,22 @@ impl TemplateDocument {
         if !self.is_builtin() && self.signature.len() != 64 || !named {
             return Err(PolicyError::InvalidTemplate);
         }
-        if self.policy.floor.without_separation() {
+        // Check the signed choices before a caller can replace the axes.
+        // Locked spaces cannot be public and a sealed space has no feed.
+        let locked = matches!(
+            self.template,
+            SpaceTemplate::Direct | SpaceTemplate::Solo | SpaceTemplate::Paste
+        );
+        let sealed = self.policy.confidentiality == Confidentiality::Sealed;
+        if (locked && (!sealed || self.policy.discoverability != Discoverability::Private))
+            || (sealed && self.policy.forum_feeds)
+            || (!sealed && self.policy.min_label != ConfidentialityLabel::Transparent)
+        {
+            return Err(PolicyError::ProhibitedCombination(
+                "PC-81".parse().map_err(|_| PolicyError::InvalidTemplate)?,
+            ));
+        }
+        if self.policy.floor.without_separation() || !self.policy.valid_checkpoint_names() {
             return Err(PolicyError::InvalidTemplate);
         }
         self.policy.leave_window()?;

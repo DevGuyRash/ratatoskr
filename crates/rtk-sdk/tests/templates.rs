@@ -550,6 +550,21 @@ async fn a_partner_template_requires_the_home_orgs_grant_for_this_person_and_pub
         .await
         .unwrap();
     let endpoint = &alice.endpoint;
+    // A valid publisher signature is not enough to offer a prohibited
+    // combination in the catalog, even before any grant is required.
+    let mut sealed_feed = document.clone();
+    sealed_feed.policy.forum_feeds = true;
+    let sealed_feed = sealed_feed.sign(&key).unwrap();
+    assert_eq!(
+        endpoint
+            .check_template_publisher(sealed_feed)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::ProhibitedCombination {
+            rule: "PC-81".parse().unwrap()
+        }
+    );
     let denied = |document: TemplateDocument| async move {
         endpoint
             .create_space(document, SpaceKind::Group)

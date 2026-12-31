@@ -3476,8 +3476,9 @@ fn verify_publisher(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
         TemplatePublisher::Release => {
             let verified = crate::withdrawal::release_signers(ctx)?
                 .iter()
-                .any(|key| template.load(key, ctx.now).is_ok());
+                .any(|key| template.verify(key).is_ok());
             if verified {
+                template.validate()?;
                 Ok(())
             } else {
                 Err(SdkError::Outcome(Outcome::SignatureInvalid))
