@@ -965,6 +965,36 @@ pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
     }
 }
 
+impl crate::BrokerClient {
+    async fn ask_chunk(
+        &self,
+        message: MessageRef,
+        hash: [u8; 32],
+        index: u32,
+    ) -> Result<rtk_broker::blob::BlobChunk> {
+        let space = message.space;
+        let request = self
+            .endpoint
+            .run(move |ctx| {
+                let key = sealing_key(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
+                rtk_broker::sequencer_key::FileRead::seal(
+                    key,
+                    ctx.inner.device,
+                    message,
+                    rtk_broker::blob::BlobGet {
+                        space,
+                        blob: hash,
+                        index,
+                    },
+                )
+                .map_err(|e| SdkError::Outcome(e.outcome()))
+            })
+            .await?;
+        self.request(&request, std::time::Duration::from_secs(10))
+            .await
+    }
+}
+
 impl BlobTransport for crate::BrokerClient {
     async fn publication(&self, space: SpaceId) -> Result<Signed<SequencerKey>> {
         let reply: rtk_broker::wire::Accepted = self
@@ -1024,35 +1054,28 @@ impl BlobTransport for crate::BrokerClient {
         let space = message.space;
         // Text and files are one view, and opening a file first starts it too (§8.4).
         self.claim_view(message).await?;
-        if self
+        let held = self
             .endpoint
             .run(move |ctx| sealing_key(ctx, space))
-            .await?
-            .is_none()
-        {
+            .await?;
+        if held.is_none() {
             self.endpoint.refresh_file_key(space, self).await?;
         }
-        let request = self
-            .endpoint
-            .run(move |ctx| {
-                let key = sealing_key(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
-                rtk_broker::sequencer_key::FileRead::seal(
-                    key,
-                    ctx.inner.device,
-                    message,
-                    rtk_broker::blob::BlobGet {
-                        space,
-                        blob: hash,
-                        index,
-                    },
-                )
-                .map_err(|e| SdkError::Outcome(e.outcome()))
-            })
-            .await?;
-        let answer = self
-            .request(&request, std::time::Duration::from_secs(10))
-            .await;
-        let chunk: rtk_broker::blob::BlobChunk = match answer {
+        let mut answer = self.ask_chunk(message, hash, index).await;
+        // The server answers a request under a key from before its restart like one for a file it
+        // does not have. One under its current key decides.
+        if held.is_some()
+            && matches!(&answer, Err(error) if error.outcome() == Outcome::NotFound)
+            && self.endpoint.refresh_file_key(space, self).await.is_ok()
+            && self
+                .endpoint
+                .run(move |ctx| sealing_key(ctx, space))
+                .await?
+                != held
+        {
+            answer = self.ask_chunk(message, hash, index).await;
+        }
+        let chunk = match answer {
             Err(error)
                 if error.outcome() == Outcome::NotFound
                     && self.endpoint.lost_files(space).await?.is_some() =>

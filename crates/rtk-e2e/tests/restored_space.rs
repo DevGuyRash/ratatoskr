@@ -1018,3 +1018,64 @@ async fn a_journaled_role_edit_after_a_gap_survives_two_restarts() {
         restored.stop().await;
     }
 }
+
+/// PRD §7.9: a server starts under a new sequencer generation, and the key that a device keeps for
+/// files names the one before. A file message sealed until then still goes out, and a file in a
+/// message from before is still read, although nothing else was said in the space since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_are_sent_and_read_after_the_server_started_again() {
+    let (world, broker, [author, reader]) = World::new(Backend::Sqlite).await.unwrap();
+    let space = world.space;
+    let owner = &world.owner.endpoint;
+    let guest = &world.guest.endpoint;
+    let thread = owner.space_info(space).await.unwrap().main_thread;
+    let upload = async |bytes: [u8; 16]| {
+        owner
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(bytes.to_vec()),
+                "notes.bin".into(),
+                "application/octet-stream".into(),
+                4096,
+                &author,
+            )
+            .await
+            .unwrap()
+    };
+    let with_files = |text: &str, files| {
+        let text = rtk_proto::TextPayload {
+            text: text.into(),
+            supersedes: None,
+        };
+        let mut compose = Compose::new(space, thread, rtk_proto::Payload::Text(text));
+        compose.attachments = files;
+        compose
+    };
+    let files = vec![upload([1; 16]).await, upload([2; 16]).await];
+    let sent = owner.send(with_files("two files", files)).await.unwrap();
+    author.wait_accepted(sent, WAIT).await.unwrap();
+    let message = owner.sent_ref(sent).await.unwrap();
+    holds(&world.guest, message).await;
+    let first = guest.read_attachment(message, 0, 4096, &reader).await;
+    assert_eq!(first.unwrap().as_slice(), [1; 16]);
+    // Uploaded to the server that stops, and handed over to the one that starts.
+    let waiting = with_files("one more", vec![upload([3; 16]).await]);
+    reader.close().await;
+    author.close().await;
+    let waiting = owner.send(waiting).await.unwrap();
+    broker.stop().await;
+
+    let broker = world.runs(&Stores::main(&world.env)).await;
+    let reader = world.connects(&world.guest).await;
+    let second = guest.read_attachment(message, 1, 4096, &reader).await;
+    assert_eq!(second.unwrap().as_slice(), [2; 16]);
+    let author = world.connects(&world.owner).await;
+    author.wait_accepted(waiting, WAIT).await.unwrap();
+    let message = owner.sent_ref(waiting).await.unwrap();
+    holds(&world.guest, message).await;
+    let third = guest.read_attachment(message, 0, 4096, &reader).await;
+    assert_eq!(third.unwrap().as_slice(), [3; 16]);
+    reader.close().await;
+    author.close().await;
+    broker.stop().await;
+}

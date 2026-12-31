@@ -112,6 +112,9 @@ impl SequencerKey {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInstruction {
     pub key: X25519Public,
+    /// The sequencer generation it was sealed for. Every start of a server is a new one, and an
+    /// instruction from before it is stale, not forged.
+    pub generation: Generation,
     pub sealed_at: Timestamp,
     envelope: HpkeEnvelope,
 }
@@ -168,6 +171,7 @@ impl FileInstruction {
         Signed::sign(
             Self {
                 key: key.public,
+                generation: key.generation,
                 sealed_at: now,
                 envelope,
             },
@@ -193,6 +197,7 @@ impl FileInstruction {
             .map_err(|_| MISMATCH)?;
         if attempt.key != key.public
             || secret.public_key() != key.public
+            || attempt.generation != key.generation
             || attempt.sealed_at < key.starts
             || attempt.sealed_at >= key.expires
             || now >= key.retirement()

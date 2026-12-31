@@ -426,17 +426,18 @@ pub(crate) fn settle_answer(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     if outcome == Outcome::EpochStale && !matches!(entry.kind, outbox::EntryKind::Commit(_)) {
         return outbox::mark_stale(ctx, entry);
     }
-    if outcome == Outcome::PolicyInputStale
-        && (outbox::signed_before_change(ctx, &entry)? || outbox::may_hear_of_change(ctx, &entry)?)
-    {
-        return Ok(false);
-    }
-    if outcome == Outcome::PolicyInputStale
-        && matches!(&entry.state, outbox::EntryState::Prepared{header,..} if header.statement.file_commitment.is_some())
-        && refusals(ctx.tx, id)? <= 1
-    {
-        crate::attachment::stale(ctx.tx, entry.space)?;
-        return Ok(false);
+    if outcome == Outcome::PolicyInputStale {
+        if outbox::signed_before_change(ctx, &entry)? {
+            return Ok(false);
+        }
+        // What the refusal calls stale can also be the key its files were declared under (§7.9).
+        if matches!(&entry.state, outbox::EntryState::Prepared{header,..} if header.statement.file_commitment.is_some())
+        {
+            crate::attachment::stale(ctx.tx, entry.space)?;
+        }
+        if outbox::may_hear_of_change(ctx, &entry)? {
+            return Ok(false);
+        }
     }
     outbox::fail_refused(ctx, entry, outcome)?;
     Ok(true)
