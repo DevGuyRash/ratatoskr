@@ -1266,27 +1266,47 @@ impl EffectRunner {
         let proposal = &certificate.offer.statement.proposal;
         let proof = work.verify(&proposal.successor)?;
         if self.endpoint.retired_destination(space).await? != Some(plan.destination)
-            || proof.appointment != plan.statement.anchor.hash || proof.head != proposal.evidence {
+            || proof.appointment != plan.statement.anchor.hash
+            || proof.head != proposal.evidence
+        {
             return Err(Outcome::Fenced.into());
         }
-        let item = proof.attempts.iter().find(|a| a.request == request && a.attempt == attempt)
-            .ok_or(Outcome::NotFound)?.clone();
+        let item = proof
+            .attempts
+            .iter()
+            .find(|a| a.request == request && a.attempt == attempt)
+            .ok_or(Outcome::NotFound)?
+            .clone();
         if item.class != EffectClass::E3 {
             return Err(Outcome::PolicyDenied.into());
         }
-        self.endpoint.run_changed(move |ctx| {
-            if !holds_reconcile(ctx, space)? || !holds_reconcile(ctx, plan.destination)? {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let key = crate::evidence::outcome_key(space, attempt);
-            if ctx.tx.exists(OBSERVED, &key)? { return Err(Outcome::CasConflict.into()); }
-            let (id, _) = crate::ceremony::require_once(ctx,
-                crate::ceremony::TypedDecision::ReconcileEvidenceGap(crate::ceremony::GapResolution {
-                    destination: Some(plan.destination), space, request, attempt: Some(attempt), resolution, previous: item.resolution,
-                }), DurationMs::from_days(1))?;
-            ctx.tx.put(ORIGINAL_REVIEW, id.as_bytes(), &item)?;
-            Ok(id)
-        }).await
+        self.endpoint
+            .run_changed(move |ctx| {
+                if !holds_reconcile(ctx, space)? || !holds_reconcile(ctx, plan.destination)? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let key = crate::evidence::outcome_key(space, attempt);
+                if ctx.tx.exists(OBSERVED, &key)? {
+                    return Err(Outcome::CasConflict.into());
+                }
+                let (id, _) = crate::ceremony::require_once(
+                    ctx,
+                    crate::ceremony::TypedDecision::ReconcileEvidenceGap(
+                        crate::ceremony::GapResolution {
+                            destination: Some(plan.destination),
+                            space,
+                            request,
+                            attempt: Some(attempt),
+                            resolution,
+                            previous: item.resolution,
+                        },
+                    ),
+                    DurationMs::from_days(1),
+                )?;
+                ctx.tx.put(ORIGINAL_REVIEW, id.as_bytes(), &item)?;
+                Ok(id)
+            })
+            .await
     }
 
     pub(super) async fn confirm_original(
@@ -1301,48 +1321,84 @@ impl EffectRunner {
         let proposal = ceremony.confirmation.statement.proposal;
         let attempt = decision.attempt.ok_or(Outcome::Fenced)?;
         let key = crate::evidence::outcome_key(space, attempt);
-        let observed = self.endpoint.run_changed(move |ctx| {
-            if !holds_reconcile(ctx, destination)? || !holds_reconcile(ctx, space)? {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let item: rtk_broker::succession::fresh::OriginalAttempt = ctx.tx.get(ORIGINAL_REVIEW, proposal.as_bytes())?.ok_or(Outcome::Fenced)?;
-            if item.attempt != attempt || item.request != decision.request || item.resolution != decision.previous {
-                return Err(Outcome::Fenced.into());
-            }
-            let key = crate::evidence::outcome_key(space, attempt);
-            if let Some(saved) = ctx.tx.get::<Observation>(OBSERVED, &key)? {
-                if saved.record.statement.ceremony.as_ref().is_none_or(|c| c.confirmation.statement.proposal != proposal) {
+        let observed = self
+            .endpoint
+            .run_changed(move |ctx| {
+                if !holds_reconcile(ctx, destination)? || !holds_reconcile(ctx, space)? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let item: rtk_broker::succession::fresh::OriginalAttempt = ctx
+                    .tx
+                    .get(ORIGINAL_REVIEW, proposal.as_bytes())?
+                    .ok_or(Outcome::Fenced)?;
+                if item.attempt != attempt
+                    || item.request != decision.request
+                    || item.resolution != decision.previous
+                {
+                    return Err(Outcome::Fenced.into());
+                }
+                let key = crate::evidence::outcome_key(space, attempt);
+                if let Some(saved) = ctx.tx.get::<Observation>(OBSERVED, &key)? {
+                    if saved
+                        .record
+                        .statement
+                        .ceremony
+                        .as_ref()
+                        .is_none_or(|c| c.confirmation.statement.proposal != proposal)
+                    {
+                        return Err(Outcome::CasConflict.into());
+                    }
+                    return Ok(saved);
+                }
+                let record = Signed::sign(
+                    ReconciliationRecord {
+                        ceremony: Some(ceremony),
+                        attempt_id: attempt,
+                        effect_id: item.effect,
+                        request_id: item.request,
+                        resolution: decision.resolution,
+                        reconciler: ctx.inner.device,
+                        time: ctx.now,
+                        next_attempt_epoch: (decision.resolution == Resolution::ConfirmedNotDone)
+                            .then(|| item.epoch.checked_add(1).ok_or(Outcome::Fenced))
+                            .transpose()?,
+                    },
+                    ctx.inner.keys().signing(),
+                )?;
+                let saved = Observation {
+                    record,
+                    digest: item.digest,
+                    receipt: None,
+                };
+                ctx.tx.put(OBSERVED, &key, &saved)?;
+                Ok(saved)
+            })
+            .await?;
+        let receipt = self
+            .commit_original(client, space, &plan, &observed)
+            .await?;
+        self.endpoint
+            .run_changed(move |ctx| {
+                let mut saved: Observation = ctx.tx.get(OBSERVED, &key)?.ok_or(Outcome::Fenced)?;
+                if saved.record != observed.record {
                     return Err(Outcome::CasConflict.into());
                 }
-                return Ok(saved);
-            }
-            let record = Signed::sign(ReconciliationRecord {
-                ceremony: Some(ceremony), attempt_id: attempt, effect_id: item.effect,
-                request_id: item.request, resolution: decision.resolution,
-                reconciler: ctx.inner.device, time: ctx.now,
-                next_attempt_epoch: (decision.resolution == Resolution::ConfirmedNotDone)
-                    .then(|| item.epoch.checked_add(1).ok_or(Outcome::Fenced)).transpose()?,
-            }, ctx.inner.keys().signing())?;
-            let saved = Observation { record, digest: item.digest, receipt: None };
-            ctx.tx.put(OBSERVED, &key, &saved)?;
-            Ok(saved)
-        }).await?;
-        let receipt = self.commit_original(client, space, &plan, &observed).await?;
-        self.endpoint.run_changed(move |ctx| {
-            let mut saved: Observation = ctx.tx.get(OBSERVED, &key)?.ok_or(Outcome::Fenced)?;
-            if saved.record != observed.record { return Err(Outcome::CasConflict.into()); }
-            saved.receipt = Some(receipt);
-            ctx.tx.put(OBSERVED, &key, &saved)?;
-            ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
-            ctx.tx.delete(ORIGINAL_REVIEW, proposal.as_bytes())?;
-            ctx.next_generation()?;
-            Ok(())
-        }).await
+                saved.receipt = Some(receipt);
+                ctx.tx.put(OBSERVED, &key, &saved)?;
+                ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                ctx.tx.delete(ORIGINAL_REVIEW, proposal.as_bytes())?;
+                ctx.next_generation()?;
+                Ok(())
+            })
+            .await
     }
 
     async fn commit_original(
-        &self, client: &BrokerClient, space: SpaceId,
-        plan: &rtk_broker::succession::fresh::Plan, observed: &Observation,
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        plan: &rtk_broker::succession::fresh::Plan,
+        observed: &Observation,
     ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
         let event = EvidenceEvent::Reconciliation(observed.record.clone()).dedup_key()?;
         let reply = client
@@ -1633,7 +1689,9 @@ impl EffectRunner {
         if let Some(receipt) = observed.receipt {
             return Ok(receipt);
         }
-        let receipt = self.commit_original(client, space, &plan, &observed).await?;
+        let receipt = self
+            .commit_original(client, space, &plan, &observed)
+            .await?;
         self.endpoint
             .run_changed(move |ctx| {
                 let mut saved: Observation = ctx.tx.get(OBSERVED, &key)?.ok_or(Outcome::Fenced)?;

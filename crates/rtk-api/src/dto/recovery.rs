@@ -187,6 +187,13 @@ pub enum SpaceRecoverRequest {
     },
     /// Check the whole quorum and retain the same appointment on retry.
     Certify { offer: String, ballots: Vec<String> },
+    /// Ask the recipient custodian to recompute its sealed spend register.
+    RecoverSpend {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        #[schemars(with = "Via<SecretHandleId>")]
+        handle: SecretHandleId,
+    },
     /// Review one discarded attempt and ask for a separate, signed decision.
     ResolveAttempt {
         #[schemars(with = "Via<SpaceId>")]

@@ -353,6 +353,10 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .replay_reserve(&passport, terminal, &items)
             .await
             .map_or_else(refused, GateAnswer::ReserveProgress),
+        GateCall::RecoverSpend { cut, items } => custodian
+            .recover_spend(&cut, &items)
+            .await
+            .map_or_else(refused, GateAnswer::SpendReview),
         GateCall::Inventory { principal, space } => custodian
             .inventory(principal, space)
             .await

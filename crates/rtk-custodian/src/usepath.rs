@@ -2972,6 +2972,67 @@ impl Custodian {
         Ok(Signed::sign(proposal, self.inner.keys.device())?)
     }
 
+    /// Rebuild only from signed, gap-free pages of the original space.
+    /// The anchored projection is separate from the usage ledger. Neither
+    /// a caller-supplied cutoff nor loss of a page can replenish that ledger.
+    pub async fn recover_spend(
+        &self,
+        cut: &crate::protocol::SpendCut,
+        items: &[ReserveProofItem],
+    ) -> Result<crate::protocol::SpendReview> {
+        self.transact(|txn, _| {
+            let mut record = txn.handle(&cut.handle).cloned().ok_or(Outcome::NotFound)?;
+            let policy = &record.bundle.policy;
+            if record.space != cut.source
+                || cut.source == cut.destination
+                || cut.anchor.0 == 0
+                || self.inner.keys.local_recipient(policy)?.principal != cut.principal
+            {
+                return Err(Outcome::NotFound.into());
+            }
+            let mut projection = match record.projection.take() {
+                Some((prior, log)) if &prior == cut => log,
+                _ => rtk_secrets::sealed_register::SealedSpendLog::new(cut.source, policy)?,
+            };
+            if !items.is_empty() {
+                let sequencer = record.sequencer.ok_or(Outcome::SecretBudgetUnreachable)?;
+                let mut custodians = record.signers();
+                custodians.insert(
+                    self.inner.keys.named_in(policy),
+                    self.inner.keys.statement_key(),
+                );
+                let page: Vec<_> = items.iter().map(ReserveProofItem::borrowed).collect();
+                projection.replay_page(policy, &sequencer, &custodians, cut.anchor, &page)?;
+            }
+            let through = projection.through();
+            let complete = through == cut.anchor;
+            let unknown = if complete {
+                record.register()?.excluded(&projection)?
+            } else {
+                Vec::new()
+            };
+            let remaining = complete.then(|| projection.remaining());
+            if !items.is_empty() {
+                record.projection = Some((cut.clone(), projection));
+                txn.put_handle(cut.handle, record);
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Custodian,
+                    "verified a page of the retired spend register",
+                    space = cut.source,
+                    through = through.0,
+                    complete = complete
+                );
+            }
+            Ok(crate::protocol::SpendReview {
+                through,
+                remaining,
+                unknown,
+            })
+        })
+        .await
+    }
+
     /// Verify and apply the next page of the creating space: every message after this
     /// custodian's progress, gap-free and sequencer-signed, with the opening of every `state`
     /// message. A page that fails verification changes nothing. Messages this custodian already

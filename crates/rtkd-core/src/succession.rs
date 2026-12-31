@@ -216,7 +216,14 @@ pub async fn appointment(
     } else {
         "The quorum appointed this destination. No conversation has started. Each member must agree separately. Keep the original stores and the certificate."
     };
-    let pages = work.iter().map(|page| rtk_codec::to_vec(page).map(|bytes| BASE64.encode(bytes)).map_err(|_| invalid())).collect::<Result<Vec<_>>>()?;
+    let pages = work
+        .iter()
+        .map(|page| {
+            rtk_codec::to_vec(page)
+                .map(|bytes| BASE64.encode(bytes))
+                .map_err(|_| invalid())
+        })
+        .collect::<Result<Vec<_>>>()?;
     let actions: Vec<_> = work.iter().enumerate()
         .flat_map(|(page, batch)| batch.statement.attempts.iter().map(move |item| (page, item)))
         .map(|(page, item)| {

@@ -102,6 +102,26 @@ impl SealedSpendLog {
     pub fn winner(&self, command: &[u8; 32]) -> Option<&WonReservation> {
         self.winners.get(command)
     }
+    /// Which previously accepted reservations are absent from an authenticated
+    /// projection of the same policy (§18.4). Neither log is changed and
+    /// the caller learns no command, use name or value.
+    pub fn excluded(&self, selected: &Self) -> Result<Vec<Seq>> {
+        if self.policy != selected.policy || self.space != selected.space {
+            return Err(Error::policy("spend recovery scope"));
+        }
+        let mut positions = Vec::new();
+        for (command, winner) in &self.winners {
+            let stamp = winner.stamp();
+            if selected.winner(command).map(WonReservation::stamp) != Some(stamp)
+                && let crate::budget::SpendStamp::Sequenced { seq, .. } = stamp
+            {
+                positions.push(seq);
+            }
+        }
+        positions.sort_unstable();
+        Ok(positions)
+    }
+
     pub fn proposal(
         &self,
         custodian: CustodianId,

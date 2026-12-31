@@ -233,6 +233,10 @@ impl Endpoint {
     ) -> Result<Vec<SpendPrefixItem>> {
         self.run(move |ctx| {
             let unreachable = || SdkError::Outcome(Outcome::SecretBudgetUnreachable);
+            let (source, through) = crate::succession::read_prefix(ctx, space)?;
+            if source != space || through.is_some_and(|end| terminal > end) {
+                return Err(unreachable());
+            }
             let mut items = Vec::new();
             let mut bytes = 0usize;
             for seq in after.0.saturating_add(1)..=terminal.0 {

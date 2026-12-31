@@ -102,7 +102,10 @@ fn transfer_page(n: u64) -> rtk_proto::DedupKey {
 }
 
 fn extend(root: [u8; 32], page: &[u8]) -> BrokerResult<[u8; 32]> {
-    Ok(rtk_proto::tagged_digest("ratatoskr.file-transfer-page/1", &(root, rtk_crypto::sha256(page)))?)
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.file-transfer-page/1",
+        &(root, rtk_crypto::sha256(page)),
+    )?)
 }
 
 impl Statement for Transfer {
@@ -254,15 +257,23 @@ async fn seal_state(
     // live under the same fence and are committed by the signed root.
     let mut chunks = files.chunks(32);
     let plain = zeroize::Zeroizing::new(encode(&chunks.next().unwrap_or_default())?);
-    let envelope = rtk_crypto::hpke_seal(&recipient.public, DOMAIN,
-        &encode(&(appointment, recipient))?, &plain)?;
+    let envelope = rtk_crypto::hpke_seal(
+        &recipient.public,
+        DOMAIN,
+        &encode(&(appointment, recipient))?,
+        &plain,
+    )?;
     let mut pages = None;
     let mut root = [0; 32];
     for (i, chunk) in chunks.enumerate() {
         let n = i as u64 + 1;
         let plain = zeroize::Zeroizing::new(encode(&chunk)?);
-        let page = encode(&rtk_crypto::hpke_seal(&recipient.public, DOMAIN,
-            &encode(&(appointment, recipient, n))?, &plain)?)?;
+        let page = encode(&rtk_crypto::hpke_seal(
+            &recipient.public,
+            DOMAIN,
+            &encode(&(appointment, recipient, n))?,
+            &plain,
+        )?)?;
         root = extend(root, &page)?;
         tx.put(TABLE, transfer_page(n), page).await?;
         pages = Some((n, root));
@@ -349,13 +360,20 @@ async fn open_state(
             let page = tx.get(TABLE, transfer_page(n)).await?.ok_or_else(fenced)?;
             root = extend(root, &page)?;
             let plain = zeroize::Zeroizing::new(rtk_crypto::hpke_open(
-                &secret, DOMAIN, &encode(&(appointment, key, n))?, &decode(&page)?,
+                &secret,
+                DOMAIN,
+                &encode(&(appointment, key, n))?,
+                &decode(&page)?,
             )?);
             for (blob, binding) in decode::<Vec<([u8; 32], Binding)>>(&plain)? {
-                if files.insert(blob, binding).is_some() { return Err(fenced()); }
+                if files.insert(blob, binding).is_some() {
+                    return Err(fenced());
+                }
             }
         }
-        if expected != root { return Err(fenced()); }
+        if expected != root {
+            return Err(fenced());
+        }
     }
     Ok(Some(files))
 }
@@ -368,9 +386,9 @@ async fn install_state(
     now: Timestamp,
 ) -> BrokerResult<FileRecovery> {
     let files = match transfer {
-        Some((former, signed)) => {
-            open_state(tx, store, appointment, former, signed, now).await?.unwrap_or_default()
-        }
+        Some((former, signed)) => open_state(tx, store, appointment, former, signed, now)
+            .await?
+            .unwrap_or_default(),
         None => Sealed::new(),
     };
     take_over(tx, store, appointment, files, now).await

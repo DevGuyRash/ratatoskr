@@ -3333,13 +3333,21 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
     // A named attempt may itself be missing after a restore (§19).
     // A retired journal never authorizes another attempt. Its independently
     // confirmed decisions name one specific attempt, even for a repeated effect.
-    let archived = record.ceremony.as_ref().is_some_and(|c| c.destination.is_some())
+    let archived = record
+        .ceremony
+        .as_ref()
+        .is_some_and(|c| c.destination.is_some())
         && original.is_some()
-        && tx.get_sequenced(StateTable::Registers, crate::succession::switch::cut_key()).await?.is_some();
-    if !archived && latest.is_some_and(|latest| {
-        record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
-            || (original.is_some() && latest != attempt)
-    }) {
+        && tx
+            .get_sequenced(StateTable::Registers, crate::succession::switch::cut_key())
+            .await?
+            .is_some();
+    if !archived
+        && latest.is_some_and(|latest| {
+            record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
+                || (original.is_some() && latest != attempt)
+        })
+    {
         return Err(StoreError::Refused(Outcome::PolicyInputStale));
     }
     if let Some(proof) = &record.ceremony {

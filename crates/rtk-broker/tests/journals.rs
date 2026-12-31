@@ -307,16 +307,29 @@ async fn partner_marks(env: Env) {
     let proof = archived.ceremony.as_mut().unwrap();
     proof.destination = Some(destination);
     let mut confirmation = proof.confirmation.statement.clone();
-    let review = GapResolution { destination: Some(destination), ..gap };
-    confirmation.rendered = rtk_proto::rendered_digest(&proposal,
-        &review.render(proposal.id, proposal.expiry)).unwrap();
+    let review = GapResolution {
+        destination: Some(destination),
+        ..gap
+    };
+    confirmation.rendered =
+        rtk_proto::rendered_digest(&proposal, &review.render(proposal.id, proposal.expiry))
+            .unwrap();
     proof.confirmation = Signed::sign(confirmation, &id.key).unwrap();
-    archived.verify_ceremony(space, &id.key.verifying_key()).unwrap();
+    archived
+        .verify_ceremony(space, &id.key.verifying_key())
+        .unwrap();
     let mut changed = archived.clone();
     changed.attempt_id = rtk_types::AttemptId::from_bytes(random16());
-    assert!(changed.verify_ceremony(space, &id.key.verifying_key()).is_err());
+    assert!(
+        changed
+            .verify_ceremony(space, &id.key.verifying_key())
+            .is_err()
+    );
     let event = EvidenceEvent::Reconciliation(Signed::sign(archived, &id.key).unwrap());
-    assert!(matches!(open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await), Err(Outcome::PolicyDenied)));
+    assert!(matches!(
+        open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await),
+        Err(Outcome::PolicyDenied)
+    ));
     let event = EvidenceEvent::Reconciliation(Signed::sign(resolution, &id.key).unwrap());
     let settled =
         open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await).unwrap();

@@ -1701,6 +1701,7 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
     let mut facts = creator.facts(IngestOrigin::Generate);
     facts.sequencer = Some(sequencer.verifying_key());
     custodian.accept(payload, facts).await.unwrap();
+    let mut pages = Vec::new();
     let cell = Cell::register(&custodian, env.now()).await;
     for seq in 1..=2 {
         let call = jwt_call(&cell, &creator, &policy, 60, &env);
@@ -1719,6 +1720,7 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
             .verify(&custodian.identity().statement_key)
             .unwrap();
         let item = reserve_message(&proposal, &sequencer, seq, env.now());
+        pages.push(item.clone());
         // A withheld state opening proves nothing and leaves the verified prefix unchanged.
         let mut withheld = item.clone();
         if let rtk_custodian::protocol::ReserveProofBody::Message { opening, .. } =
@@ -1815,6 +1817,21 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
             UseResult::Refused(_)
         ));
     }
+    let cut = rtk_custodian::protocol::SpendCut {
+        principal: policy.recipients[0].principal,
+        handle: policy.handle,
+        source: pages[0].annotation.statement.space,
+        destination: rtk_types::SpaceId::from_bytes([75; 16]),
+        anchor: rtk_types::Seq(1),
+        commitment: [63; 32],
+    };
+    assert!(custodian.recover_spend(&cut, &pages).await.is_err());
+    let review = custodian.recover_spend(&cut, &pages[..1]).await.unwrap();
+    assert_eq!(review.remaining, Some(1));
+    assert_eq!(review.unknown, [rtk_types::Seq(2)]);
+    drop(custodian);
+    custodian = open(&env).await;
+    assert_eq!(custodian.recover_spend(&cut, &[]).await.unwrap(), review);
     // The register is the authority: with no slot left nothing more is signed.
     let call = jwt_call(&cell, &creator, &policy, 60, &env);
     assert!(custodian.use_secret(call.clone()).await.reserve.is_some());

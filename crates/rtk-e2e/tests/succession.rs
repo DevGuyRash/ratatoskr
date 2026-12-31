@@ -412,13 +412,24 @@ fn a_current_home_binding_and_the_quorum_allow_a_later_invitation() {
     });
 }
 
-async fn invite_after_move<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(world: World<P, J>) {
+async fn invite_after_move<
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+>(
+    world: World<P, J>,
+) {
     let first = world.start(world.env.seed, None).await.unwrap();
     let mut a = Seat::new(&world.env, &world.pki, &first, 9301).await;
     let mut b = Seat::new(&world.env, &world.pki, &first, 9302).await;
     sdk::introduce(&a.member, &b.member).await;
     let owner = &a.member.endpoint;
-    let space = owner.create_space(world.pki.template(rtk_policy::SpaceTemplate::Team), SpaceKind::Group).await.unwrap();
+    let space = owner
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
     owner.publish_space(&a.client, space).await.unwrap();
     name_successor(&a, space).await;
     a.say(space, "before admission").await;

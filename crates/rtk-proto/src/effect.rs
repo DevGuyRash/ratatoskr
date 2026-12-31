@@ -325,10 +325,14 @@ impl GapResolution {
                 Resolution::ConfirmedNotDone => "Confirm that this attempt did not happen",
                 Resolution::Abandoned => "Abandon this attempt with its outcome unknown",
             };
-            let prior = self.previous.map_or_else(String::new, |previous| format!("Earlier decision {previous:?}.\n"));
+            let prior = self.previous.map_or_else(String::new, |previous| {
+                format!("Earlier decision {previous:?}.\n")
+            });
             return format!(
                 "{prior}Request {} in retired space {} has an unknown outcome after the move to {destination}.\n{action}?\nAttempt {attempt}. This records a decision only for this attempt. It cannot authorize another call.\nProposal {id} expires {}.\n",
-                self.request, self.space, expiry.rfc3339()
+                self.request,
+                self.space,
+                expiry.rfc3339()
             );
         }
         let mut text = format!(

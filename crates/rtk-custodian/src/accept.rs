@@ -804,6 +804,7 @@ impl Custodian {
                             // The new generation's count is its own: its private replay
                             // starts again under the new policy digest.
                             old.spend = None;
+                            old.projection = None;
                             old.carried.clone_from(&carried);
                             old.feed = None;
                             txn.record(
@@ -855,6 +856,7 @@ impl Custodian {
                             carried: carried.clone(),
                             feed: None,
                             spend: None,
+                            projection: None,
                             twin: None,
                             echoes: 0,
                             relay_signers: facts.relay_signers.clone(),
