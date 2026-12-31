@@ -166,7 +166,7 @@ pub(crate) async fn apply(
         // A later Add cannot revive the enrollment links of the old stay.
         tx.put_sequenced(
             Registers,
-            rtk_links::tickets::departure_key(*device),
+            rtk_proto::enrollment_departure_key(*device),
             store_encode(&seq)?,
         )
         .await?;

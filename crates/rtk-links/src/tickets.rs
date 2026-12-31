@@ -526,13 +526,7 @@ impl GuestUse {
 /// Who created the link of each reservation that waits in a space, and when that reservation ends.
 type Waiting = BTreeMap<RequestId, (DeviceId, Timestamp)>;
 
-/// Last Remove of this device in this space, including Remove + Add on a fresh
-/// leaf (§4.6). Written with the roster, even if no link is known to the device.
-pub fn departure_key(device: DeviceId) -> DedupKey {
-    DedupKey(rtk_crypto::sha256(
-        &[b"ratatoskr.link.departure/1".as_slice(), device.as_bytes()].concat(),
-    ))
-}
+pub use rtk_proto::enrollment_departure_key as departure_key;
 
 fn stay_key(link: LinkId) -> DedupKey {
     key(b"ratatoskr.link.enrollment-stay/1", link)

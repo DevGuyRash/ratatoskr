@@ -6025,7 +6025,7 @@ where
             // Enrollment tickets cannot outlive the leaf that could answer them (§13.8).
             txn.put(
                 StateTable::Registers,
-                rtk_links::tickets::departure_key(*device),
+                rtk_proto::enrollment_departure_key(*device),
                 encode(&acceptance.seq)?,
             )
             .await?;
@@ -7579,7 +7579,7 @@ where
             redeemed.push((held, decode(&row)?));
         }
         #[cfg(not(feature = "gateway-links"))]
-        let _ = (txn, change);
+        let _ = (txn, change, now);
         let mut guests = BTreeMap::new();
         for certificate in &commit.adds {
             let (principal, device) = (

@@ -214,7 +214,9 @@ pub use identity::{
     PrincipalKind, RejoinPoint, SponsoredAdmission,
 };
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
-pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};
+pub use journal::{
+    DedupKey, EntryHash, JournalEntry, JournalHead, Scope, enrollment_departure_key, verify_chain,
+};
 pub use json::{Decimal, JsonDocument, JsonForm, JsonValue};
 pub use message::{
     AdmissionChecked, ConsentApplied, DispatchPayload, DispatchRecorded, DispatchableMessage,
