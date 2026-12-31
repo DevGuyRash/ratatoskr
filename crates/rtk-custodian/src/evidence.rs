@@ -392,16 +392,12 @@ impl Authority {
     }
 
     /// The approvals an attempt consumed, where the space asks for them before an external effect.
-    fn approved(&self, proof: &AttemptProof, space: SpaceId, call: &UseCall) -> Result<()> {
+    fn approved(&self, proof: &AttemptProof, space: SpaceId) -> Result<()> {
         let record = &proof.event.record().statement;
         if !self.grants.approvals_on_e3 || record.effect_class != EffectClass::E3 {
             return Ok(());
         }
         let missing = || Error::new(Outcome::PolicyDenied, "the approvals the space asks for");
-        // An approval is for exact arguments. Those of a secret's own use are the use.
-        if proof.opening.op == "secret.use" && !commits_to(&proof.opening.args, call) {
-            return Err(missing());
-        }
         // Nobody approves what they asked for (§6.9).
         let requester = self.requester(proof)?;
         // Judged at the commit point: what expired after it was still given (§6.9).
@@ -634,6 +630,8 @@ impl Custodian {
             || !same_class
             || external != ext_key.0
             || proof.opening.uses != Some(this_use)
+            // Members saw and approved the arguments. Those of a secret's own use say it too.
+            || proof.opening.op == "secret.use" && !commits_to(&proof.opening.args, call)
         {
             return Err(Error::policy("the journaled attempt is for another use"));
         }
@@ -644,7 +642,7 @@ impl Custodian {
                 record.bundle.policy.revocation_freshness,
             )?;
             // One that is resumed was judged when it was bound.
-            authority.approved(proof, proof.space, call)?;
+            authority.approved(proof, proof.space)?;
         }
         Ok(true)
     }

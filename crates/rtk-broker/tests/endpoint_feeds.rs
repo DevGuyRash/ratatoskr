@@ -9,7 +9,7 @@ use common::*;
 use rtk_broker::SpacePolicy;
 use rtk_broker::endpoint_feeds::{FeedCursor, FeedSnapshot, RevokedSecret};
 use rtk_broker::wire::{AuthorityAck, BurnSubmit, PolicyChange, RevokeSubmit, SecretRevocationAck};
-use rtk_proto::custody::GrantAnchor;
+use rtk_proto::custody::{CustodyMember, GrantAnchor};
 use rtk_proto::{
     BurnRequest, EntryHash, Frame, RevocationId, RevocationTarget, Scope, SendAccepted, Signed,
 };
@@ -75,7 +75,8 @@ async fn controls(env: Env) {
     let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut client).await;
     let mut held = SpacePolicy::new_private(owner.principal);
-    let everything = Some(Seq(0));
+    // Behind the grants, and from the first one on.
+    let (everything, first_on) = (Some(Seq(u64::MAX)), Some(Seq(0)));
     let page = feeds_with(&mut client, &broker.key, &[space], &[], everything)
         .await
         .unwrap();
@@ -118,7 +119,11 @@ async fn controls(env: Env) {
     assert_eq!(Some(&head.anchor), held.custody.as_ref());
     assert_eq!(
         head.members.get(&owner.device),
-        Some(&(owner.principal, owner.key.verifying_key()))
+        Some(&CustodyMember {
+            principal: owner.principal,
+            key: owner.key.verifying_key(),
+            since: head.members[&owner.device].since,
+        })
     );
     let digest = |accepted: &SendAccepted| {
         let annotation = &accepted.annotation.statement;
@@ -156,6 +161,38 @@ async fn controls(env: Env) {
         .await
         .unwrap();
     assert_eq!(page.custody, None);
+    // Once grants take them in, whoever saw none of them is told all, a page at a time.
+    let last = control(&mut client, space, &held).await;
+    let through = last.annotation.statement.seq.0;
+    anchor(&mut client, &owner, space, &mut held, through)
+        .await
+        .unwrap();
+    let mut after = first_on;
+    let mut told = Vec::new();
+    for more in [true, false] {
+        let head = feeds_with(&mut client, &broker.key, &[space], &[], after)
+            .await
+            .unwrap()
+            .custody
+            .unwrap();
+        assert_eq!(head.more, more);
+        assert_eq!(Some(head.through), head.controls.last().map(|c| c.seq));
+        after = Some(head.through);
+        told.extend(head.controls.into_iter().map(|c| c.seq));
+    }
+    assert_eq!(told.len(), 4 + 256 + 1);
+    assert_eq!(told[0], before.annotation.statement.seq);
+    assert!(told.is_sorted());
+    // A position that is no control's would skip some.
+    let between = feeds_with(
+        &mut client,
+        &broker.key,
+        &[space],
+        &[],
+        Some(Seq(second.annotation.statement.seq.0 - 1)),
+    )
+    .await;
+    assert!(matches!(between, Err(Outcome::PolicyDenied)));
     broker.stop().await;
 }
 

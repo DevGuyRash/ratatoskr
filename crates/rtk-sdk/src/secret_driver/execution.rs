@@ -417,7 +417,7 @@ impl<G: Gate + Send> ExternalSystem for Use<'_, G> {
     fn private(&self) -> bool {
         true
     }
-    async fn uses(&self, _: Option<LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
         let parameters = rtk_codec::from_slice(&self.parameters).ok()?;
         bound::uses(self.delivery.gift.handle, &self.name, &parameters)
     }

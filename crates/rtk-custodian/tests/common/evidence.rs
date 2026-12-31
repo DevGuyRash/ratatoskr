@@ -3,8 +3,8 @@
 use super::*;
 use rtk_custodian::protocol::GateCall;
 use rtk_proto::custody::{
-    ANDON_CONTROL, AndonScope, AttemptProof, ControlMark, CustodyHead, EffectOpening, GrantAnchor,
-    Openings, UseGrants,
+    ANDON_CONTROL, AndonScope, AttemptProof, Behind, ControlMark, CustodyHead, CustodyMember,
+    EffectOpening, GrantAnchor, Openings, ROLE_CONTROL, Shift, UseGrants,
 };
 use rtk_proto::endpoint_feeds::{AuthorityFeeds, FeedCursor, FeedQuery, FeedSnapshot};
 use rtk_proto::{AndonControl, AttemptCommit, AttemptEvent, AttemptRecord, EvidenceEvent, ExtKey};
@@ -26,8 +26,12 @@ pub fn device_of(member: u8) -> DeviceId {
 #[derive(Clone)]
 pub struct SignedSpace {
     pub grants: UseGrants,
-    pub members: BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>,
+    pub members: BTreeMap<DeviceId, CustodyMember>,
     pub anchored_by: DeviceId,
+    /// The position up to which the grants take everything in.
+    pub anchored_at: Seq,
+    /// More controls follow on the next page.
+    pub more: bool,
     pub controls: Vec<(ControlMark, Vec<u8>)>,
 }
 impl Default for SignedSpace {
@@ -44,6 +48,9 @@ impl Default for SignedSpace {
                 threshold: 1,
                 stops: BTreeMap::new(),
                 devices: MEMBERS.map(device_of).collect(),
+                editors: [(principal(OPERATOR), None)].into(),
+                rests_on: BTreeMap::new(),
+                changed: Seq(0),
                 policy_signature: DEVICE
                     .sign(
                         rtk_crypto::StatementClass::new("fixture.policy", KeyClass::Device),
@@ -51,15 +58,91 @@ impl Default for SignedSpace {
                     )
                     .unwrap(),
             },
-            members: MEMBERS
-                .map(|n| (device_of(n), (principal(n), DEVICE.verifying_key())))
-                .collect(),
+            members: MEMBERS.map(|n| (device_of(n), member(n, 1))).collect(),
             anchored_by: device_of(OPERATOR),
+            anchored_at: Seq(5),
+            more: false,
             controls: vec![],
         }
     }
 }
+/// The member `n`, in the space since `since`.
+pub fn member(n: u8, since: u64) -> CustodyMember {
+    CustodyMember {
+        principal: principal(n),
+        key: DEVICE.verifying_key(),
+        since: Seq(since),
+    }
+}
+/// The signed header of a message that `sender` sent.
+fn header(
+    sender: u8,
+    kind: rtk_types::Kind,
+    op_class: rtk_types::OpClass,
+    request_id: RequestId,
+) -> rtk_proto::PublicHeader {
+    rtk_proto::PublicHeader {
+        space: space(),
+        thread: rtk_types::ThreadId::from_bytes([8; 16]),
+        sender_device: device_of(sender),
+        kind,
+        op_class,
+        request_id,
+        parent_request: None,
+        ancestry_digest: rtk_proto::AncestryDigest::root(&space(), &request_id),
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: Generation(0),
+        size_bucket: rtk_proto::SizeBucket(4096),
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake_requested: rtk_types::WakeLevel::None,
+        wake_targets: BTreeSet::new(),
+        budget_claim: None,
+        burn_class: rtk_proto::HeaderBurnClass::default(),
+        retention_class: rtk_types::RetentionClass::default(),
+        effect_class: None,
+        idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        content_commitment: rtk_crypto::ContentCommitment([0; 32]),
+        policy_generation: Generation(1),
+        capability_ref: None,
+        prev_link: rtk_proto::ChainLink::GENESIS,
+    }
+}
 impl SignedSpace {
+    /// `editor` changes a role: that takes it from `loses`, and gives somebody something.
+    pub fn role(&mut self, editor: u8, loses: &[u8], gives: bool, at: Timestamp) {
+        let shift = Shift {
+            loses: loses.iter().map(|n| principal(*n)).collect(),
+            gives,
+            seen: Seq(0),
+            approvals: None,
+        };
+        let body = shift.wrap(b"what members read").unwrap();
+        self.control(editor, ROLE_CONTROL, body, at);
+    }
+
+    /// New grants that take in every control so far, and name `stops`.
+    pub fn sign_again(&mut self, stops: BTreeMap<AndonScope, rtk_proto::custody::Andon>) {
+        self.anchored_at = self.last();
+        self.grants.stops = stops;
+    }
+
+    /// What `member` may do rests on a grant by a device of `issuer`.
+    pub fn granted(&mut self, member: u8, issuer: u8) {
+        self.grants.rests_on.insert(
+            principal(member),
+            [Behind {
+                issuer: principal(issuer),
+                device: Some(device_of(issuer)),
+            }]
+            .into(),
+        );
+    }
+
+    fn last(&self) -> Seq {
+        self.controls.last().map_or(Seq(0), |(mark, _)| mark.seq)
+    }
+
     /// A control whose header says that it takes something away, sequenced after the grants.
     pub fn control(&mut self, sender: u8, name: &str, body: Vec<u8>, at: Timestamp) {
         let request = RequestId::from_bytes(random16());
@@ -71,32 +154,9 @@ impl SignedSpace {
             rtk_crypto::FrankingKey::from_bytes(random32()),
         );
         let (bucket, padded) = sealed.to_plaintext(&[4096]).unwrap();
-        let mut header = rtk_proto::PublicHeader {
-            space: space(),
-            thread: rtk_types::ThreadId::from_bytes([8; 16]),
-            sender_device: device_of(sender),
-            kind: rtk_types::Kind::Control,
-            op_class: rtk_types::OpClass::Control,
-            request_id: request,
-            parent_request: None,
-            ancestry_digest: rtk_proto::AncestryDigest::root(&space(), &request),
-            hop_count: 0,
-            claimed_state_change: None,
-            claim_generation: Generation(0),
-            size_bucket: bucket,
-            audience: rtk_proto::Audience::ThreadSubscribers,
-            wake_requested: rtk_types::WakeLevel::None,
-            wake_targets: BTreeSet::new(),
-            budget_claim: None,
-            burn_class: rtk_proto::HeaderBurnClass::default(),
-            retention_class: rtk_types::RetentionClass::default(),
-            effect_class: None,
-            idempotency_key: rtk_proto::IdempotencyKey(random16()),
-            content_commitment: rtk_crypto::ContentCommitment([0; 32]),
-            policy_generation: Generation(1),
-            capability_ref: None,
-            prev_link: rtk_proto::ChainLink::GENESIS,
-        };
+        let (kind, class) = (rtk_types::Kind::Control, rtk_types::OpClass::Control);
+        let mut header = header(sender, kind, class, request);
+        header.size_bucket = bucket;
         header.content_commitment = rtk_crypto::commit(
             &sealed.franking_key,
             &header.commitment_input().unwrap(),
@@ -127,7 +187,7 @@ impl SignedSpace {
     pub fn head(&self, space: SpaceId) -> CustodyHead {
         let anchor = GrantAnchor {
             space,
-            through: Seq(5),
+            through: self.anchored_at,
             grants: self.grants.digest().unwrap(),
             issuer: self.anchored_by,
         };
@@ -135,6 +195,8 @@ impl SignedSpace {
             anchor: Signed::sign(anchor, &DEVICE).unwrap(),
             members: self.members.clone(),
             controls: self.controls.iter().map(|(mark, _)| mark.clone()).collect(),
+            through: self.last(),
+            more: self.more,
         }
     }
 
@@ -217,11 +279,17 @@ pub struct Attempt {
     pub epoch: u64,
     pub approvals: Vec<Signed<rtk_proto::Approval>>,
     pub scope: rtk_proto::ApprovalScope,
+    /// The use the attempt committed to.
+    pub uses: Option<[u8; 32]>,
+    /// Who sent the request.
+    pub requester: u8,
 }
 impl Attempt {
     pub fn of(call: &UseCall, now: Timestamp) -> Self {
         let request = &call.passport.statement;
         let params: ParamMap = rtk_codec::from_slice(&request.parameters).unwrap();
+        let uses =
+            rtk_custodian::adapter::use_digest(request.handle, &request.use_name, &params).unwrap();
         Self {
             executor: AGENT,
             op: "secret.use".into(),
@@ -235,6 +303,8 @@ impl Attempt {
                 Seq(4),
                 rtk_types::HeaderDigest::from_bytes([4; 32]),
             )]),
+            uses: Some(uses),
+            requester: AGENT,
         }
     }
 
@@ -254,8 +324,14 @@ impl Attempt {
             time: self.time,
             disclosure_ref: None,
             args_commitment: rtk_proto::ArgsCommitment(
-                rtk_crypto::args_commitment(&key, &self.op, self.args.as_slice(), TARGET, &effect)
-                    .unwrap(),
+                rtk_crypto::args_commitment(
+                    &key,
+                    &self.op,
+                    self.args.as_slice(),
+                    &rtk_proto::custody::bound_target(TARGET, self.uses.as_ref()),
+                    &effect,
+                )
+                .unwrap(),
             ),
         };
         let approvals = self
@@ -277,7 +353,24 @@ impl Attempt {
             event,
             position: 7,
             commit: Signed::sign(commit, broker).unwrap().signature,
-            opening: EffectOpening::new(&key, self.epoch, self.op, self.args, TARGET.into()),
+            opening: EffectOpening::new(
+                &key,
+                self.epoch,
+                self.op,
+                self.args,
+                TARGET.into(),
+                self.uses,
+            ),
+            request: Signed::sign(
+                header(
+                    self.requester,
+                    rtk_types::Kind::Request,
+                    rtk_types::OpClass::Act,
+                    self.request,
+                ),
+                &DEVICE,
+            )
+            .unwrap(),
             approvals: self.approvals,
             scope: Some(self.scope),
         }));
