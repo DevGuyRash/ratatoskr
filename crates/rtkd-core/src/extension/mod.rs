@@ -20,7 +20,9 @@ pub use catalog::{EndpointProvision, NetworkProvision, PinnedPackage, provision}
 pub(crate) use catalog::{FILE, check};
 pub use child::ext_host;
 pub use defects::{ERROR_WATCHER, ERROR_WATCHER_MODULE, error_watcher};
-pub(crate) use effect::{Looked, declaration};
+pub(crate) use effect::Looked;
+#[cfg(feature = "notify")]
+pub(crate) use effect::declaration;
 pub use service::{Extensions, Installation, Invocation, SwapPlan, Swapped};
 
 use crate::{Error, Result};

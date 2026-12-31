@@ -1829,6 +1829,7 @@ impl Extensions {
 
     /// What that system shows of the effect whose key `permit` carries, for the runner that is
     /// deciding whether to make the call again. Nothing is resumed here.
+    #[cfg(feature = "notify")]
     pub(crate) async fn shown_by_key(
         &self,
         operation: &rtk_wasm::OperationDescriptor,
