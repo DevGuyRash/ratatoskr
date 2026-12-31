@@ -7026,7 +7026,22 @@ where
         self.member_write(&caller).await?;
         let now = self.now();
         let mut policy = self.policy.clone();
-        let mut floor_state = self.floor.clone();
+        // Expiry follows the journaled deadline even across a restart. Observing it
+        // alone must not advance the policy generation.
+        let mut current = self.floor.clone();
+        if let Some(floor) = &mut current {
+            let before = floor.state();
+            floor.tick(now);
+            if floor.state() != before {
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Policy,
+                    "the speaker's floor grant reached its deadline",
+                    space = self.space
+                );
+            }
+        }
+        let mut floor_state = current.clone();
         let admin = crate::policy::holds(&self.rights_of(caller.principal), rights::ADMIN);
         match change.action.clone() {
             FloorAction::Enable if admin => {
@@ -7061,9 +7076,9 @@ where
             }
             _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
         }
-        if floor_state == self.floor {
+        if floor_state == current {
             return Ok(crate::floor::FloorStatus {
-                floor: self.floor.clone(),
+                floor: current,
                 generation: self.policy.generation,
             });
         }

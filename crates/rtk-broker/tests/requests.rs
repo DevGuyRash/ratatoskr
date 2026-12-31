@@ -285,7 +285,14 @@ fn with_reader(owner: PrincipalId, reader: PrincipalId) -> SpacePolicy {
 
 async fn floor_changes(env: Env) {
     use rtk_broker::floor::{FloorAction, FloorChange, FloorStatus};
-    let broker = env.start(Start::default()).await;
+    let start = now();
+    let clock = Arc::new(rtk_env::ManualClock::new(start));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
     let owner_id = env.org.identity();
     let member_id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
@@ -383,6 +390,10 @@ async fn floor_changes(env: Env) {
     )
     .unwrap();
     assert!(yielded.generation > granted.generation);
+    assert_eq!(
+        yielded.floor.unwrap().state(),
+        rtk_delivery::FloorState::Yielded
+    );
     // A floor participant still cannot change administrator-owned policy fields.
     let mut policy = SpacePolicy::new_private(owner_id.principal);
     policy.generation = yielded.generation.next().unwrap();
@@ -394,6 +405,39 @@ async fn floor_changes(env: Env) {
                 .await
         ),
         Outcome::PolicyDenied
+    );
+    let ask = FloorChange {
+        space,
+        action: FloorAction::Request,
+    };
+    let requested = open_or_refusal::<FloorStatus>(&member.call(&ask).await).unwrap();
+    assert_eq!(
+        requested.floor.unwrap().state(),
+        rtk_delivery::FloorState::Requested
+    );
+    let duration = DurationMs::from_secs(20);
+    let grant = FloorChange {
+        space,
+        action: FloorAction::Grant {
+            holder: member_id.principal,
+            deadline: start.saturating_add(duration),
+        },
+    };
+    let granted = open_or_refusal::<FloorStatus>(&owner.call(&grant).await).unwrap();
+    clock.advance(duration);
+    let expired = open_or_refusal::<FloorStatus>(
+        &owner
+            .call(&FloorChange {
+                space,
+                action: FloorAction::Enable,
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(expired.generation, granted.generation);
+    assert_eq!(
+        expired.floor.unwrap().state(),
+        rtk_delivery::FloorState::RevokedOnTimeout
     );
     owner.close().await;
     member.close().await;
