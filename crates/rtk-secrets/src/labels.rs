@@ -55,7 +55,7 @@ pub fn count_claim(mode: BudgetMode) -> &'static str {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerStatement {
     pub lineage: LineageId,
     pub entropy: u32,

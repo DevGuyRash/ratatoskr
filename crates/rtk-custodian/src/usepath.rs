@@ -1445,7 +1445,8 @@ impl Custodian {
                 if prepared.clause.form.is_veiled() {
                     return Ok(admitted);
                 }
-                let mut ledgers = BTreeMap::from([(record.lineage, ledger.clone())]);
+                let mut ledgers =
+                    std::collections::BTreeMap::from([(record.lineage, ledger.clone())]);
                 let releases = txn.releases();
                 let sources = charge_sources(releases, cell_id, record.lineage, me)
                     .map_err(|e| rtk_secrets::Error::new(e.outcome, e.reason))?;
@@ -1493,7 +1494,8 @@ impl Custodian {
                     if let Some(r) = txn.handle_mut(&request.handle) {
                         r.state = state;
                     }
-                    let changed = supplied.unwrap_or_else(|| BTreeMap::from([(lineage, ledger)]));
+                    let changed = supplied
+                        .unwrap_or_else(|| std::collections::BTreeMap::from([(lineage, ledger)]));
                     txn.registry_mut().ledgers_mut().extend(changed);
                     let bound = bound(request);
                     if let (Some(bound), UseEffect::Journaled { class, .. }) =
