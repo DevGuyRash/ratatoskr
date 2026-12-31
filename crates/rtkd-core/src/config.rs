@@ -1156,7 +1156,7 @@ impl ConfigStore {
     }
 
     /// Without a published artifact return only the running identity and obligations.
-    /// Empty status sets and no signature mean no evidence, including for implementation.
+    /// The unsigned baseline grants no evidence, including for implementation.
     pub async fn evidence(&self, state_dir: &Path) -> Result<rtk_labels::EvidenceManifest> {
         Ok(self.evidence_for(state_dir, Vec::new()).await?.manifest)
     }
@@ -1199,11 +1199,15 @@ impl ConfigStore {
             .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?
             .await
             .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence worker"))??;
-        let mut missing = rtk_labels::EvidenceManifest::new(build, self.evidence_configuration());
-        for evidence in missing.capabilities.values_mut() {
-            evidence.statuses.clear();
-        }
-        Ok(missing)
+        note!(
+            Info,
+            Step::Policy,
+            "no installed evidence manifest, reporting the unsigned obligations"
+        );
+        Ok(rtk_labels::EvidenceManifest::new(
+            build,
+            self.evidence_configuration(),
+        ))
     }
 
     /// Only an installer-pinned signature over this executable and active configuration
@@ -1241,6 +1245,12 @@ impl ConfigStore {
             if published.manifest.build_hash != build
                 || published.manifest.configuration != configuration
             {
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "evidence belongs to another build or active configuration",
+                    outcome = rtk_types::Outcome::PolicyInputStale
+                );
                 return Err(Error::refused(
                     rtk_types::Outcome::PolicyInputStale,
                     "evidence build or active configuration mismatch",
@@ -1250,11 +1260,21 @@ impl ConfigStore {
                 .manifest
                 .verify_threshold(&signers.keys, signers.threshold, &build, &configuration)
                 .map_err(|e| {
-                    Error::refused(
-                        rtk_types::HasOutcome::outcome(&e),
-                        "evidence release signers",
-                    )
+                    let outcome = rtk_types::HasOutcome::outcome(&e);
+                    note!(
+                        Refused,
+                        Step::Policy,
+                        "release signatures or evidence records did not verify",
+                        outcome
+                    );
+                    Error::refused(outcome, "evidence release signers")
                 })?;
+            note!(
+                Debug,
+                Step::Policy,
+                "release evidence verified for the running build and configuration",
+                threshold = signers.threshold
+            );
             Ok(Some(verified))
         })
         .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?

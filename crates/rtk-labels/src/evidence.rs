@@ -644,108 +644,38 @@ impl EvidenceManifest {
         if self.cosignatures.len() > MAX_COSIGNATURES {
             return Err(Error::invalid("too many evidence manifest signatures"));
         }
-        let mut single = self.signing_view();
+        let unsigned = self.signing_view();
         let mut signers = BTreeSet::new();
-        let mut verified = None;
+
         for signature in self.signature.iter().chain(&self.cosignatures) {
-            single.signature = Some(*signature);
-            let Some(key) = release_keys
-                .iter()
-                .find(|key| single.verify_signature(key).is_ok())
-            else {
+            let Some(key) = release_keys.iter().find(|key| {
+                key.verify(
+                    StatementClass::new("ratatoskr.evidence-manifest", KeyClass::ReleaseSigner),
+                    &unsigned,
+                    signature,
+                )
+                .is_ok()
+            }) else {
                 continue;
             };
-            if signers.insert(key.to_bytes()) && verified.is_none() {
-                verified = Some(single.verify(key, expected_build_hash, expected_configuration)?);
-            }
+            signers.insert(key.to_bytes());
         }
-        verified
-            .filter(|_| signers.len() >= threshold.max(1))
-            .ok_or_else(|| {
-                Error::new(
-                    Outcome::SignatureInvalid,
-                    "evidence manifest lacks the threshold of the release signers",
-                )
-            })
+        if signers.len() < threshold.max(1) {
+            return Err(Error::new(
+                Outcome::SignatureInvalid,
+                "evidence manifest lacks the threshold of the release signers",
+            ));
+        }
+        // The caller publishes this manifest again. Keep every signature so the
+        // next reader can check the same threshold against its own pins.
+        self.check_context(expected_build_hash, expected_configuration)?;
+        Ok(VerifiedManifest(self.clone()))
     }
 
     /// Validate the manifest's shape. This method intentionally does not authorize claims: the
     /// caller must use `verify` with the release key and expected build context.
     pub fn validate(&self) -> Result<(), Error> {
         self.check_result_derivation()?;
-        if self.capabilities.iter().any(|(id, evidence)| {
-            &evidence.capability != id || evidence.configuration != self.configuration
-        }) {
-            return Err(Error::invalid(
-                "capability evidence does not match its manifest context",
-            ));
-        }
-        if self
-            .capabilities
-            .keys()
-            .any(|id| rtk_types::capabilities::lookup(id.as_str()).is_none())
-        {
-            return Err(Error::invalid("unknown capability in evidence manifest"));
-        }
-        for def in rtk_types::capabilities::all() {
-            if !self.capabilities.contains_key(&def.capability_id()) {
-                return Err(Error::invalid(
-                    "evidence manifest omits a registered capability",
-                ));
-            }
-        }
-        for spec in rtk_types::defaults::all()
-            .filter(|spec| spec.kind == rtk_types::defaults::BoundKind::Security)
-        {
-            if !self.bound_parameters.contains(&spec.param) {
-                return Err(Error::invalid("evidence manifest omits a security bound"));
-            }
-        }
-        let all_capabilities: BTreeSet<_> = rtk_types::capabilities::all()
-            .filter(|def| !def.is_withdrawn())
-            .map(|def| def.capability_id())
-            .collect();
-        let expected_security: BTreeSet<_> = all_capabilities
-            .iter()
-            .filter(|id| is_security_relevant(id))
-            .cloned()
-            .collect();
-        if self.security_relevant_set != expected_security {
-            return Err(Error::invalid(
-                "evidence manifest security-relevant set is incomplete",
-            ));
-        }
-        let expected_outside: BTreeSet<_> = all_capabilities
-            .difference(&expected_security)
-            .cloned()
-            .collect();
-        if self.outside_security_relevant_set != expected_outside {
-            return Err(Error::invalid(
-                "evidence manifest outside-security-relevant set is incomplete",
-            ));
-        }
-        if self.parameter_partitions.len() != expected_security.len()
-            || expected_security.iter().any(|id| {
-                self.parameter_partitions
-                    .get(id)
-                    .is_none_or(|classes| classes.is_empty())
-            })
-        {
-            return Err(Error::invalid(
-                "evidence manifest parameter partitions are incomplete",
-            ));
-        }
-        // check_result_derivation already compares every pair and group with
-        // the canonical list, including every parameter class.
-        if self.groups.len() != NAMED_GROUPS.len()
-            || NAMED_GROUPS
-                .iter()
-                .any(|id| !self.groups.iter().any(|group| group.id == *id))
-        {
-            return Err(Error::invalid(
-                "evidence manifest group coverage is incomplete",
-            ));
-        }
         if self.signature.is_none() {
             return Err(Error::new(
                 Outcome::PolicyDenied,
@@ -763,6 +693,16 @@ impl EvidenceManifest {
         expected_build_hash: &[u8; 32],
         expected_configuration: &str,
     ) -> Result<VerifiedManifest, Error> {
+        self.check_context(expected_build_hash, expected_configuration)?;
+        self.verify_signature(release_key)?;
+        Ok(VerifiedManifest(self.clone()))
+    }
+
+    fn check_context(
+        &self,
+        expected_build_hash: &[u8; 32],
+        expected_configuration: &str,
+    ) -> Result<(), Error> {
         self.validate()?;
         if &self.build_hash != expected_build_hash {
             return Err(Error::new(
@@ -776,8 +716,7 @@ impl EvidenceManifest {
                 "evidence manifest configuration does not match the running configuration",
             ));
         }
-        self.verify_signature(release_key)?;
-        Ok(VerifiedManifest(self.clone()))
+        Ok(())
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

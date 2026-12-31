@@ -330,6 +330,16 @@ impl EvidenceManifest {
             self.configuration.clone(),
             self.results.clone(),
         )?;
+        if !valid_reference(&self.configuration)
+            || self.bound_parameters != expected.bound_parameters
+            || self.security_relevant_set != expected.security_relevant_set
+            || self.outside_security_relevant_set != expected.outside_security_relevant_set
+            || self.parameter_partitions != expected.parameter_partitions
+        {
+            return Err(Error::invalid(
+                "manifest differs from the build's obligation set",
+            ));
+        }
         if self.capabilities != expected.capabilities
             || self.pairs != expected.pairs
             || self.groups != expected.groups

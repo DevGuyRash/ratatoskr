@@ -566,3 +566,30 @@ fn the_peer_list_must_be_independent_of_observations_and_complete() {
     assert!(!proven(vec![first.clone(), roster.clone()]));
     assert!(proven(vec![first, roster, record("second", &["b"], &[])]));
 }
+
+#[test]
+fn signers_cannot_change_the_coverage_axes_or_make_operational_defaults_mandatory() {
+    let key = SigningKey::generate(&mut SeededRng::from_u64(502), KeyClass::ReleaseSigner);
+    let baseline = EvidenceManifest::new([1; 32], "sqlite");
+    let mut changed = baseline.clone();
+    changed
+        .parameter_partitions
+        .get_mut(&"secret.s2.bound".parse().unwrap())
+        .unwrap()
+        .pop();
+    let mut extra = baseline;
+    let default = rtk_types::defaults::all()
+        .find(|spec| spec.kind == rtk_types::defaults::BoundKind::Operational)
+        .unwrap();
+    assert!(extra.bound_parameters.insert(default.param));
+    for mut manifest in [changed, extra] {
+        sign(&mut manifest, &key);
+        assert_eq!(
+            manifest
+                .verify(&key.verifying_key(), &[1; 32], "sqlite")
+                .unwrap_err()
+                .outcome(),
+            Outcome::Malformed
+        );
+    }
+}
