@@ -692,6 +692,9 @@ async fn prepare_put(
     let remote_entry = input.source == SecretInputSource::Custodian;
     if remote_entry {
         check_entry(&context, &input, principal)?;
+        if matches!(endpoint.enrolls_as(), crate::endpoint::EnrollAs::Bridge(_)) {
+            peer(&context)?.require_bridge(principal).await?;
+        }
     }
     let mut metadata = input.metadata;
     let mut named = metadata.recipients.clone();
@@ -1908,7 +1911,7 @@ pub(crate) async fn network_directory(
 /// The origin a use sends to. A webhook's verdict is given where the key is, and nothing is sent.
 pub(crate) fn sent_to(clause: &UseClause) -> Option<&str> {
     match &clause.destination {
-        Destination::Origin { origin, .. } if clause.name != "bound:webhook-verify:verify" => {
+        Destination::Origin { origin, .. } if !clause.name.starts_with("bound:webhook-verify:") => {
             Some(origin)
         }
         _ => None,

@@ -445,6 +445,18 @@ For other values you can omit `--value-file` to type one line with echo off on U
 
 A custodian on the daemon's machine answers `capability-absent` to this request. For `unsupported-for-recipient` check SC-1 in `rtk daemon status`. A wrong, spent or expired entry ID gives `not-found`. Restarting the custodian forgets unused entries. Ask for a new one if needed. A short or long file gives `malformed` and you can correct it and retry the same entry. If the upload answer was lost, try the confirmation before preparing a replacement.
 
+#### The credential of a bridge
+
+A bridge can keep its platform credential with a custodian on another machine. Run it as `rtkd bridge PLATFORM --state-dir DIR --config FILE --token-stdin`, because an installed service uses the custodian it was installed with. Start it once and run `rtk up` against it, set up the custodian as above, and on the custodian's machine name the bridge before anything is typed there:
+
+```sh
+rtkd remote-custodian bridge --state-dir /srv/custodian --platform slack --principal PRINCIPAL --account TEAM --destination https://slack.com --destination https://files.slack.com
+```
+
+Take the principal from `rtk up`. Repeat `--account` and `--destination` for each account, origin and gateway URL that the [credential's policy](#bridge-process) names, written as there. Restart the custodian's service. It then takes no credential but this bridge's, for bound uses of its platform at those destinations. `policy-denied` means that the bridge's machine proposed something else. Another bridge needs a custodian of its own. The bridge serves nothing until its custodian names it, and its log says so.
+
+Prepare the credential on the bridge's machine and enter it [at the custodian](#local-entry-at-the-remote-custodian). Before the value is read, `rtk secret put --entry` says which bridge the credential is for, in which space, and every account and address it goes to. Confirm it on the bridge's second device and name its handle under `[credentials]`. No sealed value is ever sent to a bridge.
+
 #### From another computer of yours
 
 To choose among devices, use the device ID from `rtk device list PRINCIPAL`. Add `"recipient_devices": {"principal:…": "device:…"}` to the metadata, with the same principal ID as in `recipients`. The daemon refuses the request if that device lacks a verified custodian in the space. Without a choice it selects the strongest eligible custodian, then the newest. Check the device ID and custodian key on the confirming device.
@@ -572,6 +584,16 @@ key = "/etc/rtkd/events.key"
 
 The ingest profile is `rtk.cap.webhook.ingest.standard-webhooks-v1a/1` or `rtk.cap.webhook.ingest.telnyx/1` with the provider's public key, or `rtk.cap.webhook.ingest.standard-webhooks-v1/1` or `rtk.cap.webhook.ingest.github/1` with the custodian handle of the webhook's secret. A Standard Webhooks secret needs the bound use `verify` of the adapter `webhook-verify`. The provider must support TLS 1.3. Give it the `callback_url` that registration returns. It ends in a random part that no other member is shown, so keep it between you and the provider.
 
+Five more senders have a reviewed record. Each makes its secret itself and shows it to you, so it takes placement `i1` alone. Name the custodian handle of that secret, whose policy allows this use of `webhook-verify`:
+
+| Profile | Secret | Use |
+|---|---|---|
+| `rtk.cap.webhook.ingest.sentry/1` | The client secret of your Sentry integration | `verify_body` |
+| `rtk.cap.webhook.ingest.pagerduty/1` | The secret shown when the V3 subscription is made | `verify_body` |
+| `rtk.cap.webhook.ingest.stripe/1` | The endpoint's signing secret, whole | `verify_stripe` |
+| `rtk.cap.webhook.ingest.linear/1` | The webhook's signing secret | `verify_body` |
+| `rtk.cap.webhook.ingest.gitlab/1` | The webhook's signing token (GitLab 19.1 or later), not its older secret token | `verify` |
+
 A member without a listener can use placement `i2` with the broker's own name as `domain`. The broker then ends TLS, sees every payload and judges the signature. This is a labeled downgrade, and a host-confidential space refuses it. The broker makes the secret for a provider that shares one and returns it once as `secret`. `message.read` says "verified by the host, not by a member" of every event taken in this way. It believes this, and what a bridge says of a platform user, only from the member that declared the webhook and from a bridge the space approved for that platform. The same content from anyone else is shown as that member's own claim.
 
 Each verdict on a shared secret is recorded in the secret's space. Anyone who knows a callback URL can cause a failed one, so failures are told of together, at most every 10 minutes, and an address that has only ever failed is answered `429` after 10 of them.
@@ -585,6 +607,8 @@ The space's list of recipients names the bridge's `workspace`. Add `workspace_na
 Email uses one credential with two bound uses of `bridge-platform`: `send` (and `notify`) to the submission server, as `smtps://mail.example.org` or `smtp://mail.example.org:587`, and `receive` from the mailbox, as `imaps://mail.example.org`. Both need TLS. The server must offer `AUTH PLAIN`. A custodian reaches port 443 alone until its operator opens others (PRD §17.3), so give its network file the line `"ports": ["smtps:465", "imaps:993"]` first ([`rtk operator write custodian-network`](../rtk-cli/README.md), or `--network SERVICE=FILE` of the installer) and restart it. `secret put` refuses a credential for a closed port and names the line that is missing. The bridge takes mail that arrived after its attachment was adopted.
 
 A thread of the Slack channel becomes a thread of the space, named by its time, and what members say there is posted back into it. A thread that a member opens in the space stays there.
+
+A thread of the Discord channel becomes a thread of the space too, named after it. `target` may name several channels of the server, separated by commas. The first is the space's main thread, and each of the others is a thread of its own. The bot must be able to see them. What is said in a private thread is never passed on, because Discord shows it only to those who were invited to it.
 
 Each thread of the space is a mail thread of its own. Its mails have the thread's title as their subject once the title's author lets their words go to the mail bridge, and a neutral one until then. An answer to one of them comes back into its thread.
 

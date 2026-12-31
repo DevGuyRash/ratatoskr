@@ -309,6 +309,8 @@ impl BridgeServiceWorker {
 /// What the operator has to put right, said when it changes and not in every round.
 #[derive(Clone, PartialEq)]
 enum Missing {
+    /// The remote custodian's operator did not name this bridge there.
+    Custodian,
     Platform,
     Socket,
     Unusable(Outcome),
@@ -324,6 +326,11 @@ impl Lack {
             return;
         }
         match &lack {
+            Some(Missing::Custodian) => note!(
+                Warn,
+                Step::Bridge,
+                "the bridge serves nothing until `rtkd remote-custodian bridge` names it on its custodian's machine"
+            ),
             Some(Missing::Platform) => note!(
                 Warn,
                 Step::Bridge,
@@ -776,6 +783,9 @@ pub(crate) async fn assemble<G: Gate + 'static>(
 ) -> Result<Assembled<G>> {
     let platform = role.platform()?;
     let runtime = context.endpoint()?;
+    if let Some(custodian) = &context.custodian {
+        custodian.require_bridge(runtime.principal()).await?;
+    }
     let client = runtime.sequencer().await?;
     let handle = role.credential(context)?;
     let transport = Arc::new(through(context, uses, handle, "send").await?);
@@ -836,6 +846,14 @@ async fn round<G: Gate + 'static>(
     lack: &mut Lack,
 ) -> Result<()> {
     let mut lacks = role.lacks(context)?;
+    if let Some(custodian) = &context.custodian
+        && let Err(error) = custodian
+            .require_bridge(context.endpoint()?.principal())
+            .await
+        && error.outcome() == Outcome::PolicyDenied
+    {
+        lacks = Some(Missing::Custodian);
+    }
     if lacks.is_some() {
         lack.is(lacks.clone());
     }

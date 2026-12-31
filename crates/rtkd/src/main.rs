@@ -628,6 +628,25 @@ enum RemoteStep {
         #[arg(long)]
         fingerprint: String,
     },
+    /// On the custodian's machine: keep the credentials of this one bridge and nobody else's, for
+    /// bound uses alone. Restart to apply. The same bridge may be given again with other accounts
+    /// and destinations.
+    Bridge {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Its platform, such as slack.
+        #[arg(long)]
+        platform: String,
+        /// The bridge's own principal, which `rtk up` printed on its machine.
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        /// Each account its credentials act as, as in their policy.
+        #[arg(long = "account", required = true)]
+        accounts: Vec<String>,
+        /// Each origin and gateway URL its credentials may go to, as in their policy.
+        #[arg(long = "destination", required = true)]
+        destinations: Vec<String>,
+    },
     /// On the custodian machine, replace the signed partner list and restart to apply.
     Partners {
         #[arg(long)]
@@ -2555,6 +2574,19 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
             key_file,
         } => remote_host::restore(&state_dir, &backup, &key_file),
         RemoteStep::Disconnect { state_dir } => remote_host::disconnect(&state_dir),
+        RemoteStep::Bridge {
+            state_dir,
+            platform,
+            principal,
+            accounts,
+            destinations,
+        } => {
+            let ProcessRole::Bridge(platform) = ProcessRole::parse(&["bridge".into(), platform])?
+            else {
+                unreachable!("parsed bridge")
+            };
+            remote_host::bridge(&state_dir, platform, principal, accounts, destinations)
+        }
         RemoteStep::Partners {
             state_dir,
             partner_orgs,

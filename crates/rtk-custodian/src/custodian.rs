@@ -88,7 +88,8 @@ pub(crate) struct Inner {
     /// Installed by the process owner before serving the daemon.
     pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
     pub partners: std::sync::OnceLock<crate::feed::Partners>,
-    bridge: std::sync::atomic::AtomicBool,
+    /// Whether it serves a bridge, and which one alone where its operator named it.
+    pub(crate) bridge: std::sync::OnceLock<Option<crate::ServedBridge>>,
     /// Approved locally for wrapping remote custody backups.
     #[cfg(feature = "remote-custodian")]
     pub remote_backup: std::sync::OnceLock<rtk_crypto::X25519Public>,
@@ -540,47 +541,6 @@ impl Custodian {
             };
         }
         self.inner.conformance.facts.evaluate(self.now())
-    }
-
-    /// Set once by the role launcher, before accepting calls (§17.5).
-    pub fn serve_bridge(&self) {
-        self.inner
-            .bridge
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    pub(crate) fn serves_bridge(&self) -> bool {
-        self.inner.bridge.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub(crate) fn check_bridge_policy(
-        &self,
-        policy: &rtk_secrets::policy::UsePolicy,
-        origin: rtk_proto::IngestOrigin,
-    ) -> Result<()> {
-        if self.serves_bridge()
-            && (origin == rtk_proto::IngestOrigin::ImportFromDevice
-                || policy.depth != 0
-                || policy.recipients.len() != 1
-                || policy.recipients.iter().any(|recipient| {
-                    recipient.principal != policy.creator
-                        || recipient.custodian != self.inner.keys.named_in(policy)
-                }))
-        {
-            return Err(Outcome::UnsupportedForRecipient.into());
-        }
-        self.check_bridge_uses(&policy.uses)
-    }
-
-    pub(crate) fn check_bridge_uses(&self, uses: &[rtk_secrets::policy::UseClause]) -> Result<()> {
-        if self.serves_bridge()
-            && uses
-                .iter()
-                .any(|clause| !matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }))
-        {
-            return Err(crate::adapter::schema::outside());
-        }
-        Ok(())
     }
 
     /// Whether this custodian takes a key on its endpoint's word: another custodian's, at the

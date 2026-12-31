@@ -51,6 +51,9 @@ pub struct EntryPreview {
     pub expires: Timestamp,
     pub policy: UsePolicy,
     pub value_len: u64,
+    /// The one bridge this custodian's operator set it up for, if they did (§17.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<crate::ServedBridge>,
 }
 
 /// The local creator's authenticated context on the ingest socket.

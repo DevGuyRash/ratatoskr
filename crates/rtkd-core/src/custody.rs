@@ -1027,6 +1027,24 @@ impl CustodianPeer {
             Self::Remote(_) => true,
         }
     }
+    /// Refuse a custodian on another machine whose operator did not set it up for this bridge: it
+    /// would take credentials for any use (§17.5). One on this host was started as a bridge's.
+    pub(crate) async fn require_bridge(&self, principal: PrincipalId) -> Result<()> {
+        #[cfg(feature = "remote-custodian")]
+        if let Self::Remote(remote) = self
+            && remote.standing().bridge != Some(principal)
+        {
+            remote.describe().await?;
+            if remote.standing().bridge != Some(principal) {
+                return Err(Error::denied(
+                    "run rtkd remote-custodian bridge for this bridge on the custodian's machine and restart it",
+                ));
+            }
+        }
+        #[cfg(not(feature = "remote-custodian"))]
+        let _ = principal;
+        Ok(())
+    }
     /// Whether this custodian stands apart from this daemon and so takes no key on its word
     /// (`Custodian::takes_named_keys`).
     pub(crate) fn stands_apart(&self) -> bool {
@@ -1814,6 +1832,8 @@ pub struct RemoteCustodian {
 #[cfg(feature = "remote-custodian")]
 struct Standing {
     checks_keys: bool,
+    /// The bridge it serves alone, as its last answer said.
+    bridge: Option<PrincipalId>,
     /// The digest of the statement that earns SC-1 from here, or why there is none.
     accepted: std::result::Result<[u8; 32], &'static str>,
     /// The digest this device certified last for the principal's KT entry.
@@ -1845,6 +1865,7 @@ impl RemoteCustodian {
             client: Default::default(),
             standing: std::sync::Mutex::new(Standing {
                 checks_keys: false,
+                bridge: None,
                 accepted: Err("the remote custodian has not answered with its own keys yet"),
                 certified: None,
                 published: None,
@@ -1896,6 +1917,7 @@ impl RemoteCustodian {
         let mut standing = self.standing();
         standing.accepted = accepted;
         standing.checks_keys = seen.checks_keys;
+        standing.bridge = seen.bridge;
         standing.clocks_apart = seen.clocks_apart;
         drop(standing);
         Ok((answer, seen))

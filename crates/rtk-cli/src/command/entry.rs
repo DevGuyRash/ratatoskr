@@ -81,6 +81,9 @@ async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Val
     if args.preview {
         return Ok(serde_json::json!({"proposal":proposal,"entry":id,"import":preview}));
     }
+    if let Some(notice) = preview.bridge_notice() {
+        eprintln!("{notice}");
+    }
     if source == ValueSource::Terminal {
         let policy = serde_json::to_string_pretty(&preview).map_err(|_| Outcome::Malformed)?;
         eprintln!(

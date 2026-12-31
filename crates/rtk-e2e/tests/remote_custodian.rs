@@ -462,6 +462,186 @@ async fn local_entry_at_the_remote_custodian() {
     serving.await.unwrap().unwrap();
 }
 
+/// PRD §17.5, §17.6: the operator of a custodian on another machine names one bridge there. The
+/// bridge's own principal proposes its credential, the operator reads at the custodian whose it is
+/// and where it goes, types it there, and confirms it on the bridge's second device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridges_credential_is_typed_at_its_remote_custodian() {
+    let unrelated = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &unrelated).await;
+    let rtkd = desk.binary.clone();
+    let cli = support::binary("rtk-cli", "rtk").await;
+    drop(desk.daemon.process.take());
+    let state = desk.daemon.state.path();
+    let directory = rtk_testkit::private_tempdir().unwrap();
+    let principal = desk.up.principal.to_string();
+    let named = |principal: &str| {
+        [
+            "bridge",
+            "--platform",
+            "slack",
+            "--principal",
+            principal,
+            "--account",
+            "TEAM",
+            "--destination",
+            "https://slack.com",
+            "--destination",
+            "https://files.slack.com",
+        ]
+        .map(str::to_owned)
+    };
+    let (home, port, answer, owner) = tokio::task::block_in_place(|| {
+        let placed = remote::placed(&rtkd, directory.path(), state);
+        let words = named(&principal);
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        let set = remote::step(&rtkd, &words, &placed.0, None);
+        assert_eq!(set["bridge"]["principal"], json!(desk.up.principal));
+        placed
+    });
+    // Another bridge gets a custodian of its own.
+    let other = rtk_types::PrincipalId::from_bytes([9; 16]).to_string();
+    let refused = std::process::Command::new(&rtkd)
+        .env_clear()
+        .arg("remote-custodian")
+        .args(named(&other))
+        .arg("--state-dir")
+        .arg(&home)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = home.clone();
+    let serving = tokio::spawn(async move {
+        rtkd_core::custody::remote_host::serve_fixture(&server, async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    eventually("the custodian listener", async || {
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map(drop)
+            .map_err(|_| json!({"server_stopped": serving.is_finished()}))
+    })
+    .await;
+    let connected = tokio::task::block_in_place(|| {
+        remote::step(
+            &rtkd,
+            &[
+                "connect",
+                "--owner",
+                &owner,
+                "--code",
+                answer["code"].as_str().unwrap(),
+            ],
+            state,
+            answer["handover"].as_str(),
+        )
+    });
+    assert_eq!(connected["reached"], true, "{connected}");
+    desk.restart(None).await;
+    reports(&desk.daemon, CustodianClass::Sc1).await;
+
+    let mut random = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+    let token = zeroize::Zeroizing::new(data_encoding::HEXLOWER.encode(&random).into_bytes());
+    let mut metadata = documented_key();
+    metadata["origin"] = "import".into();
+    metadata["kind"] = "token".into();
+    metadata["display_name"] = "the bot".into();
+    metadata["space"] = json!(desk.up.solo.space);
+    metadata["recipients"] = json!([desk.up.principal]);
+    metadata["value_len"] = json!(token.len());
+    metadata["declared_entropy_bits"] = json!(128);
+    metadata["policy"]["expiry"] = json!(
+        rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(rtk_types::DurationMs::from_days(1))
+    );
+    let mut plan = async |origin: &str| {
+        let pin = |value: &str| json!({"kind": "enumeration", "values": [value]});
+        metadata["policy"]["bound_uses"] = json!([{
+            "adapter": "bridge-platform",
+            "operation": "send",
+            "parameters": {
+                "platform": pin("slack"),
+                "account": pin("TEAM"),
+                "gateway": pin("https://files.slack.com"),
+                "gateway_pin": pin("public"),
+            },
+            "charged": false,
+            "twin": null,
+            "destination": {"kind": "origin", "origin": origin},
+            "rate": {"uses": 600, "per": 60_000},
+        }]);
+        rtk(
+            &desk.daemon,
+            &[
+                "secret",
+                "put",
+                "--at-custodian",
+                "--metadata",
+                &metadata.to_string(),
+            ],
+        )
+        .await
+    };
+    let elsewhere = plan("https://elsewhere.example").await;
+    assert_eq!(elsewhere["outcome"], "policy-denied", "{elsewhere}");
+    let prepared = plan("https://slack.com").await;
+    assert_eq!(prepared["status"], "completed", "{prepared}");
+    let entry = prepared["result"]["entry"].as_str().unwrap();
+    let proposal = serde_json::from_value(prepared["result"]["proposal"].clone()).unwrap();
+
+    let file = home.join("bot-token");
+    std::fs::write(&file, &*token).unwrap();
+    let typed = std::process::Command::new(&cli)
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(&home)
+        .args(["secret", "put", "--entry", entry, "--value-file"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let told = String::from_utf8(typed.stderr).unwrap();
+    for part in [
+        "slack bridge",
+        &principal,
+        &desk.up.solo.space.to_string(),
+        "To send: https://slack.com, account \"TEAM\", gateway \"https://files.slack.com\"",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+    let reply: Value = serde_json::from_slice(&typed.stdout).unwrap();
+    assert_eq!(
+        reply["reply"]["outcome"], "imported, pending-activation",
+        "{reply}"
+    );
+    let view = completed(
+        desk.daemon
+            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    );
+    let proposal = view.proposal.decode().unwrap();
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+    let handle = policy.handle.to_string();
+    let confirmation = desk.confirm(&proposal).await;
+    completed(desk.daemon.call::<ops::Confirm>(&confirmation).await);
+    let held = rtk(&desk.daemon, &["secret", "get", &handle]).await;
+    assert_eq!(held["status"], "completed", "{held}");
+    desk.stop().await;
+    let scanner = CanaryScanner::new([Canary::new(token.to_vec()).unwrap()]).unwrap();
+    assert!(
+        scanner
+            .scan_dir(desk.daemon.state.path())
+            .unwrap()
+            .is_empty()
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+}
+
 /// Exercise the CLI against a local IPC peer that changes the policy between
 /// previews, then one that keeps it but refuses the value on entropy grounds.
 async fn check_reconnected_upload(

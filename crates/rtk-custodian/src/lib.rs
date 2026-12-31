@@ -70,6 +70,7 @@ pub mod adapter;
 mod authority;
 mod authorize;
 pub mod backup;
+mod bridge;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 pub mod cell_guest;
 pub mod cells;
@@ -118,6 +119,7 @@ mod usepath;
 mod value;
 pub mod verifier;
 
+pub use bridge::ServedBridge;
 pub use cells::{CellBackend, TCellStatus};
 pub use conformance::{ConformanceInput, ConformanceStatement};
 pub use custodian::{Custodian, CustodianConfig};
