@@ -556,7 +556,9 @@ impl Endpoint {
             }
             for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
                 routes.remove(&active.plan.statement.space);
-                routes.insert(active.plan.destination);
+                if !retired(ctx.tx, active.plan.destination)? {
+                    routes.insert(active.plan.destination);
+                }
             }
             for (_, entries) in ctx.tx.scan::<Vec<Move>>(MOVES, &[])? {
                 if let Some(entry) = entries.last()
@@ -764,10 +766,22 @@ pub(crate) fn archive(
     if active.plan.statement.space != source || active.plan.destination != dest {
         return Err(Outcome::Fenced.into());
     }
+    let mut seen = std::collections::BTreeSet::from([source]);
+    let mut holder = dest;
+    while let Some(next) = tx.get::<SpaceId>(fresh::RETIRED, holder.as_bytes())? {
+        let successor = fresh::live(tx, next)?.ok_or(Outcome::Fenced)?;
+        if !seen.insert(holder)
+            || successor.plan.statement.space != holder
+            || successor.plan.destination != next
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        holder = next;
+    }
     Ok(Some((
-        dest,
+        holder,
         active.plan.statement.anchor.seq,
-        current(tx, dest)?.ok_or(Outcome::Fenced)?,
+        current(tx, holder)?.ok_or(Outcome::Fenced)?,
     )))
 }
 
@@ -817,11 +831,8 @@ impl Endpoint {
         lost: rtk_broker::blob::FileRecovery,
     ) -> Result<()> {
         self.run(move |ctx| {
-            let holder = Route::load(ctx, Some(space))?
-                .0
-                .archive
-                .map_or(space, |(source, _)| source);
-            for kept in [space, holder] {
+            let route = Route::load(ctx, Some(space))?.0;
+            for kept in std::iter::once(space).chain(route.archive.into_keys()) {
                 if lost == Default::default() {
                     ctx.tx.delete(LOST, kept.as_bytes())?;
                 } else {
@@ -860,14 +871,14 @@ pub(crate) fn maintains(tx: &Tx<'_>, only: Option<SpaceId>, space: SpaceId) -> R
 #[derive(Clone, Default)]
 pub(crate) struct Route {
     pub space: Option<SpaceId>,
-    pub archive: Option<(SpaceId, Seq)>,
+    pub archive: std::collections::BTreeMap<SpaceId, Seq>,
     moved: std::collections::BTreeSet<SpaceId>,
 }
 
 impl Route {
     pub fn load(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<(Self, VerifyingKey)> {
         let mut moved = std::collections::BTreeSet::new();
-        let mut archive = None;
+        let mut archive = std::collections::BTreeMap::new();
         moved.extend(crate::pair_service::space(ctx.tx)?);
         for (id, ()) in ctx.tx.scan::<()>(fresh::FROZEN, &[])? {
             moved.insert(SpaceId::from_bytes(crate::store::exact(
@@ -876,11 +887,12 @@ impl Route {
             )?));
         }
         for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
-            if space == Some(active.plan.destination) {
-                archive = Some((
-                    active.plan.statement.space,
-                    active.plan.statement.anchor.seq,
-                ));
+            if space.is_some()
+                && let Some((holder, through, _)) =
+                    self::archive(ctx.tx, active.plan.statement.space)?
+                && space == Some(holder)
+            {
+                archive.insert(active.plan.statement.space, through);
             }
             moved.insert(active.plan.statement.space);
             moved.insert(active.plan.destination);
@@ -922,7 +934,8 @@ impl Route {
     pub fn permits(&self, frame: &rtk_proto::Frame) -> bool {
         if self
             .archive
-            .is_some_and(|(source, _)| rtk_broker::archive_request(frame, source))
+            .keys()
+            .any(|source| rtk_broker::archive_request(frame, *source))
         {
             return true;
         }

@@ -1265,6 +1265,11 @@ impl EffectRunner {
         let (plan, certificate) = self.endpoint.appointed_space(space).await?;
         let proposal = &certificate.offer.statement.proposal;
         let proof = work.verify(&proposal.successor)?;
+        let destination = self
+            .endpoint
+            .archive_holder(space)
+            .await?
+            .ok_or(Outcome::Fenced)?;
         if self.endpoint.retired_destination(space).await? != Some(plan.destination)
             || proof.appointment != plan.statement.anchor.hash
             || proof.head != proposal.evidence
@@ -1282,7 +1287,7 @@ impl EffectRunner {
         }
         self.endpoint
             .run_changed(move |ctx| {
-                if !holds_reconcile(ctx, space)? || !holds_reconcile(ctx, plan.destination)? {
+                if !holds_reconcile(ctx, space)? || !holds_reconcile(ctx, destination)? {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let key = crate::evidence::outcome_key(space, attempt);
@@ -1293,7 +1298,7 @@ impl EffectRunner {
                     ctx,
                     crate::ceremony::TypedDecision::ReconcileEvidenceGap(
                         crate::ceremony::GapResolution {
-                            destination: Some(plan.destination),
+                            destination: Some(destination),
                             space,
                             request,
                             attempt: Some(attempt),
@@ -1318,6 +1323,11 @@ impl EffectRunner {
         let space = decision.space;
         let (plan, _) = self.endpoint.appointed_space(space).await?;
         let destination = decision.destination.ok_or(Outcome::Fenced)?;
+        if Some(destination) != client.successor_space
+            || self.endpoint.archive_holder(space).await? != Some(destination)
+        {
+            return Err(Outcome::Fenced.into());
+        }
         let proposal = ceremony.confirmation.statement.proposal;
         let attempt = decision.attempt.ok_or(Outcome::Fenced)?;
         let key = crate::evidence::outcome_key(space, attempt);
@@ -1409,7 +1419,7 @@ impl EffectRunner {
                 rtk_broker::succession::fresh::SETTLE.into(),
                 rtk_broker::succession::fresh::Settlement {
                     source: space,
-                    destination: plan.destination,
+                    destination: client.successor_space.ok_or(Outcome::Fenced)?,
                     agreement: plan
                         .agreement_id()
                         .map_err(|_| SdkError::Outcome(Outcome::Fenced))?,
@@ -1528,7 +1538,11 @@ impl EffectRunner {
         let check = key.clone();
         let signed = record.clone();
         let inspection = certificate.offer.statement;
-        let destination = plan.destination;
+        let destination = self
+            .endpoint
+            .archive_holder(space)
+            .await?
+            .unwrap_or(plan.destination);
         let (allowed, observed) = self
             .endpoint
             .run(move |ctx| {
@@ -1684,7 +1698,7 @@ impl EffectRunner {
         let _guard = self.lock(space, request).await;
         let (plan, _) = self.endpoint.appointed_space(space).await?;
         if self.endpoint.retired_destination(space).await? != Some(plan.destination)
-            || client.successor_space != Some(plan.destination)
+            || client.successor_space != self.endpoint.archive_holder(space).await?
         {
             return Err(Outcome::Fenced.into());
         }

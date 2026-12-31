@@ -432,6 +432,17 @@ async fn invite_after_move<
         .unwrap();
     owner.publish_space(&a.client, space).await.unwrap();
     name_successor(&a, space).await;
+    // A second conversation shares the disk and audit chain. Its policy
+    // grants this server no authority to serve it.
+    let other = owner
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, other).await.unwrap();
+    a.say(other, "kept at home").await;
     a.say(space, "before admission").await;
     a.client.register_endpoint_state().await.unwrap();
     b.client.refresh_authority().await.unwrap();
@@ -441,6 +452,7 @@ async fn invite_after_move<
     let second = moves(&world, &a, space, SECOND).await;
     a.connect(&world, space, second.local_addr()).await;
     a.client.refresh_authority().await.unwrap();
+    assert!(second.installed(other).await.is_err());
     joins(&a, &b, space).await;
     b.connect(&world, space, second.local_addr()).await;
     let after = a.say(space, "after admission").await;

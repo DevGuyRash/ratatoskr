@@ -1106,9 +1106,8 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     Ok((proposal, source))
 }
 
-// An ordinary daemon also publishes its private notebook. It stays on its
-// old route. Only a verified retirement can associate an archive with
-// the appointed group.
+// Follow only the independently recorded origin of each group. Other
+// conversations on the volume grant no rights to this appointment.
 async fn check_companions<
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1124,36 +1123,46 @@ async fn check_companions<
         .transpose()?
         .and_then(|policy| policy.succession)
         .is_some_and(|plan| plan.pair.is_some());
-    let mut origin = journals
-        .primary
-        .read_register(target, switch::origin_key())
-        .await?;
+    let mut parents = BTreeMap::new();
     for scope in journals.authority.scopes().await? {
-        if let Scope::Space(id) = scope
-            && id != target
-            && Some(id) != destination
+        let Scope::Space(id) = scope else { continue };
+        if id == target || Some(id) == destination {
+            continue;
+        }
+        if dedicated {
+            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+        }
+        if let Some(cut) = switch::held(&journals.primary, id).await? {
+            let dest = cut.plan.destination;
+            cut.verify_origin(&journals.primary, dest).await?;
+            if cut.plan.statement.space != id || parents.insert(dest, id).is_some() {
+                return Err(fenced());
+            }
+        } else if journals
+            .authority_state(scope, current_key())
+            .await?
+            .is_some()
+            || journals
+                .primary
+                .read_register(id, pending_transfer())
+                .await?
+                .is_some()
         {
-            if let Some(cut) = switch::held(&journals.primary, id).await?
-                && cut.plan.destination == target
-            {
-                if origin.take().is_none() || cut.plan.statement.space != id {
-                    return Err(fenced());
-                }
-                cut.verify_origin(&journals.primary, target).await?;
-                continue;
-            }
-            let policy: SpacePolicy = decode(
-                &journals
-                    .authority_state(scope, policy_key())
-                    .await?
-                    .ok_or_else(fenced)?,
-            )?;
-            if dedicated || !matches!(policy.lock, MembershipLock::Solo(_)) {
-                return Err(BrokerError::refused(Outcome::CapabilityAbsent));
-            }
+            // A different installation already owns this service.
+            return Err(fenced());
         }
     }
-    if origin.is_some() {
+    let mut at = target;
+    while let Some(parent) = parents.remove(&at) {
+        at = parent;
+    }
+    if !parents.is_empty()
+        || journals
+            .primary
+            .read_register(at, switch::origin_key())
+            .await?
+            .is_some()
+    {
         return Err(fenced());
     }
     Ok(())
@@ -1345,7 +1354,7 @@ pub(crate) async fn start<P, J>(
     clock: &dyn rtk_env::Clock,
     audit: &mut crate::audit::AuditStore,
     files: &Files<'_>,
-) -> BrokerResult<(Option<SpaceId>, Option<Archive>)>
+) -> BrokerResult<(Option<SpaceId>, Vec<Archive>)>
 where
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1354,15 +1363,17 @@ where
         return if requested.is_some() {
             Err(BrokerError::refused(Outcome::JournalUnavailable))
         } else {
-            Ok((None, None))
+            Ok((None, Vec::new()))
         };
     }
     let key = keys.verifying_key();
     let broker = BrokerId::from_key(&key);
     let scopes = journals.authority.scopes().await?;
     let mut restricted = None;
-    let mut archive = None;
-    let mut accompanying = None;
+    let mut archive = Vec::new();
+    let mut accompanying = BTreeMap::new();
+    let mut installation = None;
+    let mut foreign_owner = false;
     let mut found = false;
     for scope in scopes {
         let Scope::Space(space) = scope else { continue };
@@ -1381,10 +1392,13 @@ where
         if let Some(saved) = &cut
             && saved.plan.statement.new_broker != broker
         {
-            if request.is_some() || saved.plan.statement.space != space || accompanying.is_some() {
+            if request.is_some() || saved.plan.statement.space != space {
                 return Err(fenced());
             }
-            accompanying = cut;
+            let dest = saved.plan.destination;
+            if accompanying.insert(dest, cut.ok_or_else(fenced)?).is_some() {
+                return Err(fenced());
+            }
             continue;
         }
         if let Some(saved) = &cut
@@ -1413,6 +1427,9 @@ where
         if pending.is_some() || request.is_some() || current.is_some() {
             check_companions(journals, space, cut.as_ref().map(|c| c.plan.destination)).await?;
             check_projection(&journals.primary, space, keys).await?;
+            if installation.replace(space).is_some() {
+                return Err(fenced());
+            }
             restricted = Some(space);
             let history = tenures(journals, space).await?;
             if pending.is_none()
@@ -1457,7 +1474,12 @@ where
                 .await?;
             }
         } else if owner.is_some_and(|owner| owner != broker) {
-            return Err(fenced());
+            if current.is_some() || cut.is_some() {
+                return Err(fenced());
+            }
+            // A policy can name candidates for another space. Serving
+            // without a verified single-space restriction stays forbidden.
+            foreign_owner = true;
         }
         // Before anything serves or moves the lease on. The files of an
         // archive stay with it, whatever the destination does.
@@ -1476,7 +1498,7 @@ where
                 files.settle(journals, opened, clock.now()).await?;
             }
             restricted = Some(opened);
-            archive = Some(Archive {
+            archive.push(Archive {
                 space,
                 through: cut.plan.statement.anchor.seq,
                 lease: SequencerLease::new(cut.plan.statement.generation, broker),
@@ -1486,11 +1508,20 @@ where
     if requested.is_some() && !found {
         return Err(denied());
     }
-    if let Some(cut) = accompanying {
-        if archive.is_some() || restricted != Some(cut.plan.destination) {
-            return Err(fenced());
+    if foreign_owner && restricted.is_none() {
+        return Err(fenced());
+    }
+    // Walk backwards from the actually installed decision. Every ancestor
+    // moves under its own lease. A crash may leave only a suffix moved.
+    if let Some(installed) = installation {
+        let mut at = installed;
+        while let Some(cut) = accompanying.remove(&at) {
+            at = cut.plan.statement.space;
+            archive.push(switch::carry(journals, keys, cut, installed, files, clock.now()).await?);
         }
-        archive = Some(switch::carry(journals, keys, cut, files, clock.now()).await?);
+    }
+    if !accompanying.is_empty() {
+        return Err(fenced());
     }
     Ok((restricted, archive))
 }
@@ -1761,7 +1792,10 @@ where
             return Err(BrokerError::refused(Outcome::PolicyStaleSyncRequired));
         }
         if let Some(cut) = cut {
-            cut.retire(&mut tx, &plan.origin, at).await?;
+            // A fresh namespace starts a new message history. Its home
+            // still signs as the original organization in the audit chain.
+            let home = history.past.first().map_or(&plan.origin, |term| &term.key);
+            cut.retire(&mut tx, home, at).await?;
         }
         files
             .hand_over(
@@ -1969,12 +2003,11 @@ pub(crate) async fn lost_files<
         return Ok(Default::default());
     }
     let primary = &shared.journals.primary;
-    let own = crate::blob::succession::loss(primary, space).await?;
-    // The files of a fresh group's past are in the archive it goes on from.
-    let Some(archive) = shared.archive else {
-        return Ok(own);
-    };
-    Ok(own.after(crate::blob::succession::loss(primary, archive.space).await?))
+    let mut total = crate::blob::succession::loss(primary, space).await?;
+    for archive in &shared.archive {
+        total = total.after(crate::blob::succession::loss(primary, archive.space).await?);
+    }
+    Ok(total)
 }
 
 pub(crate) async fn proof<

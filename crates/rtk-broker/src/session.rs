@@ -3227,10 +3227,11 @@ where
                 .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|s| *s == only)),
         };
         if !allowed {
-            let archive = shared
+            if !shared
                 .archive
-                .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
-            if !archive_request(&frame, archive.space) {
+                .iter()
+                .any(|archive| archive_request(&frame, archive.space))
+            {
                 return Err(BrokerError::refused(Outcome::Fenced));
             }
             // The authenticated session already checked the appointed

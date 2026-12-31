@@ -466,6 +466,12 @@ impl Endpoint {
             .await
     }
 
+    /// Current holder of the retired space's evidence and file duties.
+    pub async fn archive_holder(&self, source: SpaceId) -> Result<Option<SpaceId>> {
+        self.run(move |ctx| Ok(super::archive(ctx.tx, source)?.map(|(holder, _, _)| holder)))
+            .await
+    }
+
     pub async fn appointed_space(&self, source: SpaceId) -> Result<(Plan, Certificate)> {
         self.run(move |ctx| {
             // Activation checked and sealed the certificate and plan together.

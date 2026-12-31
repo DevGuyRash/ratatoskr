@@ -1567,7 +1567,13 @@ async fn one_unavailable_directory_entry_only_holds_its_own_add() {
     fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), Loss::TwoPending).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_fresh_groups_keep_the_original_deletion_route() {
+    fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), Loss::Again).await;
+}
+
 enum Loss {
+    Again,
     Pair,
     Team,
     Fork,
@@ -1620,7 +1626,7 @@ async fn renew_answer(
 
 async fn fresh_journey(env: Env, loss: Loss) {
     let team = !matches!(loss, Loss::Pair);
-    let different = matches!(loss, Loss::Fork);
+    let different = matches!(loss, Loss::Fork | Loss::Again);
     let two_pending = matches!(loss, Loss::TwoPending);
     let delayed = team && !different;
     let (mut people, mut old, remote) = if delayed {
@@ -2824,6 +2830,10 @@ async fn fresh_journey(env: Env, loss: Loss) {
             answer["reply"]["result"]["successors"][0]["broker"] == serving_id.as_str()
         })
         .await;
+        if matches!(loss, Loss::Again) {
+            drop(b.process.take());
+            succession::send_once(&a, dest, "another unshared end").await;
+        }
         succession::wait_for_audit(&state, dest.parse().unwrap()).await;
         drop(_serving);
         let (_, offer) = a
@@ -2833,6 +2843,104 @@ async fn fresh_journey(env: Env, loss: Loss) {
             )
             .await;
         assert_eq!(offer["broker"], serving_id, "{offer}");
+        if matches!(loss, Loss::Again) {
+            b.restart().await;
+            let history = json!({"step":"history","offer":offer["offer"]});
+            let handover = |reply: Value| {
+                let text = &reply["result"]["handovers"][0]["text"];
+                assert!(text.is_string(), "{reply}");
+                text.clone()
+            };
+            let left = handover(recovery_step(&a, history.clone()).await);
+            let right = handover(recovery_step(&b, history).await);
+            let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[left,right],"members":[alice.principal,bob.principal]});
+            let draft = recovery_step(&a, appoint.clone()).await;
+            let final_space = draft["result"]["space"].clone();
+            let approve = json!({"step":"agree","certificate":handover(draft)});
+            let mut votes = Vec::new();
+            let mut agreements = Vec::new();
+            for request in [approve, appoint.clone()] {
+                let mut request = request;
+                if !votes.is_empty() {
+                    request["agreements"] = json!(votes);
+                    agreements = std::mem::take(&mut votes);
+                }
+                for (person, key, device) in [(&a, &ka, alice.device), (&b, &kb, bob.device)] {
+                    let pending = recovery_step(person, request.clone()).await;
+                    separated(person, key, device, &pending["result"]["proposal"]).await;
+                    votes.push(handover(recovery_step(person, request.clone()).await));
+                }
+            }
+            let certificate = handover(
+                recovery_step(
+                    &a,
+                    json!({"step":"certify","offer":offer["offer"],"ballots":votes}),
+                )
+                .await,
+            );
+            let assembly =
+                json!({"step":"assemble","certificate":certificate,"agreements":agreements});
+            for person in [&a, &b] {
+                let result = recovery_step(person, assembly.clone()).await;
+                assert_eq!(result["result"]["space"], final_space, "{result}");
+                fs::write(&file, json!({"reply":result}).to_string()).unwrap();
+            }
+            let accepted = a
+                .cli(
+                    &[
+                        "operator",
+                        "succession",
+                        "--config",
+                        third,
+                        "--agreements",
+                        file.to_str().unwrap(),
+                    ],
+                    None,
+                )
+                .await
+                .1;
+            assert_eq!(accepted["agreed_destination"], final_space, "{accepted}");
+            let invitation = handover(
+                recovery_step(&a, json!({"step":"invitations","space":final_space})).await,
+            );
+            let consent = handover(
+                recovery_step(&b, json!({"step":"consent","invitation":invitation})).await,
+            );
+            let _home = succession::home_service(&env, &a, 0).await;
+            let ready =
+                succession::open_after_stops(&mut a, dest, &final_space, &file, third).await;
+            let (_last, _, _) =
+                Process::broker(&alternate, &env.path("captures"), None, false).await;
+            let welcome = succession::admit_after_stop(&mut a, bob.principal, consent, None).await;
+            let entered = recovery_step(
+                &b,
+                json!({"step":"enter","welcome":welcome,"receipt":ready["receipt"]}),
+            )
+            .await;
+            assert_eq!(entered["result"]["space"], final_space, "{entered}");
+            b.restart().await;
+            succession::send_after_growth(
+                &a,
+                &ka,
+                alice.device,
+                final_space.as_str().unwrap(),
+                "after two fresh groups",
+            )
+            .await;
+            receives(&b, "after two fresh groups").await;
+            done(
+                &a,
+                &["burn", "--args", &json!({"message":agreed}).to_string()],
+            )
+            .await;
+            until("the oldest archive follows both retirements", async || {
+                let search =
+                    json!({"space":space,"query":"agreed stretch","page":{"limit":8}}).to_string();
+                done(&b, &["message", "search", "--args", &search]).await["items"] == json!([])
+            })
+            .await;
+            return;
+        }
         let path = env.path("next-offer.json");
         fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
         let file = path.to_str().unwrap();

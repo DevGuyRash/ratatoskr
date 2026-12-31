@@ -237,7 +237,9 @@ where
     };
     let (destination, archive) = start(journals, &leases, keys, None, clock, audit, files).await?;
     if destination != Some(cut.plan.destination)
-        || archive.is_none_or(|a| a.space != source || a.through != cut.plan.statement.anchor.seq)
+        || !archive
+            .iter()
+            .any(|a| a.space == source && a.through == cut.plan.statement.anchor.seq)
     {
         return Err(fenced());
     }
@@ -547,10 +549,9 @@ where
     crate::session::member_of(shared, caller, dest).await?;
     check_removal(journals, caller.principal, caller.device).await?;
     let cut = held(&journals.primary, space).await?.ok_or_else(fenced)?;
-    if cut.plan.destination != dest
-        || shared
-            .archive_for(space)
-            .is_none_or(|a| a.lease != cut.lease())
+    if shared
+        .archive_for(space)
+        .is_none_or(|a| a.lease != cut.lease())
         || cut.lease().holder != shared.broker_id()
         || request.agreement != cut.plan.agreement_id()?
         || cut.devices.get(&caller.device) != Some(&(caller.principal, caller.key))
@@ -558,7 +559,14 @@ where
     {
         return Err(denied());
     }
-    for id in [space, dest] {
+    // The agreement stays on the original cut. The recipient of this
+    // decision is the current group. Require rights all the way to it.
+    let mut id = space;
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(id) {
+            return Err(fenced());
+        }
         let bytes = journals
             .authority_state(Scope::Space(id), policy_key())
             .await?
@@ -570,6 +578,17 @@ where
         ) {
             return Err(denied());
         }
+        if id == dest {
+            break;
+        }
+        if shared.archive_for(id).is_none() {
+            return Err(fenced());
+        }
+        id = held(&journals.primary, id)
+            .await?
+            .ok_or_else(fenced)?
+            .plan
+            .destination;
     }
     let original = fresh::original_work(&journals.evidence, cut.evidence, &cut.plan).await?;
     let attempt = original
@@ -675,6 +694,7 @@ pub(super) async fn carry<P, J>(
     journals: &Journals<P, J>,
     keys: &crate::BrokerKeys,
     mut cut: Cut,
+    installed: SpaceId,
     files: &Files<'_>,
     now: Timestamp,
 ) -> BrokerResult<Archive>
@@ -697,15 +717,15 @@ where
     )?;
     let group: Appointment = decode(
         &journals
-            .authority_state(Scope::Space(dest), current_key())
+            .authority_state(Scope::Space(installed), current_key())
             .await?
             .ok_or_else(fenced)?,
     )?;
     if retirement.statement != cut.plan.statement
-        || group.statement.space != dest
+        || group.statement.space != installed
         || group.statement.new_broker != keys.broker_id()
         || primary
-            .read_register(dest, pending_transfer())
+            .read_register(installed, pending_transfer())
             .await?
             .is_some()
     {
@@ -715,7 +735,7 @@ where
     let through = cut.plan.statement.anchor.seq;
     let decision = encode(&group)?;
     if former.holder != keys.broker_id() {
-        let history = tenures(journals, dest).await?;
+        let history = tenures(journals, installed).await?;
         if history
             .past
             .last()

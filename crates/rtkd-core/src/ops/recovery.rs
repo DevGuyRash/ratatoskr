@@ -618,10 +618,8 @@ async fn recover(
                 })
                 .await
                 .map_err(fresh_error)?;
-            let handovers = if let Some(destination) = endpoint
-                .retired_destination(space)
-                .await
-                .map_err(fresh_error)?
+            let handovers = if let Some(destination) =
+                endpoint.archive_holder(space).await.map_err(fresh_error)?
             {
                 let client = runtime.sequencer_for(destination).await?;
                 let receipt = runner

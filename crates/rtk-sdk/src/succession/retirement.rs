@@ -25,7 +25,7 @@ fn installations(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Local>> {
             proof: m.installed,
         })
         .collect();
-    if let Some((dest, _, _)) = super::archive(tx, space)? {
+    if let Some(dest) = tx.get::<SpaceId>(fresh::RETIRED, space.as_bytes())? {
         let active = fresh::live(tx, dest)?.ok_or(Outcome::Fenced)?;
         let policy = crate::space::load(tx, space)?.policy;
         entries.push(Local {
