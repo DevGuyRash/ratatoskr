@@ -342,6 +342,7 @@ where
                 agreement: query.nonce,
                 device: caller.device,
                 at,
+                key_changes: crate::KeyNews::of(shared)?,
             },
             shared.keys.signing(),
         )?)

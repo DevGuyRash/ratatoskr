@@ -323,28 +323,12 @@ impl PeerKt {
         self.witnesses
             .validate()
             .map_err(|error| BrokerError::from_outcome(&error))?;
-        // A head from before the log's change of keys was checked when it was taken in. What it
-        // says still binds, and the new key cannot have signed it.
-        let previous = match previous {
-            Some(old) if old.verify_log_signature(&self.log_key).is_err() => {
-                let (old, new) = (old.head(), self.checkpoint.head());
-                let stale = || BrokerError::refused(Outcome::PolicyInputStale);
-                if old.origin != new.origin || old.size > new.size {
-                    return Err(stale());
-                }
-                if old.size == new.size && old.root != new.root {
-                    return Err(BrokerError::from_outcome(&rtk_kt::KtError::Contradicted));
-                }
-                rtk_kt::verify_consistency(old, new, consistency).map_err(|_| stale())?;
-                None
-            }
-            held => held,
-        };
-        match rtk_kt::evaluate_freshness(
+        match rtk_kt::evaluate_from_held(
             &self.checkpoint,
             previous,
             consistency,
             &self.witnesses,
+            None,
             now,
             max_staleness,
             &self.origin,

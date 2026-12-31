@@ -203,6 +203,10 @@ pub struct HomeCheck {
     pub agreement: [u8; 32],
     pub device: DeviceId,
     pub at: Timestamp,
+    /// The signed changes of the home's keys, for an appointed server that knows it by an older
+    /// one (§18.4). They prove themselves, so it reads them before it can check this receipt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
+    pub key_changes: Vec<u8>,
 }
 impl Statement for HomeCheck {
     fn statement_class(&self) -> StatementClass {

@@ -867,7 +867,7 @@ impl Federation {
         sessions: Arc<Sessions>,
         router: Arc<Router>,
         own_statement: crate::wire::Forwarder,
-        followed: PartnerKeys,
+        followed: Arc<PartnerKeys>,
     ) -> BrokerResult<Self> {
         let id = BrokerId::from_key(&own_statement.key);
         let config = |what: &str| BrokerError::Config(format!("federation: {what}"));
@@ -937,7 +937,7 @@ impl Federation {
             peer_heads: Mutex::new(peer_heads),
             logs,
             peers,
-            followed: Arc::new(followed),
+            followed,
             server,
             network: rtk_net::Network::new(policy, Arc::new(PeerDns(names)), client),
             listen: settings.listen,
@@ -4725,7 +4725,9 @@ impl Fetch {
                     keys.signing(),
                 )?,
             },
-            PartnerKeys::open(&config.state.dir.join(crate::mirror::DIRECTORY))?,
+            Arc::new(PartnerKeys::open(
+                &config.state.dir.join(crate::mirror::DIRECTORY),
+            )?),
         )?;
         let peer = links.followed.with(|known| known.name(&pinned));
         if links.require_trust(peer).is_err() {

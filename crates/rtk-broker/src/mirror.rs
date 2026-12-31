@@ -1593,6 +1593,56 @@ mod tests {
         assert_eq!(held(&replica), (burn.clone(), None));
     }
 
+    /// The copy goes on in the same file, and what the owner sealed before its change stays valid.
+    #[test]
+    fn a_copy_goes_on_after_its_owner_changed_its_keys() {
+        let (home, directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let load = || BrokerKeys::load_or_create(home.path(), crate::KT_KEY_NAME).unwrap();
+        let before = load();
+        let start = JournalHead::genesis(Scope::Deployment);
+        let after = |head: &JournalHead, key: u8| {
+            let key = rtk_proto::DedupKey([key; 32]);
+            JournalEntry::after(head, rtk_types::Generation(1), key, vec![key.0[0]]).unwrap()
+        };
+        let one = after(&start, 1);
+        let two = after(&one.head(), 2);
+        // One more is still to come, so the copy is not complete and needs no signed heads.
+        let end = after(&two.head(), 3).head();
+        let framed = |keys: &BrokerKeys, entry: &JournalEntry| {
+            let mut framed = Vec::new();
+            rtk_codec::write_bytes(&mut framed, &seal(keys, true, entry, None).unwrap());
+            framed
+        };
+        let pinned = before.verifying_key();
+        let mut replica = Replica::new(directory.path(), pinned, Known::default());
+        replica.pending.push_back((true, start, end));
+        replica.keep(&framed(&before, &one)).unwrap();
+
+        let cut = crate::cut::Cut::new(pinned, Vec::new());
+        let at = Timestamp::from_millis(1000);
+        let step = before.rotate(home.path(), None, None, &cut, at).unwrap();
+        let changed = load();
+        let file = home.path().join("server-keys.rce");
+        std::fs::write(&file, encode(&step).unwrap()).unwrap();
+        crate::partner_keys::install(directory.path(), [file]).unwrap();
+        let known = Known::read(directory.path()).unwrap();
+        // Also where the operator wrote the new key into the entry meanwhile.
+        for key in [pinned, changed.verifying_key()] {
+            let next = Replica::new(directory.path(), key, known.clone());
+            assert_eq!(next.file, replica.file);
+        }
+        let mut next = Replica::new(directory.path(), pinned, known.clone());
+        next.pending.push_back((true, one.head(), end));
+        next.keep(&framed(&changed, &two)).unwrap();
+        let db = database(&next.file).unwrap();
+        for (head, entry) in [(start, &one), (one.head(), &two)] {
+            let kept = lookup(&db, true, Scope::Deployment, entry.position()).unwrap();
+            assert_eq!(opened(&changed, true, head, end, &kept).unwrap().0, *entry);
+        }
+        assert!(known.log_leads(&before.transparency_key(), &changed.transparency_key()));
+        assert!(!known.log_leads(&changed.transparency_key(), &before.transparency_key()));
+    }
+
     #[test]
     fn sealed_entry_exposes_only_the_link_and_opens_only_for_the_origin() {
         let owner = BrokerKeys::from_seed(&[21; 32], crate::KT_KEY_NAME).unwrap();

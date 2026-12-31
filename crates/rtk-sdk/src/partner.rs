@@ -713,9 +713,7 @@ impl Endpoint {
     /// organizations can share a roster (§18.1). No new pin is learned here.
     pub async fn refresh_partner_lists(&self) -> Result<()> {
         use futures::{StreamExt, stream};
-        let partners = self
-            .run(|ctx| all(ctx.tx))
-            .await?;
+        let partners = self.run(|ctx| all(ctx.tx)).await?;
         if partners.len() < 2 {
             return Ok(());
         }

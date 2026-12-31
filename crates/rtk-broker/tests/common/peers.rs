@@ -402,6 +402,34 @@ impl FakePeer {
         receive_buffer: Option<u32>,
         fetch: bool,
     ) -> Option<Self> {
+        Self::greet_with(site, ca, cert, key, receive_buffer, fetch, Vec::new()).await
+    }
+
+    /// [`Self::greet`] and an ordinary link, showing `key_changes` in the hello.
+    pub async fn connect_changed(
+        site: &Site,
+        ca: &PeerCa,
+        cert: &PeerCert,
+        key: SigningKey,
+        key_changes: Vec<u8>,
+    ) -> Option<Self> {
+        let mut peer = Self::greet_with(site, ca, cert, key, None, false, key_changes).await?;
+        let positions = Default::default();
+        peer.send(&PeerMessage::AuthorityResume { positions }).await;
+        peer.send(&PeerMessage::AuthoritySynced).await;
+        peer.finish_sync().await?;
+        Some(peer)
+    }
+
+    async fn greet_with(
+        site: &Site,
+        ca: &PeerCa,
+        cert: &PeerCert,
+        key: SigningKey,
+        receive_buffer: Option<u32>,
+        fetch: bool,
+        key_changes: Vec<u8>,
+    ) -> Option<Self> {
         let tls = peer_tls(site, ca.root(), Some(cert), receive_buffer)
             .await
             .unwrap();
@@ -421,7 +449,7 @@ impl FakePeer {
             checkpoints: Default::default(),
             checkpoint_batches: 0,
         };
-        let hello = peer.hello(site.id(), exporter);
+        let hello = peer.hello_with(site.id(), exporter, key_changes);
         let hello = match hello {
             PeerMessage::Hello(signed) if fetch => PeerMessage::FetchJournals(signed),
             other => other,
@@ -505,6 +533,10 @@ impl FakePeer {
 
     /// This peer's signed hello to `to` over a connection with `exporter`.
     pub fn hello(&self, to: BrokerId, exporter: [u8; 32]) -> PeerMessage {
+        self.hello_with(to, exporter, Vec::new())
+    }
+
+    fn hello_with(&self, to: BrokerId, exporter: [u8; 32], key_changes: Vec<u8>) -> PeerMessage {
         PeerMessage::Hello(
             Signed::sign(
                 PeerHello {
@@ -512,7 +544,7 @@ impl FakePeer {
                     to,
                     exporter,
                     at: now(),
-                    key_changes: Vec::new(),
+                    key_changes,
                 },
                 &self.key,
             )

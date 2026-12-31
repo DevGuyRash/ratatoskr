@@ -243,8 +243,7 @@ impl PartnerKeys {
         read(&self.known.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Follow `news` from the keys that `peers` are known by now. It reaches the disk before it
-    /// counts. Whether it led to a key that is not in use yet.
+    /// Follow `news` from the keys that `peers` are known by now. Whether anything in it was new.
     pub(crate) fn follow(
         &self,
         news: &KeyNews,
@@ -287,26 +286,53 @@ impl PartnerKeys {
             }
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
+        self.keep(&mut known, |next| {
+            next.take(news, &servers, &logs, now, max_staleness)
+        })
+    }
+
+    /// Follow the home server of a conversation that this server was appointed to (§18.4), from
+    /// `pinned`, the newest key known here. A device brings the changes with its home's receipt.
+    /// The log's witnesses are those of this server's own organization, which is the home's.
+    pub(crate) fn follow_home(
+        &self,
+        news: &KeyNews,
+        pinned: &VerifyingKey,
+        (origin, witnesses): &(String, Option<rtk_kt::WitnessPolicy>),
+        now: rtk_types::Timestamp,
+        max_staleness: rtk_types::DurationMs,
+    ) -> BrokerResult<bool> {
+        let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
+        self.keep(&mut known, |next| {
+            if let Some(witnesses) = witnesses {
+                news.follow(pinned, origin, witnesses, now, max_staleness)?;
+            }
+            next.take(news, &[*pinned], &[], now, max_staleness)
+        })
+    }
+
+    /// Apply `take` to what is known. It reaches the disk before it counts.
+    fn keep(
+        &self,
+        known: &mut Known,
+        take: impl FnOnce(&mut Known) -> BrokerResult<bool>,
+    ) -> BrokerResult<bool> {
         let mut next = known.clone();
-        let any = next
-            .take(news, &servers, &logs, now, max_staleness)
-            .inspect_err(|error| {
-                note!(
-                    Warn,
-                    Step::Broker,
-                    "a partner server uses another key, and what it shows for the change does not prove it",
-                    outcome = rtk_types::HasOutcome::outcome(error)
-                );
-            })?;
+        let any = take(&mut next).inspect_err(|error| {
+            note!(
+                Warn,
+                Step::Broker,
+                "another server uses a new key, and what it shows for the change does not prove it",
+                outcome = rtk_types::HasOutcome::outcome(error)
+            );
+        })?;
         if any {
             next.write(&self.directory)?;
             *known = next;
             note!(
                 Info,
                 Step::Broker,
-                "followed a partner server to its new key, by a change that both keys signed",
-                servers = servers.len(),
-                logs = logs.len()
+                "followed another server to its new key, by a change that both keys signed"
             );
         }
         Ok(any)

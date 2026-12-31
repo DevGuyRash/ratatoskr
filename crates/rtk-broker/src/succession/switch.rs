@@ -520,12 +520,29 @@ pub(crate) fn listed<'a, P, J>(
     proof: Option<&'a Signed<fresh::HomeCheck>>,
     now: Timestamp,
 ) -> Option<&'a rtk_proto::endpoint_feeds::DirectoryDevice> {
-    // By the last key that this server's stores show for it.
-    let origin = shared
+    let proof = proof?;
+    // By the last key that this server's stores show for it, or that it followed the home to since.
+    let stored = shared
         .journals
         .former
         .newest(shared.audit.past.first()?.key);
-    proof?.verify(&origin).ok()?.listed(now)
+    let known = |key| shared.partner_keys.with(|known| known.newest(key));
+    let mut origin = known(stored);
+    if proof.verify(&origin).is_err() && !proof.statement.key_changes.is_empty() {
+        let news = crate::KeyNews::decode(&proof.statement.key_changes).ok()?;
+        shared
+            .partner_keys
+            .follow_home(
+                &news,
+                &origin,
+                &shared.log_pins,
+                now,
+                shared.bounds.kt_max_staleness(),
+            )
+            .ok()?;
+        origin = known(origin);
+    }
+    proof.verify(&origin).ok()?.listed(now)
 }
 
 /// PRD §§10.2–10.3, 18.4. The archive actor cannot settle work.

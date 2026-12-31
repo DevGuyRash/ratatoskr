@@ -88,6 +88,10 @@ pub(crate) struct Shared<P, J> {
     pub(crate) retention_retry_delay: Mutex<HashMap<SpaceId, DurationMs>>,
     pub(crate) retention_changed: tokio::sync::Notify,
     pub(crate) kt: Arc<crate::kt::KtLog>,
+    /// What this server followed of other servers' key changes.
+    pub(crate) partner_keys: Arc<crate::partner_keys::PartnerKeys>,
+    /// The origin of the organization's log, and its witnesses where this server has any.
+    pub(crate) log_pins: (String, Option<rtk_kt::WitnessPolicy>),
     pub(crate) publisher: Option<Arc<crate::witnessing::Publisher>>,
     pub(crate) operator: crate::operator::Publication,
     pub(crate) state_directory: std::path::PathBuf,

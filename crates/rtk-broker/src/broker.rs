@@ -667,6 +667,10 @@ where
         }
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
+        let log_pins = (
+            self.kt_origin.clone(),
+            self.witnessing.as_ref().map(|config| config.policy.clone()),
+        );
         let keys = Arc::new(self.keys);
         let audit_keys = keys.clone();
         let audit_now = self.clock.now();
@@ -728,14 +732,15 @@ where
             (routes, gateway, link_service)
         };
         let router = Arc::new(routes);
+        let partner_keys = Arc::new(crate::partner_keys::PartnerKeys::open(
+            &self.state_dir.join(crate::mirror::DIRECTORY),
+        )?);
         let federation = match self.federation {
             Some(settings) => {
                 let clock = self.clock.clone();
                 let sessions = sessions.clone();
                 let router = router.clone();
-                let followed = crate::partner_keys::PartnerKeys::open(
-                    &self.state_dir.join(crate::mirror::DIRECTORY),
-                )?;
+                let followed = partner_keys.clone();
                 let prepared = journals.compute().submit(move || {
                     crate::federation::Federation::new(
                         settings,
@@ -811,6 +816,8 @@ where
             retention_retry_delay: Default::default(),
             retention_changed: Default::default(),
             kt: Arc::new(kt),
+            partner_keys,
+            log_pins,
             publisher,
             mirror_directory: self.state_dir.join(crate::mirror::DIRECTORY),
             state_directory: self.state_dir,
