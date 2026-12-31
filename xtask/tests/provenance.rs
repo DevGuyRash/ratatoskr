@@ -83,7 +83,10 @@ fn source_scans_refuse_symlink_escape() {
     )
     .unwrap();
     std::os::unix::fs::symlink(outside.path(), root.path().join("crates/escape")).unwrap();
-    let metadata = inventory::Metadata { packages: vec![] };
+    let metadata = inventory::Metadata {
+        packages: vec![],
+        resolve: None,
+    };
     assert!(
         provenance::workspace(root.path(), &metadata)
             .unwrap_err()
