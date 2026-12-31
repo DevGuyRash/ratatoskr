@@ -512,6 +512,7 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
                 verification_handle: Some(hook),
                 key: None,
                 domain: "localhost".into(),
+                sender: None,
             }),
             approval: None,
             age_recipient: None,
