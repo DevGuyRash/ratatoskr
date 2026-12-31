@@ -400,7 +400,7 @@ pub(crate) fn with_space_mls_judged<T>(
     apply: impl FnOnce(&Ctx<'_>, &Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
     crate::succession::require_ready(ctx, space)?;
-    with_mls(ctx, apply)
+    with_mls_judged(ctx, apply)
 }
 
 /// Inspect public group state while startup comparison is pending. Callers must not encrypt,
@@ -409,10 +409,10 @@ pub(crate) fn with_mls_read<T>(
     ctx: &mut Ctx<'_>,
     apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
-    with_mls(ctx, |_, p, v| apply(p, v))
+    with_mls_judged(ctx, |_, p, v| apply(p, v))
 }
 
-fn with_mls<T>(
+fn with_mls_judged<T>(
     ctx: &mut Ctx<'_>,
     apply: impl FnOnce(&Ctx<'_>, &Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
@@ -427,7 +427,7 @@ fn with_mls<T>(
         verify_certificate: &check,
     };
     // A type without a size: nothing is allocated, and nothing leaks.
-    let lent = std::mem::replace(&mut ctx.rng, Box::leak(Box::new(rand_core::OsRng)));
+    let lent = std::mem::replace(&mut ctx.rng, Box::leak(Box::new(rtk_crypto::OsRng)));
     let result = apply(ctx, &Provider::new(&inner.crypto, &mut *lent, tx), &v);
     ctx.rng = lent;
     result

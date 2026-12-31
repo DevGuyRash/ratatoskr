@@ -569,6 +569,7 @@ pub(crate) fn may_remove(policy: &SpacePolicy, principal: PrincipalId, guest: Pr
 /// The admission rule for a device that came by a link, for its creator before it commits and for
 /// every member at `at`, the time the Add was sequenced (§13.8). `request` and `policy` are the
 /// ones of checks (a)–(f), which run here too.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check(
     ctx: &Ctx<'_>,
     committer: &rtk_identity::DeviceSet,
