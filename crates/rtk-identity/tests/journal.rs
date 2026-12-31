@@ -314,6 +314,7 @@ fn the_window_runs_from_the_sequencers_time_never_from_the_signers() {
         after.history.last().unwrap().sequenced_at,
         at(sequenced + 72 * HOUR)
     );
+    portable(&p, &set, &entries, sequenced + 73 * HOUR);
     // A journal entry sequenced after the replay's instant is not yet in effect.
     let early = p.replay(&set, &entries, &[], sequenced - 1);
     assert!(early.statements.is_empty());
@@ -402,6 +403,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
     let resolved = p.replay(&set, &entries, &[], 20 * HOUR + 72 * HOUR);
     assert_eq!(resolved.controller_set.as_ref(), Some(&reestablished));
     assert!(!resolved.contested());
+    portable(&p, &set, &entries, 93 * HOUR);
     // Once re-established, the set changes again in the ordinary way.
     let next = SignedControllerStatement::sign_ed25519(
         ControllerStatement {
@@ -3944,4 +3946,190 @@ fn device_lists_reject_the_former_larger_reserve() {
     assert!(DeviceLists::too_long(1024, 4096, 4096, 8192));
     assert!(DeviceLists::too_long(4096, 4096, 4096, 8193));
     assert!(DeviceLists::too_long(4097, 0, 0, 0));
+}
+
+/// An independent reader has the original enrollment and the pinned org, but no journal.
+fn standalone(
+    p: &Principal,
+    initial: &ControllerSet,
+    rotation: Signed<RecoveryKeyRotation>,
+) -> Result<DeviceSet, IdentityError> {
+    let credential = PrincipalCredential {
+        principal_id: p.id,
+        kind: PrincipalKind::Human,
+        org: p.org,
+        controller_set: Some(initial.clone()),
+        issued_at: at(1),
+        expiry: at(10_000 * HOUR),
+        handle: None,
+        reissued: false,
+        home_nonce: None,
+        enrollment_passkey: None,
+        external_roles: vec![],
+        recovery_receipts: vec![],
+    };
+    let mut set = p
+        .devices
+        .clone()
+        .with_enrolled_controllers(&credential)?
+        .with_history_root(&p.root);
+    let signature = p
+        .device
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation.statement)
+        .unwrap();
+    set.rotate_recovery_key(rotation, signature, &p.device.verifying_key())?;
+    Ok(set)
+}
+
+fn handover_request(p: &Principal, now: u64) -> CodeChangeRequest {
+    CodeChangeRequest {
+        principal: p.id,
+        device: DeviceId::from_bytes([43; 16]),
+        signer: p.recovery.verifying_key(),
+        not_before: at(now),
+    }
+}
+
+fn portable(p: &Principal, initial: &ControllerSet, entries: &[(u64, IdentityEvent)], now: u64) {
+    let mut log = entries.to_vec();
+    let set = p.replay(initial, entries, &[], now).controller_set.unwrap();
+    let status = ControllerStatus {
+        principal: p.id,
+        set,
+        deciding: None,
+        authority: p.certificate.clone(),
+        at: at(now),
+    };
+    log.push((
+        now,
+        IdentityEvent::Record(IdentityRecord::Posture {
+            principal: p.id,
+            status: Some(Box::new(Signed::sign(status, &p.authority).unwrap())),
+            declaration: vec![],
+        }),
+    ));
+    let current = p.replay(initial, &log, &[], now);
+    let next = RecoveryCode::generate(&mut SeededRng::from_u64(7791));
+    let change = ControllerHandover::propose(
+        &handover_request(p, now),
+        &current,
+        &next,
+        &p.controllers.iter().collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let independent = standalone(p, initial, change.clone()).unwrap();
+    assert_eq!(independent.recovery_key(), Some(next.verifying_key()));
+    // Both new signers cooperate. Neither can change the issuer's word.
+    let mut forged = change.statement;
+    forged
+        .controllers
+        .as_mut()
+        .unwrap()
+        .status
+        .as_mut()
+        .unwrap()
+        .statement
+        .deciding = Some(DeviceId::from_bytes([55; 16]));
+    let signature = next.sign(&forged).unwrap();
+    assert!(
+        standalone(
+            p,
+            initial,
+            Signed {
+                statement: forged,
+                signature
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_detached_controller_contributes_to_the_handover_only_with_its_grant() {
+    let p = Principal::new();
+    let initial = p.set(2);
+    let external = SigningKey::generate(&mut SeededRng::from_u64(7792), KeyClass::Controller);
+    let material = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let signers = [&p.controllers[0], &p.controllers[1]];
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: BindingRole::Controller,
+                key: material.clone(),
+                validity_start: at(1),
+                expiry: at(100 * HOUR),
+                status_sources: vec![],
+            }),
+        },
+        &signers,
+    )
+    .unwrap();
+    let change = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            signed_at: at(10),
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                change: ControllerSetChange::AddKey(material.clone()),
+                proposed_at: at(10),
+            },
+        },
+        &signers,
+    )
+    .unwrap();
+    let binding = bound(&p, &external);
+    let evidence = binding.attestation().evidence(None, None);
+    let mut state = p.replay(
+        &initial,
+        &[
+            (2, IdentityEvent::Statement(authorization.clone())),
+            (10, IdentityEvent::Statement(change)),
+        ],
+        &[],
+        20,
+    );
+    state.bindings.push(binding);
+    let next = RecoveryCode::generate(&mut SeededRng::from_u64(7793));
+    let (mut proof, bare) = ControllerHandover::prepare(
+        &handover_request(&p, 20),
+        &state,
+        &next,
+        &[&p.controllers[0]],
+    )
+    .unwrap();
+    let signature = external
+        .sign(CONTROLLER_HANDOVER, &(&proof.set, &bare))
+        .unwrap();
+    proof.signatures.push((
+        material.id().unwrap(),
+        ControllerSignature::Ed25519(signature),
+    ));
+    proof.grants.push(ControllerGrant {
+        authorization,
+        evidence,
+        status: None,
+    });
+    let change = proof.finish(bare, &next, &state).unwrap();
+    assert_eq!(
+        standalone(&p, &initial, change.clone())
+            .unwrap()
+            .recovery_key(),
+        Some(next.verifying_key())
+    );
+    let mut false_claim = change.statement;
+    false_claim.controllers.as_mut().unwrap().grants.clear();
+    let signature = next.sign(&false_claim).unwrap();
+    assert!(
+        standalone(
+            &p,
+            &initial,
+            Signed {
+                statement: false_claim,
+                signature
+            }
+        )
+        .is_err()
+    );
 }

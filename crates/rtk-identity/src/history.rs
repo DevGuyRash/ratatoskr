@@ -695,6 +695,7 @@ impl<'a> History<'a> {
         start.initial = initial.cloned();
         start.set.enrolled_controllers = initial.cloned();
         start.root = root.cloned();
+        start.set.history_root = root.cloned();
         // An objection can turn out to count only later, as where the entry that let its signer in
         // stands behind it. What was taken on without it in between counts for nothing then, so all of
         // it is taken again with the objection known.
@@ -935,8 +936,17 @@ impl<'a> History<'a> {
                 self.root.as_ref(),
                 now,
             );
+            let Ok(bindings) =
+                proof.bindings(self.set.principal(), initial_set, self.root.as_ref())
+            else {
+                return false;
+            };
+            let cx = crate::IdentityContext {
+                bindings: &bindings,
+                ..cx
+            };
             return crate::replay_identity(prefix, &cx, now)
-                .is_ok_and(|state| crate::ControllerHandover::current(&state, &proof.set));
+                .is_ok_and(|state| proof.effective(&rotation.statement, &state, now));
         }
         let DeviceSetChange::Removed { removal, signer } = change else {
             return true;

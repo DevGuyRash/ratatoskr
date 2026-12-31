@@ -815,7 +815,7 @@ fn handed_over(
 
 /// §4.11. The separate device makes the new code itself, so the requesting daemon
 /// cannot substitute a key for one the person just recorded.
-pub async fn change_by_controllers(state: &Path) -> Result<()> {
+pub async fn change_by_controllers(state: &Path, controllers: &[std::path::PathBuf]) -> Result<()> {
     let runtime = second_device::second_device(state).await?;
     let endpoint = runtime.endpoint();
     let mut input = DeviceInput::stdin();
@@ -838,14 +838,39 @@ pub async fn change_by_controllers(state: &Path) -> Result<()> {
         }
     }
     let next = fresh();
-    let change = rtk_identity::ControllerHandover::propose(
+    let code = signer(&next)?;
+    let (mut proof, bare) = rtk_identity::ControllerHandover::prepare(
         &request,
         &history,
-        &signer(&next)?,
+        &code,
         &signers.iter().collect::<Vec<_>>(),
     )
     .map_err(domain)?;
     crate::org_root::confirmed(&mut input, format!("Use your controllers to replace the recovery code of {} at the request of device {}. The previous code will no longer recover your identity. Keep it for old backups.", request.principal, request.device)).await?;
+    if !controllers.is_empty() {
+        let source = runtime.kt_reader().await?;
+        for path in controllers {
+            let agent = crate::external_signing::Agent::read(path)?;
+            let id = agent.key.id().map_err(domain)?;
+            if !proof.set.keys().contains(&agent.key)
+                || proof.signatures.iter().any(|(key, _)| *key == id)
+            {
+                return Err(Error::denied(
+                    "choose distinct controllers in the current set",
+                ));
+            }
+            let grant = endpoint
+                .handover_grant(id, Some(&source))
+                .await
+                .map_err(domain)?;
+            let signature = agent
+                .detached(rtk_identity::CONTROLLER_HANDOVER, &(&proof.set, &bare))
+                .await?;
+            proof.grants.push(grant);
+            proof.signatures.push((id, signature));
+        }
+    }
+    let change = proof.finish(bare, &code, &history).map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
     let backup = change
         .statement

@@ -225,6 +225,9 @@ enum RecoveryStep {
     ChangeByControllers {
         #[arg(long)]
         state_dir: PathBuf,
+        /// Local SSH, OpenPGP or PKCS#11 agent selection, once per external controller.
+        #[arg(long)]
+        controller: Vec<PathBuf>,
     },
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
@@ -1445,7 +1448,7 @@ fn execute(cli: Cli) -> Result<()> {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
                 RecoveryStep::Veto {signer,principal,digest} => rtkd_core::recovery::veto_with_signer(&signer,principal,&digest).await,
-                RecoveryStep::ChangeByControllers {state_dir} => rtkd_core::recovery::change_by_controllers(&state_dir).await,
+                RecoveryStep::ChangeByControllers {state_dir,controller} => rtkd_core::recovery::change_by_controllers(&state_dir,&controller).await,
                 RecoveryStep::Change {
                     sealed,
                     next_signer,

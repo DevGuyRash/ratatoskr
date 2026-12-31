@@ -622,10 +622,48 @@ pub const CONTROLLER_HANDOVER: StatementClass = StatementClass::new(
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerHandover {
+    /// A statement issued after journal replay covers a closed window,
+    /// a contested re-establishment or a replacement after recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Box<Signed<crate::ControllerStatus>>>,
+    /// Signed external controller grants used for this handover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<ControllerGrant>,
     /// Starting at the set in the credential, in version order.
     pub changes: Vec<rtk_proto::SignedControllerStatement>,
     pub set: rtk_proto::ControllerSet,
     pub signatures: Vec<(rtk_proto::ControllerKeyId, rtk_proto::ControllerSignature)>,
+}
+
+/// The two signatures on an external key and the controllers' grant (§4.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerGrant {
+    pub authorization: crate::SignedControllerStatement,
+    pub evidence: crate::BindingEvidence,
+    /// Absent when the enrolled set made the grant.
+    pub status: Option<Box<Signed<crate::ControllerStatus>>>,
+}
+
+impl ControllerGrant {
+    pub fn role(&self) -> Result<rtk_proto::CredentialRole, IdentityError> {
+        let crate::ControllerStatementBody::RoleBinding(binding) =
+            &self.authorization.statement.body
+        else {
+            return Err(IdentityError::PolicyDenied);
+        };
+        if binding.role != crate::BindingRole::Controller {
+            return Err(IdentityError::PolicyDenied);
+        }
+        Ok(rtk_proto::CredentialRole {
+            key: binding
+                .key
+                .id()
+                .map_err(|_| IdentityError::SignatureInvalid)?,
+            role: binding.role,
+            valid_from: binding.validity_start,
+            expires: binding.expiry,
+        })
+    }
 }
 
 impl ControllerHandover {
@@ -636,6 +674,17 @@ impl ControllerHandover {
         next: &RecoveryCode,
         controllers: &[&rtk_crypto::SigningKey],
     ) -> Result<Signed<crate::RecoveryKeyRotation>, IdentityError> {
+        let (proof, statement) = Self::prepare(request, state, next, controllers)?;
+        proof.finish(statement, next, state)
+    }
+
+    /// A local agent signs only (set, bare rotation) under CONTROLLER_HANDOVER.
+    pub fn prepare(
+        request: &CodeChangeRequest,
+        state: &crate::IdentityState,
+        next: &RecoveryCode,
+        controllers: &[&rtk_crypto::SigningKey],
+    ) -> Result<(Self, crate::RecoveryKeyRotation), IdentityError> {
         let set = state
             .controller_set
             .clone()
@@ -643,11 +692,15 @@ impl ControllerHandover {
         if !Self::current(state, &set) {
             return Err(IdentityError::PolicyDenied);
         }
+        let status = state.controller_status.clone().filter(|status| {
+            status.statement.set == set && state.history.first().is_some_and(|h| h.set != set)
+        });
         let changes = state
             .statements
             .iter()
             .filter(|r| {
-                matches!(r.state, crate::StatementState::Applied { .. })
+                status.is_none()
+                    && matches!(r.state, crate::StatementState::Applied { .. })
                     && matches!(
                         r.statement.statement.body,
                         rtk_proto::ControllerStatementBody::ControllerChange { .. }
@@ -655,7 +708,7 @@ impl ControllerHandover {
             })
             .map(|r| r.statement.clone())
             .collect();
-        let mut statement = crate::RecoveryKeyRotation {
+        let statement = crate::RecoveryKeyRotation {
             role: None,
             controllers: None,
             principal: request.principal,
@@ -675,13 +728,33 @@ impl ControllerHandover {
                 signatures.push((id, rtk_proto::ControllerSignature::Ed25519(signature)));
             }
         }
-        let proof = Self {
-            changes,
-            set,
-            signatures,
-        };
-        proof.threshold(&statement)?;
-        statement.controllers = Some(Box::new(proof));
+        Ok((
+            Self {
+                status,
+                grants: Vec::new(),
+                changes,
+                set,
+                signatures,
+            },
+            statement,
+        ))
+    }
+
+    /// Verify all contributions before signing possession of the fresh code.
+    pub fn finish(
+        self,
+        mut statement: crate::RecoveryKeyRotation,
+        next: &RecoveryCode,
+        state: &crate::IdentityState,
+    ) -> Result<Signed<crate::RecoveryKeyRotation>, IdentityError> {
+        if statement.new_key != next.verifying_key()
+            || statement.controllers.is_some()
+            || !Self::current(state, &self.set)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.threshold(&statement, &state.bindings, statement.rotated_at)?;
+        statement.controllers = Some(Box::new(self));
         Ok(Signed {
             signature: next.sign(&statement)?,
             statement,
@@ -700,19 +773,23 @@ impl ControllerHandover {
             })
     }
 
-    fn threshold(&self, statement: &crate::RecoveryKeyRotation) -> Result<(), IdentityError> {
-        let at = statement.rotated_at;
+    fn threshold(
+        &self,
+        statement: &crate::RecoveryKeyRotation,
+        bindings: &[crate::ExternalRoleBinding],
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
         let count = crate::controller::count_controller_proof(
             &self.set,
             statement.principal,
             CONTROLLER_HANDOVER,
             &(&self.set, statement),
             &self.signatures,
-            &[],
+            bindings,
             at,
             at.into(),
             at,
-            DurationMs::from_millis(0),
+            rtk_types::defaults::KT_MAX_STALENESS,
             None,
         )?;
         if count < usize::from(self.set.change_threshold()) {
@@ -721,13 +798,88 @@ impl ControllerHandover {
         Ok(())
     }
 
+    pub(crate) fn bindings(
+        &self,
+        owner: PrincipalId,
+        enrolled: &crate::ControllerSet,
+        root: Option<&crate::OrgRoot>,
+    ) -> Result<Vec<crate::ExternalRoleBinding>, IdentityError> {
+        if self.grants.len() > self.set.keys().len() {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.grants
+            .iter()
+            .map(|grant| {
+                let role = grant.role()?;
+                if grant.authorization.statement.principal != owner
+                    || !self.signatures.iter().any(|(id, _)| *id == role.key)
+                {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                let set = match &grant.status {
+                    None => enrolled,
+                    Some(status) => {
+                        &crate::ControllerStatus::verify(
+                            status,
+                            owner,
+                            root.ok_or(IdentityError::PolicyInputStale)?,
+                            grant.authorization.statement.signed_at,
+                        )?
+                        .set
+                    }
+                };
+                crate::RecoveryRoleUse::verified_grant(
+                    &grant.authorization,
+                    &grant.evidence,
+                    set,
+                    crate::BindingRole::Controller,
+                )
+            })
+            .collect()
+    }
+
+    /// Evaluate the grant at receipt time, also after an earlier revocation.
+    pub(crate) fn effective(
+        &self,
+        rotation: &crate::RecoveryKeyRotation,
+        state: &crate::IdentityState,
+        at: Timestamp,
+    ) -> bool {
+        let mut bare = rotation.clone();
+        bare.controllers = None;
+        Self::current(state, &self.set)
+            && self.grants.iter().all(|grant| {
+                state.statements.iter().any(|record| {
+                    record.statement == grant.authorization
+                        && matches!(record.state, crate::StatementState::Applied { .. })
+                })
+            })
+            && self.threshold(&bare, &state.bindings, at).is_ok()
+    }
+
     pub(crate) fn verify(
         &self,
         rotation: &crate::RecoveryKeyRotation,
         enrolled: &rtk_proto::ControllerSet,
+        root: Option<&crate::OrgRoot>,
         devices: &[VerifyingKey],
     ) -> Result<(), IdentityError> {
-        let mut set = enrolled.clone();
+        let bindings = self.bindings(rotation.principal, enrolled, root)?;
+        let mut set = if let Some(status) = &self.status {
+            if !self.changes.is_empty() {
+                return Err(IdentityError::PolicyDenied);
+            }
+            crate::ControllerStatus::verify(
+                status,
+                rotation.principal,
+                root.ok_or(IdentityError::PolicyInputStale)?,
+                rotation.rotated_at,
+            )?
+            .set
+            .clone()
+        } else {
+            enrolled.clone()
+        };
         for signed in &self.changes {
             let at = signed.statement.signed_at;
             let rtk_proto::ControllerStatementBody::ControllerChange {
@@ -761,6 +913,6 @@ impl ControllerHandover {
         }
         let mut bare = rotation.clone();
         bare.controllers = None;
-        self.threshold(&bare)
+        self.threshold(&bare, &bindings, rotation.rotated_at)
     }
 }

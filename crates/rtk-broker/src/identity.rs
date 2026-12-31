@@ -1399,6 +1399,32 @@ where
         Ok(Some(rtk_identity::IdentityEvent::Record(record))) => Some(record),
         _ => None,
     };
+    if let Some(rtk_identity::IdentityRecord::DeviceSet(
+        rtk_identity::DeviceSetChange::RecoveryRotated { rotation, .. },
+    )) = &record
+        && let Some(proof) = &rotation.statement.controllers
+        && !proof.grants.is_empty()
+    {
+        let entry = crate::kt::held(shared, principal)
+            .await?
+            .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
+        let now = shared.now();
+        if entry.controller_set.as_ref() != Some(&proof.set)
+            || proof.grants.iter().any(|grant| {
+                !grant.role().is_ok_and(|role| {
+                    role.valid_from <= now && now < role.expires && entry.holds_role(&role)
+                })
+            })
+        {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "handover lacks a current controller grant",
+                principal
+            );
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+    }
     // Whom the code admitted comes in with its announcement alone.
     if let Some(rtk_identity::IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::Admitted {
         certificate,

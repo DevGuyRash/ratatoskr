@@ -629,6 +629,7 @@ impl PrincipalFacts {
         if first.proof != rtk_identity::DeviceProof::Enrollment {
             return Err(Outcome::NotAdmitted.into());
         }
+        let history_root = root.as_ref().ok().cloned();
         // A set its own first device began needs no org's root.
         let mut set = if matches!(
             first.certificate.statement.admitted_by,
@@ -672,6 +673,9 @@ impl PrincipalFacts {
             DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?
         };
         set = set.with_enrolled_controllers(&self.credential.statement)?;
+        if let Some(root) = history_root {
+            set = set.with_history_root(&root);
+        }
         let positions = (self.recovery_changes.iter().map(|r| r.after_certificates))
             .chain(self.rotations.iter().map(|r| r.after_certificates));
         if positions

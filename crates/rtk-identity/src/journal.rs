@@ -1033,6 +1033,8 @@ pub struct BindingRevocationRecord {
 /// The principal's identity state at one instant, derived from its journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityState {
+    /// The issuer's latest independently verifiable statement of the set in force.
+    pub controller_status: Option<Box<Signed<crate::ControllerStatus>>>,
     /// Verified bindings used by this replay, including their revocations.
     pub bindings: Vec<ExternalRoleBinding>,
     /// The controller set in force; `None` for a principal whose credential carries none (§4.1
@@ -2499,7 +2501,22 @@ fn replay(
         replay.through = entry.position;
     }
     replay.mature(now)?;
+    let controller_status = ordered.iter().rev().find_map(|entry| {
+        let IdentityEvent::Record(IdentityRecord::Posture {
+            status: Some(status),
+            ..
+        }) = &entry.event
+        else {
+            return None;
+        };
+        if status.statement.set != replay.set || entry.position > read.position {
+            return None;
+        }
+        crate::ControllerStatus::verify(status, cx.owner, cx.root?, entry.sequenced_at).ok()?;
+        Some(status.clone())
+    });
     let state = IdentityState {
+        controller_status,
         bindings: replay.bindings,
         controller_set: Some(replay.set),
         history: replay.history,

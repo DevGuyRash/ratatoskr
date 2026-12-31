@@ -315,6 +315,7 @@ pub struct DeviceSet {
     /// Lifetime ownership, including historical rotations learned after removal.
     keys: HashMap<VerifyingKey, DeviceId>,
     pub(crate) codes: crate::history::CodeHistory,
+    pub(crate) history_root: Option<crate::OrgRoot>,
     pub(crate) enrolled_controllers: Option<rtk_proto::ControllerSet>,
     pub(crate) recovery_receipts: Vec<[u8; 32]>,
     pub(crate) certified_roles: Vec<rtk_proto::CredentialRole>,
@@ -455,6 +456,7 @@ impl DeviceSet {
             devices: BTreeMap::new(),
             keys: HashMap::new(),
             codes: crate::history::CodeHistory::new(recovery_key),
+            history_root: None,
             enrolled_controllers: None,
             recovery_receipts: Vec::new(),
             certified_roles: Vec::new(),
@@ -1104,6 +1106,13 @@ impl DeviceSet {
         Ok(self)
     }
 
+    /// A standalone chain uses the same pinned org root as a journal reader
+    /// to authenticate a settled controller set (§4.6).
+    pub fn with_history_root(mut self, root: &crate::OrgRoot) -> Self {
+        self.history_root = Some(root.clone());
+        self
+    }
+
     /// Require an active device and either the predecessor or the controller change threshold.
     pub fn rotate_recovery_key(
         &mut self,
@@ -1149,6 +1158,7 @@ impl DeviceSet {
             proof.verify(
                 rotation,
                 enrolled,
+                self.history_root.as_ref(),
                 &self.active_device_keys().collect::<Vec<_>>(),
             )?;
             crate::known::verify(&signed, &rotation.new_key)?;

@@ -342,11 +342,11 @@ Read `handle_changes` in `rtk space get SPACE` or `rtk space list` for changes o
 
 ### Allowing a device to return by itself
 
-Use `rtk space create --name NAME --external-rejoin` to allow the same verified device to replace its leaf after a restore. The device stores a signed copy of the public group information at each epoch. The restored device discards its old MLS secrets and makes an external commit using a fresh leaf. The space must still be at that epoch and the certificate and key must still hold. With the default policy a member with invite rights has to readmit the device.
+Use `rtk space create --name NAME --external-rejoin` to allow the same verified device to replace its leaf after a restore. The device stores a signed copy of the public group information at each epoch. The restored device discards its old MLS secrets and makes an external commit using a fresh leaf. After a missed epoch it asks the sequencer for the signed public tree a known member published. It checks the member, certificates, roster and group policy before replacing its own leaf. If no member has published the current tree yet, the device waits. With the default policy a member with invite rights has to readmit the device.
 
 ### Replacing a lost written code
 
-Run `rtk enroll --change-code` on a remaining device. Take the request to the separate device that holds the controller keys and run `rtkd recovery change-by-controllers --state-dir DEVICE`. Check the principal and requesting device before approving. Write down the fresh code and return the handover to the requesting device as for an ordinary code change. This requires the controller change threshold and a verifiable path from enrollment. Keep any old code needed to open older backups until those backups have been replaced.
+Run `rtk enroll --change-code` on a remaining device. Take the request to the separate device that holds the controller keys and run `rtkd recovery change-by-controllers --state-dir DEVICE`. Check the principal and requesting device before approving. Write down the fresh code and return the handover to the requesting device as for an ordinary code change. This requires the controller change threshold. For each external controller, add `--controller SELECTION` with its local SSH, OpenPGP or PKCS#11 signing agent selection. The device checks the grant against the home log. After an objection window or re-identification, wait for the identity authority to publish its signed statement of the settled set. Keep any old code needed to open older backups until those backups have been replaced.
 
 ### Linking names across organizations
 

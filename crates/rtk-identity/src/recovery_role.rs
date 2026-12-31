@@ -102,11 +102,20 @@ impl RecoveryRoleUse {
         evidence: &BindingEvidence,
         set: &ControllerSet,
     ) -> Result<ExternalRoleBinding, IdentityError> {
+        Self::verified_grant(signed, evidence, set, BindingRole::RecoverySigner)
+    }
+
+    pub(crate) fn verified_grant(
+        signed: &SignedControllerStatement,
+        evidence: &BindingEvidence,
+        set: &ControllerSet,
+        expected: BindingRole,
+    ) -> Result<ExternalRoleBinding, IdentityError> {
         let principal = signed.statement.principal;
         let ControllerStatementBody::RoleBinding(role) = &signed.statement.body else {
             return Err(IdentityError::PolicyDenied);
         };
-        if role.role != BindingRole::RecoverySigner {
+        if role.role != expected {
             return Err(IdentityError::PolicyDenied);
         }
         let key = &role.key;
@@ -145,6 +154,23 @@ impl RecoveryRoleUse {
                     &[],
                     signed,
                     key,
+                    issued,
+                    Some(issued.into()),
+                    issued,
+                    max,
+                    evidence.external_key_expiry,
+                    None,
+                )?
+            }
+            KeyMaterial::Ssh(_) if expected == BindingRole::Controller => {
+                ExternalRoleBinding::new_verified_external(
+                    principal,
+                    role.role,
+                    attestation,
+                    set,
+                    &[],
+                    signed,
+                    None,
                     issued,
                     Some(issued.into()),
                     issued,

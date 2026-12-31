@@ -1641,6 +1641,7 @@ fn replay(
     // its device-set changes are what its journal decides, by the recovery evaluator alone.
     let Some(initial) = facts.credential.statement.controller_set.as_ref() else {
         return Ok(IdentityState {
+            controller_status: None,
             bindings: Vec::new(),
             controller_set: None,
             history: Vec::new(),
