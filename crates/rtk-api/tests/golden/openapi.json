@@ -6295,6 +6295,13 @@
             ],
             "description": "What the endpoint's broker client stopped at because it could not handle it. Absent while\nnothing is held."
           },
+          "identity_alerts": {
+            "description": "What the key log says of an identity of this installation and no device here did, or two\nversions of that log which cannot both be true (PRD §7.6, §20). `device.alerts` lists the\nsame. Absent while there is nothing.",
+            "items": {
+              "$ref": "#/components/schemas/IdentityWarning"
+            },
+            "type": "array"
+          },
           "mirror_waits": {
             "items": {
               "$ref": "#/components/schemas/MirrorWait"
@@ -6363,6 +6370,13 @@
           },
           "secrets_unavailable": {
             "description": "Why the custodian cannot serve secrets while messaging continues.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_restricted": {
+            "description": "What this device's server refuses since it was restored or lost part of its journals, and\nwho ends that (PRD §19). Absent while it serves everything, as far as it was last heard.",
             "type": [
               "string",
               "null"
@@ -8890,6 +8904,11 @@
             "const": "recovery-objection",
             "description": "The time in which a device that was there before can object to a recovery of the principal\nwith its recovery code (PRD §4.6).",
             "type": "string"
+          },
+          {
+            "const": "statement-objection",
+            "description": "The time in which a device can object to a signed decision that waits: a change of who\ndecides for the principal, another key's role, or a secret to be shown (PRD §12.9).",
+            "type": "string"
           }
         ]
       },
@@ -11171,6 +11190,33 @@
         },
         "required": [
           "proposal"
+        ],
+        "type": "object"
+      },
+      "IdentityWarning": {
+        "description": "A sign that somebody else acts for the identity `principal`, or that the key log lies.",
+        "properties": {
+          "alert": {
+            "description": "The name `device.accept-alerts` approves it by.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What was found.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "remedy": {
+            "description": "Who can do what, in words for a person.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal",
+          "alert",
+          "description",
+          "remedy"
         ],
         "type": "object"
       },

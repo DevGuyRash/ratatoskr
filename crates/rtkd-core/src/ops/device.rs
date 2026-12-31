@@ -157,35 +157,7 @@ pub(super) async fn dispatch(
                         rtk_sdk::MonitorState::Contradicted => SelfMonitorState::Contradicted,
                     },
                     at: status.at,
-                    alerts: status
-                        .alerts
-                        .iter()
-                        .map(|alert| {
-                            Ok(rtk_api::dto::IdentityAlert {
-                                id: rtk_sdk::alert_id(alert).map_err(domain)?,
-                                device: match alert {
-                                    rtk_kt::MonitorAlert::UnexpectedDevice(device) => {
-                                        Some(device.device)
-                                    }
-                                    _ => None,
-                                },
-                                description: rtk_sdk::describe_alert(alert),
-                            })
-                        })
-                        .chain(
-                            status
-                                .forks
-                                .iter()
-                                .filter(|fork| fork.selected.is_none())
-                                .map(|fork| {
-                                    Ok(rtk_api::dto::IdentityAlert {
-                                        id: fork.id().map_err(domain)?,
-                                        device: None,
-                                        description: fork.description(),
-                                    })
-                                }),
-                        )
-                        .collect::<Result<_>>()?,
+                    alerts: alerts(&status)?,
                 },
             )
         }
@@ -228,6 +200,34 @@ pub(super) async fn dispatch(
         }
         _ => Err(Error::malformed("device operation mismatch")),
     }
+}
+
+/// What monitoring found under this principal's name and nobody here did or accepted.
+pub(super) fn alerts(
+    status: &rtk_sdk::TransparencyStatus,
+) -> Result<Vec<rtk_api::dto::IdentityAlert>> {
+    let found = status.alerts.iter().map(|alert| {
+        Ok(rtk_api::dto::IdentityAlert {
+            id: rtk_sdk::alert_id(alert).map_err(domain)?,
+            device: match alert {
+                rtk_kt::MonitorAlert::UnexpectedDevice(device) => Some(device.device),
+                _ => None,
+            },
+            description: rtk_sdk::describe_alert(alert),
+        })
+    });
+    let forks = status
+        .forks
+        .iter()
+        .filter(|fork| fork.selected.is_none())
+        .map(|fork| {
+            Ok(rtk_api::dto::IdentityAlert {
+                id: fork.id().map_err(domain)?,
+                device: None,
+                description: fork.description(),
+            })
+        });
+    found.chain(forks).collect()
 }
 
 fn view(

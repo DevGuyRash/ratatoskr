@@ -223,7 +223,9 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     }
     #[cfg(unix)]
     if let Ok(volume) = nix::sys::statvfs::statvfs(&layout.broker()) {
-        // What an ordinary account may still use: a file system keeps a rest for root.
+        // What an ordinary account may still use: a file system keeps a rest for root. macOS
+        // counts in 32 bits.
+        #[allow(clippy::unnecessary_cast)]
         let free =
             (volume.blocks_available() as u64).saturating_mul(volume.fragment_size() as u64) >> 20;
         found(

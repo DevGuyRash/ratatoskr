@@ -341,6 +341,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         .map(|(by, ahead)| rtk_api::dto::ClockDifference { by, ahead });
     let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
     let (mut foreign_codes, mut accepted_codes) = (Vec::new(), Vec::new());
+    let mut identity_alerts = Vec::new();
     let mut stopped: Vec<rtk_api::dto::StoppedSpace> = Vec::new();
     for agent in context
         .endpoint
@@ -373,14 +374,31 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             });
         }
         let watched = agent.endpoint().transparency_status().await;
-        for alert in watched.map_err(domain)?.alerts {
+        let watched = watched.map_err(domain)?;
+        let mut codes = Vec::new();
+        for alert in &watched.alerts {
             if matches!(alert, rtk_kt::MonitorAlert::UnexpectedRecoveryKey { .. }) {
+                let id = rtk_sdk::alert_id(alert).map_err(domain)?;
+                codes.push(id.clone());
                 foreign_codes.push(rtk_api::dto::ForeignRecoveryCode {
                     principal: agent.principal(),
-                    alert: rtk_sdk::alert_id(&alert).map_err(domain)?,
-                    description: rtk_sdk::describe_alert(&alert),
+                    alert: id,
+                    description: rtk_sdk::describe_alert(alert),
                 });
             }
+        }
+        for alert in super::device::alerts(&watched)? {
+            if codes.contains(&alert.id) {
+                continue;
+            }
+            let forked =
+                (watched.forks.iter()).any(|fork| fork.id().is_ok_and(|id| id == alert.id));
+            identity_alerts.push(rtk_api::dto::IdentityWarning {
+                principal: agent.principal(),
+                remedy: if forked { FORKED_LOG } else { NOT_DONE_HERE }.into(),
+                alert: alert.id,
+                description: alert.description,
+            });
         }
     }
     let mut org_roots = Vec::new();
@@ -462,6 +480,14 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 || context.agents.disclosure_retirement_overdue().await,
             running,
             secrets_unavailable,
+            server_restricted: match &context.endpoint {
+                Some(runtime) => runtime
+                    .endpoint()
+                    .server_restriction()
+                    .await
+                    .map_err(domain)?,
+                None => None,
+            },
             classes: context.current_classes().await,
             held,
             expiring,
@@ -476,9 +502,13 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             custodian_partners_refused,
             foreign_codes,
             accepted_codes,
+            identity_alerts,
         },
     )
 }
+
+const NOT_DONE_HERE: &str = "If you did it on another device of yours, accept it with `rtk device accept-alerts`. If you did not, somebody else acts in your name, or the server or the organization's authority says so falsely: accept nothing, remove a device you do not know with `rtk device revoke` from another one of yours, and tell whoever runs the organization, outside this server.";
+const FORKED_LOG: &str = "Whoever runs the log showed two histories. Tell the members and whoever runs the organization, outside this server, and compare the roots. Until independent witnesses settle it, nobody new is admitted here.";
 
 /// How long the status tells of a removal after this device learned of it.
 const REMOVAL_TOLD: rtk_types::DurationMs = rtk_types::DurationMs::from_days(7);

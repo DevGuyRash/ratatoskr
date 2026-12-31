@@ -616,6 +616,8 @@ Restore the primary with its messages and encrypted file registers together. Res
 
 Run `rtk daemon status` and read `device_checkpoint`. Compare `local` with `broker` (the last startup comparison) and `member` (the highest signed count returned by another reader). A missing count means no evidence. Each reader saves a signed count for its peers and returns it through the server. The daemon checks cached replies at startup and keeps asking while connected. If nobody saw the newer count or the server withholds replies, two matching backups can still conceal a loss.
 
+If `server_restricted` is there, the server was restored or lost part of its journals and refuses what that sentence names, until its operator [restores or resumes it](#come-back-after-the-disk-is-lost) or [accepts the loss](#back-up). Members’ devices hear this from the server once a minute.
+
 When `regressed` is true, the server has lost device history. Work with outside effects stops. Check with the server operator before accepting the loss. Read `rtk space recovery --args '{"space":"SPACE"}'`, then use `rtk space recover --args '{"step":"acknowledge-regression"}'` and review the proposal with `rtk confirm`. Reconnect with `rtk up`.
 
 ### Back up
