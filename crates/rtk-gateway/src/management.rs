@@ -341,7 +341,7 @@ async fn closed_authors(
         return Ok(None);
     }
     let explanation = match gateway.endpoint.require_mechanism("consent.manifest").await {
-        Err(error) if matches!(error.outcome(), Outcome::CapabilityWithdrawn { .. }) => 
+        Err(error) if matches!(error.outcome(), Outcome::CapabilityWithdrawn { .. }) =>
             "Consent publication has been withdrawn. Delegates get `not-found`. Ask members to read the space in their native client until a release restores this capability.".to_owned(),
         Err(error) => return Err(error.into()),
         Ok(()) => format!(
