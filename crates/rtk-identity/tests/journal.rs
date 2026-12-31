@@ -1122,6 +1122,7 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
     let (second, second_key) = second_device(&p, &mut devices);
     let removal = Signed::sign(
         DeviceSetRemoval {
+            ground: None,
             principal: p.id,
             device: second,
             removed_at: at(11 * HOUR),
@@ -1318,6 +1319,7 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
     let removal = |removed_at: u64| {
         Signed::sign(
             DeviceSetRemoval {
+                ground: None,
                 principal: p.id,
                 device: second,
                 removed_at: at(removed_at),
@@ -1783,6 +1785,7 @@ fn a_journaled_binding_revocation_takes_effect_only_with_its_proof_at_its_positi
     );
     let removal = Signed::sign(
         DeviceSetRemoval {
+            ground: None,
             principal: p.id,
             device: second,
             removed_at: at(4 * HOUR),
@@ -2689,6 +2692,7 @@ fn whoever_was_there_before_a_recovery_may_object_to_it() {
         .unwrap();
     let removal = Signed::sign(
         DeviceSetRemoval {
+            ground: None,
             principal: p.id,
             device: first,
             removed_at: at(11 * HOUR),
@@ -2782,6 +2786,7 @@ fn whoever_was_there_before_a_recovery_may_object_to_it() {
         )
         .unwrap();
     let removal = DeviceSetRemoval {
+        ground: None,
         principal: p.id,
         device: first,
         removed_at: at(5 * HOUR),
@@ -2850,6 +2855,7 @@ fn a_recovery_brings_no_controllers_without_every_condition() {
 
     let removal = Signed::sign(
         DeviceSetRemoval {
+            ground: None,
             principal: p.id,
             device: new.device,
             removed_at: at(12 * HOUR),
@@ -3158,6 +3164,7 @@ impl Contested {
 
     fn removal(&self, device: DeviceId, signer: &SigningKey) -> Signed<DeviceSetRemoval> {
         let removal = DeviceSetRemoval {
+            ground: None,
             principal: self.p.id,
             device,
             removed_at: at(30 * HOUR + 1),
@@ -3648,6 +3655,7 @@ fn an_entry_dated_a_year_ahead_moves_no_window_to_object() {
         // The recovered device removes the first one: that stands where nobody objected.
         let objected = (last, object(&p, digest, &p.device));
         let removal = DeviceSetRemoval {
+            ground: None,
             principal: p.id,
             device: first,
             removed_at: at(83 * HOUR),
@@ -3826,6 +3834,7 @@ fn order_review_early_removal_keeps_its_decision_position() {
         }
     };
     let removal = DeviceSetRemoval {
+        ground: None,
         principal: p.id,
         device: phone,
         removed_at: at(4),

@@ -8,6 +8,7 @@ fn recovery_code_refuses_device_and_controller_statement_classes() {
     let principal = PrincipalId::from_bytes([40; 16]);
     let device = DeviceId::from_bytes([41; 16]);
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device,
         removed_at: Timestamp::from_millis(1),
@@ -193,6 +194,7 @@ fn recovery_rotation_requires_both_current_signers_and_refuses_replay_and_reuse(
     set.remove(
         Signed::sign(
             DeviceSetRemoval {
+                ground: None,
                 principal,
                 device,
                 removed_at: Timestamp::from_millis(21),

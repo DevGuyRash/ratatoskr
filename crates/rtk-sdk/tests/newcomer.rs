@@ -1929,6 +1929,7 @@ async fn what_a_revoked_device_issued_counts_nowhere_it_is_known_to_be_revoked()
     let key = device_key(&t.bob);
     let removal = Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: t.bob.principal,
             device: t.bob.device,
             removed_at: t.pki.now(),
@@ -5070,6 +5071,7 @@ async fn catch_up(seed: u64, removed: bool, named: bool) {
         let removal = rtk_identity::DeviceSetChange::Removed {
             removal: Signed::sign(
                 rtk_identity::DeviceSetRemoval {
+                    ground: None,
                     principal: t.bob.principal,
                     device: t.bob.device,
                     removed_at: signed_at,
@@ -6515,6 +6517,7 @@ async fn a_stale_bundle_shows_why_a_device_was_taken_out() {
     let after = t.info_cursor(&agent).await;
     let key = device_key(&carol);
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: carol.principal,
         device: carol.device,
         removed_at: t.pki.now(),

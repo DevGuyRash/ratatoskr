@@ -216,7 +216,10 @@ where
                 principal: removal.statement.principal,
                 device: removal.statement.device,
             };
-            if target != submit.target || removal.verify(&caller.key).is_err() {
+            if target != submit.target
+                || removal.statement.ground != ground
+                || removal.verify(&caller.key).is_err()
+            {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceSet(
@@ -355,33 +358,8 @@ where
             Some(RemovalGround::RecoveryCode) => {
                 recoveries.through(caller).is_none() && recoveries.settled.contains(&device)
             }
-            Some(RemovalGround::Confirmed {
-                confirmation,
-                expiry,
-            }) => {
-                let said = &confirmation.statement;
-                let shown = rtk_proto::rendered_digest(
-                    &rtk_proto::Proposal {
-                        id: said.proposal,
-                        class: said.class,
-                        principal,
-                        decision: Vec::new(),
-                        created_at: said.confirmed_at,
-                        expiry: *expiry,
-                    },
-                    &rtk_identity::render_device_removal(principal, device, *expiry),
-                );
-                let now = clock.now();
-                now < *expiry
-                    && said.confirmed_at < *expiry
-                    && !said.confirmed_at.is_ahead_of(now)
-                    && *expiry <= said.confirmed_at.saturating_add(DurationMs::from_days(1))
-                    && said.class == rtk_proto::CeremonyClass::DeviceLinking
-                    && said.device == device
-                    && said.decision == rtk_proto::CeremonyDecision::Confirm
-                    && said.channel == rtk_proto::CeremonyChannel::SeparateDevice
-                    && shown.is_ok_and(|shown| shown == said.rendered)
-                    && confirmation.verify(&certificate.device_key).is_ok()
+            Some(ground @ RemovalGround::Confirmed { .. }) => {
+                ground.confirms(principal, device, &certificate.device_key, clock.now())
             }
         };
         if decided {

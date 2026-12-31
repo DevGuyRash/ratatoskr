@@ -99,6 +99,7 @@ mod tests {
         let key = |seed| SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Device);
         let (mine, other) = (key(1), key(2));
         let removal = DeviceSetRemoval {
+            ground: None,
             principal: PrincipalId::from_bytes([1; 16]),
             device: DeviceId::from_bytes([2; 16]),
             removed_at: Timestamp::from_millis(3),

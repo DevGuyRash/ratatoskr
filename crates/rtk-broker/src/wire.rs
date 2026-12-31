@@ -933,23 +933,7 @@ pub struct DecidedRemoval {
     pub removal: Option<Signed<rtk_identity::DeviceSetRemoval>>,
 }
 
-/// Who decided that a device is removed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemovalGround {
-    /// Its person, on that device itself.
-    Confirmed {
-        confirmation: Box<Signed<rtk_proto::CeremonyConfirmation>>,
-        /// Included in the text the device signed.
-        expiry: Timestamp,
-    },
-    /// The administrator of an installed service, on the word of that service: the device whose
-    /// statement of itself is the first in the principal's identity journal.
-    Administrator,
-    /// A device that no recovery brought, together with the recovery code: the settlement that says
-    /// so is in the principal's identity journal (§4.6).
-    RecoveryCode,
-}
+pub use rtk_identity::RemovalGround;
 
 pub use rtk_identity::PrincipalStatus;
 

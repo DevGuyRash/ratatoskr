@@ -236,6 +236,15 @@ fn removal_of(
         );
         return Ok(None);
     }
+    if removed && !decision_read(ctx, facts, &removal.removal)? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "deciding device removal lacks journaled authorization",
+            device
+        );
+        return Ok(None);
+    }
     Ok(removed.then_some(removal.removal.statement.removed_at))
 }
 
@@ -503,6 +512,56 @@ fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
         return Ok(false);
     };
     read_removal(ctx, &held.removal)
+}
+
+/// A history carried as evidence can contain a device signature which the journal rejected.
+/// Require the precise decision in the replayed prefix whenever the target has claimed custody.
+fn decision_read(
+    ctx: &Ctx<'_>,
+    facts: &crate::PrincipalFacts,
+    removal: &Signed<rtk_identity::DeviceSetRemoval>,
+) -> Result<bool> {
+    let Some(initial) = facts.credential.statement.controller_set.as_ref() else {
+        return Ok(true);
+    };
+    let principal = removal.statement.principal;
+    let device = removal.statement.device;
+    let mut entries =
+        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
+    if !entries.iter().any(|entry| match &entry.event {
+        IdentityEvent::Record(IdentityRecord::DeviceStanding(s)) => {
+            s.statement.device == device && !s.statement.controllers.is_empty()
+        }
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            controllers: Some(c),
+            ..
+        }) => c.standing.statement.device == device,
+        _ => false,
+    }) {
+        return Ok(true);
+    }
+    let through = crate::identity_journal::read_through(ctx, principal)?;
+    entries.retain(|entry| entry.position <= through);
+    let first = facts.chain.first().ok_or(rtk_types::Outcome::NotAdmitted)?;
+    let root = crate::trust::root(ctx, facts.credential.statement.org)?;
+    let index = rtk_identity::JournalIndex::of(&entries);
+    let history = rtk_identity::history::History::listed(
+        &first.certificate,
+        facts.recovery_key,
+        ctx.now,
+        &index,
+    )?
+    .follow(
+        &entries,
+        &mut rtk_identity::ContestedDevices::default(),
+        Some(initial),
+        Some(&root),
+    )?;
+    Ok(history
+        .facts
+        .removals
+        .iter()
+        .any(|held| &held.removal == removal))
 }
 
 fn read_removal(ctx: &Ctx<'_>, expected: &Signed<rtk_identity::DeviceSetRemoval>) -> Result<bool> {

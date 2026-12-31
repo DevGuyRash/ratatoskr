@@ -75,7 +75,7 @@ pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
     DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
     JournalPoint, Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryBinding, RecoveryKeyRotation,
-    verify_custodian_key_certificate, verify_principal_credential,
+    RemovalGround, verify_custodian_key_certificate, verify_principal_credential,
 };
 pub use enrollment::{
     DEVICE_LINK_OFFER, DeviceAdmissionProof, DeviceLinkRequest, DeviceProof, ENROLLMENT_PROOF,

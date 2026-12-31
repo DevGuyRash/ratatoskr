@@ -599,6 +599,7 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
         after_certificates: 3,
         removal: rtk_proto::Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: frank.principal,
                 device: removed,
                 removed_at: pki.now(),

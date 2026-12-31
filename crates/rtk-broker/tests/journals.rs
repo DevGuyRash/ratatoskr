@@ -1439,6 +1439,7 @@ async fn decided_removal(env: Env) {
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
     // Nor by journaling the removal itself, which revokes the device as well.
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: phone.device,
         removed_at: now(),
@@ -1672,6 +1673,7 @@ async fn appealed(env: Env) {
     // The broker journals what the remover signed with the revocation, and takes it from nobody else.
     let decided = |signer: &rtk_crypto::SigningKey| {
         let removal = DeviceSetRemoval {
+            ground: None,
             principal,
             device: founder.device,
             removed_at: now(),
@@ -1747,6 +1749,7 @@ async fn appealed(env: Env) {
     };
     let remove = |device: &Identity, removed: &Identity| {
         let removal = DeviceSetRemoval {
+            ground: None,
             principal,
             device: removed.device,
             removed_at: now(),
@@ -2221,6 +2224,7 @@ async fn recovery_settled(env: Env) {
         removed_at: now(),
     };
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device,
         removed_at: now(),

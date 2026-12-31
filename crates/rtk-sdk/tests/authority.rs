@@ -267,6 +267,7 @@ async fn sequenced_restrictions_and_device_removals_stop_existing_tool_authority
         .unwrap();
     let removal = rtk_proto::Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: s.alice.principal,
             device: s.alice.device,
             removed_at: s.pki.now(),

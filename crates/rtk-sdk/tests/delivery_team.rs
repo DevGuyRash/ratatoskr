@@ -3694,6 +3694,7 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
         after_certificates: facts.chain.len(),
         removal: rtk_proto::Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: team.alice.principal,
                 device: team.alice.device,
                 removed_at: team.pki.now(),
@@ -4124,6 +4125,7 @@ async fn what_a_former_member_did_counts_for_who_reads_it_late() {
         after_certificates: facts.chain.len(),
         removal: rtk_proto::Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: team.bob.principal,
                 device: team.bob.device,
                 removed_at: team.pki.now(),

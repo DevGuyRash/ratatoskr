@@ -35,10 +35,76 @@ pub const RECOVERY_SIGNER_KEY_ROTATION: StatementClass = StatementClass::new(
     KeyClass::RecoverySigner,
 );
 
+/// Who decided that a device is removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemovalGround {
+    /// Its person, on that device itself.
+    Confirmed {
+        confirmation: Box<Signed<rtk_proto::CeremonyConfirmation>>,
+        /// Included in the text the device signed.
+        expiry: Timestamp,
+    },
+    /// The administrator of an installed service, on the word of that service: the device whose
+    /// statement of itself is the first in the principal's identity journal.
+    Administrator,
+    /// A device that no recovery brought, together with the recovery code: the settlement that says
+    /// so is in the principal's identity journal (§4.6).
+    RecoveryCode,
+}
+
+impl RemovalGround {
+    /// The same signed rendering and deadline are checked on receipt and during replay.
+    pub fn confirms(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        key: &VerifyingKey,
+        now: Timestamp,
+    ) -> bool {
+        let Self::Confirmed {
+            confirmation,
+            expiry,
+        } = self
+        else {
+            return false;
+        };
+        let said = &confirmation.statement;
+        let shown = rtk_proto::rendered_digest(
+            &rtk_proto::Proposal {
+                id: said.proposal,
+                class: said.class,
+                principal,
+                decision: Vec::new(),
+                created_at: said.confirmed_at,
+                expiry: *expiry,
+            },
+            &crate::render_device_removal(principal, device, *expiry),
+        );
+
+        now < *expiry
+            && said.confirmed_at < *expiry
+            && !said.confirmed_at.is_ahead_of(now)
+            && *expiry
+                <= said
+                    .confirmed_at
+                    .saturating_add(rtk_types::DurationMs::from_days(1))
+            && said.class == rtk_proto::CeremonyClass::DeviceLinking
+            && said.device == device
+            && said.decision == rtk_proto::CeremonyDecision::Confirm
+            && said.channel == rtk_proto::CeremonyChannel::SeparateDevice
+            && shown.is_ok_and(|shown| shown == said.rendered)
+            && confirmation.verify(key).is_ok()
+    }
+}
+
 /// A removal from a device set.  Device sets remain append-only: the record is retained with an
 /// inactive flag rather than deleting the historical entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSetRemoval {
+    /// The approval travels under the removing device's signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground: Option<RemovalGround>,
     /// Principal whose set is changed.
     pub principal: PrincipalId,
     /// Device being removed.

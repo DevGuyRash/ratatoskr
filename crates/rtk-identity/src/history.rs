@@ -572,6 +572,8 @@ pub struct History<'a> {
     /// Whether the journal names another first recovery code than this endpoint was told. Then neither
     /// lets anybody in.
     contradicted: bool,
+    initial: Option<rtk_proto::ControllerSet>,
+    root: Option<crate::OrgRoot>,
     index: &'a JournalIndex<'a>,
     objections: Objections<'a>,
     /// The key that decided each change that was taken on, and the position of that.
@@ -655,6 +657,8 @@ impl<'a> History<'a> {
             of_removed: KeysOfRemoved::new(),
             now,
             contradicted,
+            initial: None,
+            root: None,
             index,
             objections: Objections::of(
                 index,
@@ -680,6 +684,8 @@ impl<'a> History<'a> {
         root: Option<&crate::OrgRoot>,
     ) -> Result<Self> {
         let mut start = self.clone();
+        start.initial = initial.cloned();
+        start.root = root.cloned();
         // An objection can turn out to count only later, as where the entry that let its signer in
         // stands behind it. What was taken on without it in between counts for nothing then, so all of
         // it is taken again with the objection known.
@@ -765,6 +771,15 @@ impl<'a> History<'a> {
         waiting: &mut Waiting,
         contested: &ContestedDevices,
     ) -> bool {
+        if let Some(IdentityRecord::DeviceSet(change)) = record_in(&journal[index])
+            && !self.authorized_removal(
+                change,
+                &journal[..index],
+                Some(journal[index].sequenced_at),
+            )
+        {
+            return false;
+        }
         let before = self.applied.len();
         if let Tried::Awaits(awaits) = self.take(&journal[index], contested)
             && came != Some(awaits)
@@ -811,7 +826,7 @@ impl<'a> History<'a> {
             history.came.clear();
             let mut left = told.clone();
             let mut waiting = Waiting::default();
-            history.take_told(&mut left, contested);
+            history.take_told(&mut left, contested, &journal[..from]);
             for (index, entry) in (from..).zip(ahead) {
                 let took =
                     !waits(entry) && history.try_and_drain(index, journal, &mut waiting, contested);
@@ -820,7 +835,7 @@ impl<'a> History<'a> {
                 }
             }
             loop {
-                let mut changed = history.take_told(&mut left, contested);
+                let mut changed = history.take_told(&mut left, contested, &journal[..from]);
                 waiting.wake(history.came.drain(..));
                 while let Some((next, came)) = waiting.pop() {
                     if history.tries((next, Some(came)), journal, &mut waiting, contested) {
@@ -848,7 +863,12 @@ impl<'a> History<'a> {
     ///
     /// What a device signed comes before its next key and before its removal, because it could not
     /// count after them. Where two of them wait for each other, the first one that checks goes first.
-    fn take_told(&mut self, left: &mut Left, contested: &ContestedDevices) -> bool {
+    fn take_told(
+        &mut self,
+        left: &mut Left,
+        contested: &ContestedDevices,
+        prefix: &[JournaledIdentity],
+    ) -> bool {
         self.position = u64::MAX;
         let mut any = false;
         let mut waiting = true;
@@ -863,6 +883,7 @@ impl<'a> History<'a> {
                     left.remove(index);
                 } else if !(waiting && left.keeps_out(&next.change, &self.set))
                     && !contested.void(&next.change, u64::MAX, &self.set)
+                    && self.authorized_removal(&next.change, prefix, None)
                     && matches!(
                         self.change(&next.change, next.follows.as_ref()),
                         Tried::Counts
@@ -882,6 +903,80 @@ impl<'a> History<'a> {
                 return any;
             }
             waiting = took;
+        }
+    }
+
+    fn authorized_removal(
+        &self,
+        change: &DeviceSetChange,
+        prefix: &[JournaledIdentity],
+        receipt: Option<Timestamp>,
+    ) -> bool {
+        let DeviceSetChange::Removed { removal, signer } = change else {
+            return true;
+        };
+        let Some(initial_set) = &self.initial else {
+            return true;
+        };
+        let device = removal.statement.device;
+        if !prefix
+            .iter()
+            .filter_map(record_in)
+            .any(|record| match record {
+                IdentityRecord::DeviceStanding(s) => s.statement.device == device,
+                IdentityRecord::Recovery {
+                    controllers: Some(c),
+                    ..
+                } => c.standing.statement.device == device,
+                _ => false,
+            })
+        {
+            return true;
+        }
+        let owner = self.set.principal();
+        let now = receipt.unwrap_or(self.now);
+        let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
+        let root = self.root.as_ref();
+        let Ok(custody) = crate::replay_custody(prefix, owner, &self.set, root, window, now) else {
+            return false;
+        };
+        let cx = crate::IdentityContext {
+            owner,
+            device_set: &self.set,
+            initial_set,
+            root,
+            bindings: &[],
+            kt_head_at: now,
+            kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+            window,
+            suspect: &[],
+            recorded: &[],
+            verifier: None,
+        };
+        let Ok(state) = crate::replay_identity(prefix, &cx, now) else {
+            return false;
+        };
+        if !state
+            .controller_set
+            .as_ref()
+            .is_some_and(|set| custody.holds_controllers(device, set))
+        {
+            return true;
+        }
+        // A broadcast has no authoritative sequencing time. Recovery consent is checked only
+        // on the joint Settlement entry, never on a separate removal bearing its label.
+        let Some(at) = receipt else { return false };
+        match &removal.statement.ground {
+            Some(crate::RemovalGround::Administrator) => {
+                self.facts.chain.first().is_some_and(|first| {
+                    self.set.active_with(signer) == Some(first.certificate.statement.device)
+                })
+            }
+            Some(ground) => self
+                .set
+                .device(device)
+                .is_some_and(|d| ground.confirms(owner, device, &d.current_key(), at)),
+            None => false,
         }
     }
 

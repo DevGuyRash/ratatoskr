@@ -1158,6 +1158,7 @@ async fn with_a_lost_device(
         ..member.facts.chain[0].certificate.statement.clone()
     };
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: member.principal,
         device: second.device,
         removed_at: now,

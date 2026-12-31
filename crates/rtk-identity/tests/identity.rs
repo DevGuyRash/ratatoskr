@@ -83,6 +83,7 @@ fn device_set_requires_an_enrolled_admitter_and_records_the_signer() {
     );
 
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device: second_id,
         removed_at: Timestamp::from_millis(3),
@@ -129,6 +130,7 @@ fn recorded_device_certificate_remains_valid_after_its_admitter_is_removed() {
     )
     .unwrap();
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device: first_id,
         removed_at: Timestamp::from_millis(3),
@@ -3000,6 +3002,7 @@ fn a_removed_device_keeps_every_key_it_owned() {
         new.verifying_key()
     );
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device: second,
         removed_at: at(5),

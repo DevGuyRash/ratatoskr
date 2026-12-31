@@ -1332,6 +1332,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         after_certificates: 2,
         removal: Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: agent.principal,
                 device: agent.device,
                 removed_at: pki.now(),

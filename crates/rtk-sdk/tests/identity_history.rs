@@ -216,6 +216,7 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
         .unwrap();
     let veto = objection(&certificate, recovered_at, &signer);
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: thief.id,
         removed_at: pki.now().saturating_add(DurationMs::from_mins(1)),
@@ -1027,6 +1028,7 @@ async fn whoever_reads_the_journal_knows_the_same_whatever_they_heard_before() {
             signer: key.verifying_key(),
         });
         let removal = rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal,
             device: phone.device,
             removed_at: now().await,
@@ -1103,6 +1105,7 @@ async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
         old_key: Some(code.verifying_key()),
     };
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: phone.device,
         removed_at: now().await,
@@ -1205,6 +1208,7 @@ async fn a_recovery_read_late_brings_no_removed_device_back() {
         signer: key.verifying_key(),
     };
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: phone.id,
         removed_at: now().await,
@@ -1429,6 +1433,7 @@ async fn revocation_takes_the_only_administrator_and_a_direct_peer_out() {
         .unwrap()
         .unwrap();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: met.alice.principal,
         device: met.alice.device,
         removed_at: met.pki.now(),
@@ -1491,6 +1496,7 @@ async fn a_thiefs_late_code_is_refused_by_every_member() {
     assert_eq!(met.read_by(0).await.recovery_key, None);
     let signer = rtk_crypto::KeyStore::signing_key(&*phone.keystore, rtk_sdk::DEVICE_KEY);
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: met.alice.principal,
         device: met.alice.device,
         removed_at: met.pki.now(),
@@ -1716,6 +1722,7 @@ async fn a_separate_device_that_is_gone_still_counts() {
     assert!(had(&met).await);
     let (key, _) = met.first_device();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: met.alice.principal,
         device: phone.device,
         removed_at: met.pki.now().saturating_add(DurationMs::from_millis(1)),
@@ -1895,6 +1902,7 @@ async fn a_member_who_was_away_takes_every_change_in_the_order_of_the_journal() 
         met.read_by(0).await;
         if removed {
             let removal = rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal,
                 device: phone.device,
                 removed_at: met.pki.now().saturating_add(DurationMs::from_millis(1)),
@@ -2072,6 +2080,7 @@ async fn removed_by(
     // A change is dated after what it builds on.
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: gone.principal,
         device: gone.device,
         removed_at: pki.now(),
@@ -2426,6 +2435,7 @@ async fn what_was_heard_of_first_does_not_change_what_the_journal_says() {
         };
         let removed = |device, key: &SigningKey, removed_at| {
             let removal = rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal,
                 device,
                 removed_at,
@@ -2921,6 +2931,7 @@ impl Journal {
 
     fn removed(&self, device: &Device, by: &SigningKey, at: i64) -> DeviceSetChange {
         let removal = rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: self.met.alice.principal,
             device: device.id,
             removed_at: self.at(at),
@@ -3251,6 +3262,7 @@ async fn a_new_key_counts_again_once_the_removal_does_not() {
     let recovered_at = recovered.receipt.statement.sequenced_at;
     let objected = entry(objection(&certificate, recovered_at, &key));
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: tablet.id,
         removed_at: pki.now(),
@@ -3292,6 +3304,7 @@ async fn a_removed_device_does_not_start_a_new_key() {
     let device = phone.device;
     let (key, _) = met.first_device();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: met.alice.principal,
         device,
         removed_at: met.pki.now(),
@@ -3911,6 +3924,7 @@ impl Journal {
             removed_at,
         };
         let removal = rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal,
             device,
             removed_at,
@@ -5446,4 +5460,70 @@ async fn filling_a_gap_preserves_the_first_report_of_a_repeated_code() {
         let alerts = endpoint.transparency_status().await.unwrap().alerts;
         assert_eq!(alerts.as_slice(), std::slice::from_ref(&report));
     }
+}
+
+/// §4.6. A broker receipt is no substitute for the deciding device's confirmation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_require_the_deciding_devices_own_removal_confirmation() {
+    use rtk_proto::{
+        CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Proposal,
+    };
+    let mut j = Journal::new(31_080, |_| vec![]).await;
+    let principal = j.met.alice.principal;
+    let device = j.phone.id;
+    let expiry = j.at(100);
+    let proposal = Proposal {
+        id: rtk_types::ProposalId::from_bytes([8; 16]),
+        class: CeremonyClass::DeviceLinking,
+        principal,
+        decision: Vec::new(),
+        created_at: j.at(6),
+        expiry,
+    };
+    let shown = rtk_identity::render_device_removal(principal, device, expiry);
+    let confirmation = CeremonyConfirmation {
+        proposal: proposal.id,
+        class: proposal.class,
+        decision: CeremonyDecision::Confirm,
+        rendered: rtk_proto::rendered_digest(&proposal, &shown).unwrap(),
+        channel: CeremonyChannel::SeparateDevice,
+        device,
+        confirmed_at: j.at(6),
+    };
+    let approved = |signer: &SigningKey| {
+        Some(rtk_identity::RemovalGround::Confirmed {
+            confirmation: Box::new(Signed::sign(confirmation.clone(), signer).unwrap()),
+            expiry,
+        })
+    };
+    let remove = |ground, time| {
+        IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: Signed::sign(
+                rtk_identity::DeviceSetRemoval {
+                    principal,
+                    device,
+                    ground,
+                    removed_at: j.at(time),
+                },
+                &j.tablet.key,
+            )
+            .unwrap(),
+            signer: j.tablet.key.verifying_key(),
+        })
+    };
+    let entries = j.taken_at(vec![
+        (5, j.decides(&j.phone)),
+        (6, remove(None, 6)),
+        (
+            7,
+            remove(Some(rtk_identity::RemovalGround::Administrator), 7),
+        ),
+        (8, remove(approved(&j.tablet.key), 8)),
+        (100, remove(approved(&j.phone.key), 9)),
+        (10, remove(approved(&j.phone.key), 10)),
+    ]);
+    let before = j.agreed(&entries[..entries.len() - 1], &[]).await;
+    assert!(before.0.contains(&device));
+    let after = j.agreed(&entries, &[]).await;
+    assert!(!after.0.contains(&device));
 }

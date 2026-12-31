@@ -653,6 +653,7 @@ impl Endpoint {
                     return Err(Outcome::PolicyInputStale.into());
                 }
                 let removal = rtk_identity::DeviceSetRemoval {
+                    ground: Some(rtk_identity::RemovalGround::RecoveryCode),
                     principal,
                     device: removed,
                     // The change of the code comes first, and no two changes share a time.

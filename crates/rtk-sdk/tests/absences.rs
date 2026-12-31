@@ -42,6 +42,7 @@ fn removal(member: &Member, at: Timestamp) -> PrincipalFacts {
         after_certificates: facts.chain.len(),
         removal: Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: member.principal,
                 device: member.device,
                 removed_at: at,
@@ -113,6 +114,7 @@ fn learned(pki: &Pki, what: &Learned, alice: &Member, carol: &Member) -> Option<
                 signer: phone.verifying_key(),
                 removal: Signed::sign(
                     rtk_identity::DeviceSetRemoval {
+                        ground: None,
                         principal: alice.principal,
                         device: alice.device,
                         removed_at: pki.now(),

@@ -847,6 +847,7 @@ async fn device_removal(s: &Scenario) -> Vec<rtk_identity::IdentityRecord> {
         ..s.alice.facts.chain[0].certificate.statement.clone()
     };
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: s.alice.principal,
         device: s.alice.device,
         removed_at: now,

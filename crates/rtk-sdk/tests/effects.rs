@@ -395,6 +395,7 @@ where
         .unwrap();
     let removal = rtk_proto::Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: bob.principal,
             device: bob.device,
             removed_at: pki.now(),
@@ -3981,6 +3982,7 @@ async fn retire_reconciler(alice: &Member, carol: &Member) {
         .unwrap();
     let removal = rtk_proto::Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: alice.principal,
             device: alice.device,
             removed_at: alice.endpoint.now(),

@@ -1460,7 +1460,8 @@ where
     let mut revokes = None;
     if !shared.journals.is_revoked(principal, device).await? {
         let target = rtk_proto::RevocationTarget::Device { principal, device };
-        crate::authority::may_revoke(shared, caller, &target, None).await?;
+        crate::authority::may_revoke(shared, caller, &target, removal.statement.ground.clone())
+            .await?;
         revokes = Some(caller.credential.clone());
     }
     journal_locked(shared, principal, &submit.event, revokes).await

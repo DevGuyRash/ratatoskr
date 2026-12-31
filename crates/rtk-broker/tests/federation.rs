@@ -4174,6 +4174,7 @@ fn revoke_device(principal: &Identity, device: &Identity) -> RevokeSubmit {
 /// `signer`'s record in its principal's journal that `device` is removed.
 fn remove_device(signer: &Identity, device: rtk_types::DeviceId) -> IdentitySubmit {
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: signer.principal,
         device,
         removed_at: now(),

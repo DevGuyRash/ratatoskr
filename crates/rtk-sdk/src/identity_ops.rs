@@ -350,6 +350,10 @@ impl Endpoint {
     ) -> Result<Signed<rtk_identity::DeviceSetRemoval>> {
         self.run(move |ctx| {
             let principal = ctx.principal()?;
+            let ground = ctx.tx.get::<rtk_identity::RemovalGround>(
+                crate::identity_confirm::REMOVAL_DECIDED,
+                device.as_bytes(),
+            )?;
             let mut begun = false;
             if let Some(removal) = ctx
                 .tx
@@ -370,7 +374,8 @@ impl Endpoint {
                 let done = ctx.tx.exists(REMOVED, device.as_bytes())?
                     && !does_not_count(ctx, &facts, &removal);
                 if done
-                    || (ctx.now.saturating_since(at) < REMOVAL_TAKEN
+                    || (removal.statement.ground == ground
+                        && ctx.now.saturating_since(at) < REMOVAL_TAKEN
                         && removal.verify(&ctx.inner.keys().verifying_key()).is_ok()
                         && (applied || at >= facts.next_change_at(Timestamp::from_millis(0))))
                 {
@@ -394,6 +399,7 @@ impl Endpoint {
             }
             let removal = Signed::sign(
                 rtk_identity::DeviceSetRemoval {
+                    ground,
                     principal,
                     device,
                     removed_at: facts.next_change_at(ctx.now),
