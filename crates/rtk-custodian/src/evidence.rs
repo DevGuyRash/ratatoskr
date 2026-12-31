@@ -20,15 +20,11 @@ use rtk_proto::custody::{
     ANDON_CONTROL, Andon, AndonScope, AttemptProof, CustodyHead, LEGACY_ANDON_CONTROL, Openings,
     UseGrants, change, changes_authority, holds,
 };
-use rtk_proto::{ControlPayload, Payload, UseEffect, UseRequest};
+use rtk_proto::{ControlPayload, Payload, UseEffect};
 use rtk_secrets::policy::Parameter;
 use rtk_types::{DeviceId, EffectClass, Outcome, PrincipalId, SecretHandleId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-/// The parameters the gate adds to a use after its request was committed: digests of what the
-/// custodian checks beside them.
-const ADDED: [&str; 2] = ["content_sha256", "reservation_sha256"];
 
 /// A right a member needs in the secret's space.
 #[derive(Clone, Copy, Debug)]
@@ -203,40 +199,38 @@ impl Authority {
     }
 }
 
-/// Whether the committed arguments of a `secret.use` are this very use: every form names the
-/// handle and the use first. The parameters are compared where the request names them; a request
-/// a confined tool sends is committed by its digest, which only its session can rebuild.
-fn commits_to(args: &[u8], request: &UseRequest) -> bool {
+/// Whether the committed arguments of a `secret.use` are this very use: the handle, the use, its
+/// parameters and its content. A confined tool's request is committed around the credential's slot
+/// alone, which differs in every session. The session that took it in says which it was.
+fn commits_to(args: &[u8], call: &UseCall) -> bool {
     type Typed = (SecretHandleId, String, ParamMap);
     type Mounted = (SecretHandleId, String, Option<ParamMap>, Option<[u8; 32]>);
-    let (handle, name, committed) =
-        if let Ok((handle, name, params)) = rtk_codec::from_slice::<Typed>(args) {
-            (handle, name, Some(params))
-        } else if let Ok((handle, name, params, _)) = rtk_codec::from_slice::<Mounted>(args) {
-            (handle, name, params)
-        } else {
-            return false;
-        };
-    if handle != request.handle || name != request.use_name {
-        return false;
-    }
-    let Some(committed) = committed else {
-        return true;
-    };
-    if committed.contains_key("request_sha256") {
-        return true;
-    }
-    let Ok(used) = rtk_codec::from_slice::<ParamMap>(&request.parameters) else {
+    let request = &call.passport.statement;
+    let Ok(mut used) = rtk_codec::from_slice::<ParamMap>(&request.parameters) else {
         return false;
     };
-    let plain = |params: &ParamMap| -> BTreeMap<String, Parameter> {
-        params
-            .iter()
-            .filter(|(name, _)| !ADDED.contains(&name.as_str()))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect()
+    // The custodian checks the reservation itself, and it is made after the request.
+    used.remove("reservation_sha256");
+    if let Ok((handle, name, mut committed)) = rtk_codec::from_slice::<Typed>(args) {
+        committed.remove("reservation_sha256");
+        return handle == request.handle && name == request.use_name && committed == used;
+    }
+    let Ok((handle, name, committed, digest)) = rtk_codec::from_slice::<Mounted>(args) else {
+        return false;
     };
-    plain(&committed) == plain(&used)
+    let content = used.remove("content_sha256");
+    let same_content = match digest {
+        None => content.is_none(),
+        Some(digest) => {
+            call.taken_in == Some(digest)
+                || content == Some(Parameter::Text(data_encoding::HEXLOWER.encode(&digest)))
+        }
+    };
+    handle == request.handle
+        && name == request.use_name
+        && same_content
+        // An intercepted request has only the parameters that the policy fixes.
+        && committed.is_none_or(|committed| committed == used)
 }
 
 impl Custodian {
@@ -339,7 +333,7 @@ impl Custodian {
             || attempt.request_id != request.request_id
             || !same_class
             || external != ext_key.0
-            || proof.opening.op == "secret.use" && !commits_to(&proof.opening.args, request)
+            || proof.opening.op == "secret.use" && !commits_to(&proof.opening.args, call)
         {
             return Err(Error::policy("the journaled attempt is for another use"));
         }

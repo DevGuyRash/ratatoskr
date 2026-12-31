@@ -155,6 +155,7 @@ impl Party {
             content: None,
             register: None,
             attempt: None,
+            taken_in: None,
         }
     }
     /// This party's relay of `policy` to `child`'s recipient.

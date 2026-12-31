@@ -429,6 +429,10 @@ pub struct UseCall {
     /// The journal's receipt for the attempt an E2 or E3 use names, with what opens it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<Box<rtk_proto::custody::AttemptProof>>,
+    /// Which of a confined tool's requests this is for. The custodian's own session sets it from
+    /// what it took in; no gate can.
+    #[serde(skip)]
+    pub taken_in: Option<[u8; 32]>,
     /// Always `None` for a use: a sequenced use's winner is the one this custodian proved by
     /// replaying the creating space itself (`ReplayReserve`); any supplied winner is refused.
     pub register: Option<Signed<RegisterWin>>,

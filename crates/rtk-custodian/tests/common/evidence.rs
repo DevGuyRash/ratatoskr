@@ -254,14 +254,8 @@ impl Attempt {
             time: self.time,
             disclosure_ref: None,
             args_commitment: rtk_proto::ArgsCommitment(
-                rtk_crypto::args_commitment(
-                    &key,
-                    &self.op,
-                    self.args.as_slice(),
-                    TARGET,
-                    &effect,
-                )
-                .unwrap(),
+                rtk_crypto::args_commitment(&key, &self.op, self.args.as_slice(), TARGET, &effect)
+                    .unwrap(),
             ),
         };
         let approvals = self
@@ -301,11 +295,6 @@ impl Attempt {
 }
 
 /// `call` with a journaled attempt that is exactly it.
-pub fn journaled_call(
-    call: UseCall,
-    cell: &Cell,
-    broker: &SigningKey,
-    now: Timestamp,
-) -> UseCall {
+pub fn journaled_call(call: UseCall, cell: &Cell, broker: &SigningKey, now: Timestamp) -> UseCall {
     Attempt::of(&call, now).shown(call, cell, broker)
 }

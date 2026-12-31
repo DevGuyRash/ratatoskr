@@ -133,6 +133,7 @@ impl BoundUseAuthorizer for Authorizer {
             content: Some(request.encode().unwrap().into()),
             register: None,
             attempt: None,
+            taken_in: None,
         })
     }
 }

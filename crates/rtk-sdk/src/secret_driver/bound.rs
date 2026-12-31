@@ -88,6 +88,7 @@ pub fn signed_call(
         content: content.map(Into::into),
         register: None,
         attempt,
+        taken_in: None,
     })
 }
 

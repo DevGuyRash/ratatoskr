@@ -646,6 +646,7 @@ impl Cell {
             content: content.map(|c| serde_bytes::ByteBuf::from(c.to_vec())),
             register: None,
             attempt: None,
+            taken_in: None,
         }
     }
 }

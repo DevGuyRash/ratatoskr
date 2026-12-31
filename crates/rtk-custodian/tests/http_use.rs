@@ -6,6 +6,7 @@ mod common;
 
 use common::*;
 use rtk_crypto::{KeyClass, SigningKey, rand_core::OsRng};
+use rtk_custodian::adapter::ParamMap;
 use rtk_custodian::protocol::{
     AttemptReport, ExchangeEnd, ExchangeSpec, GateAnswer, GateCall, IngestAnswer, TwinExchange,
     UseAnswer, UseCall,
@@ -4905,6 +4906,12 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
             a.args = rtk_codec::to_vec(&(judged.policy.handle, name, order(2))).unwrap();
         }),
         judged.with(|a| a.args = rtk_codec::to_vec(&(handle, name, order(1))).unwrap()),
+        // A confined tool's request that no session of this custodian took in.
+        judged.with(|a| {
+            let content = Some([7u8; 32]);
+            let mounted = (judged.policy.handle, name, None::<ParamMap>, content);
+            a.args = rtk_codec::to_vec(&mounted).unwrap();
+        }),
     ] {
         judged.refused(call, Outcome::PolicyDenied).await;
     }
@@ -5039,11 +5046,7 @@ async fn grants_older_than_a_change_of_rights_run_out() {
         .env
         .clock
         .advance(judged.policy.revocation_freshness);
-    judged
-        .world
-        .env
-        .clock
-        .advance(DurationMs::from_mins(5));
+    judged.world.env.clock.advance(DurationMs::from_mins(5));
     judged.read(&changed).await;
     judged
         .refused(judged.proven(), Outcome::PolicyInputStale)
@@ -5344,8 +5347,7 @@ async fn custody_refresh_requests_wait_for_half_the_signed_lifetime() {
                 GateAnswer::Done => continue,
                 GateAnswer::Feed(q) => {
                     requests += 1;
-                    let page =
-                        SignedSpace::default().page(handle, q, &broker, world.env.now());
+                    let page = SignedSpace::default().page(handle, q, &broker, world.env.now());
                     assert_eq!(answer_gate(c, page).await, GateAnswer::Done);
                 }
                 _ => panic!("scheduled feed refused"),

@@ -290,6 +290,7 @@ pub(crate) mod implementation {
                 content: None,
                 register: None,
                 attempt,
+                taken_in: None,
             })
         }
         /// The reservation a provider adapter's call is admitted under (§14.3), if it is one.
