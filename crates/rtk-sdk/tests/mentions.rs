@@ -351,7 +351,32 @@ where
         .set_subscription(space, thread, false)
         .await
         .unwrap();
-    b.wait_accepted(id, WAIT).await.unwrap();
+    let left = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= left
+    })
+    .await;
+    // Bob consented to being pulled in. A message to subscribers alone still
+    // gives him no flag, even though he can read the thread.
+    let (ordinary, _) = alice
+        .endpoint
+        .send_mentions(space, thread, "ask Bob".into(), vec![(bob.principal, 4, 7)])
+        .await
+        .unwrap();
+    a.wait_accepted(ordinary, WAIT).await.unwrap();
+    let ordinary = alice.endpoint.sent_ref(ordinary).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(ordinary).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !bob.endpoint
+            .inbox_entry(ordinary)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
     let mut compose = rtk_sdk::Compose::new(
         space,
         thread,

@@ -530,8 +530,9 @@ fn mention_flag(
         principal: me,
         in_roster: true,
         subscribed: crate::ops::subscribed(ctx.tx, record.space, header.thread, me)?,
-        // Default mention consent: allowed within the space, no pull (§6.8).
-        pull_allowed: crate::mention::may_pull(ctx, record.space, sender)?,
+        // Permission to pull someone in still needs an explicit audience expansion (§6.8).
+        pull_allowed: matches!(&header.audience, rtk_proto::Audience::Principals(named) if named.contains(&me))
+            && crate::mention::may_pull(ctx, record.space, sender)?,
         max_level,
         policy_allows: consent.is_allow(),
     };
