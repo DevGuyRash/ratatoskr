@@ -418,7 +418,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
 
 struct Socket {
     client: rtk_api::LocalClient,
-    authorization: zeroize::Zeroizing<String>,
+    authorization: rtk_ipc::BearerToken,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<rtkd_core::Result<()>>,
     _directory: tempfile::TempDir,
@@ -922,10 +922,13 @@ async fn waits_retries_bindings_and_derived_text_act_on_what_they_name() {
         .await,
     );
     let sent = team.bob.endpoint.history(team.space).await.unwrap();
-    let sent = sent.iter().find(|entry| entry.seq == derived.seq).unwrap();
+    let sent = sent
+        .iter()
+        .find(|entry| entry.message.seq == derived.seq)
+        .unwrap();
     let lineage = completed(
         b.call::<ops::MessageLineage>(&MessageRequest {
-            message: sent.reference(),
+            message: sent.message,
         })
         .await,
     );
@@ -1094,7 +1097,8 @@ async fn every_surface_reports_the_same_refusal_by_a_recipients_policy() {
         excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
         excerpt: excerpt.clone(),
     });
-    let library = team.bob.endpoint.send(quoting).await.unwrap_err().outcome();
+    let library =
+        rtk_types::HasOutcome::outcome(&team.bob.endpoint.send(quoting).await.unwrap_err());
     assert_eq!(library, Outcome::DeclinedByRecipientPolicy);
     assert_eq!(json!(library), DECLINED);
 

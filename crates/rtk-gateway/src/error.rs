@@ -35,7 +35,7 @@ impl From<rtk_sdk::SdkError> for Error {
         };
         Self {
             outcome: e.outcome(),
-            reason,
+            reason: reason.into(),
             proposal,
         }
     }

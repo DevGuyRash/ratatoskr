@@ -11,7 +11,6 @@ use rtk_sdk::services::{
 };
 use std::{
     collections::BTreeSet,
-    path::Path,
     sync::{Arc, Mutex},
 };
 use zeroize::Zeroizing;

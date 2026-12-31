@@ -481,10 +481,11 @@ impl AuthStore {
         let delegated = self.endpoint.delegate(context);
         let mut allowed = false;
         // A capability that authorizes nothing in the named threads is not worth a credential.
-        for (op, thread) in ["send", rtk_sdk::GATEWAY_READ, "claim", "secret.use"]
+        let asked: Vec<_> = ["send", rtk_sdk::GATEWAY_READ, "claim", "secret.use"]
             .into_iter()
             .flat_map(|op| registration.threads.iter().map(move |thread| (op, *thread)))
-        {
+            .collect();
+        for (op, thread) in asked {
             let checked = delegated
                 .authorize(OperationRequest {
                     space: Some(registration.space),

@@ -168,7 +168,7 @@ The label follows from the same state. A live link without approval is an open p
 
 ## Join a thread
 
-A link always names what it opens, and the creator chooses: `--guest` (every thread can be read, named ones can be written) or `--projection` (the link is made in a projection space, §7.9, and its declaration carries the signed manifest's digest). The second is the first in a separate group, so no thread is ever claimed to be a read boundary. The creator of such a link is the device that made the projection.
+A link always names what it opens, and the creator chooses: guests of the space (`rtk invite SPACE --link`; every thread can be read, named ones can be written) or a projection (`rtk link create --args` with `join.projection`; the link is made in a projection space, §7.9, and its declaration carries the signed manifest's digest). The second is the first in a separate group, so no thread is ever claimed to be a read boundary. The creator of such a link is the device that made the projection.
 
 ## Why this way
 
