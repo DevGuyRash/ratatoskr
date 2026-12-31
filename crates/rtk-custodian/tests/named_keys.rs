@@ -2342,3 +2342,70 @@ async fn an_admitted_device_that_was_revoked_elsewhere_confirms_nothing() {
         IngestAnswer::Refused(Outcome::PolicyInputStale)
     );
 }
+
+/// §7.6. Even an installation with just the original feed pin follows only
+/// authentic changes. A second, correctly signed branch cannot displace one it took.
+#[tokio::test]
+async fn follow_keys_rejects_a_forgery_and_remembers_which_change_it_took() {
+    use rtk_broker::{BrokerKeys, KT_KEY_NAME, KeyLine, KeyNews};
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+
+    let env = Env::new();
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let keys = BrokerKeys::load_or_create(dir.path(), KT_KEY_NAME).unwrap();
+    let original = keys.verifying_key();
+    let seed = Zeroizing::new(std::fs::read(dir.path().join("broker.seed")).unwrap());
+    let mut copy = rtk_crypto::private_fs::create(other.path().join("broker.seed")).unwrap();
+    std::io::Write::write_all(&mut copy, &seed).unwrap();
+    drop(copy);
+    let issue = |path: &std::path::Path| {
+        let cut = rtk_broker::cut::Cut::new(original, Vec::new());
+        keys.rotate(path, None, None, &cut, env.now()).unwrap()
+    };
+    let first = issue(dir.path());
+    let other = issue(other.path());
+    let target = first.verify().unwrap().broker;
+    let rival = other.verify().unwrap().broker;
+    let org = Org::new();
+    let news = |change| {
+        rtk_codec::to_vec(&KeyNews {
+            line: KeyLine::new(vec![change]),
+            head: CheckpointNote::sign(org.log.head(), &org.log_key).unwrap(),
+        })
+        .unwrap()
+    };
+    let genuine = news(first);
+    // Substitute the rival's public key in a well-formed transition, retaining both signatures.
+    let mut forged = genuine.clone();
+    let start = forged
+        .windows(32)
+        .position(|bytes| bytes == target.to_bytes())
+        .unwrap();
+    forged[start..start + 32].copy_from_slice(&rival.to_bytes());
+    KeyNews::decode(&forged).unwrap();
+    let holder = env.open().await;
+    holder.pin_feed(original).unwrap();
+    assert!(matches!(
+        answer_gate(&holder, GateCall::FollowKeys(forged)).await,
+        GateAnswer::Refused(Outcome::SignatureInvalid)
+    ));
+    assert!(holder.pin_feed(rival).is_err());
+    assert!(matches!(
+        answer_gate(&holder, GateCall::FollowKeys(genuine)).await,
+        GateAnswer::Done
+    ));
+    holder.pin_feed(target).unwrap();
+    drop(holder);
+    let reopened = env.open().await;
+    reopened.pin_feed(original).unwrap();
+    assert!(matches!(
+        answer_gate(&reopened, GateCall::FollowKeys(news(other))).await,
+        GateAnswer::Refused(Outcome::SignatureInvalid | Outcome::Fenced)
+    ));
+    reopened.pin_feed(target).unwrap();
+    assert!(reopened.pin_feed(rival).is_err());
+}
