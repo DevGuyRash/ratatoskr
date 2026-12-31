@@ -154,6 +154,7 @@ fn provider_answer(input: &[u8]) {
         now: Timestamp::from_millis(0),
         expires: Timestamp::from_millis(1000),
         ext_key: Some(ExtKey([3; 32])),
+        fence: None,
     };
     let statuses = [200, 201, 202, 204, 302, 400, 401, 404, 409, 429, 500];
     let (kind, _) = choice(&[*result], statuses.len() + 2);
