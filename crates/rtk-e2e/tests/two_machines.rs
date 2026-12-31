@@ -3158,6 +3158,41 @@ fn members_and_witnesses_follow_a_server_key_change() {
             String::from_utf8_lossy(&result.stderr)
         );
     };
+    // A public connection can have much larger witness routes than the operator's.
+    // Leave room for the old pins but not the signed change. The stopped server
+    // must still have its old keys, so a normal rotation succeeds after trimming.
+    let public = server.directory.join("connection.toml");
+    let mut full = rtkd_core::connection::read(&public).unwrap();
+    let saved = full.to_toml().unwrap();
+    let (mut low, mut high) = (0, rtk_sdk::provision::MAX_CONNECTION);
+    let mut text = saved.clone();
+    while low + 1 < high {
+        let size = low + (high - low) / 2;
+        for route in full.witness_routes.values_mut() {
+            route.ca.resize(size, 0);
+        }
+        // Use the reader's limit independently of the writer under test.
+        match full.to_toml() {
+            Ok(candidate) if candidate.len() <= rtk_sdk::provision::MAX_CONNECTION => {
+                text = candidate;
+                low = size;
+            }
+            _ => high = size,
+        }
+    }
+    assert!(rtk_sdk::provision::MAX_CONNECTION - text.len() < 32);
+    std::fs::write(&public, &text).unwrap();
+    rtkd_core::connection::read(&public).unwrap();
+    let blocked = server
+        .machine
+        .command(rtkd())
+        .args(["server", "rotate-keys", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert_eq!(std::fs::read_to_string(&public).unwrap(), text);
+    std::fs::write(&public, saved).unwrap();
     rotate(false);
     let change = server.directory.join("server-keys.rce");
     let bytes = std::fs::read(&change).unwrap();
