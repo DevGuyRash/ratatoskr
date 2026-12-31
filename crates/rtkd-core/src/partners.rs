@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// The installed list in a state directory.
 pub const FILE: &str = "partner-orgs.rce";
 /// The largest list read: what a system installation keeps of one file.
-const MAX_LIST: usize = 1024 * 1024;
+const MAX_LIST: usize = rtk_broker::config::MAX_PARTNER_LIST;
 /// How often a custodian looks whether its clock got to the date of the installed list.
 const CLOCK_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -177,7 +177,56 @@ fn line(partner: &Connection) -> Result<String> {
 pub fn install(state: &Path, file: &Path) -> Result<()> {
     let bytes = read(file)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "list of partner organizations"))?;
-    let list = decode(&bytes)?;
+    install_bytes(state, &bytes)
+}
+
+/// Fetch from the pinned broker, then follow the same replacement rules as a local file.
+pub async fn fetch(state: &Path) -> Result<()> {
+    let connection = crate::connection::pinned(state)?.ok_or_else(|| {
+        Error::refused(
+            Outcome::NotFound,
+            "connect this machine to its server first",
+        )
+    })?;
+    let list = PartnerList::fetch(&connection, std::sync::Arc::new(rtk_env::SystemClock))
+        .await
+        .map_err(domain)?;
+    install_bytes(state, &rtk_codec::to_vec(&list).map_err(domain)?)
+}
+
+/// Explicit opt-in to public distribution, separate from local installation.
+pub fn publish(layout: &crate::server::Layout) -> Result<()> {
+    layout.require_own_broker()?;
+    let operator = layout.operator();
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(operator.join("partner-orgs.lock"))?;
+    lock.lock()?;
+    let bytes = read(&operator.join(FILE))?.ok_or_else(|| {
+        Error::refused(
+            Outcome::NotFound,
+            "install the signed list for the operator first",
+        )
+    })?;
+    let public = rtk_broker::config::PUBLIC_PARTNERS;
+    let broker = layout.broker();
+    check_install(
+        &layout.read_connection()?.broker.anchor,
+        &decode(&bytes)?,
+        read(&broker.join(public))?.as_deref(),
+    )?;
+    crate::connection::replace(&broker, public, &bytes)?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Operator,
+        "published the signed list of partner connections for public download"
+    );
+    Ok(())
+}
+
+fn install_bytes(state: &Path, bytes: &[u8]) -> Result<()> {
+    let list = decode(bytes)?;
     let anchor = crate::endpoint::partner_anchor(state)?.ok_or_else(|| {
         Error::refused(
             Outcome::NotFound,
@@ -190,7 +239,7 @@ pub fn install(state: &Path, file: &Path) -> Result<()> {
         .open(state.join("partner-orgs.lock"))?;
     lock.lock()?;
     check_install(&anchor, &list, read(&state.join(FILE))?.as_deref())?;
-    crate::connection::replace(state, FILE, &bytes)
+    crate::connection::replace(state, FILE, bytes)
 }
 
 #[cfg(any(

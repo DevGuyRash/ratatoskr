@@ -1715,7 +1715,10 @@ impl Federation {
             return Err(denied());
         };
         self.require_trust(peer)?;
-        let MembershipProof {attestation, admission} = *proof;
+        let MembershipProof {
+            attestation,
+            admission,
+        } = *proof;
         if attestation.verify(&key)? != &question {
             return Err(denied());
         }
@@ -3471,7 +3474,10 @@ where
                                 .is_ok()
                             })
                             .ok_or_else(BrokerError::not_found)?;
-                        Ok(Box::new(MembershipProof { attestation: Signed::sign(*question, &signer)?, admission }))
+                        Ok(Box::new(MembershipProof {
+                            attestation: Signed::sign(*question, &signer)?,
+                            admission,
+                        }))
                     })
                     .await
                 };

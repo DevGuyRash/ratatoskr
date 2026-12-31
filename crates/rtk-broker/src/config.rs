@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BrokerError, BrokerResult};
 
+/// The operator explicitly publishes this root-signed list (§18.1).
+pub const PUBLIC_PARTNERS: &str = "public-partner-orgs.rce";
+pub const PARTNER_LIST_PATH: &str = "/v1/partner-orgs";
+pub const MAX_PARTNER_LIST: usize = 1024 * 1024;
+
 /// The whole configuration file.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

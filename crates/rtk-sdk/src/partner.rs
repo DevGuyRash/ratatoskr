@@ -46,6 +46,50 @@ impl Statement for PartnerList {
 }
 
 impl PartnerList {
+    /// Read only from this connection's pinned HTTPS origin (§18.1). This
+    /// authenticates a public list, never installs it or grants a new pin.
+    pub async fn fetch(
+        connection: &Connection,
+        clock: std::sync::Arc<dyn rtk_env::Clock>,
+    ) -> Result<Signed<Self>> {
+        use rtk_broker::config::{MAX_PARTNER_LIST, PARTNER_LIST_PATH};
+        let source = connection.kt_source(clock.clone())?;
+        let destination =
+            rtk_net::Destination::parse(&format!("{}{PARTNER_LIST_PATH}", source.broker))?;
+        let request = rtk_net::HttpRequest::new(http::Method::GET, destination, Default::default());
+        let limits = rtk_net::Limits {
+            response_bytes: MAX_PARTNER_LIST,
+            ..Default::default()
+        };
+        let response = source
+            .network
+            .send(request, limits, rtk_net::SendProgress::default())
+            .await?;
+        if response.status != http::StatusCode::OK {
+            return Err(if response.status == http::StatusCode::NOT_FOUND {
+                Outcome::NotFound
+            } else {
+                Outcome::TargetUnavailable
+            }
+            .into());
+        }
+        let list: Signed<Self> = rtk_codec::from_slice(&response.body)?;
+        let root = connection.broker.anchor.org_root()?;
+        let signed = list.verify(&root.key())?;
+        if root.is_compromised() || signed.org != root.org() {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        signed.validate()?;
+        signed.check_update(None, clock.now())?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Discovery,
+            "fetched partner list signed by the pinned organization",
+            org = signed.org
+        );
+        Ok(list)
+    }
+
     const SKEW: DurationMs = DurationMs::from_mins(5);
 
     /// Check the date again after the operator confirms the prepared list.

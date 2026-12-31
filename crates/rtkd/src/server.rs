@@ -160,6 +160,11 @@ pub enum Step {
 
 #[derive(Subcommand)]
 pub enum PeerStep {
+    /// Publish the installed signed partner list, including connection addresses, to everyone.
+    Publish {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Listen for partners' servers, and write the file each partner's operator needs beside your
     /// connection file.
     Open {
@@ -565,6 +570,12 @@ fn set_witnesses(dir: &Path, required: u8, given: &[String]) -> Result<()> {
 
 async fn peer(step: PeerStep) -> Result<()> {
     match step {
+        PeerStep::Publish { dir } => {
+            rtkd_core::partners::publish(&Layout::new(&dir)?)?;
+            println!(
+                "The signed partner list is public. Members can run rtk install --fetch-partners and restart their daemon."
+            );
+        }
         PeerStep::Open {
             dir,
             listen,

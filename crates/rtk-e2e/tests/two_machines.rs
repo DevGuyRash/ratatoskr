@@ -2478,6 +2478,16 @@ fn peer_operators(here: &Server, there: &Server) -> [Service; 2] {
         assert!(prompt.contains("even outside shared spaces"), "{prompt}");
         let install = ["install", "--partner-orgs", files[0]];
         server.machine.done(&install);
+        step(
+            &server.machine,
+            &[
+                "server",
+                "peer",
+                "publish",
+                "--dir",
+                server.directory.to_str().unwrap(),
+            ],
+        );
     }
     [here.run(), there.run()]
 }
@@ -2485,11 +2495,11 @@ fn peer_operators(here: &Server, there: &Server) -> [Service; 2] {
 fn partner_member(server: &Server) -> (Machine, Service, String) {
     let (machine, daemon, principal, _) = server.enroll_person();
     daemon.stop();
-    let list = machine.receive(
-        &server.machine.disk.path().join("partners.rce"),
-        "partners.rce",
+    machine.done(&["install", "--fetch-partners"]);
+    assert_eq!(
+        std::fs::read(machine.state.join(rtkd_core::partners::FILE)).unwrap(),
+        std::fs::read(server.machine.disk.path().join("partners.rce")).unwrap()
     );
-    machine.done(&["install", "--partner-orgs", &list]);
     let (daemon, _) = machine.up();
     (machine, daemon, principal)
 }
