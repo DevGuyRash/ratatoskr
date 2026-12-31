@@ -602,6 +602,11 @@ impl Delivery {
                 .await
                 .map_err(mapped)?;
         }
+        if settled == Some(rtk_sdk::EffectStanding::Done) {
+            registration
+                .count_duplicates(runner, carrier, request)
+                .await?;
+        }
         Ok(settled)
     }
     /// Native authenticated grammar, after the endpoint has filtered the disclosure.
@@ -1246,6 +1251,16 @@ impl Delivery {
             .run(client, self.request_space(), request, &system)
             .await
             .map_err(mapped)?;
+        if matches!(
+            outcome,
+            EffectOutcome::Done { .. }
+                | EffectOutcome::DoneWithoutAnswer { .. }
+                | EffectOutcome::Recovered { .. }
+        ) {
+            registration
+                .count_duplicates(runner, self.request_space(), request)
+                .await?;
+        }
         // A refusal of a repeat says nothing about the first post. Each run can
         // advance the log revision, so hand the current one to the reconciler.
         Ok(match outcome {

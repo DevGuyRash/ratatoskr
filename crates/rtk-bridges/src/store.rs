@@ -33,7 +33,7 @@ impl BridgeStore {
         }
     }
     /// Attachments this bridge holds, adopted and not yet detached.
-    pub(crate) async fn attachments(&self) -> Result<Vec<RegistrationId>> {
+    pub async fn attachments(&self) -> Result<Vec<RegistrationId>> {
         Ok(self
             .get(key("bridge-attachments", &())?)
             .await?
@@ -88,6 +88,12 @@ impl BridgeStore {
             .map_err(mapped)?
             .await
             .map_err(mapped)
+    }
+    /// How often a delivery of `registration` may have reached its platform more than once.
+    pub async fn possible_duplicates(&self, registration: RegistrationId) -> Result<u64> {
+        let row = key(crate::registration::DUPLICATES, &registration)?;
+        let held: Option<(u64, Vec<rtk_types::RequestId>)> = self.get(row).await?;
+        Ok(held.map_or(0, |(total, _)| total))
     }
     pub(crate) async fn get<T: DeserializeOwned + Serialize + Send + 'static>(
         &self,

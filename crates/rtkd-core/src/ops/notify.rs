@@ -251,16 +251,17 @@ pub(crate) mod enabled {
         let mut delivered = Vec::new();
         for destination in &view.destinations {
             let status = async {
-                let registration =
-                    Registration::open(store(context, destination.space).ok()?, view.registration)
-                        .await
-                        .ok()?;
+                let store = store(context, destination.space).ok()?;
+                let registration = Registration::open(store.clone(), view.registration)
+                    .await
+                    .ok()?;
                 let history = registration.delivered_notices().await.ok()?;
                 delivered.extend_from_slice(&history);
                 let retry = registration.retry().await.ok()?;
                 Some(serde_json::json!({
                     "space": destination.space,
                     "delivered": history,
+                    "possible_duplicates": store.possible_duplicates(view.registration).await.ok()?,
                     "pending": registration.pending().await.ok()?.len(),
                     "in_flight": registration.flight().await.ok()?.is_some(),
                     "failures": retry.failures,

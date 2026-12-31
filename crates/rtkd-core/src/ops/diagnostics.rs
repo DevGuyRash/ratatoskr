@@ -414,6 +414,11 @@ async fn explain(
             let posts = mirror_history(endpoint, &view).await?;
             #[cfg(not(feature = "notify"))]
             let posts: Vec<(rtk_types::MessageRef, rtk_types::Timestamp, bool)> = Vec::new();
+            // Counted where the bridge runs, and unknown everywhere else.
+            #[cfg(feature = "notify")]
+            let duplicates = possible_duplicates(context, *id).await?;
+            #[cfg(not(feature = "notify"))]
+            let duplicates: Option<u64> = None;
             let assurance = super::bridge::assurance(
                 endpoint,
                 view.space,
@@ -428,6 +433,7 @@ async fn explain(
                 "posts": posts.iter().map(|(message, at, placeholder)| serde_json::json!({
                     "message": message, "reported_at": at, "placeholder": placeholder,
                 })).collect::<Vec<_>>(),
+                "possible_duplicates": duplicates,
                 "bridge": view,
                 "plaintext_recipient": format!(
                     "{} (operated by {}): {}",
@@ -1087,6 +1093,25 @@ pub(super) fn delivered(at: rtk_types::Timestamp) -> rtk_api::dto::TraceStep {
         at,
         outcome: None,
     }
+}
+
+#[cfg(feature = "notify")]
+async fn possible_duplicates(
+    context: &DispatchContext,
+    id: rtk_types::RegistrationId,
+) -> Result<Option<u64>> {
+    if !context.state_dir.join("bridge-role/bridge.db").is_file() {
+        return Ok(None);
+    }
+    let store = crate::bridge_role::store(context)?;
+    if !store.attachments().await.map_err(domain)?.contains(&id) {
+        return Ok(None);
+    }
+    store
+        .possible_duplicates(id)
+        .await
+        .map(Some)
+        .map_err(domain)
 }
 
 /// Only the attached principal can attest to a post. Keep the newest 128 reports.

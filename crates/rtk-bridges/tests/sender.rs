@@ -72,6 +72,7 @@ struct Scenario {
     fake: HttpsFake,
     transport_ca: rtk_testkit::TestCa,
     aliases: LocalAliases,
+    store: BridgeStore,
     _bridge_dir: tempfile::TempDir,
 }
 impl Scenario {
@@ -170,7 +171,7 @@ impl Scenario {
                 private_repository: platform == Platform::Github,
             },
             &milestones(),
-            store,
+            store.clone(),
             &NotifyJournal::new(&bob.endpoint, &b, space, id),
             now,
         )
@@ -192,6 +193,7 @@ impl Scenario {
             fake,
             transport_ca,
             aliases,
+            store,
             _bridge_dir: dir,
         }
     }
@@ -1253,6 +1255,8 @@ async fn losing_the_platform_reply_retries_the_notice_and_counts_the_duplicate()
             .delivered
     );
     assert_eq!(s.fake.count(), 2);
+    let counted = s.store.possible_duplicates(s.registration.config().id);
+    assert_eq!(counted.await.unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
