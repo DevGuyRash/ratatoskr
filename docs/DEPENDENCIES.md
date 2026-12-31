@@ -1011,6 +1011,14 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Attack surface:** Two calls, `GetConsoleMode` and `SetConsoleMode`, on the process's own standard input ([Microsoft's description](https://learn.microsoft.com/en-us/windows/console/setconsolemode), read on 2026-12-31).
 - **Features:** Windows only. It has none.
 
+### `win-custody`
+
+- **Version · license** — exactly 0.1.7 · MIT OR Apache-2.0.
+- **Why** — Windows service supervision needs a job that kills its members on close, explicit handle inheritance, an AppContainer profile and queries of actual process tokens.
+- **Alternatives considered** — Direct Win32 calls require unsafe code. The standard process builder alone cannot create this container and assign the job at creation.
+- **Attack surface** — This young project has a single maintainer. Its unsafe Windows bindings handle process creation, token queries, capabilities and profile storage. Review those paths again before changing the exact pin. The launch supplies the installed executable and fixed capability names.
+- **Features** — Windows only, defaults disabled.
+
 ### `windows-permissions`
 
 - **Version · license:** 0.2.4 · MIT.

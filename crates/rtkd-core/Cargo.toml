@@ -124,6 +124,7 @@ rtk-adapters = { workspace = true, features = ["pty"] }
 nix = { workspace = true, features = ["fs", "process", "signal"] }
 
 [target.'cfg(windows)'.dependencies]
+win-custody.workspace = true
 windows-permissions.workspace = true
 windows-registry.workspace = true
 windows-service.workspace = true

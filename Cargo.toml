@@ -169,7 +169,7 @@ windows-dpapi = { version = "0.2.0", default-features = false }
 windows-service = { version = "0.8.1", default-features = false }
 winapi-util = { version = "0.1.11", default-features = false }
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
-win-custody = { version = "0.1.7" }
+win-custody = { version = "=0.1.7", default-features = false }
 widestring = { version = "1.2.1", default-features = false, features = ["alloc"] }
 nix = { version = "0.31", default-features = false, features = ["user", "socket"] }
 rustix = { version = "1.1.5", default-features = false, features = ["std", "net"] }

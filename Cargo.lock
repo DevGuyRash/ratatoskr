@@ -7427,6 +7427,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "win-custody",
  "windows-permissions",
  "windows-registry",
  "windows-service",
