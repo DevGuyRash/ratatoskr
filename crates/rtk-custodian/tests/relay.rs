@@ -164,6 +164,7 @@ impl Party {
             .verifying_key()
             .to_bytes();
         RelayCall {
+            approved_by: None,
             intent: [0; 32],
             after: rtk_types::Seq(1),
             evidence: None,
@@ -239,6 +240,7 @@ fn policy_for(
             .map(|party| RelayTarget::Principal(party.principal))
             .collect(),
         maximum_depth: depth,
+        approvers: Default::default(),
     });
     policy
 }
@@ -737,6 +739,38 @@ async fn a_relayed_share_reaches_a_recipient_whose_clock_is_a_second_behind() {
         .await
         .unwrap();
     assert_eq!(remaining(&c, &policy).await, Some(4));
+}
+
+/// §6.9: where the policy names who approves a relay, one of them has to have approved this one.
+#[tokio::test]
+async fn a_relay_waits_for_an_approver_the_policy_names() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let mut policy = policy_for(&creator, &[(&b, 10)], &[&c], 1);
+    let named = principal(7);
+    policy.relay.as_mut().unwrap().approvers = [named].into();
+    let payload = seal(&creator, &policy, &[&b]).await;
+    b.custodian
+        .accept(payload, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let mut dropped = child_of(&policy, &c, 4);
+    dropped.relay.as_mut().unwrap().approvers.clear();
+    let mut unnamed = b.relay(&policy, &dropped, &c);
+    unnamed.approved_by = Some(named);
+    assert!(
+        b.custodian.relay(unnamed).await.is_err(),
+        "whoever passes it on keeps the condition in it"
+    );
+    let mut call = b.relay(&policy, &child_of(&policy, &c, 4), &c);
+    for by in [None, Some(b.principal), Some(c.principal)] {
+        call.approved_by = by;
+        assert!(b.custodian.relay(call.clone()).await.is_err(), "{by:?}");
+    }
+    assert_eq!(remaining(&b, &policy).await, Some(10));
+    call.approved_by = Some(named);
+    assert_eq!(b.custodian.relay(call).await.unwrap().1, 4);
+    assert_eq!(remaining(&b, &policy).await, Some(6));
 }
 
 /// SEC-7.11-RELAY: a custodian that dies after the transfer and before the child leaves it has

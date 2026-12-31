@@ -117,6 +117,11 @@ pub struct SecretPolicyInput {
     /// Creator-stated maximum relay depth, checked by the relaying custodian (§7.11).
     #[serde(default)]
     pub max_relay_depth: u32,
+    /// Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the
+    /// secret's space. Empty: nobody has to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub relay_approvers: Vec<PrincipalId>,
     pub budget: SecretBudgetInput,
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,

@@ -271,6 +271,7 @@ async fn seal(
         relay: onward.then(|| secrets::policy::RelayPolicy {
             targets: vec![rtk_proto::RelayTarget::Principal(recipient.principal)],
             maximum_depth: 1,
+            approvers: Default::default(),
         }),
         depth: 0,
         budget: BudgetPolicy {

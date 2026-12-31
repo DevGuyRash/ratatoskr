@@ -144,6 +144,7 @@ fn narrow(child: &mut UsePolicy, narrowing: &rtk_api::dto::SecretPolicyInput) ->
         (!targets.is_empty()).then_some(RelayPolicy {
             targets,
             maximum_depth: relay.maximum_depth.min(narrowing.max_relay_depth),
+            approvers: relay.approvers,
         })
     });
     Ok(())
@@ -507,6 +508,37 @@ pub(super) async fn relay(
             ));
         }
     }
+    // Before the recipient is asked: its yes holds for this one relay only as long as it stands.
+    let approvers = held.policy.relay.as_ref().map(|relay| &relay.approvers);
+    let approved_by = match approvers {
+        Some(approvers) if !approvers.is_empty() => {
+            let ask = rtk_sdk::SecretRelayAsk {
+                handle: input.handle,
+                generation: held.policy.generation,
+                relayer: me,
+                to: principal,
+                device: recipient.device,
+                uses: input.uses.map(u64::from),
+                expires: child.expires,
+                approvers: approvers.clone(),
+                relay: intent,
+                request: input.request_id,
+            };
+            match sdk
+                .secret_relay_approval(&client, held.space, ask, ACCEPTANCE)
+                .await
+                .map_err(domain)?
+            {
+                rtk_sdk::RelayApproval::Approved(by) => Some(by),
+                rtk_sdk::RelayApproval::Asked => {
+                    return Err(denied(
+                        "whoever the secret's policy names has to approve this relay and was asked. Repeat the same request once they have",
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
     let burn = sdk
         .secret_burn(held.space, child.expires)
         .await
@@ -535,6 +567,7 @@ pub(super) async fn relay(
     let holder = sdk.device_key().to_bytes();
     let mut call = RelayCall {
         intent,
+        approved_by,
         after: info.cursor,
         evidence,
         request: RelayRequest {

@@ -713,6 +713,22 @@ pub async fn confirm(
         // The person can compare each custodian key with what its machine shows (§7.11).
         assert!(shown.contains(&data_encoding::HEXLOWER.encode(&recipient.custodian.0)));
     }
+    let grants = grants
+        .iter()
+        .map(|grant| Rce::new(grant).unwrap())
+        .collect();
+    let confirmed = agreed(person, phone, &proposal, digest, grants).await;
+    (policy.handle, confirmed)
+}
+
+/// The person's yes to `proposal`, from their other device, as `person`'s daemon takes it.
+async fn agreed(
+    person: &Party,
+    phone: &sdk::Member,
+    proposal: &rtk_proto::Proposal,
+    rendered: rtk_proto::RenderedDigest,
+    secret_grants: Vec<Rce<Signed<ControllerGrant>>>,
+) -> Reply<Committed> {
     let key = phone
         .keystore
         .signing_key(rtk_sdk::DEVICE_KEY)
@@ -723,7 +739,7 @@ pub async fn confirm(
             proposal: proposal.id,
             class: proposal.class,
             decision: CeremonyDecision::Confirm,
-            rendered: digest,
+            rendered,
             channel: CeremonyChannel::SeparateDevice,
             device: phone.device,
             confirmed_at: person.endpoint().now(),
@@ -731,19 +747,37 @@ pub async fn confirm(
         &key,
     )
     .unwrap();
-    let confirmed = person
+    person
         .daemon
         .call::<ops::Confirm>(&ConfirmRequest {
-            secret_grants: grants
-                .iter()
-                .map(|grant| Rce::new(grant).unwrap())
-                .collect(),
+            secret_grants,
             proposal: proposal.id,
             confirmation: Some(Rce::new(&confirmation).unwrap()),
         })
         .await
+        .reply
+}
+
+/// The person approves what `question` asks, on their other device.
+pub async fn approve(person: &Party, phone: &sdk::Member, question: MessageRef) {
+    let proposed = person
+        .daemon
+        .call::<ops::ApprovalPropose>(&MessageRequest { message: question })
+        .await
         .reply;
-    (policy.handle, confirmed)
+    let Reply::Completed { result } = proposed else {
+        panic!("{proposed:?}");
+    };
+    let proposal = result.proposal.decode().unwrap();
+    let rendered = person.endpoint().proposal(proposal.id).await.unwrap();
+    let answer = agreed(person, phone, &proposal, rendered.digest, Vec::new()).await;
+    assert!(
+        !matches!(
+            answer.outcome(),
+            Some(Outcome::PolicyDenied | Outcome::CeremonyRequired)
+        ),
+        "{answer:?}"
+    );
 }
 
 /// The one `secret` message `party` sees in `space`.

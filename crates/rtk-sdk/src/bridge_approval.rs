@@ -311,6 +311,9 @@ pub(crate) fn render_standing(
     let (stated, text) = if op == OP {
         let attachment: BridgeAttachment = rtk_codec::from_slice(args)?;
         (attachment.scope(space), attachment.render(space)?)
+    } else if op == RELAY_OP {
+        let relay: SecretRelayAsk = rtk_codec::from_slice(args)?;
+        (relay.scope(space), relay.render(space))
     } else {
         let webhook: EgressWebhook = rtk_codec::from_slice(args)?;
         (webhook.scope(space), webhook.render(space)?)
@@ -329,6 +332,10 @@ pub(crate) trait Standing: Serialize + Clone + Send + Sync + 'static {
     fn scope(&self, space: SpaceId) -> ApprovalScope;
     /// The requester (PRD §6.9), and anyone the registration itself admits.
     fn excluded(&self) -> Vec<PrincipalId>;
+    /// Whose approval counts, where not that of every approver the space names. One of them decides.
+    fn approvers(&self) -> Option<&BTreeSet<PrincipalId>> {
+        None
+    }
     /// The request every approval of this registration names: one registration, one request.
     fn request_id(&self) -> RequestId {
         RequestId::from_bytes(*self.registration().as_bytes())
@@ -350,10 +357,10 @@ impl Standing for BridgeAttachment {
     }
 }
 
-/// Whether `asked` covers future messages: a registration the whole space decides about, with no
-/// request behind it (§6.9).
+/// Whether `asked` states itself: a registration that covers future messages, or the passing on of
+/// a secret, which the space's approvers decide about with no request behind it (§6.9).
 pub(crate) fn is_standing(asked: &ApprovalRequestPayload) -> bool {
-    matches!(asked.op.as_str(), OP | EGRESS_OP)
+    matches!(asked.op.as_str(), OP | EGRESS_OP | RELAY_OP)
         && matches!(asked.scope, ApprovalScope::Standing { .. })
 }
 
@@ -369,6 +376,7 @@ pub(crate) fn states_itself(
     let named = match asked.op.as_str() {
         OP => named::<BridgeAttachment>(requester, asked),
         EGRESS_OP => named::<EgressWebhook>(requester, asked),
+        RELAY_OP => named::<SecretRelayAsk>(requester, asked),
         _ => return None,
     };
     Some(
@@ -463,6 +471,14 @@ fn decision<'a, S: Standing>(
     args: &'a [u8],
     schema: &'a str,
 ) -> Result<Decision<'a>> {
+    let mut named = approval::named_approvers(record, &attachment.excluded(), ctx.now);
+    let threshold = match attachment.approvers() {
+        Some(approvers) => {
+            named.retain(|approver| approvers.contains(approver));
+            1
+        }
+        None => record.policy.approval_threshold.max(1),
+    };
     Ok(Decision {
         space: record.space,
         generation: record.policy.generation,
@@ -473,8 +489,8 @@ fn decision<'a, S: Standing>(
         request: attachment.request_id(),
         // The attacher is the requester, as for every other request, and the bridge being
         // attached approves nothing.
-        named: approval::named_approvers(record, &attachment.excluded(), ctx.now),
-        threshold: record.policy.approval_threshold.max(1),
+        named,
+        threshold,
         human_required: true,
         at: ctx.now,
         standing_fresh: approval::standing_fresh(ctx, record.space)?,
@@ -504,6 +520,9 @@ fn decidable<S: Standing + serde::de::DeserializeOwned>(
             && matches!(ask.scope, ApprovalScope::Standing { expiry, .. } if now < expiry)
             && excluded.contains(&requester)
             && !excluded.contains(&member)
+            && standing
+                .approvers()
+                .is_none_or(|approvers| approvers.contains(&member))
     })
 }
 
@@ -548,6 +567,7 @@ pub(crate) fn can_answer(
             decidable::<EgressWebhook>(request, asker, member, ctx.now)
                 && !crate::egress::webhook_declared(ctx, space, asker, made)?
         }
+        RELAY_OP => decidable::<SecretRelayAsk>(request, asker, member, ctx.now),
         _ => match crate::request::load(ctx.tx, space, request.request)? {
             Some(held) => {
                 let record = space::load(ctx.tx, space)?;
@@ -705,7 +725,119 @@ impl Standing for EgressWebhook {
     }
 }
 
+/// The registry operation that passing on a secret is where its policy names who approves that.
+pub const RELAY_OP: &str = "secret:relay-approval";
+
+/// A secret one of its holders wants to pass on (PRD §6.9 "secret relays where the policy names an
+/// approver"). It is the whole relay, so an approval of it counts for no other one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRelayAsk {
+    pub handle: rtk_types::SecretHandleId,
+    pub generation: Generation,
+    pub relayer: PrincipalId,
+    pub to: PrincipalId,
+    /// The device whose custodian gets it.
+    pub device: DeviceId,
+    pub uses: Option<u64>,
+    /// Until when the recipient may use it.
+    pub expires: Timestamp,
+    /// Whom the secret's policy names.
+    pub approvers: BTreeSet<PrincipalId>,
+    /// SHA-256 of the relay as it was asked for, with what it narrows.
+    pub relay: [u8; 32],
+    pub request: RequestId,
+}
+impl SecretRelayAsk {
+    fn render(&self, space: SpaceId) -> String {
+        let uses = match self.uses {
+            Some(uses) => format!("{uses} of the uses left to {}", self.relayer),
+            None => "no count of uses".to_owned(),
+        };
+        format!(
+            "Let {} pass secret {} (policy generation {}) of space {space} on to {}, device {}, with {uses}, until {}. Its value stays sealed to the custodian of that device. Taking the secret back later stops new uses there, and undoes none.\n",
+            self.relayer,
+            self.handle,
+            self.generation.0,
+            self.to,
+            self.device,
+            self.expires.rfc3339()
+        )
+    }
+}
+impl Standing for SecretRelayAsk {
+    const OP: &'static str = RELAY_OP;
+    fn registration(&self) -> RegistrationId {
+        RegistrationId::from_bytes(*self.request.as_bytes())
+    }
+    fn scope(&self, _: SpaceId) -> ApprovalScope {
+        ApprovalScope::Standing {
+            selector: format!("the relay of secret {} to {}", self.handle, self.to),
+            reach_bound: 1,
+            expiry: self.expires,
+        }
+    }
+    fn excluded(&self) -> Vec<PrincipalId> {
+        vec![self.relayer, self.to]
+    }
+    fn approvers(&self) -> Option<&BTreeSet<PrincipalId>> {
+        Some(&self.approvers)
+    }
+}
+
+/// Where a relay that needs an approval stands.
+pub enum RelayApproval {
+    /// By whom, spent on this relay.
+    Approved(PrincipalId),
+    /// The approvers were asked, now or before.
+    Asked,
+}
+
 impl Endpoint {
+    /// Ask those `relay` names to approve it, once, or spend their approval at its commit point. A
+    /// retry finds the approval spent by the same relay.
+    pub async fn secret_relay_approval(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+        relay: SecretRelayAsk,
+        wait: std::time::Duration,
+    ) -> Result<RelayApproval> {
+        match self.standing_approval(space, &relay).await {
+            Ok(standing) => {
+                let by = standing
+                    .approvers()
+                    .into_iter()
+                    .next()
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                self.consume_standing(space, &relay, &standing).await?;
+                Ok(RelayApproval::Approved(by))
+            }
+            Err(SdkError::Outcome(Outcome::CeremonyRequired)) => {
+                let request = self.standing_request(space, &relay).await?;
+                let (me, this) = (relay.relayer, request.payload());
+                let asked = self
+                    .run(move |ctx| {
+                        let asks: Vec<(Vec<u8>, Ask)> = ctx
+                            .tx
+                            .scan(kind::APPROVAL_ASK, &ask_key(space, this.request_id))?;
+                        for (_, ask) in asks.iter().filter(|(_, ask)| ask.requester == me) {
+                            if read_question(ctx, ask.message)?.1.payload() == this {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    })
+                    .await?;
+                if !asked {
+                    let ask = self.request_approval(request).await?;
+                    client.wait_accepted(ask, wait).await?;
+                }
+                Ok(RelayApproval::Asked)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The request that asks the space to approve `webhook`, as for a bridge attachment.
     pub async fn egress_webhook_request(
         &self,

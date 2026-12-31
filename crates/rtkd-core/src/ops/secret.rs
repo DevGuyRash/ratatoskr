@@ -1927,6 +1927,7 @@ async fn policy_from_input(
         relay: (!input.policy.relay_to.is_empty()).then(|| rtk_secrets::policy::RelayPolicy {
             targets: input.policy.relay_to.clone(),
             maximum_depth: input.policy.max_relay_depth,
+            approvers: input.policy.relay_approvers.iter().copied().collect(),
         }),
         depth: 0,
         budget,
@@ -2627,6 +2628,12 @@ pub fn render_activation(
                 rtk_proto::RelayTarget::Role { space, role } => {
                     let _ = writeln!(text, "Role {} in space {space}", role.escape_default());
                 }
+            }
+        }
+        if !relay.approvers.is_empty() {
+            text.push_str("Each time, one of these has to approve it first.\n");
+            for approver in &relay.approvers {
+                let _ = writeln!(text, "Principal {approver}");
             }
         }
         if let Some(count) = policy.budget.count {

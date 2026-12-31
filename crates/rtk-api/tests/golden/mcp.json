@@ -18960,6 +18960,13 @@
                 "null"
               ]
             },
+            "relay_approvers": {
+              "description": "Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the\nsecret's space. Empty: nobody has to.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "relay_to": {
               "default": [],
               "items": {
@@ -24830,6 +24837,13 @@
                 "null"
               ]
             },
+            "relay_approvers": {
+              "description": "Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the\nsecret's space. Empty: nobody has to.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "relay_to": {
               "default": [],
               "items": {
@@ -27470,6 +27484,13 @@
                 "null"
               ]
             },
+            "relay_approvers": {
+              "description": "Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the\nsecret's space. Empty: nobody has to.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "relay_to": {
               "default": [],
               "items": {
@@ -28541,6 +28562,13 @@
                 "integer",
                 "null"
               ]
+            },
+            "relay_approvers": {
+              "description": "Who approves each relay (§6.9): one of these has to, and must hold `approval:sign` in the\nsecret's space. Empty: nobody has to.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
             },
             "relay_to": {
               "default": [],

@@ -272,6 +272,15 @@ pub struct Recipient {
 pub struct RelayPolicy {
     pub targets: Vec<RelayTarget>,
     pub maximum_depth: u32,
+    /// Whom the creator lets approve a relay (§6.9): one of them has to, for each. Nobody where it
+    /// is empty. It goes with the secret unchanged.
+    pub approvers: BTreeSet<PrincipalId>,
+}
+impl RelayPolicy {
+    /// Whether an approval by `by` lets a relay go on.
+    pub fn approved(&self, by: Option<PrincipalId>) -> bool {
+        self.approvers.is_empty() || by.is_some_and(|by| self.approvers.contains(&by))
+    }
 }
 
 impl UsePolicy {
@@ -523,6 +532,7 @@ impl UsePolicy {
             (None, _) => true,
             (Some(c), Some(p)) => {
                 c.maximum_depth <= p.maximum_depth
+                    && c.approvers == p.approvers
                     && c.targets.iter().all(|t| p.targets.contains(t))
             }
             _ => false,

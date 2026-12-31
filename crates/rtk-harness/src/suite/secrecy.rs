@@ -114,6 +114,7 @@ pub(super) fn projections(
                 veiled_uses: vec![],
                 relay_to: vec![],
                 max_relay_depth: 0,
+                relay_approvers: vec![],
                 budget: SecretBudgetInput::None {},
                 expiry: deadline,
                 reveal: Default::default(),

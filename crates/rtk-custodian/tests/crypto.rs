@@ -1494,6 +1494,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     parent.relay = Some(RelayPolicy {
         targets: vec![RelayTarget::Principal(principal(3))],
         maximum_depth: 1,
+        approvers: Default::default(),
     });
     let request = creator.request(&parent, IngestOrigin::Generate, key, 0, env_a.now());
     let IngestAnswer::Sealed { payload, .. } = a
@@ -1529,6 +1530,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     let b_cell_key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relayer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relay = |child: &UsePolicy| RelayCall {
+        approved_by: None,
         intent: [0; 32],
         after: rtk_types::Seq(1),
         evidence: None,

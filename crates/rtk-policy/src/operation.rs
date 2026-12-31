@@ -360,6 +360,15 @@ const CORE_SPECS: &[CoreSpec] = &[
         approval: false,
         ceremony: false,
     },
+    // §6.9: only where the secret's policy names who approves.
+    CoreSpec {
+        op: "secret:relay-approval",
+        rights: &["secret:share"],
+        class: OpClass::Act,
+        effect: EffectClass::E2,
+        approval: true,
+        ceremony: true,
+    },
     CoreSpec {
         op: "declassify",
         rights: &["declassify"],

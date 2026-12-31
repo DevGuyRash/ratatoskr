@@ -506,6 +506,8 @@ pub struct RelayCall {
     pub facts: GateFacts,
     /// The recipient's consent to receive it (§12.9).
     pub consent: bool,
+    /// Who approved exactly this relay, where the policy names who may (§6.9).
+    pub approved_by: Option<PrincipalId>,
     /// Verified current role membership when the target is a role.
     pub role_membership_verified: bool,
     /// The recipient custodian's class and basis, from its KT conformance (§25 F2).

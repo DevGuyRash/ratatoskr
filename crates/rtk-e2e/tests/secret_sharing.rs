@@ -1020,6 +1020,66 @@ async fn giving_and_ending() {
     })
     .await;
 
+    // ---- The policy names who approves a relay (§6.9): the person does, on their other device ----
+    confer(&person, &person, space, &["approval:sign"]).await;
+    let mut metadata = credential(space, VALUE_LEN, &[(who(&b), 8)], &[who(&d)]);
+    metadata["policy"]["relay_approvers"] = serde_json::json!([who(&person)]);
+    let plan = put(&person, metadata).await.unwrap();
+    let guarded = give(&person, &phone, plan, &fresh()).await;
+    eventually("the gift that waits for approvals", || async {
+        b.remaining(guarded).await == Some(8)
+    })
+    .await;
+    let asks = async || {
+        let page = PageRequest {
+            space: Some(space),
+            cursor: None,
+            limit: 16,
+        };
+        match person.daemon.call::<ops::ApprovalList>(&page).await.reply {
+            Reply::Completed { result } => result.items,
+            reply => panic!("{reply:?}"),
+        }
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            b.relay(guarded, who(&d), 3, 15).await,
+            Err(Outcome::PolicyDenied)
+        );
+    }
+    eventually("the person to be asked", || async {
+        asks().await.len() == 1
+    })
+    .await;
+    let asked = asks().await.remove(0);
+    assert_eq!(asked.requester, who(&b));
+    for shown in [
+        guarded.to_string(),
+        who(&d).to_string(),
+        "3 of the uses".into(),
+    ] {
+        assert!(asked.rendered.contains(&shown), "{}", asked.rendered);
+    }
+    approve(&person, &phone, asked.message).await;
+    // The approval is of that relay. Two uses under another request are asked for again.
+    assert_eq!(
+        b.relay(guarded, who(&d), 2, 16).await,
+        Err(Outcome::PolicyDenied)
+    );
+    assert_eq!(b.remaining(guarded).await, Some(8));
+    eventually("the approval to reach the relayer", || async {
+        b.relay(guarded, who(&d), 3, 15).await == Ok(3)
+    })
+    .await;
+    eventually("the approved uses", || async {
+        b.remaining(guarded).await == Some(5) && d.remaining(guarded).await == Some(3)
+    })
+    .await;
+    assert!(matches!(
+        revoke(&person, guarded).await,
+        Reply::Completed { .. }
+    ));
+
     // ---- Revoked with the broker out of reach, while a rotation waits for its activation ----
     let away = given(&person, &[(who(&c), 4)], None).await;
     eventually("one more secret", || async {
