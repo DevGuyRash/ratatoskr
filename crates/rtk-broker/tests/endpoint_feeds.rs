@@ -6,19 +6,157 @@
 mod common;
 
 use common::*;
+use rtk_broker::SpacePolicy;
 use rtk_broker::endpoint_feeds::{FeedCursor, FeedSnapshot, RevokedSecret};
-use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit, SecretRevocationAck};
+use rtk_broker::wire::{AuthorityAck, BurnSubmit, PolicyChange, RevokeSubmit, SecretRevocationAck};
+use rtk_proto::custody::GrantAnchor;
 use rtk_proto::{
     BurnRequest, EntryHash, Frame, RevocationId, RevocationTarget, Scope, SendAccepted, Signed,
 };
-use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
+use rtk_types::{Generation, Kind, MessageRef, OpClass, Outcome, SecretHandleId, Seq, SpaceId};
 
 on_both! {
     both_feeds_require_the_roster_identity_and_allow_rotation => roster_identity;
     a_feed_checks_both_the_principal_and_its_device => same_number;
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
     a_burn_crossing_a_key_change_goes_by_the_journal_clock => across_rotation;
+    a_custodians_page_names_every_control_after_the_signed_grants => controls;
     a_member_gets_a_slow_answer_and_a_stranger_the_uniform_refusal => slow;
+}
+
+/// Publish the space's policy with grants signed by `signer`, as of `through`.
+async fn anchor(
+    client: &mut Client,
+    signer: &Identity,
+    space: SpaceId,
+    held: &mut SpacePolicy,
+    through: u64,
+) -> Result<(), Outcome> {
+    let mut policy = held.clone();
+    policy.generation = held.generation.next().unwrap();
+    policy.custody = Some(
+        Signed::sign(
+            GrantAnchor {
+                space,
+                through: Seq(through),
+                grants: [through as u8; 32],
+                issuer: signer.device,
+            },
+            &signer.key,
+        )
+        .unwrap(),
+    );
+    let change = PolicyChange {
+        space,
+        policy: policy.clone(),
+    };
+    open_or_refusal::<AuthorityAck>(&client.call(&change).await)?;
+    *held = policy;
+    Ok(())
+}
+
+async fn control(client: &mut Client, space: SpaceId, held: &SpacePolicy) -> SendAccepted {
+    let spec = Spec {
+        kind: Kind::Control,
+        op_class: OpClass::Control,
+        policy_generation: held.generation,
+        ..Spec::text()
+    };
+    let sent = message(&client.id, space, 0, &spec, b"sealed");
+    open_or_refusal(&client.call(&sent).await).unwrap()
+}
+
+/// §7.11 step 3. The broker cannot read what a control says. A custodian learns from it which ones
+/// there are, so that nobody on the way can leave out a stop.
+async fn controls(env: Env) {
+    let _others = PAUSES.read().await;
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut client).await;
+    let mut held = SpacePolicy::new_private(owner.principal);
+    let everything = Some(Seq(0));
+    let page = feeds_with(&mut client, &broker.key, &[space], &[], everything)
+        .await
+        .unwrap();
+    assert_eq!(page.custody, None, "nobody signed any grants");
+
+    let before = control(&mut client, space, &held).await;
+    let through = before.annotation.statement.seq.0;
+    // The grants are the publisher's own word, and none about what is still to come.
+    let stranger = env.org.identity();
+    for (signer, through) in [(&stranger, through), (&owner, through + 100)] {
+        assert!(
+            anchor(&mut client, signer, space, &mut held, through)
+                .await
+                .is_err()
+        );
+    }
+    anchor(&mut client, &owner, space, &mut held, through)
+        .await
+        .unwrap();
+    let first = control(&mut client, space, &held).await;
+    let spec = Spec {
+        policy_generation: held.generation,
+        ..Spec::text()
+    };
+    let text = message(&client.id, space, 0, &spec, b"no control");
+    open_or_refusal::<SendAccepted>(&client.call(&text).await).unwrap();
+    let second = control(&mut client, space, &held).await;
+    drop(client);
+    broker.stop().await;
+
+    // Another primary over the same store lists the same ones.
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let third = control(&mut client, space, &held).await;
+    let head = feeds_with(&mut client, &broker.key, &[space], &[], everything)
+        .await
+        .unwrap()
+        .custody
+        .unwrap();
+    assert_eq!(Some(&head.anchor), held.custody.as_ref());
+    assert_eq!(
+        head.members.get(&owner.device),
+        Some(&(owner.principal, owner.key.verifying_key()))
+    );
+    let digest = |accepted: &SendAccepted| {
+        let annotation = &accepted.annotation.statement;
+        (annotation.seq, annotation.header_digest)
+    };
+    let listed: Vec<_> = head
+        .controls
+        .iter()
+        .map(|mark| {
+            assert_eq!(mark.sender, owner.principal);
+            (mark.seq, mark.header.digest().unwrap())
+        })
+        .collect();
+    assert_eq!(listed, [&first, &second, &third].map(digest));
+
+    // Newer grants take in what came before them.
+    let through = second.annotation.statement.seq.0;
+    anchor(&mut client, &owner, space, &mut held, through)
+        .await
+        .unwrap();
+    let head = feeds_with(&mut client, &broker.key, &[space], &[], everything)
+        .await
+        .unwrap()
+        .custody
+        .unwrap();
+    assert_eq!(
+        head.controls.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        [third.annotation.statement.seq]
+    );
+    // More than a page holds: rather none than some.
+    for _ in 0..256 {
+        control(&mut client, space, &held).await;
+    }
+    let page = feeds_with(&mut client, &broker.key, &[space], &[], everything)
+        .await
+        .unwrap();
+    assert_eq!(page.custody, None);
+    broker.stop().await;
 }
 
 async fn same_number(env: Env) {
