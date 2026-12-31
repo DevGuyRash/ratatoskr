@@ -754,7 +754,16 @@ fn register_through(
             return Ok(Ok(None));
         }
         let decision = match receive::message(ctx.tx, space, current.seq)? {
-            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?,
+            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?
+                .and_then(|()| crate::dispatch::uncounted_read(&held)),
+            // Original register logs could stand alone. An indexed write must
+            // still have its message to establish the applicable burn class.
+            None if ctx
+                .tx
+                .exists(kind::REGISTER_INDEX, &seq_key(space, current.seq))? =>
+            {
+                Err(Outcome::NotVisible)
+            }
             None => Ok(()),
         };
         match decision {

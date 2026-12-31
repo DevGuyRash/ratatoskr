@@ -218,15 +218,14 @@ impl WakeRuntime {
 
 /// Kinds that are applied to local state and never offered to a model. Introductions and join
 /// requests are airlock content: never injected, never a prompt (§12.9, §13.9).
-fn applied_only(kind: &Kind) -> bool {
+fn applied_only(header: &rtk_proto::PublicHeader) -> bool {
+    // A counted register value can only be opened as an explicit inbox view.
+    if header.kind == Kind::State {
+        return !header.burn_class.is_per_principal();
+    }
     matches!(
-        kind,
-        Kind::Control
-            | Kind::Receipt
-            | Kind::Checkpoint
-            | Kind::State
-            | Kind::Introduction
-            | Kind::JoinRequest
+        header.kind,
+        Kind::Control | Kind::Receipt | Kind::Checkpoint | Kind::Introduction | Kind::JoinRequest
     )
 }
 
@@ -244,7 +243,7 @@ fn announced(payload: &Payload) -> bool {
 
 /// Kinds that carry no wake (§6.9): an inbox entry only.
 fn never_wakes(kind: &Kind) -> bool {
-    matches!(kind, Kind::Reaction | Kind::Progress)
+    matches!(kind, Kind::Reaction | Kind::Progress | Kind::State)
 }
 
 /// §6.7. Coalesce one sender's replies to the same target for a minute. Across
@@ -328,7 +327,7 @@ pub(crate) fn enqueue(
 ) -> Result<()> {
     let history_only = bundle_state == Some(InboxState::HistoryOnly);
     let header = validated.header().statement.clone();
-    if applied_only(&header.kind) && !announced(&validated.body().payload)
+    if applied_only(&header) && !announced(&validated.body().payload)
         || crate::reshare::announces(validated.body())?
     {
         return Ok(());
@@ -2618,8 +2617,8 @@ impl Endpoint {
                 Ok(read) => read,
                 Err(outcome) => return Ok(Err(outcome)),
             };
-            if views_limited(&held) {
-                return Ok(Err(Outcome::NotVisible));
+            if let Err(outcome) = uncounted_read(&held) {
+                return Ok(Err(outcome));
             }
             sealed_view(ctx, message, &body).map(Ok)
         })
@@ -2652,6 +2651,21 @@ pub(crate) fn readable(
 /// device sent itself is not.
 pub(crate) fn views_limited(held: &receive::MessageRecord) -> bool {
     held.header.statement.burn_class.is_per_principal() && held.status != MessageStatus::Own
+}
+
+/// A projection of a message, including a register value, cannot spend a view on
+/// the reader's behalf. The reader opens the message through the counted path.
+pub(crate) fn uncounted_read(held: &receive::MessageRecord) -> std::result::Result<(), Outcome> {
+    if views_limited(held) {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Message,
+            "reading this message requires a counted view",
+            outcome = Outcome::NotVisible
+        );
+        return Err(Outcome::NotVisible);
+    }
+    Ok(())
 }
 
 /// Whether this device knows of a permitted view that is still to be taken, and none that waits

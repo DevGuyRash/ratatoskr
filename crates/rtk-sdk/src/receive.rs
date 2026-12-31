@@ -4189,14 +4189,17 @@ impl Endpoint {
     pub async fn visible_message(&self, message: MessageRef) -> Result<VisibleMessage> {
         self.run_changed(move |ctx| {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
-                return Err(SdkError::Outcome(outcome));
+                return Ok(Err(outcome));
             }
             let held = self::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.has_content())
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            if let Err(outcome) = crate::dispatch::uncounted_read(&held) {
+                return Ok(Err(outcome));
+            }
             let body = held_body(ctx.tx, &held)?;
             let payload = visible_payload(ctx, message.space, &body.payload)?;
-            Ok(VisibleMessage {
+            Ok(Ok(VisibleMessage {
                 message,
                 author: held.sender,
                 thread: held.header.statement.thread,
@@ -4213,9 +4216,10 @@ impl Endpoint {
                 reply_to: body.reply_to,
                 refs: body.refs,
                 at: held.received_at,
-            })
+            }))
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Why a message was refused before injection, if it was (§21.1 `rtk explain`).

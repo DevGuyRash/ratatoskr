@@ -566,6 +566,51 @@ fn within_a_minute(mut compose: Compose) -> Compose {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_register_projection_neither_spends_nor_repeats_a_counted_view() {
+    let p = Pair::new(Arc::new(SystemClock), 7511).await;
+    let mut compose = write(p.space, p.thread, b"limited");
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    });
+    let message = p.alice_sends(compose).await;
+    let bob = &p.bob.endpoint;
+    assert_eq!(
+        bob.register(p.space, "status".into())
+            .await
+            .err()
+            .map(|e| e.outcome()),
+        Some(Outcome::NotVisible)
+    );
+    let refs = bob
+        .register_history_refs(p.space, "status".into(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(refs, [message]);
+    assert!(matches!(
+        bob.visible_message(message).await,
+        Err(rtk_sdk::SdkError::Outcome(Outcome::NotVisible))
+    ));
+    assert!(matches!(
+        bob.dispatch(message).await.unwrap().message_value.payload(),
+        rtk_proto::DispatchPayload::Content(Payload::State(write)) if write.value == b"limited"
+    ));
+    assert!(bob.dispatch(message).await.is_err());
+    assert!(bob.visible_message(message).await.is_err());
+    assert_eq!(
+        p.alice
+            .endpoint
+            .register(p.space, "status".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"limited"
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burned_register_write_falls_back_and_no_copy_of_it_is_left() {
     let p = Pair::new(Arc::new(SystemClock), 501).await;
     let green = p.alice_sends(write(p.space, p.thread, b"green")).await;
