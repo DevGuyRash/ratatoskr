@@ -1583,6 +1583,7 @@ async fn output_session(
 /// passport over the content digest the session hands it, and a typed use's own parameters,
 /// as `rtk run`'s gate does.
 struct LiveSession {
+    journal: tokio::sync::watch::Sender<Option<rtk_crypto::SigningKey>>,
     info: rtk_custodian::sidecar::ProxyInfo,
     collector: rtk_custodian::sidecar::OutputCollector,
     /// Requests the session handed its gate.
@@ -1638,6 +1639,7 @@ impl LiveSession {
         let refuse = refusing.clone();
         let answers = Arc::new(Mutex::new(Vec::new()));
         let answered = answers.clone();
+        let (journal, signer) = tokio::sync::watch::channel(None);
         tasks.spawn(async move {
             use rtk_env::Clock;
             let creator = Creator::new(creator);
@@ -1671,6 +1673,11 @@ impl LiveSession {
                     None,
                     clock.now(),
                 );
+                if named.effect != EffectClass::E1
+                    && let Some(key) = signer.borrow().as_ref()
+                {
+                    call = journaled_call(call, &cell, key, clock.now());
+                }
                 call.facts.grant = grant.as_ref().map(|facts| {
                     if named.name == clause.name {
                         facts.clone()
@@ -1690,6 +1697,7 @@ impl LiveSession {
             }
         });
         Self {
+            journal,
             info,
             collector,
             emitted,
@@ -1986,6 +1994,7 @@ async fn the_gate_learns_which_end_of_a_tool_follows_a_request_refused_unchecked
     let facts = grant(&creator, &p, &clause, env.now());
     let none = params(&[]);
     let mut session = LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), none).await;
+    session.journal.send_replace(Some(broker.clone()));
     let stale = p
         .revocation_freshness
         .saturating_add(rtk_types::DurationMs::from_secs(1));
@@ -2087,6 +2096,7 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     let facts = grant(&creator, &p, &clause, env.now());
     let none = params(&[]);
     let mut session = LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), none).await;
+    session.journal.send_replace(Some(former.clone()));
     assert_eq!(session.request(&fake.origin, "/resource").await, 200);
 
     // The successor alone is nobody to this custodian.
@@ -2175,6 +2185,7 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     );
     assert_eq!(read(&custodian, &former).await.0, refused);
     assert_eq!(read(&custodian, &successor).await.0, GateAnswer::Done);
+    session.journal.send_replace(Some(successor.clone()));
     assert_eq!(session.request(&fake.origin, "/resource").await, 200);
     // Shown again it changes nothing, and nobody leads back.
     assert_eq!(answer_gate(&custodian, follow).await, GateAnswer::Done);
@@ -2238,6 +2249,7 @@ impl TwoOrigins {
         let broker =
             rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
         self.custodian.pin_feed(broker.verifying_key()).unwrap();
+        self.session.journal.send_replace(Some(broker.clone()));
         self.read_feed(&broker).await;
         broker
     }
