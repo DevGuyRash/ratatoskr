@@ -94,6 +94,7 @@ pub mod mls;
 mod object_store;
 mod operator;
 mod org_root;
+mod partner_hook;
 mod partner_return;
 mod peer_trust;
 #[cfg(feature = "postgres")]

@@ -475,6 +475,19 @@ pub enum PeerMessage {
         id: u64,
         probationary: Option<bool>,
     },
+    /// The home broker of a webhook's owner asks the space's sequencer what it must know to serve it
+    /// (§17.3, §18.7).
+    HookQuestion {
+        id: u64,
+        route: Route,
+        space: SpaceId,
+        origin: Box<Origin>,
+        question: crate::partner_hook::HookQuestion,
+    },
+    HookAnswer {
+        id: u64,
+        answer: Result<Box<crate::partner_hook::HookFacts>, rtk_types::Outcome>,
+    },
 }
 
 impl PeerMessage {
@@ -649,7 +662,7 @@ struct Observed {
 
 /// The federation state of one broker.
 pub(crate) struct Federation {
-    own_statement: crate::wire::Forwarder,
+    pub(crate) own_statement: crate::wire::Forwarder,
     // Retain one statement per forwarder, shared across the spaces it serves.
     observed: Mutex<Observed>,
     id: BrokerId,
@@ -859,7 +872,7 @@ impl Federation {
 
     /// Whether `peer` is pinned to speak for `org` (it homes the org's principals, or relays
     /// for the broker that does).
-    fn speaks_for(&self, peer: BrokerId, org: OrgId) -> bool {
+    pub(crate) fn speaks_for(&self, peer: BrokerId, org: OrgId) -> bool {
         self.peers
             .get(&peer)
             .is_some_and(|pinned| pinned.orgs.contains(&org))
@@ -1184,6 +1197,53 @@ impl Federation {
         }
     }
 
+    /// Ask `space`'s sequencer about a webhook, for a question that already passed through `path`.
+    pub(crate) async fn ask_hook(
+        &self,
+        space: SpaceId,
+        path: &[BrokerId],
+        route: Route,
+        origin: Origin,
+        question: crate::partner_hook::HookQuestion,
+    ) -> BrokerResult<crate::partner_hook::HookFacts> {
+        let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+        let (next, _) = self.locate_from(space, path, nested_wait(path)).await;
+        // Each forwarding broker beyond the next one must get a hop to spend.
+        let next = next
+            .filter(|(_, relays)| *relays < route.hops_left)
+            .map(|(next, _)| next)
+            .ok_or_else(unavailable)?;
+        self.require_trust(next).map_err(|_| unavailable())?;
+        let origin = Box::new(origin);
+        let asked = self
+            .ask(next, |id| PeerMessage::HookQuestion {
+                id,
+                route,
+                space,
+                origin,
+                question,
+            })
+            .await;
+        match asked {
+            Ok(PeerMessage::HookAnswer {
+                answer: Ok(facts), ..
+            }) => Ok(*facts),
+            Ok(PeerMessage::HookAnswer {
+                answer: Err(outcome),
+                ..
+            }) => {
+                if outcome == Outcome::TargetUnavailable {
+                    self.forget_route(space, next);
+                }
+                Err(BrokerError::refused(outcome))
+            }
+            _ => {
+                self.forget_route(space, next);
+                Err(unavailable())
+            }
+        }
+    }
+
     /// Forward a frame of `session`'s device for `space` to `peer`, the next broker toward the
     /// space's sequencer; its answer.
     pub(crate) async fn forward(
@@ -1403,7 +1463,12 @@ impl Federation {
 
     // Only relay statements may extend the disclosure. They never extend
     // the peer trust set. The home broker is already named by the roster.
-    fn observe(&self, space: SpaceId, route: &Route, via: &[crate::wire::Forwarder]) -> bool {
+    pub(crate) fn observe(
+        &self,
+        space: SpaceId,
+        route: &Route,
+        via: &[crate::wire::Forwarder],
+    ) -> bool {
         if via.len() + 1 != route.path.len()
             || via
                 .iter()
@@ -2760,6 +2825,7 @@ where
         | PeerMessage::Found { id, .. }
         | PeerMessage::LookupUnavailable { id }
         | PeerMessage::RelayChecked { id, .. }
+        | PeerMessage::HookAnswer { id, .. }
         | PeerMessage::AdmissionValidated { id, .. }
         | PeerMessage::Journal { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
@@ -3153,6 +3219,39 @@ where
                     Err(_) => (None, Some(Outcome::TargetUnavailable)),
                 };
                 federation.notify(peer, PeerMessage::Journal { id, page, refused });
+                drop(permit);
+            });
+        }
+        PeerMessage::HookQuestion {
+            id,
+            route,
+            space,
+            origin,
+            question,
+        } => {
+            if !route_ok(&route, peer, federation.id) {
+                return true;
+            }
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                let answer = Err(Outcome::TargetUnavailable);
+                federation.notify(peer, PeerMessage::HookAnswer { id, answer });
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                let answer = crate::partner_hook::answer_peer(
+                    &shared,
+                    &federation,
+                    peer,
+                    route,
+                    space,
+                    *origin,
+                    question,
+                )
+                .await
+                .map(Box::new);
+                federation.notify(peer, PeerMessage::HookAnswer { id, answer });
                 drop(permit);
             });
         }

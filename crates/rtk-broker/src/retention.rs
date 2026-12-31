@@ -30,6 +30,9 @@ where
             Ok(None) => {}
             Err(error) => retry(shared, space, &error),
         }
+        if let Err(error) = crate::partner_hook::recover(shared, space).await {
+            tracing::warn!(%space,%error,"owners of webhooks at a partner deferred");
+        }
         if let Err(error) = crate::member_hook::recover(shared, space).await {
             tracing::warn!(%space,%error,"member transport recovery deferred");
         }

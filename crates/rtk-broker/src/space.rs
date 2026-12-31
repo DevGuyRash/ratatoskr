@@ -110,6 +110,8 @@ pub(crate) enum Command {
         reply: oneshot::Sender<BrokerResult<Vec<crate::wire::ViewClass>>>,
     },
     MemberTransport {
+        /// This is no space but where the webhooks for one at a partner are kept.
+        abroad: bool,
         device: DeviceId,
         operation: crate::member_hook::Operation,
         reply: oneshot::Sender<BrokerResult<Seq>>,
@@ -1852,6 +1854,7 @@ where
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::MemberTransport {
+                abroad,
                 device,
                 operation,
                 reply,
@@ -1874,7 +1877,11 @@ where
                         .apply(tx, device, self.now(), self.shared.limits.max_connections)
                         .await?;
                     if let Some(event) = declaration {
-                        self.hosted_event(event).await?;
+                        if abroad {
+                            self.append_hosted(event).await?;
+                        } else {
+                            self.hosted_event(event).await?;
+                        }
                     }
                     Ok(seq)
                 }
@@ -2232,6 +2239,14 @@ where
         ) {
             self.require_open()?;
         }
+        self.append_hosted(event).await
+    }
+
+    /// Append an event of a hosted service, here or in a scope that keeps webhooks for a partner's space.
+    async fn append_hosted(
+        &mut self,
+        event: rtk_proto::AuthorityEvent,
+    ) -> BrokerResult<AuthorityAck> {
         // What ends an access is taken in a space that a restore closed too.
         let ends = matches!(
             event,

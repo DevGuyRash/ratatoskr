@@ -19,8 +19,8 @@ use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
     IdentitySubmit, JoinCardRead, JoinEvidence, KtPublication, KtPublish, KtPublished,
-    OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PingHook, PingHookAction,
-    PolicyChange, PostModeration, RevokeSubmit, SecretRevocationAck, WebhookDeclare,
+    OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PolicyChange,
+    PostModeration, RevokeSubmit, SecretRevocationAck, WebhookDeclare,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
@@ -82,6 +82,7 @@ on_both! {
     a_member_reads_a_journal_that_a_slow_partner_keeps => slow_partner_journal;
     a_real_partner_tells_no_private_space_from_a_missing_one => real_partner;
     a_partners_member_declares_the_webhooks_its_own_endpoint_serves => partner_declares;
+    a_members_own_broker_runs_its_webhooks_of_a_partners_space => partner_hooks;
     the_next_answer_tells_no_private_space_from_a_missing_one => next_answer;
     a_removed_device_goes_on_at_once => removed_goes_on;
     answers_that_wait_for_a_device_are_bounded => answers_bounded;
@@ -1583,8 +1584,7 @@ async fn real_partner(env: Env) {
 }
 
 /// A member's own endpoint serves an egress or ingest webhook, also in a space of a partner. The
-/// partner's server records that it exists and whose it is. What it would have to send itself, a ping,
-/// it does not take from a member homed elsewhere, for it would learn the sink (§17.3, §18.7).
+/// partner's server records that it exists and whose it is (§17.3, §18.7).
 async fn partner_declares(env: Env) {
     let pair = Pair::new(&env).await;
     let mut alice = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
@@ -1614,16 +1614,214 @@ async fn partner_declares(env: Env) {
         let answer = bob.call(&declared(ingest)).await;
         assert!(!answer.is::<Refused>(), "{:?}", answer.open::<Refused>());
     }
-    let ping = PingHook {
-        space,
-        action: PingHookAction::Inspect(RegistrationId::from_bytes(random16())),
-    };
-    let answer = bob.call(&ping).await;
-    assert_eq!(refused(&answer), Outcome::PolicyDenied);
     alice.close().await;
     bob.close().await;
     pair.a.stop().await;
     pair.b.stop().await;
+}
+
+/// Pings, member delivery and hosted ingest for a space that a partner sequences are run by the member's
+/// own broker, also after its restart. The sequencer learns that they exist and never where they go
+/// (§17.3, §18.7). What it refuses or records ends them here.
+async fn partner_hooks(env: Env) {
+    use rtk_broker::wire::{
+        IngestHook, IngestHookAction, IngestHookStatus, MemberHook, MemberHookAction,
+        MemberHookStatus, OwnPings, OwnPingsResult, PingHook, PingHookAction, PingHookStatus,
+        WebhookRemove, WebhookRemoved,
+    };
+    use rtk_webhooks::registration::State;
+    let sink = rtk_testkit::WebhookSink::start(&env.ca).await;
+    let network = rtk_net::Network::https(
+        &[sink.url()],
+        &[env.ca.cert_der().to_vec()],
+        &[(
+            sink.url().trim_end_matches("/hook").to_owned(),
+            vec!["127.0.0.1".parse().unwrap()],
+        )],
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let Pair {
+        ca,
+        a_site,
+        b_site,
+        b_org,
+        a,
+        b,
+    } = Pair::new(&env).await;
+    b.stop().await;
+    let start_b = async || {
+        let options = Start {
+            member_network: Some(network.clone()),
+            ..Pair::options(&env, &b_org)
+        };
+        let b = b_site.start(&env, vec![a_site.as_peer(&ca)], options).await;
+        wait_peered(&a, b_site.id()).await;
+        wait_peered(&b, a_site.id()).await;
+        b
+    };
+    let b = start_b().await;
+    let bob_id = b_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let expires = now().saturating_add(rtk_types::DurationMs::from_hours(1));
+    let ping = RegistrationId::from_bytes(random16());
+    let ask_ping = |action| PingHook { space, action };
+    let declare_ping = |registration| {
+        ask_ping(PingHookAction::Declare {
+            registration,
+            sink_url: sink.url(),
+            expires,
+            signing: Default::default(),
+            kind: true,
+            wake_granted: false,
+        })
+    };
+    assert_eq!(
+        refused(&bob.call(&declare_ping(ping)).await),
+        Outcome::PolicyDenied,
+        "the sequencer says that the right is missing"
+    );
+    let mut policy = rtk_broker::SpacePolicy::new_private(alice.id.principal);
+    policy.generation = Generation(2);
+    for role in policy.roles.values_mut() {
+        for right in [
+            rtk_broker::policy::rights::WEBHOOK_INGEST,
+            rtk_broker::policy::rights::WEBHOOK_PING,
+        ] {
+            role.insert(rtk_policy::Right::new(right).unwrap());
+        }
+    }
+    let changed = alice.call(&PolicyChange { space, policy }).await;
+    assert!(!changed.is::<Refused>(), "{:?}", changed.open::<Refused>());
+
+    let declared: PingHookStatus = open_or_refusal(&bob.call(&declare_ping(ping)).await).unwrap();
+    let proof = declared.challenge.unwrap();
+    sink.install_challenge(format!("/.well-known/ratatoskr-sink/{ping}"), proof.token);
+    let verified: PingHookStatus =
+        open_or_refusal(&bob.call(&ask_ping(PingHookAction::Verify(ping))).await).unwrap();
+    assert_eq!(verified.state, State::Verified);
+    let own: OwnPingsResult = open_or_refusal(&bob.call(&OwnPings { space }).await).unwrap();
+    assert_eq!(own.registrations, [ping]);
+
+    let ingest = RegistrationId::from_bytes(random16());
+    let ask_ingest = |action| IngestHook { space, action };
+    let hosted: IngestHookStatus = open_or_refusal(
+        &bob.call(&ask_ingest(IngestHookAction::Declare {
+            registration: ingest,
+            sender: rtk_webhooks::ingest::Sender::from_capability(
+                "rtk.cap.webhook.ingest.standard-webhooks-v1/1",
+            )
+            .unwrap(),
+            origin: "https://localhost".into(),
+            key: None,
+            expires,
+        }))
+        .await,
+    )
+    .unwrap();
+    let key = data_encoding::BASE64
+        .decode(&hosted.secret.unwrap().as_bytes()[6..])
+        .unwrap();
+    bob.close().await;
+    b.stop().await;
+    let b = start_b().await;
+
+    // The ping speaks of what was said while this member's broker was away.
+    let sent = send_text(&mut alice, space, 1, b"heard of from afar").await;
+    let told = sink.wait_for(1, Duration::from_secs(60)).await;
+    let body: serde_json::Value = serde_json::from_slice(&told[0].body).unwrap();
+    let seq = sent.annotation.statement.seq.0;
+    assert_eq!(body["data"]["cursor"], seq, "{body}");
+
+    let at = (now().as_millis() / 1000).to_string();
+    let event = "the pump stopped";
+    let tag = rtk_crypto::hmac_sha256(&key, format!("evt-1.{at}.{event}").as_bytes());
+    let headers = [
+        ("webhook-id", "evt-1".to_owned()),
+        ("webhook-timestamp", at),
+        (
+            "webhook-signature",
+            format!("v1,{}", data_encoding::BASE64.encode(&tag)),
+        ),
+    ];
+    let https = Https::new(b.addr, &env.ca);
+    let path = format!("/ratatoskr-ingest/{ingest}");
+    let taken = https
+        .request("POST", &path, event.as_bytes().to_vec(), &headers)
+        .await;
+    assert_eq!(taken.status, 200);
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let waiting: IngestHookStatus =
+        open_or_refusal(&bob.call(&ask_ingest(IngestHookAction::Take(ingest))).await).unwrap();
+    assert_eq!(waiting.event.unwrap().body, event.as_bytes());
+
+    // Once removed at the sequencer, it is over here.
+    let remove = WebhookRemove {
+        space,
+        registration: ping,
+    };
+    open_or_refusal::<WebhookRemoved>(&bob.call(&remove).await).unwrap();
+    let ended: PingHookStatus =
+        open_or_refusal(&bob.call(&ask_ping(PingHookAction::Inspect(ping))).await).unwrap();
+    assert_eq!(ended.state, State::Removed);
+    let own: OwnPingsResult = open_or_refusal(&bob.call(&OwnPings { space }).await).unwrap();
+    assert_eq!(own.registrations, []);
+
+    let ask_member = |action| MemberHook { space, action };
+    let status: MemberHookStatus = open_or_refusal(
+        &bob.call(&ask_member(MemberHookAction::Declare {
+            sink_url: sink.url(),
+            expires,
+        }))
+        .await,
+    )
+    .unwrap();
+    let id = status.registration;
+    sink.install_challenge(
+        format!("/.well-known/ratatoskr-sink/{id}"),
+        status.challenge.unwrap().token,
+    );
+    let verified: MemberHookStatus =
+        open_or_refusal(&bob.call(&ask_member(MemberHookAction::Verify(id))).await).unwrap();
+    assert_eq!(verified.state, State::Verified);
+    let before = sink.deliveries().len();
+    bob.close().await;
+    let sent = send_text(&mut alice, space, 1, b"brought to the sink").await;
+    let wanted = sent.annotation.statement.seq.0;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut count = before;
+        loop {
+            count += 1;
+            let all = sink.wait_for(count, Duration::from_secs(60)).await;
+            let batch: rtk_proto::FrameBatch = rtk_codec::from_slice(&all[count - 1].body).unwrap();
+            let items = batch.frames.iter().filter_map(Item::from_frame);
+            for item in items {
+                if item.seq() == wanted {
+                    assert_eq!(item.body().unwrap(), b"brought to the sink");
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    alice.close().await;
+    a.stop().await;
+    b.stop().await;
+    if env.backend == Backend::Sqlite {
+        let place = sink.url();
+        let holds = |name: &str| {
+            let bytes = std::fs::read(env.dir.path().join(name)).unwrap();
+            bytes
+                .windows(place.len())
+                .any(|part| part == place.as_bytes())
+        };
+        assert!(!holds(&a_site.stores.primary), "the sequencer has the sink");
+        assert!(holds(&b_site.stores.primary), "the member's broker has it");
+    }
 }
 
 /// How soon the server turns to the next request tells no more of a private space than of a missing one,
