@@ -206,6 +206,50 @@ where
         Some(bob.principal)
     );
 
+    // An authenticated sender can still supply a range ending inside a character.
+    // It must not produce a badge or an injectable message.
+    let request = RequestId::from_bytes([112; 16]);
+    let header = PublicHeader {
+        request_id: request,
+        ancestry_digest: AncestryDigest::root(&space, &request),
+        idempotency_key: IdempotencyKey([112; 16]),
+        ..header_template.clone()
+    };
+    let mut body = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: "é".into(),
+            supersedes: None,
+        }),
+        raw.franking(),
+    );
+    body.mentions.push(rtk_proto::Mention {
+        target: rtk_proto::MentionTarget::Principal(bob.principal),
+        start: 0,
+        end: 1,
+    });
+    let send = raw.seal(&pki, space, header, &body);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    let malformed = accepted.annotation.statement.message_ref();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .history_entry(malformed)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .history_entry(malformed)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Denied(Outcome::Malformed)
+    );
+    assert!(bob.endpoint.inbox_entry(malformed).await.unwrap().is_none());
+
     // T-HON-1: a request whose registry `op_class` is `act` under a header saying `inform`.
     let request = RequestId::from_bytes([4; 16]);
     let header = PublicHeader {

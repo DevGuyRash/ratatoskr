@@ -2535,11 +2535,7 @@ impl Endpoint {
             let mut sealed = Vec::new();
             let mut results = Vec::new();
             for (principal, start, end) in mentions {
-                let in_text =
-                    start <= end && usize::try_from(end).is_ok_and(|end| end <= text.len());
-                if !in_text {
-                    return Err(SdkError::Outcome(Outcome::Malformed));
-                }
+                crate::mention::check_range(&text, start, end)?;
                 if !info.members.contains(&principal) {
                     results.push(MentionResult::Unresolved);
                     continue;

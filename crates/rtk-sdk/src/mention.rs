@@ -265,6 +265,42 @@ impl Endpoint {
     }
 }
 
+/// Check offsets before looking up a principal, including when it is outside the roster.
+pub(crate) fn check_range(text: &str, start: u32, end: u32) -> Result<()> {
+    if text
+        .get(start as usize..end as usize)
+        .is_none_or(str::is_empty)
+    {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Delivery,
+            "mention must cover nonempty UTF-8 text",
+            outcome = Outcome::Malformed
+        );
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_ranges(payload: &Payload, mentions: &[Mention]) -> Result<()> {
+    if mentions.is_empty() {
+        return Ok(());
+    }
+    let text = match payload {
+        Payload::Text(value) => value.text.as_str(),
+        Payload::Notice(value) => value.text.as_str(),
+        Payload::Progress(value) => value.note.as_str(),
+        Payload::External(value) => {
+            std::str::from_utf8(&value.content).map_err(|_| Outcome::Malformed)?
+        }
+        _ => return Err(Outcome::Malformed.into()),
+    };
+    for mention in mentions {
+        check_range(text, mention.start, mention.end)?;
+    }
+    Ok(())
+}
+
 /// Check the mentions of a message before it is queued: each covers a part of its text, a role
 /// is one the space has and is addressed at the version in force, and a group mention needs
 /// `mention:all`. The endpoint records the epoch; a caller that names one it read earlier is
@@ -275,14 +311,9 @@ pub(crate) fn prepare(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
     }
     let record = space::load(ctx.tx, compose.space)?;
     let me = ctx.principal()?;
+    check_ranges(&compose.payload, &compose.mentions)?;
     let mut mentions = std::mem::take(&mut compose.mentions);
     for mention in &mut mentions {
-        if let Payload::Text(text) = &compose.payload {
-            let covered = (mention.start as usize)..(mention.end as usize);
-            if text.text.get(covered).is_none_or(str::is_empty) {
-                return Err(Outcome::Malformed.into());
-            }
-        }
         let MentionTarget::Role {
             role,
             membership_epoch,
