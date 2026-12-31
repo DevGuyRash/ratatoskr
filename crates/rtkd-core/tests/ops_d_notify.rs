@@ -232,9 +232,7 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
     let unpublished = runtime
         .endpoint()
         .create_space(
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Solo)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo),
             rtk_sdk::SpaceKind::Solo,
         )
         .await
