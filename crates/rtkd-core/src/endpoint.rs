@@ -1514,7 +1514,8 @@ impl EndpointRuntime {
         if runtime.enrollment.is_none() {
             let provision = load_remote_provision(&self.route_dir)?
                 .ok_or_else(|| Error::absent("organization sign-in needs a server connection"))?;
-            if provision.broker != self.agent_trust()?.broker || provision.anchor.root != self.root
+            if !self.endpoint.is_home_server(&provision.broker)
+                || provision.anchor.root != self.root
             {
                 return Err(Error::denied(
                     "sign-in server does not match installation trust",
@@ -2330,9 +2331,16 @@ impl EndpointRuntime {
     }
 
     fn agent_trust(&self) -> Result<TrustAnchors> {
-        self.trust
-            .clone()
-            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "installation trust anchors"))
+        let mut trust = self.trust.clone().ok_or_else(|| {
+            Error::refused(Outcome::TargetUnavailable, "installation trust anchors")
+        })?;
+        // The server may have replaced its keys since this daemon started.
+        if self.endpoint.is_home_server(&trust.broker) {
+            let present = self.endpoint.present_trust();
+            trust.broker = present.broker;
+            trust.kt = present.kt;
+        }
+        Ok(trust)
     }
 
     async fn agent_endpoint(
@@ -2341,14 +2349,23 @@ impl EndpointRuntime {
         keystore: &Arc<FileKeyStore>,
     ) -> Result<Endpoint> {
         let trust = self.agent_trust()?;
-        open_endpoint(
+        let endpoint = open_endpoint(
             state_dir,
             keystore,
             trust,
             builtin_operations()?,
             self.endpoint.clock(),
         )
-        .await
+        .await?;
+        // The agent's own records may be from before a change of the server's keys.
+        let line = self.endpoint.server_key_line().await.map_err(domain)?;
+        if let Some(first) = line.first() {
+            endpoint
+                .take_server_changes(first, line)
+                .await
+                .map_err(domain)?;
+        }
+        Ok(endpoint)
     }
 
     async fn agent_runtime(

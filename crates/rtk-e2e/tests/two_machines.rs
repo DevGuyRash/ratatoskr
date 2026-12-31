@@ -3105,7 +3105,7 @@ fn members_and_witnesses_follow_a_server_key_change() {
 /// signed line brings them to its present key with the conversation whole.
 #[test]
 fn members_who_were_away_through_two_key_changes_follow_by_connecting() {
-    let mut server = Server::set_up(rtk_testkit::free_port());
+    let server = Server::set_up(rtk_testkit::free_port());
     let service = server.run();
     let (ada, first, _) = server.enroll_agent();
     let (bob, second, bob_id) = server.enroll_agent();

@@ -459,7 +459,7 @@ async fn serve(
             report("a configured delegate was not accepted", &error.outcome);
         }
     }
-    install_links(config, &gateway, service.installation.trust.broker_key()).await;
+    install_links(config, &gateway, gateway.endpoint.secret_sequencer_key()).await;
     let shutdown = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let joining = service.client.clone();

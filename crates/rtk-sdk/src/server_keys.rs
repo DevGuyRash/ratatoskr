@@ -210,6 +210,20 @@ pub(crate) fn ask(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
 }
 
 impl Endpoint {
+    /// What this endpoint trusts now, with the keys it followed its server to.
+    pub fn present_trust(&self) -> TrustAnchors {
+        (*self.inner.trust).clone()
+    }
+
+    /// Whether `key` is the home server's: the one in use now, or an earlier one that this endpoint
+    /// followed it from since it was opened.
+    pub fn is_home_server(&self, key: &VerifyingKey) -> bool {
+        std::iter::successors(Some(&self.inner.trust), |trust| {
+            trust.next.get().map(Box::as_ref)
+        })
+        .any(|trust| trust.pinned.broker == *key)
+    }
+
     /// Continue under the keys that this endpoint has already followed its server to.
     pub(crate) async fn resume_server_keys(&self) -> Result<()> {
         let pinned = self.inner.trust.broker;
@@ -311,6 +325,18 @@ impl Endpoint {
             self.inner.trust.follow(step.verified());
         }
         Ok(steps.last().map_or(pinned, |step| step.verified().broker))
+    }
+
+    /// Take the changes that came with the installed connection file.
+    pub async fn take_installed_changes(
+        &self,
+        installed: &crate::provision::RemoteBrokerProvision,
+    ) -> Result<()> {
+        let line = rtk_broker::KeyLine::new(installed.server_rotations.clone());
+        if let Some(first) = line.first() {
+            self.take_server_changes(first, line).await?;
+        }
+        Ok(())
     }
 
     /// The home server's changes that this endpoint has followed, oldest first, for the parts of an

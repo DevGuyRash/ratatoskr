@@ -747,13 +747,10 @@ pub(crate) async fn settle_keys(state: &Path, endpoint: &rtk_sdk::Endpoint) -> R
     let Some(mut connection) = crate::connection::pinned(state)? else {
         return Ok(());
     };
-    let installed = rtk_broker::KeyLine::new(connection.broker.server_rotations.clone());
-    if let Some(first) = installed.first() {
-        endpoint
-            .take_server_changes(first, installed)
-            .await
-            .map_err(domain)?;
-    }
+    endpoint
+        .take_installed_changes(&connection.broker)
+        .await
+        .map_err(domain)?;
     let line = endpoint.server_key_line().await.map_err(domain)?;
     if line.is_empty() {
         return Ok(());
