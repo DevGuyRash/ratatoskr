@@ -606,11 +606,11 @@ async fn giving_and_ending() {
 
     // §21.2: what the recipient's agent is shown of the gift, by every way that shows it. The
     // values are looked for in it below, once all of them are known.
-    let mut shown = vec![briefing];
+    let mut seen_by_agent = vec![briefing];
     let read = MessageRequest { message };
     let read = b.daemon.call::<ops::MessageRead>(&read).await.reply;
     assert!(matches!(read, Reply::Completed { .. }), "{read:?}");
-    shown.push(serde_json::to_string(&read).unwrap());
+    seen_by_agent.push(serde_json::to_string(&read).unwrap());
     let page = PageRequest {
         space: Some(space),
         cursor: None,
@@ -618,22 +618,22 @@ async fn giving_and_ending() {
     };
     let list = b.daemon.call::<ops::SecretList>(&page).await.reply;
     assert!(matches!(list, Reply::Completed { .. }), "{list:?}");
-    shown.push(serde_json::to_string(&list).unwrap());
+    seen_by_agent.push(serde_json::to_string(&list).unwrap());
     let get = SecretRequest { handle };
     let get = b.daemon.call::<ops::SecretGet>(&get).await.reply;
     assert!(matches!(get, Reply::Completed { .. }), "{get:?}");
-    shown.push(serde_json::to_string(&get).unwrap());
+    seen_by_agent.push(serde_json::to_string(&get).unwrap());
     let explain = ExplainRequest {
         target: ExplainTarget::Secret(handle),
         diagram: true,
     };
     let explain = b.daemon.call::<ops::Explain>(&explain).await.reply;
     assert!(matches!(explain, Reply::Completed { .. }), "{explain:?}");
-    shown.push(serde_json::to_string(&explain).unwrap());
+    seen_by_agent.push(serde_json::to_string(&explain).unwrap());
     // Each of them does name the gift, some in its canonical bytes: the same search finds that.
     let name = [handle.to_string().into_bytes(), handle.as_bytes().to_vec()];
     let name = CanaryScanner::new(name.map(|form| Canary::new(form).unwrap())).unwrap();
-    for answer in &shown {
+    for answer in &seen_by_agent {
         assert!(!name.scan(answer.as_bytes()).is_empty(), "{answer}");
     }
     let rotation = SecretPutRequest {
@@ -1229,7 +1229,7 @@ async fn giving_and_ending() {
     }
     supervisor.shutdown().await.unwrap();
     let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
-    for answer in &shown {
+    for answer in &seen_by_agent {
         assert!(scanner.scan(answer.as_bytes()).is_empty(), "{answer}");
     }
     for root in stored

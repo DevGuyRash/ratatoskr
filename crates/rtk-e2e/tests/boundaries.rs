@@ -3371,6 +3371,77 @@ async fn both_confined_request_forms_name_the_handle_before_custody() {
     provider.fixture.stop().await;
 }
 
+/// §7.11, CI-1: a run with a charged use tells the custodian how much room its cell still needs. Once
+/// the budget has no such room, an answer that would tie the cell to it is refused as
+/// `cell-would-seal`, before anything is sent.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_says_what_its_charged_use_still_needs() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let backend = common::Backend::Sqlite;
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    let origin = fixture.api.origin();
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            let bound = |operation: &str, parameter: &str, charged: bool| {
+                serde_json::json!({
+                    "adapter": "acme-http",
+                    "operation": operation,
+                    "parameters": {parameter: {"kind": "text", "max_bytes": 32}},
+                    "charged": charged,
+                    "twin": null,
+                    "destination": {"kind": "origin", "origin": origin, "method": null, "path_prefix": null},
+                    "rate": {"uses": 10, "per": 60_000}
+                })
+            };
+            let policy = &mut metadata["policy"];
+            policy["contained_uses"] = serde_json::json!([]);
+            policy["bound_uses"] = serde_json::json!([
+                bound("get_order", "order", false),
+                bound("verify_key_prefix", "prefix", true),
+            ]);
+            // One answer of the predicate is all the budget there is.
+            policy["q_l"] = 1.into();
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let body = |operation: &str, parameters: serde_json::Value| {
+        serde_json::json!({
+            "use": format!("bound:acme-http:{operation}"),
+            "parameters": parameters
+        })
+        .to_string()
+    };
+    let mount = format!("ACME={handle}@acme-http");
+    let (probe, read) = (
+        body("verify_key_prefix", serde_json::json!({"prefix": "00"})),
+        body("get_order", serde_json::json!({"order": "o1"})),
+    );
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        "for body; do curl --silent --data \"$body\" \"$ACME\"; printf '\\n'; done",
+        "tool",
+        &probe,
+        &read,
+    ];
+    let response = fixture.daemon.cli(&arguments, None).await.1;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("charged run: {response}"));
+    let lines: Vec<&str> = result.output.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", result.output);
+    let answer: serde_json::Value = serde_json::from_str(lines[0])
+        .unwrap_or_else(|_| panic!("the predicate's answer: {}", result.output));
+    assert!(answer.get("match").is_some(), "{answer}");
+    assert_eq!(lines[1], "cell-would-seal");
+    fixture.stop().await;
+}
+
 /// The adapters the typed-use tests mount: one build serves them all.
 #[cfg(target_os = "linux")]
 const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference", "adapter-llm"];
