@@ -2235,7 +2235,11 @@ pub(crate) fn verify_tombstone_with(
     };
     let author = match &held {
         Some(held) => Some(held.sender),
-        None => principal_of(ctx.tx, statement.signed_header.statement.sender_device)?,
+        None => signer(
+            ctx.tx,
+            statement.signed_header.statement.sender_device,
+            |key| statement.signed_header.verify(key).is_ok(),
+        )?,
     };
     // Explicit/time authorizations do not carry a policy generation. Keep only a reference
     // to the authenticated history used at first verification; later holds cannot invalidate
@@ -2324,10 +2328,19 @@ pub(crate) fn verify_tombstone_with(
         burners.insert(requester.principal);
     }
     if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
-        && !roster.contains_key(&request.statement.requester)
-        && let Some((principal, key)) = device_at(ctx, request.statement.requester, statement.time)?
+        && roster
+            .get(&request.statement.requester)
+            .is_none_or(|known| request.verify(&known.key).is_err())
+        && let Some(principal) = signer(ctx.tx, request.statement.requester, |key| {
+            request.verify(key).is_ok()
+        })?
+        && roster
+            .get(&request.statement.requester)
+            .is_none_or(|known| known.principal != principal)
+        && let Some(key) = device_at(ctx, principal, request.statement.requester, statement.time)?
     {
-        // Removed since. It burned while it was one of its principal's devices.
+        // A removed device or another principal with the same device number.
+        // Its signature identifies the principal. Check standing at the burn.
         roster.insert(
             request.statement.requester,
             rtk_retention::integrity::DeviceAuthority { principal, key },
@@ -2559,15 +2572,13 @@ fn missing(
     .into())
 }
 
-/// The principal and key of `device` as they were at `at`, if it was active then.
+/// The principal's device key at `at`, if the device was active then.
 fn device_at(
     ctx: &Ctx<'_>,
+    principal: PrincipalId,
     device: DeviceId,
     at: Timestamp,
-) -> Result<Option<(PrincipalId, VerifyingKey)>> {
-    let Some(principal) = principal_of(ctx.tx, device)? else {
-        return Ok(None);
-    };
+) -> Result<Option<VerifyingKey>> {
     let Some(facts) = load(ctx.tx, principal)? else {
         return Ok(None);
     };
@@ -2582,13 +2593,9 @@ fn device_at(
         return Ok(None);
     };
     Ok(set
-        .active_devices()
-        .any(|active| active == device)
-        .then(|| {
-            set.device(device)
-                .map(|entry| (principal, entry.current_key()))
-        })
-        .flatten())
+        .device(device)
+        .filter(|entry| entry.is_active())
+        .map(|entry| entry.current_key()))
 }
 
 /// The key that `request` verifies with among those its device replaced after it signed it (§4.5).

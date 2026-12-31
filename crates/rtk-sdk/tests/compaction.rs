@@ -1777,6 +1777,50 @@ async fn asks(
         .map_err(|error| error.outcome())
 }
 
+/// §8.6, §18.1. A deletion on the second chain needs the consent of both devices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_principals_with_one_device_number_agree_to_reduce_the_second_chain() {
+    let mut world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let base = world.alice.endpoint.space_info(space).await.unwrap();
+    choose_compaction(&world, &base).await;
+    world.pki.same_number = Some(*world.alice.device.as_bytes());
+    let (bob, client) = world::second_member(&world, space, 15_470).await;
+    assert_eq!(world.alice.device, bob.device);
+    assert_ne!(world.alice.principal, bob.principal);
+    let sent = bob
+        .endpoint
+        .send_text(space, base.main_thread, "second chain".into())
+        .await
+        .unwrap();
+    client.wait_accepted(sent, WAIT).await.unwrap();
+    let gone = bob.endpoint.sent_ref(sent).await.unwrap();
+    let alice = &world.alice.endpoint;
+    common::eventually(alice, || async { alice.body(gone).await.is_ok() }).await;
+    client
+        .burn(bob.endpoint.request_burn(gone).await.unwrap())
+        .await
+        .unwrap();
+    for reader in [&world.client, &client] {
+        reader.synchronize_burns().await.unwrap();
+    }
+    common::eventually(alice, || async {
+        world.client.agree_to_compact().await.unwrap();
+        asks(&client, space, None)
+            .await
+            .is_ok_and(|open| !open.answered && open.missing == 1)
+    })
+    .await;
+    assert_eq!(proofs_held(&world, space).await, (1, 1));
+    common::eventually(&bob.endpoint, || async {
+        client.agree_to_compact().await.unwrap();
+        proofs_held(&world, space).await == (0, 0)
+    })
+    .await;
+    client.stop().await.unwrap();
+    world::shutdown(world).await;
+}
+
 /// §8.6, §19. The server keeps the proof of a deletion until the last device of the space signed that
 /// it needs it no more. Then its log, its journal and what lies beside that hold only the number and
 /// the link. A newcomer, a person's further device with an old backup, and a server restored from

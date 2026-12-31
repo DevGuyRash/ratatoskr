@@ -38,24 +38,21 @@ where
                 missing: 0,
             });
         };
+        let slot = self.roster.slot(caller.principal, caller.device);
         if let Some(signed) = submit.signed
-            && proposal.awaiting.contains(&caller.device)
+            && proposal.awaiting.contains(&slot)
         {
             let member = self.member(caller)?;
             compact::check(&proposal.compaction, &signed, &caller.key, member.joined_at)?;
             if signed.certificate != member.certificate {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
-            proposal.awaiting.remove(&caller.device);
+            proposal.awaiting.remove(&slot);
             let mut txn = self.begin(lease).await?;
             self.sync(&mut txn).await?;
             let registers = StateTable::Registers;
-            txn.put(
-                registers,
-                compact::answer_key(caller.device),
-                encode(&signed)?,
-            )
-            .await?;
+            txn.put(registers, compact::answer_key(slot), encode(&signed)?)
+                .await?;
             txn.put(registers, compact::proposal_key(), encode(&proposal)?)
                 .await?;
             txn.commit().await?;
@@ -70,7 +67,7 @@ where
             self.reduce(lease, &proposal).await?;
         }
         Ok(Open {
-            answered: !proposal.awaiting.contains(&caller.device),
+            answered: !proposal.awaiting.contains(&slot),
             proposal: (missing > 0).then_some(proposal.compaction),
             missing,
         })

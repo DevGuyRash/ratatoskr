@@ -292,6 +292,32 @@ async fn same_number(env: Env) {
     );
     let page: KeptReports = open_or_refusal(&member.call(&read).await).unwrap();
     assert!(page.reports.is_empty());
+
+    // Each principal must approve the deletion independently, even with the same device number.
+    use rtk_broker::compact::{COMPACT, Open, Submit};
+    let ask =
+        async |client: &mut Client, who: &Identity, signed: Option<rtk_proto::CompactSigner>| {
+            let submit = Signed::sign(Submit { space, signed }, &who.key).unwrap();
+            let frame = client.corr_frame(Frame {
+                cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                op: COMPACT.into(),
+                corr: 0,
+                body: rtk_codec::to_vec(&submit).unwrap(),
+            });
+            open_or_refusal::<Open>(&client.call_frame(frame).await).unwrap()
+        };
+    let open = ask(&mut member, &owner, None).await;
+    assert_eq!(open.missing, 2);
+    let proposal = open.proposal.unwrap();
+    let sign = |who: &Identity, from| rtk_proto::CompactSigner {
+        certificate: who.certificate.clone(),
+        statement: Signed::sign(proposal.statement(from, who.device).unwrap(), &who.key).unwrap(),
+    };
+    let first = ask(&mut member, &owner, Some(sign(&owner, Seq(0)))).await;
+    assert_eq!(first.missing, 1);
+    assert!(!ask(&mut stranger, &other, None).await.answered);
+    let last = ask(&mut stranger, &other, Some(sign(&other, Seq(1)))).await;
+    assert_eq!(last.missing, 0);
     broker.stop().await;
 }
 

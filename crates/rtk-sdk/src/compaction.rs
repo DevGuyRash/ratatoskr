@@ -99,9 +99,10 @@ fn reduced(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<Compac
     if !matches!(crate::receive::verdict(verified)?, Ok(Some(_))) {
         return Ok(None);
     }
-    if let Some(held) = crate::receive::message(ctx.tx, space, seq)?
+    let held = crate::receive::message(ctx.tx, space, seq)?;
+    if let Some(held) = &held
         && (held.status != crate::receive::MessageStatus::Burned
-            || crate::burn::remaining(ctx.tx, &held)?)
+            || crate::burn::remaining(ctx.tx, held)?)
     {
         return Ok(None);
     }
@@ -109,12 +110,24 @@ fn reduced(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<Compac
         return Ok(None);
     }
     let header = &tombstone.statement.signed_header;
+    let device = header.statement.sender_device;
+    let principal = match held {
+        Some(held) => held.sender,
+        None => {
+            let Some(signer) =
+                crate::facts::signer(ctx.tx, device, |key| header.verify(key).is_ok())?
+            else {
+                return Ok(None);
+            };
+            signer
+        }
+    };
+    let slot = crate::chain::slot(ctx.tx, space, principal, device)?;
     let shown = crate::receive::shown(ctx.tx, space, seq)?;
     let place = crate::space_archive::sender_position(ctx.tx, space, seq)?;
     Ok(match (shown, place) {
         (Some(shown), Some((sender, index)))
-            if shown.statement.header_digest == header.digest()?
-                && sender == header.statement.sender_device =>
+            if shown.statement.header_digest == header.digest()? && sender == slot =>
         {
             Some(CompactTombstone {
                 seq,
@@ -256,12 +269,14 @@ pub(crate) fn settle(
         return Err(Outcome::Malformed.into());
     }
     let device = ctx.inner.device;
+    let principal = ctx.principal()?;
     let from = crate::chain::began_at(ctx.tx, space)?;
     // What the sequencer says this device signed counts only with the signature.
     let mut asked = false;
     for signer in signers {
-        asked |=
-            signer.certificate.statement.device == device && signed_by(ctx, compaction, signer)?;
+        asked |= signer.certificate.statement.principal == principal
+            && signer.certificate.statement.device == device
+            && signed_by(ctx, compaction, signer)?;
     }
     let mut count = 0;
     for record in &compaction.records {
