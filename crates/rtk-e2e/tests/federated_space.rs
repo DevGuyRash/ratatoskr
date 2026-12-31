@@ -1835,6 +1835,17 @@ const MADE_UP: u64 = u64::MAX / 2;
 
 /// Bob's device starts again, and A's broker says that it saw a later state of it than he has.
 async fn starts_behind(world: &World, alice: &Seat, mut bob: Seat, space: SpaceId) -> Seat {
+    bob = behind_before_comparison(world, alice, bob, space).await;
+    bob.client.follow_partners().await.unwrap();
+    bob
+}
+
+async fn behind_before_comparison(
+    world: &World,
+    alice: &Seat,
+    mut bob: Seat,
+    space: SpaceId,
+) -> Seat {
     use rtk_crypto::KeyStore;
     let epoch = alice.member.endpoint.space_info(space).await.unwrap().epoch;
     bob.client.close().await;
@@ -1862,7 +1873,6 @@ async fn starts_behind(world: &World, alice: &Seat, mut bob: Seat, space: SpaceI
     bob.member.reopen(&world.b_pki).await;
     bob.client = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
     bob.client.connected(sdk::WAIT).await.unwrap();
-    bob.client.follow_partners().await.unwrap();
     bob
 }
 
@@ -1873,14 +1883,21 @@ async fn starts_behind(world: &World, alice: &Seat, mut bob: Seat, space: SpaceI
 async fn a_partners_space_that_comes_back_waits_for_feeds_that_cover_it() {
     logged();
     for pause in ["partner.feeds_received", "partner.feeds_read"] {
-        return_during_feed_refresh(pause).await;
+        return_during_feed_refresh(pause, false).await;
     }
+    return_during_feed_refresh("partner.feeds_received", true).await;
 }
 
-async fn return_during_feed_refresh(pause: &'static str) {
+async fn return_during_feed_refresh(pause: &'static str, same_space: bool) {
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
-    let bob = starts_behind(&world, &alice, bob, space).await;
+    let bob = if same_space {
+        // Hold the very first answer, when Bob still follows the old leaf.
+        // A concurrent round will compare, rejoin and return to this same ID.
+        behind_before_comparison(&world, &alice, bob, space).await
+    } else {
+        starts_behind(&world, &alice, bob, space).await
+    };
     let endpoint = &bob.member.endpoint;
 
     let (entered, there) = tokio::sync::oneshot::channel();
@@ -1893,6 +1910,17 @@ async fn return_during_feed_refresh(pause: &'static str) {
     tokio::select! {
         done = &mut early => panic!("the round ended: {done:?}"),
         entered = there => entered.unwrap(),
+    }
+    if same_space {
+        assert_eq!(
+            endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+        bob.client.follow_partners().await.unwrap();
+        assert_eq!(
+            endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Rejoining
+        );
     }
     let returns = async {
         while endpoint.space_info(space).await.unwrap().state != rtk_sdk::SpaceState::Active {
@@ -1907,8 +1935,23 @@ async fn return_during_feed_refresh(pause: &'static str) {
     };
     tokio::time::timeout(sdk::WAIT * 6, returns).await.unwrap();
     assert!(!endpoint.has_read_lately(space).await.unwrap());
-    go.send(()).unwrap();
-    let _ = early.await;
+    if same_space {
+        let (asked, again) = tokio::sync::oneshot::channel();
+        rtk_env::failpoints::pause_once(pause, async move {
+            let _ = asked.send(());
+            std::future::pending::<()>().await;
+        });
+        go.send(()).unwrap();
+        tokio::select! {
+            done = &mut early => panic!("old feeds used without a fresh request: {done:?}"),
+            asked = again => asked.unwrap(),
+        }
+        assert!(!endpoint.has_read_lately(space).await.unwrap());
+        drop(early);
+    } else {
+        go.send(()).unwrap();
+        let _ = early.await;
+    }
     // As his daemon does: only while something is due.
     let rounds = async {
         while endpoint.partners_due().await.unwrap() {
