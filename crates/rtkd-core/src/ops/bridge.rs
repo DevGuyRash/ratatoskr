@@ -589,6 +589,22 @@ pub(crate) mod enabled {
         let store = store(context)?;
         let now = rtk_env::SystemClock.now();
         let identity = endpoint.identity().await.map_err(domain)?;
+        let unaware = endpoint
+            .members_without_platform(input.space, platform.name())
+            .await
+            .map_err(domain)?;
+        if !unaware.is_empty() {
+            let names: Vec<_> = unaware.iter().map(ToString::to_string).collect();
+            return crate::api::reported(
+                operation,
+                Outcome::UnsupportedForRecipient,
+                None,
+                Some(&format!(
+                    "These members run a version that does not know this platform, and the space would stop for them: {}. Have them update first, or take them out.",
+                    names.join(", ")
+                )),
+            );
+        }
         // One's own approval of what one attaches never counts, nor an agent's (PRD §17.6).
         let approvable = endpoint
             .people_can_approve(input.space, vec![me, input.principal])
@@ -1223,7 +1239,7 @@ pub(crate) mod enabled {
                         CopyState::Requested => BurnCopyState::Requested,
                         CopyState::Trying => BurnCopyState::Unfinished,
                         CopyState::Refused => BurnCopyState::Refused,
-                        CopyState::Kept => BurnCopyState::Kept,
+                        CopyState::Kept | CopyState::Unconfirmed => BurnCopyState::Kept,
                     },
                     Delivery::deletion_notice(platform, at, state, files),
                 ),

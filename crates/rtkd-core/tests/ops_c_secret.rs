@@ -171,11 +171,16 @@ impl Daemon {
         Self::spawn(state, command, true).await
     }
     /// The Slack bridge of `state`, whose operator provisioned it with `credential`.
-    async fn start_bridge(state: &Path, space: SpaceId, credential: SecretHandleId) -> Self {
+    async fn start_bridge(
+        state: &Path,
+        space: SpaceId,
+        creator: PrincipalId,
+        credential: SecretHandleId,
+    ) -> Self {
         std::fs::write(
             state.join("bridge.toml"),
             format!(
-                "operator = \"Acme Bridges\"\nspaces = [\"{space}\"]\nworkspace = \"team\"\ntarget = \"channel\"\ncredential = \"{credential}\"\n"
+                "operator = \"Acme Bridges\"\nspaces = [{{ id = \"{space}\", creator = \"{creator}\" }}]\nworkspace = \"team\"\ntarget = \"channel\"\ncredential = \"{credential}\"\n"
             ),
         )
         .unwrap();
@@ -1213,7 +1218,7 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
     daemon.stop().await;
 
     becomes_a_service(state.path()).await;
-    let bridge = Daemon::start_bridge(state.path(), up.solo.space, held).await;
+    let bridge = Daemon::start_bridge(state.path(), up.solo.space, up.principal, held).await;
     let outside = Outcome::SecretUseDenied {
         reason: Some(SecretUseDeniedReason::OutsideAdapter),
     };
@@ -1312,12 +1317,13 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
 #[tokio::test]
 async fn a_bridges_state_is_opened_by_a_bridge_alone() {
     let [agents, bridges] = [(); 2].map(|()| tempfile::tempdir().unwrap());
-    let (space, credential) = (
+    let (space, creator, credential) = (
         SpaceId::from_bytes([5; 16]),
+        PrincipalId::from_bytes([6; 16]),
         SecretHandleId::from_bytes([7; 16]),
     );
     Daemon::start(agents.path()).await.stop().await;
-    let bridge = Daemon::start_bridge(bridges.path(), space, credential).await;
+    let bridge = Daemon::start_bridge(bridges.path(), space, creator, credential).await;
     bridge.stop().await;
 
     for person in [false, true] {
@@ -1352,7 +1358,7 @@ async fn a_bridges_state_is_opened_by_a_bridge_alone() {
     );
     // Neither attempt changed whose it is.
     Daemon::start(agents.path()).await.stop().await;
-    let bridge = Daemon::start_bridge(bridges.path(), space, credential).await;
+    let bridge = Daemon::start_bridge(bridges.path(), space, creator, credential).await;
     bridge.stop().await;
 }
 

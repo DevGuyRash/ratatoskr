@@ -288,7 +288,7 @@ async fn scenario() {
     );
     assert!(
         base.bridge
-            .serve_handoffs(space)
+            .serve_handoffs(&base.served())
             .await
             .unwrap()
             .answered
@@ -346,11 +346,21 @@ async fn scenario() {
     // The bridge answers, the daemon admits it, the humans acknowledge the growth and the
     // attachment is announced (PRD §4.3).
     assert_eq!(
-        base.bridge.serve_handoffs(space).await.unwrap().answered,
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .answered,
         [id]
     );
     daemon.worker_pass().await;
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
@@ -734,7 +744,7 @@ async fn start_talking() {
         bridge: s.bridge.clone(),
         source: Connection(events.clone()),
         files: NoFiles,
-        spaces: vec![s.space],
+        spaces: vec![s.served()],
         pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
     };
     let command = s.slack_command("U-dan", "/talk", world::BOB_HANDLE).await;
@@ -816,9 +826,15 @@ async fn approved_after(
 async fn attached(base: &Base, daemon: &Daemon) -> RegistrationId {
     let (space, bridge) = (base.space, base.member.principal);
     let view = approved(base, daemon).await;
-    base.bridge.serve_handoffs(space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     daemon.worker_pass().await;
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
@@ -938,7 +954,7 @@ async fn void_attachment() {
         let space = base.space;
         let daemon = Daemon::start(&base).await;
         let view = approved(&base, &daemon).await;
-        base.bridge.serve_handoffs(space).await.unwrap();
+        base.bridge.serve_handoffs(&base.served()).await.unwrap();
         if begun {
             // The daemon stops after it added the bridge and before it left the Welcome.
             let stop = "bridge.attach.added";
@@ -1028,7 +1044,7 @@ async fn other_operator() {
         ..attach_request(&base)
     };
     let (_, view) = approved_after(&base, &daemon, request).await;
-    base.bridge.serve_handoffs(base.space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     daemon.worker_pass().await;
     withdrawn(&base, &daemon, &view, OPERATOR).await;
     assert!(!is_member(&base.alice, base.space, base.member.principal).await);
@@ -1138,9 +1154,15 @@ async fn unnamed_operator() {
     .await;
     assert_eq!(view.operator, "");
 
-    base.bridge.serve_handoffs(space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     daemon.worker_pass().await;
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     for human in [&base.bob, &base.carol, &dora] {
         world::acknowledge_growth(human, space, bridge).await;
     }
@@ -1238,7 +1260,7 @@ async fn how_far() {
     let (space, bridge) = (base.space, base.member.principal);
     let view = approved(&base, &daemon).await;
     assert_eq!(view.state, BridgeState::Waiting);
-    base.bridge.serve_handoffs(space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     assert_eq!(state(&daemon).await, Some(BridgeState::Waiting));
     assert_eq!(state(&bobs).await, None);
     // The daemon stops while it lets the bridge in.
@@ -1258,7 +1280,13 @@ async fn how_far() {
     for daemon in [&daemon, &bobs] {
         assert_eq!(state(daemon).await, Some(BridgeState::Admitting));
     }
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     base.m.flush();
     for (member, daemon) in [(&base.alice, &daemon), (&base.bob, &bobs)] {
         sdk::eventually(&member.endpoint, || async {
@@ -1327,13 +1355,19 @@ async fn invited_later() {
     rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
     approved(&base, &daemon).await;
     daemon.worker_pass().await;
-    let served = base.bridge.serve_handoffs(base.space).await.unwrap();
+    let served = base.bridge.serve_handoffs(&base.served()).await.unwrap();
     rtk_env::failpoints::remove(fault);
     assert!(served.answered.is_empty(), "nothing had reached it");
     daemon.worker_pass().await;
-    base.bridge.serve_handoffs(base.space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     daemon.worker_pass().await;
-    assert!(base.bridge.serve_handoffs(base.space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     daemon.close().await;
 }
 
@@ -1359,7 +1393,7 @@ async fn unanswered() {
     daemon.worker_pass().await;
     withdrawn(&base, &daemon, &view, "counts for ten minutes").await;
     // Its service starts too late, and finds nothing to answer.
-    let served = base.bridge.serve_handoffs(base.space).await.unwrap();
+    let served = base.bridge.serve_handoffs(&base.served()).await.unwrap();
     assert!(served.answered.is_empty());
     daemon.close().await;
 }
@@ -1401,7 +1435,7 @@ fn a_second_attachment_is_no_evidence_of_arrival() {
         let base = Base::build(Arc::new(clock.clone())).await;
         let daemon = Daemon::start(&base).await;
         let first = approved(&base, &daemon).await.registration;
-        base.bridge.serve_handoffs(base.space).await.unwrap();
+        base.bridge.serve_handoffs(&base.served()).await.unwrap();
         daemon.worker_pass().await;
         for human in [&base.bob, &base.carol] {
             world::acknowledge_growth(human, base.space, base.member.principal).await;
@@ -1443,7 +1477,7 @@ async fn never_came() {
     let daemon = Daemon::start(&base).await;
     let (space, bridge) = (base.space, base.member.principal);
     let view = approved(&base, &daemon).await;
-    base.bridge.serve_handoffs(space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     daemon.worker_pass().await;
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
@@ -1557,7 +1591,7 @@ async fn attached_again(join_during_return: bool) {
 
     let view = approved(&base, &daemon).await;
     sdk_until(&base, || async {
-        base.bridge.serve_handoffs(space).await.unwrap();
+        base.bridge.serve_handoffs(&base.served()).await.unwrap();
         daemon.worker_pass().await;
         is_member(&base.alice, space, bridge).await.then_some(())
     })
@@ -1610,7 +1644,13 @@ async fn attached_again(join_during_return: bool) {
             .unwrap();
         assert_eq!(item.state, BridgeState::Admitting);
     }
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     assert!(!base.bridge.leave_where_ended(space).await.unwrap());
     for human in [&base.bob, &base.carol] {
         world::acknowledge_pending(human, space).await;
@@ -1654,12 +1694,18 @@ async fn stopped_before_the_announcement() {
     };
     let daemon = start().await;
     let view = approved(&base, &daemon).await;
-    base.bridge.serve_handoffs(space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     rtk_env::failpoints::set("bridge.worker.admitted", rtk_env::failpoints::Action::Error);
     daemon.worker_pass().await;
     rtk_env::failpoints::remove("bridge.worker.admitted");
     daemon.close().await;
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
@@ -1827,7 +1873,7 @@ async fn stopped_after_the_admission() {
     let (space, bridge) = (base.space, base.member.principal);
     let daemon = Daemon::start(&base).await;
     let view = approved(&base, &daemon).await;
-    base.bridge.serve_handoffs(space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     let stop = "bridge.attach.added";
     rtk_env::failpoints::set(stop, rtk_env::failpoints::Action::Error);
     daemon.worker_pass().await;
@@ -1835,9 +1881,22 @@ async fn stopped_after_the_admission() {
     assert!(is_member(&base.alice, space, bridge).await);
     let epoch = async || base.alice.endpoint.space_info(space).await.unwrap().epoch;
     let before = epoch().await;
-    assert!(!base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        !base
+            .bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     daemon.worker_pass().await;
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
@@ -1871,11 +1930,17 @@ async fn invited_by_another(forgets: bool) {
     })
     .await;
     let view = approved(&base, &daemon).await;
-    base.bridge.serve_handoffs(space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     rtk_env::failpoints::set("bridge.worker.admitted", rtk_env::failpoints::Action::Error);
     daemon.worker_pass().await;
     rtk_env::failpoints::remove("bridge.worker.admitted");
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     let removal = base
         .alice
         .endpoint
@@ -2378,7 +2443,7 @@ async fn delayed_delivery() {
         Daemon::start_in(&base, &base.alice, base.a.clone(), at.clone(), false, None).await;
     let (space, bridge) = (base.space, base.member.principal);
     let view = approved(&base, &daemon).await;
-    base.bridge.serve_handoffs(space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     daemon.worker_pass().await;
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
@@ -2395,7 +2460,13 @@ async fn delayed_delivery() {
             .unwrap()
     };
     let before = heard().await;
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     let adopted = sdk_until(&base, || async {
         let found = base.bridge.adopt().await.unwrap();
         (!found.is_empty()).then_some(found)

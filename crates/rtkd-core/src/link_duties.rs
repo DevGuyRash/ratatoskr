@@ -10,6 +10,7 @@ use crate::{
 };
 use rtk_api::dto::SecretMetadataInput;
 use rtk_custodian::protocol::{AttemptReport, GateAnswer, GateCall, IngestAnswer};
+use rtk_env::log::{Step, note};
 use rtk_sdk::links::{
     DepositRef, OpenShortening, SecretDeposit, ShortReleased, ShortenArgs, UnshortenArgs,
 };
@@ -235,6 +236,23 @@ async fn import(
             .reject_deposit(task, Outcome::PolicyDenied)
             .await
             .map_err(domain);
+    }
+    // A box made before a bridge's secrets had bound uses alone (§17.5) can take in nothing any more:
+    // whoever left this is told, and the box ends.
+    let uses = &intake.metadata.policy;
+    let bound = uses.contained_uses.is_empty() && uses.veiled_uses.is_empty();
+    if let Err(error) = crate::secret_state::require_bound(endpoint.enrolls_as(), bound) {
+        note!(
+            Refused,
+            Step::Bridge,
+            "a drop box asks for a use that a bridge may not make; it ends, make one with bound uses",
+            space = task.declaration.space,
+            outcome = error.outcome()
+        );
+        let refused = client.reject_deposit(task, error.outcome()).await;
+        refused.map_err(domain)?;
+        let ended = client.revoke_link(task.declaration.space, link).await;
+        return ended.map(drop).map_err(domain);
     }
     let name = intake.metadata.display_name.clone();
     let custodian = custodian(context)?;

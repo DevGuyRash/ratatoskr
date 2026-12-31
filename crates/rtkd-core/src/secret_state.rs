@@ -201,6 +201,8 @@ const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
 /// The ends of this principal's own secrets, by handle ([`End`]).
 const ENDS: &str = "secret-ends";
+/// What the space of each secret has yet to be told of the signatures refused under it.
+const REJECTED: &str = "secret-rejected";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
 /// in place until the next one activates.
 const ROTATIONS: &str = "secret-rotations";
@@ -228,10 +230,32 @@ pub(crate) fn briefing_policy(state: &Path, handle: SecretHandleId) -> Result<Us
 pub(crate) fn save_received(state: &Path, received: &Received) -> Result<()> {
     save_in(state, RECEIVED, received.policy.handle, received)
 }
+pub(crate) fn rejected(state: &Path) -> impl Iterator<Item = Result<SecretHandleId>> {
+    handles(state, REJECTED)
+}
+pub(crate) fn load_rejected(
+    state: &Path,
+    handle: SecretHandleId,
+) -> Result<Option<crate::notify_worker::Rejections>> {
+    load_from(state, REJECTED, handle)
+}
+pub(crate) fn save_rejected(
+    state: &Path,
+    handle: SecretHandleId,
+    rejections: &crate::notify_worker::Rejections,
+) -> Result<()> {
+    save_in(state, REJECTED, handle, rejections)
+}
+pub(crate) fn remove_rejected(state: &Path, handle: SecretHandleId) -> Result<()> {
+    remove_from(state, REJECTED, handle)
+}
 pub(crate) fn remove_received(state: &Path, handle: SecretHandleId) -> Result<()> {
+    remove_from(state, RECEIVED, handle)
+}
+fn remove_from(state: &Path, directory: &str, handle: SecretHandleId) -> Result<()> {
     match std::fs::remove_file(
         state
-            .join(RECEIVED)
+            .join(directory)
             .join(format!("{}.rce", handle.to_bare_string())),
     ) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Error::Io(error)),

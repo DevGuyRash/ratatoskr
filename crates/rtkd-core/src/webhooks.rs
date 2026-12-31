@@ -1057,10 +1057,10 @@ async fn settle(runner: &EffectRunner, carrier: SpaceId, job: &mut Job) -> Resul
         return Ok(standing);
     }
 }
-/// Drop this endpoint's own copies of what a finished delivery carried (PRD §8).
+/// Drop what a finished delivery carried: its file here, and its request on every device (PRD §8).
 async fn forget(
     context: &DispatchContext,
-    endpoint: &Endpoint,
+    runtime: &EndpointRuntime,
     carrier: SpaceId,
     hook: &Egress,
     job: &Job,
@@ -1070,22 +1070,35 @@ async fn forget(
         _ => {}
     }
     match job.request {
-        Some((request, _)) => drop_request(endpoint, carrier, request).await.map(drop),
+        Some((request, _)) => drop_request(runtime, carrier, request).await.map(drop),
         None => Ok(()),
     }
 }
-/// Drop the request that carries a message, which holds its words. Whether it was there: one never
-/// authored is not, nor is one still on its way.
-async fn drop_request(endpoint: &Endpoint, carrier: SpaceId, request: RequestId) -> Result<bool> {
-    let dropped = async {
-        let copy = endpoint.request_message(carrier, request).await?;
-        endpoint.burn_local(copy).await
+/// Drop the request that carries a message, which holds its words, here and on the member's other
+/// devices. Whether it was there: one never authored is not, nor is one still on its way.
+async fn drop_request(
+    runtime: &EndpointRuntime,
+    carrier: SpaceId,
+    request: RequestId,
+) -> Result<bool> {
+    let endpoint = runtime.endpoint();
+    let copy = match endpoint.request_message(carrier, request).await {
+        Ok(copy) => copy,
+        Err(SdkError::Outcome(Outcome::NotFound)) => return Ok(false),
+        Err(error) => return Err(domain(error)),
     };
-    match dropped.await {
-        Ok(()) | Err(SdkError::Outcome(Outcome::TargetBurned)) => Ok(true),
-        Err(SdkError::Outcome(Outcome::NotFound)) => Ok(false),
-        Err(error) => Err(domain(error)),
+    match endpoint.burn_local(copy).await {
+        Ok(()) | Err(SdkError::Outcome(Outcome::TargetBurned)) => {}
+        Err(error) => return Err(domain(error)),
     }
+    // They got it like any message of this member's, so the space has to say that it burned.
+    let devices = endpoint.space_info(carrier).await.map_err(domain)?.devices;
+    if devices.len() > 1 {
+        let burn = endpoint.request_burn(copy).await.map_err(domain)?;
+        let client = runtime.sequencer().await?;
+        client.burn(burn).await.map_err(domain)?;
+    }
+    Ok(true)
 }
 
 /// Drop what `job` carried, everywhere this endpoint keeps it, because `reason` says it is never to
@@ -1104,7 +1117,7 @@ async fn let_go(
     if let Some((request, _)) = job.request {
         runner.hand_over(carrier, request).await.map_err(domain)?;
     }
-    forget(context, endpoint, carrier, hook, &job).await?;
+    forget(context, runtime, carrier, hook, &job).await?;
     job.kept = false;
     job.at = endpoint.now();
     match settle(&runner, carrier, &mut job).await? {
@@ -1181,7 +1194,7 @@ async fn tidy(
         } else if expired {
             changed = true;
             let carrier = job.carrier(runtime).await?;
-            forget(context, endpoint, carrier, hook, &job).await?;
+            forget(context, runtime, carrier, hook, &job).await?;
             job.kept = false;
             kept.push(job);
         } else {
@@ -1195,7 +1208,7 @@ async fn tidy(
         let carries = |job: &Job| job.kept && job.request.is_some_and(|(held, _)| held == request);
         if !hook.jobs.iter().any(carries) {
             let dropped = match request_home(endpoint, request).await? {
-                Some(carrier) => drop_request(endpoint, carrier, request).await?,
+                Some(carrier) => drop_request(runtime, carrier, request).await?,
                 None => false,
             };
             // A request nobody sequenced by now expired long ago.
@@ -1571,7 +1584,7 @@ impl Round<'_> {
             )
             | (_, EffectStanding::Done) => {
                 tracing::debug!(registration = %id, "webhook-delivered");
-                forget(self.context, self.endpoint(), carrier, hook, &job).await?;
+                forget(self.context, &self.runtime, carrier, hook, &job).await?;
                 hook.delivered(self.endpoint().now());
                 hook.jobs.remove(index);
                 store(state, hook)
@@ -1682,7 +1695,7 @@ impl Round<'_> {
         ) {
             job.arrived.push(request);
         }
-        drop_request(self.endpoint(), carrier, request)
+        drop_request(&self.runtime, carrier, request)
             .await
             .map(drop)
     }

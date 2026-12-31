@@ -968,6 +968,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         template_policy: Some(info.template_policy.clone()),
         label_text: info.label_text.clone(),
         space: info.space,
+        creator: Some(info.creator),
         name: info.name.clone(),
         confidentiality: info.confidentiality,
         discoverability: info.discoverability,

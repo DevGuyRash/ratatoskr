@@ -127,6 +127,11 @@ pub struct SpaceView {
     pub label_text: String,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
+    /// Who made the space and signed its policy. A bridge's operator names them beside the ID.
+    /// Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub creator: Option<PrincipalId>,
     pub name: String,
     #[schemars(with = "Via<Confidentiality>")]
     pub confidentiality: Confidentiality,

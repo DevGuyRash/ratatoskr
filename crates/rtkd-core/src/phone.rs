@@ -504,12 +504,12 @@ async fn attend<G: Gate + 'static>(
     let assembled = assemble(context, uses, workers, role).await?;
     let bridge = &assembled.bridge;
     for space in &role.config.spaces {
-        if let Err(error) = bridge.serve_handoffs(*space).await {
+        if let Err(error) = bridge.serve_handoffs(space).await {
             note!(
                 Warn,
                 Step::Media,
                 "bridge handoff failed",
-                space,
+                space = space.id,
                 outcome = error.0
             );
         }
@@ -536,7 +536,8 @@ async fn attend<G: Gate + 'static>(
             );
         }
         // One in a space the operator no longer names is not served, though it still stands.
-        let named = role.config.spaces.contains(&registration.config().space);
+        let space = registration.config().space;
+        let named = role.config.spaces.iter().any(|served| served.id == space);
         if named && bridge.serving(&registration).await {
             live = Some(registration);
         }

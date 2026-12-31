@@ -72,6 +72,7 @@ impl<G: Gate + ?Sized> Gate for Arc<G> {
     }
 }
 /// The custodian's authenticated use socket. The token is for IPC only.
+#[derive(Clone)]
 pub struct SocketGate {
     socket: PathBuf,
     token: Arc<rtk_ipc::ClientToken>,

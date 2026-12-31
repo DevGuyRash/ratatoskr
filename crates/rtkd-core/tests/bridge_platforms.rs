@@ -591,8 +591,8 @@ impl Running {
             .credential(state, &base.member, space, &fake.credential(), &uses)
             .await;
         let mut file = format!(
-            "operator = \"{OPERATOR}\"\nspaces = [\"{}\"]\nworkspace = \"{}\"\ntarget = \"{}\"\ncredential = \"{credential}\"\n",
-            base.space, terms.workspace, terms.target
+            "operator = \"{OPERATOR}\"\nspaces = [{{ id = \"{}\", creator = \"{}\" }}]\nworkspace = \"{}\"\ntarget = \"{}\"\ncredential = \"{credential}\"\n",
+            base.space, base.alice.principal, terms.workspace, terms.target
         );
         if terms.provider == Provider::GitHub {
             file.push_str("private_repository = true\n");
@@ -3012,6 +3012,8 @@ async fn matrix() {
     // Someone opens a conversation with the bridge's account and asks for Bob in it, before the
     // bridge has joined: it joins, reads what was said, and answers there.
     let dan = "@dan:other.example";
+    // The homeserver has no time for it at first, and tells of an invitation once.
+    r.fake.matrix_is_busy(2);
     let asked = r
         .fake
         .matrix_opens(dan, &format!("talk {}", world::BOB_HANDLE));
@@ -3490,7 +3492,7 @@ async fn notices(terms: &'static Terms) {
     let alice_worker = BridgeWorker::start(alice.context.clone());
     let view = attach(&base, &alice, &bob, terms.platform).await;
     let attached = || async {
-        let _ = base.bridge.serve_handoffs(base.space).await;
+        let _ = base.bridge.serve_handoffs(&base.served()).await;
         rtk_bridges::principal::attachments(&base.bob.endpoint, &base.b, base.space)
             .await
             .is_ok_and(|held| !held.is_empty())

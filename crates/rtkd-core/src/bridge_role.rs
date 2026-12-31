@@ -52,8 +52,8 @@ pub struct BridgeConfig {
     /// Who holds this bridge's device keys: the party every member is told operates it.
     pub operator: String,
     /// The spaces this operator serves. A bridge that is not yet a member can see nothing of a
-    /// space, so the operator names the ones whose invitations it answers.
-    pub spaces: Vec<SpaceId>,
+    /// space, so the operator names the ones whose invitations it answers, and who made each.
+    pub spaces: Vec<rtk_bridges::service::Served>,
     /// The platform workspace, repository or mailbox account the bridge serves. Voice: the ID of the
     /// provider's Call Control application, which serves this bridge alone.
     pub workspace: String,
@@ -406,7 +406,7 @@ async fn run<G: Gate + 'static>(
     }
     let _lookups = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(keep_lookups(
         context.clone(),
-        role.config.spaces.clone(),
+        role.config.spaces.iter().map(|space| space.id).collect(),
     )));
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -543,8 +543,7 @@ pub(crate) fn registration(
                 .config
                 .spaces
                 .first()
-                .copied()
-                .unwrap_or(SpaceId::from_bytes([0; 16])),
+                .map_or(SpaceId::from_bytes([0; 16]), |space| space.id),
             capability: rtk_proto::CapabilityRef(Vec::new()),
             origin: inbound.destination()?.origin().as_str().to_owned(),
         },

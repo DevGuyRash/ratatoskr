@@ -2171,13 +2171,21 @@ async fn approved(r: &Running, request: &WebhookRegisterRequest) -> WebhookView 
     }
     world::acknowledge_pending(&r.base.bob, r.base.space).await;
     confirm(&r.bob, &r.base.bob, shown.id).await;
-    world::until(&r.base.alice.endpoint, || async {
+    let made = world::until(&r.base.alice.endpoint, || async {
         match r.alice.call::<ops::WebhookRegister>(&with).await.reply {
             Reply::Completed { result } => Some(result),
             _ => None,
         }
     })
-    .await
+    .await;
+    // Once it is registered there is nothing left to decide.
+    world::until(&r.base.bob.endpoint, || async {
+        let asked = r.base.bob.endpoint.approval_ask(ask).await;
+        matches!(asked, Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::PolicyDenied)
+            .then_some(())
+    })
+    .await;
+    made
 }
 
 /// Alice's endpoint asks for a webhook in words of its own: whatever part of the ask is prose, or
@@ -3170,6 +3178,73 @@ async fn burned() {
     r.close().await;
 }
 
+/// The request of a delivery is a message to Alice's own devices. A burn of what it carries, and the
+/// end of the delivery, take it from each of them.
+#[test]
+fn a_deliverys_request_burns_on_the_members_other_device() {
+    world::on_large_stack(burned_on_every_device);
+}
+async fn burned_on_every_device() {
+    let _serial = SERIAL.lock().await;
+    let mut r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress", "burn"]).await;
+    let runtime = r.alice.context.endpoint().unwrap();
+    let (solo, _) = runtime.ensure_solo().await.unwrap();
+    let base = &mut r.base;
+    let second = base.alice.link_device(&base.world.pki, 9_201).await;
+    base.world.register(&base.alice).await;
+    for other in [&base.bob, &base.carol] {
+        let facts = base.alice.facts.clone();
+        other.endpoint.record_principal(facts).await.unwrap();
+    }
+    let client = base.world.client(&second).await;
+    base.world.join(&base.alice, &base.a, &second, solo).await;
+    sdk::confirm_growth(&base.alice, solo).await;
+
+    let request = WebhookRegisterRequest {
+        stance: WebhookStance::E3AtMostOnce,
+        ..r.request(WebhookKind::Egress)
+    };
+    let view = approved(&r, &request).await;
+    let id = view.registration;
+    r.prove(&view).await;
+    let open = r.unanswered(id, "a plan that nobody confirmed").await;
+    let requests = async || {
+        let rows = second.endpoint.history(solo).await.unwrap();
+        let requests = rows
+            .into_iter()
+            .filter(|row| row.kind == rtk_types::Kind::Request);
+        requests.map(|row| row.message).collect::<Vec<_>>()
+    };
+    awaited("the request on the other device", || async {
+        !requests().await.is_empty()
+    })
+    .await;
+    let held = requests().await;
+    for message in &held {
+        assert!(second.endpoint.message_facts(*message).await.is_ok());
+    }
+
+    let burn = r.base.alice.endpoint.request_burn(open).await.unwrap();
+    r.base.a.burn(burn).await.unwrap();
+    awaited("the request to burn there too", || async {
+        let mut gone = true;
+        for message in &held {
+            let facts = second.endpoint.message_facts(*message).await;
+            gone &= facts.is_err_and(|error| {
+                rtk_types::HasOutcome::outcome(&error) == Outcome::TargetBurned
+            });
+        }
+        gone
+    })
+    .await;
+    // Whether the sink acted is still open.
+    r.becomes(id, open, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    client.stop().await.unwrap();
+    r.close().await;
+}
+
 #[test]
 fn a_replaced_key_signs_until_the_sink_has_the_new_one_and_nothing_under_it_is_open() {
     world::on_large_stack(replaced_key);
@@ -3576,7 +3651,8 @@ async fn ingest() {
     // Another Ratatoskr deployment publishes where its events say when they were made. One older than
     // what is remembered here is refused even under a fresh signature; without the profile it would
     // be taken for a new one.
-    let publisher = rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::Device);
+    let publisher =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
     let published = rtk_webhooks::ingest::SenderProfile::ratatoskr(
         "ratatoskr:principal/another".into(),
         rtk_webhooks::SigningMode::CompatHmac,
@@ -3594,14 +3670,13 @@ async fn ingest() {
             ..profile(symmetric)
         })
     };
-    let stranger = rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::Device);
-    let unsigned = r
-        .alice
-        .call::<ops::WebhookRegister>(&with_sender(&stranger));
+    let stranger =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let unsigned = with_sender(&stranger);
+    let unsigned = r.alice.call::<ops::WebhookRegister>(&unsigned);
     assert_eq!(outcome(unsigned.await.reply), Outcome::SignatureInvalid);
-    let deployment = r
-        .alice
-        .call::<ops::WebhookRegister>(&with_sender(&publisher));
+    let deployment = with_sender(&publisher);
+    let deployment = r.alice.call::<ops::WebhookRegister>(&deployment);
     let deployment = completed(deployment.await.reply);
     let named = deployment.declaration.as_ref().unwrap();
     assert!(!named.contains("retry horizon unknown"), "{named}");
@@ -3978,7 +4053,8 @@ async fn host_ingest() {
     .await;
 
     // Another deployment's profile holds here as well.
-    let publisher = rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::Device);
+    let publisher =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
     let published = rtk_webhooks::ingest::SenderProfile::ratatoskr(
         "ratatoskr:principal/another".into(),
         rtk_webhooks::SigningMode::CompatHmac,
@@ -3994,9 +4070,8 @@ async fn host_ingest() {
         }),
         ..profile(symmetric, None)
     };
-    let deployment = r
-        .alice
-        .call::<ops::WebhookRegister>(&request(open, deployment));
+    let deployment = request(open, deployment);
+    let deployment = r.alice.call::<ops::WebhookRegister>(&deployment);
     let deployment = completed(deployment.await.reply);
     let secret = raw_secret(deployment.secret.as_ref().unwrap());
     let old = serde_json::json!({"time": "2020-01-01T00:00:00Z", "text": "long ago"});
