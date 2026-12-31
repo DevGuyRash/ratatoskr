@@ -4106,6 +4106,7 @@ fn a_detached_controller_contributes_to_the_handover_only_with_its_grant() {
         material.id().unwrap(),
         ControllerSignature::Ed25519(signature),
     ));
+    assert!(proof.clone().finish(bare.clone(), &next, &state).is_err());
     proof.grants.push(ControllerGrant {
         authorization,
         evidence,

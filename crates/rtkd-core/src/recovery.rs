@@ -822,6 +822,10 @@ pub async fn change_by_controllers(state: &Path, controllers: &[std::path::PathB
     let request: CodeChangeRequest =
         carried(&mut input, "handover", "request for a new recovery code").await?;
     dated(request.not_before)?;
+    // Opening a deciding device alone does not start a session. Read current
+    // controllers only from the broker pinned when this device joined.
+    let home = runtime.broker_provision().await?;
+    runtime.start_remote_broker(&home.endpoint).await?;
     let client = runtime.sequencer().await?;
     let history = endpoint.sync_identity(&client).await.map_err(domain)?;
     let own = endpoint.code_change_request().await.map_err(domain)?;

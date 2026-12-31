@@ -1325,6 +1325,43 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
     person.home.stop();
 }
 
+/// §4.6. With the original sheet lost, the phone's controllers and the
+/// daemon jointly replace it. A restart must preserve which sheet counts.
+#[test]
+fn controllers_replace_a_lost_code_on_a_separate_device() {
+    let mut person = Person::new();
+    person.decides(&person.phone);
+    let ask = person.home.done(None, &["enroll", "--change-code"]);
+    let mut client = Client::start(person.phone.command(
+        &person.rtkd,
+        &[
+            "recovery",
+            "change-by-controllers",
+            "--state-dir",
+            person.phone.state.to_str().unwrap(),
+        ],
+    ));
+    client.say(text(&ask, "handover"));
+    let confirm = client.next();
+    assert!(text(&confirm, "rendered").contains(&person.principal));
+    client.say(text(&confirm, "code"));
+    let (sheet, proof) = client.writes_down();
+    let changed = person.home.done(
+        None,
+        &["enroll", "--changed-code", text(&proof, "handover")],
+    );
+    assert!(text(&changed, "note").contains("counts from now on"));
+    person.home.stop();
+    person.home.start();
+    let stolen = person.takes("stolen", &person.written);
+    let admit = ["enroll", "--admit-recovery", stolen.admission.as_str()];
+    assert_ne!(person.home.rtk(None, &admit).0["status"], "completed");
+    let next = person.recover("next", text(&sheet, "code"));
+    person.home.clock.pass(73 * HOUR);
+    person.decides(&next.device);
+    person.home.stop();
+}
+
 /// Somebody thinks that another person saw their recovery code, and still has it and their devices:
 /// they replace it. From then on the old one brings nobody back, and the new one does (PRD §4.6,
 /// §4.11).

@@ -695,6 +695,17 @@ impl ControllerHandover {
         let status = state.controller_status.clone().filter(|status| {
             status.statement.set == set && state.history.first().is_some_and(|h| h.set != set)
         });
+        // A deadline or an authority recovery has no immediate threshold
+        // proof. Wait for its signed outcome before offering a new code.
+        if status.is_none()
+            && state
+                .history
+                .iter()
+                .skip(1)
+                .any(|version| version.point.position == 0)
+        {
+            return Err(IdentityError::PolicyInputStale);
+        }
         let changes = state
             .statements
             .iter()
@@ -752,6 +763,17 @@ impl ControllerHandover {
             || !Self::current(state, &self.set)
         {
             return Err(IdentityError::PolicyDenied);
+        }
+        for (id, _) in &self.signatures {
+            if !self.set.keys().iter().any(|key| {
+                matches!(key, crate::KeyMaterial::Ed25519(_)) && key.id().ok().as_ref() == Some(id)
+            }) && !self
+                .grants
+                .iter()
+                .any(|grant| grant.role().is_ok_and(|role| role.key == *id))
+            {
+                return Err(IdentityError::PolicyDenied);
+            }
         }
         self.threshold(&statement, &state.bindings, statement.rotated_at)?;
         statement.controllers = Some(Box::new(self));
