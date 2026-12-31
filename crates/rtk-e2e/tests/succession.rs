@@ -639,18 +639,38 @@ fn a_custodian_takes_the_move_its_member_took() {
 
         let moves = owner.moved_from_home(space).await.unwrap();
         assert_eq!(moves.len(), 1);
+        let appointed = second.verifying_key();
+        second.shutdown().await;
+        let dir = world.env.path("first/sequencer-2");
+        let keys = BrokerKeys::load(&dir, "rtk.broker.kt").unwrap();
+        assert_eq!(keys.verifying_key(), appointed);
+        let cut = rtk_broker::cut::Cut::new(appointed, Vec::new());
+        let change = keys.rotate(&dir, None, None, &cut, owner.now()).unwrap();
+        let rotated = change.verify().unwrap().broker;
         let mut answers = Vec::new();
-        for server in [world.pki.broker.verifying_key(), second.verifying_key()] {
+        for server in [world.pki.broker.verifying_key(), appointed] {
             let home = rtk_testkit::private_tempdir().unwrap();
             let custodian = custodian(home.path()).await;
             custodian.pin_feed(server).unwrap();
-            let moves = moves.clone();
-            let call = GateCall::Follow { space, moves };
-            answers.push(rtk_custodian::serve::answer_gate(&custodian, call).await);
+            let call = GateCall::Follow {
+                space,
+                moves: moves.clone(),
+            };
+            answers.push(rtk_custodian::serve::answer_gate(&custodian, call.clone()).await);
+            if server != appointed {
+                // The SDK keeps showing the original appointment after a key change.
+                custodian
+                    .follow_history(rotated, std::slice::from_ref(&change))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    rtk_custodian::serve::answer_gate(&custodian, call).await,
+                    GateAnswer::Done
+                );
+            }
         }
         let stranger = GateAnswer::Refused(Outcome::SignatureInvalid);
         assert_eq!(answers, [GateAnswer::Done, stranger]);
-        second.shutdown().await;
     });
 }
 

@@ -41,13 +41,14 @@ pub(crate) type Spaces = BTreeMap<SpaceId, Followed>;
 
 impl Followed {
     /// Where `step` leads from here. One that was already taken leads nowhere.
-    fn step(self, space: SpaceId, step: &Moved) -> Result<Self> {
+    fn step(self, space: SpaceId, step: &Moved, custodian: &Custodian) -> Result<Self> {
         let refused = |reason| Error::new(Outcome::SignatureInvalid, reason);
         let statement = &step.decision.statement;
         let successor = step.proposal.successor;
+        let current = custodian.newest_key(successor);
         if statement.generation <= self.generation {
             // Two successors of one server, or one that was already left.
-            return if statement.generation < self.generation || successor == self.key {
+            return if statement.generation < self.generation || current == self.key {
                 Ok(self)
             } else {
                 Err(Outcome::Fenced.into())
@@ -91,7 +92,15 @@ impl Followed {
         {
             return Err(refused("the proposal does not continue this space"));
         }
-        if successor == self.key || self.former.iter().any(|(_, key)| *key == successor) {
+        // A rotation preserves an installed appointment. A retired key cannot
+        // sign a new installation or let a former server return under a new key.
+        if current != successor
+            || successor == self.key
+            || self
+                .former
+                .iter()
+                .any(|(_, key)| custodian.newest_key(*key) == successor)
+        {
             return Err(Outcome::Fenced.into());
         }
         let installed = step
@@ -172,7 +181,7 @@ impl Custodian {
             }
             if let Some(at) = self.followed(&opened) {
                 let first = at.former.first().map_or(at.key, |(_, key)| *key);
-                if first != step.proposal.successor {
+                if self.newest_key(first) != self.newest_key(step.proposal.successor) {
                     return Err(Outcome::Fenced.into());
                 }
                 start = index + 1;
@@ -188,6 +197,7 @@ impl Custodian {
         });
         // Check all ballots before changing even the first handle. A fresh
         // space starts a new log, while an intact move keeps the old intervals.
+        let custodian = self.clone();
         let (retired, now) = self
             .compute(move || {
                 let mut current = source;
@@ -206,7 +216,7 @@ impl Custodian {
                         {
                             return Err(Outcome::Fenced.into());
                         }
-                        let left = at.step(current, step)?;
+                        let left = at.step(current, step, &custodian)?;
                         at = Followed {
                             key: left.key,
                             generation: left.generation,
@@ -215,7 +225,7 @@ impl Custodian {
                         retired.insert(current, left);
                         current = opened;
                     } else {
-                        at = at.step(current, step)?;
+                        at = at.step(current, step, &custodian)?;
                     }
                 }
                 if current != space {
