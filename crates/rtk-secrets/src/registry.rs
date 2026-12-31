@@ -625,6 +625,25 @@ impl LineageRegistry {
         }
         Ok(())
     }
+    /// Whether an independent new value may join `slot`, asked before an issuer is: the creator saw
+    /// exactly this recovery sum, or the slot is below its limit of live values.
+    pub fn admits_replacement(
+        &self,
+        slot: SecretHandleId,
+        shown: Option<crate::registry::RecoveryDisclosure>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let recovery = self.recovery(slot, now);
+        match shown {
+            Some(shown) if shown != recovery.disclosure() => {
+                Err(rtk_types::Outcome::PolicyInputStale.into())
+            }
+            None if recovery.unevidenced_live_values as u64 >= self.live_limit => {
+                Err(Error::bound(Param::UnevidencedLiveValuesPerSlot))
+            }
+            _ => Ok(()),
+        }
+    }
     pub fn recovery(&self, slot: SecretHandleId, now: Timestamp) -> Recovery {
         let mut terms: Vec<(VersionId, f64, Death)> = vec![];
         let mut guarantee_available = true;

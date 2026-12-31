@@ -1281,7 +1281,6 @@ async fn plan_record(
     )
     .await?;
     if policy.acknowledgments.accept_unevidenced_recovery {
-        use rtk_custodian::protocol::{GateAnswer, GateCall};
         let previous = current.filter(|_| created.is_some()).ok_or_else(|| {
             Error::refused(
                 Outcome::PolicyDenied,
@@ -1289,20 +1288,11 @@ async fn plan_record(
             )
         })?;
         policy.acknowledgments.recovery = Some(
-            match custodian
-                .gate(GateCall::Recovery {
-                    handle: policy.handle,
-                    generation: previous.policy.generation,
-                    creator: principal,
-                })
+            recovery_shown(custodian, policy.handle, previous.policy.generation, principal)
                 .await?
-            {
-                GateAnswer::Recovery(disclosure, _) => disclosure,
-                GateAnswer::Refused(outcome) => {
-                    return Err(Error::refused(outcome, "replacement recovery disclosure"));
-                }
-                _ => return Err(Error::malformed("replacement recovery disclosure")),
-            },
+                .ok_or_else(|| {
+                    Error::refused(Outcome::NotFound, "replacement recovery disclosure")
+                })?,
         );
     }
     if *carry {
@@ -1488,6 +1478,20 @@ async fn plan_record(
                         ));
                     }
                     other.reveal = rtk_secrets::policy::Reveal::Never;
+                    // The other half replaces in a slot of its own, or in none.
+                    if let Some(previous) = current
+                        && other.acknowledgments.accept_unevidenced_recovery
+                    {
+                        let shown = recovery_shown(
+                            custodian,
+                            handle,
+                            previous.policy.generation,
+                            principal,
+                        )
+                        .await?;
+                        other.acknowledgments.accept_unevidenced_recovery = shown.is_some();
+                        other.acknowledgments.recovery = shown;
+                    }
                     other.validate(created_at).map_err(domain)?;
                     target.companion = Some(Box::new(other));
                 }
@@ -1861,6 +1865,31 @@ pub(super) async fn classify(
         GateAnswer::Classified(evidence) => Ok(evidence),
         GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "custody classification")),
         _ => Err(Error::malformed("custody classification reply")),
+    }
+}
+
+/// The recovery sum of a slot at the creating custodian, or `None` where it holds no such version.
+async fn recovery_shown(
+    custodian: &crate::custody::CustodianPeer,
+    handle: SecretHandleId,
+    generation: Generation,
+    creator: rtk_types::PrincipalId,
+) -> Result<Option<rtk_secrets::registry::RecoveryDisclosure>> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    match custodian
+        .gate(GateCall::Recovery {
+            handle,
+            generation,
+            creator,
+        })
+        .await?
+    {
+        GateAnswer::Recovery(disclosure, _) => Ok(Some(disclosure)),
+        GateAnswer::Refused(Outcome::NotFound) => Ok(None),
+        GateAnswer::Refused(outcome) => {
+            Err(Error::refused(outcome, "replacement recovery disclosure"))
+        }
+        _ => Err(Error::malformed("replacement recovery disclosure")),
     }
 }
 
@@ -2731,8 +2760,18 @@ pub fn render_activation(
             }
         }
     }
-    if policy.acknowledgments.accept_unevidenced_recovery {
-        let shown = policy
+    let companion = created.as_ref().and_then(|created| match &created.creation {
+        creation::Creation::Exchange(target) => target.companion.as_deref(),
+        _ => None,
+    });
+    for replacing in std::iter::once(&policy).chain(companion) {
+        if !replacing.acknowledgments.accept_unevidenced_recovery {
+            continue;
+        }
+        if companion.is_some() {
+            let _ = writeln!(text, "For the credential {}:", replacing.handle);
+        }
+        let shown = replacing
             .acknowledgments
             .recovery
             .ok_or_else(|| Error::malformed("replacement recovery disclosure"))?;

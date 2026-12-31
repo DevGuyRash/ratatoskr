@@ -409,6 +409,12 @@ impl Custodian {
         };
         self.check_bridge_policy(&policy, request.origin)?;
         let handle = policy.handle;
+        // Each half of a pair replaces in its own slot, so each has its own recovery sum.
+        let mut replacing = vec![(handle, policy.acknowledgments.recovery)];
+        if let Some(twin) = &spec.twin {
+            let other = PolicyBundle::decode(&twin.request.policy)?.policy;
+            replacing.push((other.handle, other.acknowledgments.recovery));
+        }
         let digest = if let Some(twin) = &spec.twin {
             rtk_proto::tagged_digest(
                 "ratatoskr.secret.pair-exchange/1",
@@ -457,6 +463,11 @@ impl Custodian {
                     })
                 {
                     return Err(Error::malformed("an exchange needs its authorization code"));
+                }
+                // The last moment at which a refusal leaves nothing behind at the issuer.
+                for (slot, shown) in &replacing {
+                    txn.registry()
+                        .admits_replacement(*slot, *shown, self.now())?;
                 }
                 txn.put_attempt(
                     spec.ext_key.0,

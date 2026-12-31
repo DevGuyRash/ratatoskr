@@ -6897,6 +6897,7 @@ async fn a_mismatch_is_remembered_when_the_reissue_fails() {
     let world = World::start(true).await;
     let (primary, twin) = exchanged_pair(&world).await;
     let cell = Cell::each_use(&world.custodian, world.env.now()).await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
     {
         let mut acme = world.acme.lock().unwrap();
         acme.reflect = true;
@@ -6934,4 +6935,36 @@ async fn a_mismatch_is_remembered_when_the_reissue_fails() {
             1.0
         );
     }
+}
+
+/// PRD §7.11 R-IND′. Each half of a pair replaces a value in its own slot. A creator who waived the
+/// limit read another sum for the second half than this custodian holds, so nothing is issued.
+#[tokio::test]
+async fn a_pair_is_not_requested_on_another_recovery_sum_than_was_shown() {
+    let world = World::start(true).await;
+    let (primary, mut twin, request, mut spec) = pair_request(&world);
+    twin.acknowledgments.accept_unevidenced_recovery = true;
+    twin.acknowledgments.recovery = Some(rtk_secrets::registry::RecoveryDisclosure {
+        probability_bits: 0.5f64.to_bits(),
+        live: 1,
+        guarantee_available: true,
+    });
+    let second = spec.twin.as_mut().unwrap();
+    second.request = world.creator.request(
+        &twin,
+        IngestOrigin::Exchange,
+        world.key(),
+        0,
+        world.env.now(),
+    );
+    let refused = world
+        .custodian
+        .exchange(&world.creator.context(), request, spec)
+        .await;
+    assert!(
+        matches!(refused, IngestAnswer::Refused(Outcome::PolicyInputStale)),
+        "{refused:?}"
+    );
+    assert!(world.fake.seen().iter().all(|seen| seen.path != "/token"));
+    assert!(world.custodian.explain(primary.handle).await.is_err());
 }
