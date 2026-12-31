@@ -392,6 +392,56 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     );
 }
 
+/// PRD §8 with §17.6: the platform took a post and its answer was lost, so nothing names the copy.
+/// Whoever burns the message is told that one may stay, before and after somebody gives up on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_says_that_a_post_without_an_answer_may_stay() {
+    use rtk_bridges::outbound::{CopyFiles, CopyState};
+    let _serial = SERIAL.lock().await;
+    for given_up in [false, true] {
+        let s = Scenario::new().await;
+        let registration = s.adopted().await;
+        s.opts_in(&s.alice, &s.a).await;
+        let message = s.says(&s.alice, &s.a, "sent once").await;
+        s.fake.lose_next_reply();
+        let sent = s.bridge.mirror_pass(&registration).await.unwrap();
+        assert!(
+            matches!(
+                sent.deferred,
+                Some(rtk_types::Outcome::OutcomeUnknown { .. })
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(s.fake.count(), 1);
+        if given_up {
+            let unknown = s.member.endpoint.unknown_effects(Some(s.carrier)).await;
+            rtk_sdk::EffectRunner::new(s.member.endpoint.clone())
+                .reconcile(
+                    &s.m,
+                    s.carrier,
+                    unknown.unwrap().effects[0].request,
+                    rtk_proto::Resolution::Abandoned,
+                    "nobody can tell".into(),
+                )
+                .await
+                .unwrap();
+            s.bridge.mirror_pass(&registration).await.unwrap();
+        }
+        let request = s.alice.endpoint.request_burn(message).await.unwrap();
+        s.a.burn(request).await.unwrap();
+        let bridge = s.member.principal;
+        let told = world::until(&s.alice.endpoint, || async {
+            s.bridge.mirror_pass(&registration).await.unwrap();
+            rtk_bridges::principal::burned_copy(&s.alice.endpoint, bridge, s.id, message)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!((told.1, told.2), (CopyState::Unconfirmed, CopyFiles::None));
+        assert_eq!(s.fake.count(), 1, "and it is not sent again");
+    }
+}
+
 /// PRD §8 with §17.6: the bridge's own copy of a mirrored message, the request in its carrier
 /// that took the words to the platform, burns when the message burns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -533,7 +583,7 @@ async fn a_burn_is_still_watched_after_more_posts_than_a_pass_looks_at() {
 async fn a_bridge_detached_before_it_was_admitted_stays_out() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
-    let answered = s.bridge.serve_handoffs(s.space).await.unwrap().answered;
+    let answered = s.bridge.serve_handoffs(&s.served()).await.unwrap().answered;
     assert_eq!(answered, [s.id]);
     let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
     let held: rtk_broker::wire::BridgeHandoffs = s.a.request(&read, sdk::WAIT).await.unwrap();

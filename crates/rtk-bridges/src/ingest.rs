@@ -96,6 +96,13 @@ impl InboundMessage {
             && (self.channel == config.target
                 || (self.direct && self.account.direct_target() == config.target))
     }
+    /// The words after the command this message carries.
+    pub(crate) fn command_text(&self) -> String {
+        let args = self.operation.as_ref().map(|operation| &operation.args);
+        args.and_then(|args| args.get("text")?.as_str())
+            .unwrap_or("")
+            .to_owned()
+    }
     fn encoded(&self) -> Result<(Vec<u8>, Vec<rtk_proto::Mention>)> {
         let content = serde_json::to_vec(self).map_err(malformed)?;
         let marker = b"\"text\":\"";
@@ -1025,11 +1032,20 @@ fn telegram_command(text: &str, bot: &str, direct: bool) -> Option<Operation> {
     };
     operation.validate().is_ok().then_some(operation)
 }
-/// `talk <handle>`, said to the bridge itself (PRD §17.6 "Start talking").
-fn start_request(text: &str) -> Option<Operation> {
-    let (word, rest) = text.trim().split_once(char::is_whitespace)?;
-    (word.eq_ignore_ascii_case(crate::start::START) && !rest.contains('\n')).then(|| Operation {
-        name: crate::start::START.into(),
+/// `talk <handle>` or `updates <choice>`, said to the bridge itself (PRD §17.6 "Start talking",
+/// "See updates").
+pub(crate) fn start_request(text: &str) -> Option<Operation> {
+    let text = text.trim();
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let word = word.to_ascii_lowercase();
+    let asks = match word.as_str() {
+        // Alone, either may be an ordinary word; what follows says that it is a command.
+        crate::start::START => !rest.is_empty(),
+        crate::updates::UPDATES => crate::updates::is_a_choice(rest),
+        _ => false,
+    };
+    (asks && !rest.contains('\n')).then(|| Operation {
+        name: word,
         args: serde_json::json!({"text": rest.trim()}),
     })
 }

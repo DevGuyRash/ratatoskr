@@ -251,6 +251,11 @@ async fn guards(
     let identity = endpoint.identity().await.map_err(mapped)?;
     let me = identity.certificate.statement.principal;
     let info = endpoint.space_info(plan.space).await.map_err(mapped)?;
+    let platform = plan.platform.name();
+    let unaware = endpoint.members_without_platform(plan.space, platform);
+    if !unaware.await.map_err(mapped)?.is_empty() {
+        return Err(Outcome::UnsupportedForRecipient.into());
+    }
     let rights = endpoint
         .authority_view(plan.space, me)
         .await

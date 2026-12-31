@@ -154,6 +154,27 @@ async fn an_agent_that_was_a_member_before_stays_one() {
     assert!(!s.bridge.leave_where_ended(s.space).await.unwrap());
 }
 
+/// The bridge is let in, and Alice's daemon stops before it announces the attachment. Everybody
+/// learns that it failed without a word from her or from the bridge, and who may takes it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn everybody_sees_that_an_attachment_was_never_announced() {
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let s = Scenario::invited(Arc::new(clock.clone())).await;
+    s.bridge.serve_handoffs(&s.served()).await.unwrap();
+    let alice = &s.alice.endpoint;
+    let let_in = attach::drive(alice, &s.a, None, &s.attacher_store, &s.attacher).await;
+    assert!(let_in.unwrap());
+    for human in [&s.bob, &s.carol] {
+        sdk::eventually(&human.endpoint, || is_member(human, s.space, &s.member)).await;
+        assert!(!has_to_leave(human, s.space, &s.member).await);
+    }
+    clock.advance(rtk_types::DurationMs::from_mins(61));
+    for human in [&s.bob, &s.carol] {
+        assert!(has_to_leave(human, s.space, &s.member).await);
+    }
+}
+
 /// Alice takes the agent out, and everybody knows.
 async fn removed_by_hand(s: &Scenario) {
     let removal = s.alice.endpoint.remove_device(s.space, s.member.device);
@@ -594,12 +615,18 @@ async fn clocks_that_run_ahead_keep_no_bridge_in() {
         .await
         .unwrap();
     attach::invite(alice, a, None, &held).await.unwrap();
-    base.bridge.serve_handoffs(space).await.unwrap();
+    base.bridge.serve_handoffs(&base.served()).await.unwrap();
     let admitted = attach::admit_offers(alice, a, None, &store, space).await;
     assert_eq!(admitted.unwrap(), [REGISTRATION]);
     let server = base.world.pki.now();
     assert!(server < approved, "it came in before that by the clocks");
-    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(
+        base.bridge
+            .serve_handoffs(&base.served())
+            .await
+            .unwrap()
+            .joined
+    );
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, base.member.principal).await;
     }

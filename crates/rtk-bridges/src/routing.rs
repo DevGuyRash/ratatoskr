@@ -94,6 +94,21 @@ impl<T> Bridge<T> {
             .await
     }
 
+    /// Whether the user of `pair` asked for its other person as `name`.
+    pub(crate) async fn is_named(&self, pair: &Registration, name: &str) -> Result<bool> {
+        let config = pair.config();
+        let info = self
+            .endpoint
+            .space_info(config.space)
+            .await
+            .map_err(mapped)?;
+        let rtk_sdk::SpaceKind::BridgedPair { counterpart, .. } = info.kind else {
+            return Ok(false);
+        };
+        let asked = crate::dialogue::pair_awaited(config, &config.target, counterpart)?;
+        Ok(self.store.get::<String>(asked).await?.as_deref() == Some(name))
+    }
+
     async fn choose(
         &self,
         event: &VerifiedEvent,
@@ -112,19 +127,10 @@ impl<T> Bridge<T> {
         let mut selected = None;
         for held in candidates {
             let config = held.config();
-            if let Some(name) = name {
-                let info = self
-                    .endpoint
-                    .space_info(config.space)
-                    .await
-                    .map_err(mapped)?;
-                let rtk_sdk::SpaceKind::BridgedPair { counterpart, .. } = info.kind else {
-                    continue;
-                };
-                let asked = crate::dialogue::pair_awaited(config, &config.target, counterpart)?;
-                if self.store.get::<String>(asked).await?.as_deref() != Some(name) {
-                    continue;
-                }
+            if let Some(name) = name
+                && !self.is_named(held, name).await?
+            {
+                continue;
             }
             let mut matches = true;
             for post in &parents {

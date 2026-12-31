@@ -231,6 +231,8 @@ pub enum CopyState {
     Refused,
     /// The platform takes nothing back.
     Kept,
+    /// It was sent and no answer named what arrived, a file of it included.
+    Unconfirmed,
 }
 /// What became of the files of such a copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,7 +595,7 @@ impl Delivery {
                     return native_request(Request::Mail {
                         from: from.into(),
                         to: user.clone(),
-                        mime: crate::email::mirror_mail(from, user, None, text, &[])?,
+                        mime: crate::email::mirror_mail(from, user, self.mail.as_ref(), text, &[])?,
                     });
                 }
                 Request::Post {
@@ -789,6 +791,18 @@ impl Delivery {
         Ok(self)
     }
 
+    /// Give a statement to a mail address an identifier of its own, by which an answer to it is
+    /// known. Returns the identifier.
+    #[cfg(feature = "email")]
+    pub(crate) fn answerable(&mut self) -> String {
+        let thread = crate::email::MailThread::following(None, &mut rtk_crypto::OsRng);
+        let id = thread.id().to_owned();
+        self.mail = Some(crate::email::MailHead {
+            subject: crate::email::MIRROR_SUBJECT.into(),
+            thread,
+        });
+        id
+    }
     /// Only an already filtered mirror body may be wrapped in protected mail. The email
     /// module encrypts the complete MIME, including the true subject and attachment names.
     #[cfg(any(feature = "openpgp", feature = "smime"))]
@@ -874,15 +888,16 @@ impl Delivery {
         if matches!(registration.config.mode, Mode::Notify { .. })
             || about.space != registration.config.space
             || text.is_empty()
-            || text.len() > platform_text_limit(registration.config.platform)
+            || !fits_post(text, registration.config.platform)
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        if !registration.config.platform.reaches_accounts() {
+        if !registration.config.platform.reaches_accounts() && user != registration.config.target {
             return Err(Outcome::CapabilityAbsent.into());
         }
-        // A pair is already addressed to its one user; anyone else is addressed by account.
-        let user = if user.starts_with('@') {
+        // A pair is already addressed to its one user, and a statement may be for the whole
+        // conversation; anyone else is addressed by account.
+        let user = if user.starts_with('@') || user == registration.config.target {
             user.to_owned()
         } else {
             crate::identity::Account {
@@ -936,17 +951,26 @@ impl Delivery {
         files: CopyFiles,
     ) -> String {
         let minutes = at.as_millis() / 60_000;
+        let (hour, minute) = ((minutes / 60) % 24, minutes % 60);
         let state = match state {
+            CopyState::Unconfirmed => {
+                let what = match files {
+                    CopyFiles::None => "What arrived there",
+                    _ => "What arrived there, files included,",
+                };
+                return format!(
+                    "sent to {} at {hour:02}:{minute:02} without an answer that names it. {what} may stay: the bridge cannot ask for its deletion.",
+                    platform.display_name(),
+                );
+            }
             CopyState::Requested => "deletion requested, not guaranteed.",
             CopyState::Trying => "not deleted yet; the bridge keeps asking for it.",
             CopyState::Refused => "the platform refused to delete it, or a file of it.",
             CopyState::Kept => "it cannot be taken back from there.",
         };
         let mut notice = format!(
-            "copied to {} at {:02}:{:02}; {state}",
+            "copied to {} at {hour:02}:{minute:02}; {state}",
             platform.display_name(),
-            (minutes / 60) % 24,
-            minutes % 60
         );
         let files = match files {
             CopyFiles::None => return notice,
@@ -1163,7 +1187,7 @@ fn bounded_content(
     let mut text = text.to_owned();
     let kept_text = if omitted_file {
         mark_omission(&mut text, &locator_placeholder(locator), platform)
-    } else if text.len() > platform_text_limit(platform) {
+    } else if !fits_post(&text, platform) {
         text = locator_placeholder(locator);
         false
     } else {
@@ -1175,18 +1199,16 @@ fn bounded_content(
 
 /// Whether original text remains beside the omission marker.
 fn mark_omission(text: &mut String, marker: &str, platform: Platform) -> bool {
-    if text.len() <= platform_text_limit(platform) && text.ends_with(marker) {
+    if fits_post(text, platform) && text.ends_with(marker) {
         return text.len() > marker.len();
     }
-    if text.is_empty()
-        || text.len().saturating_add(marker.len() + 1) > platform_text_limit(platform)
-    {
+    let marked = format!("{text}\n{marker}");
+    if text.is_empty() || !fits_post(&marked, platform) {
         text.clear();
         text.push_str(marker);
         return false;
     }
-    text.push('\n');
-    text.push_str(marker);
+    *text = marked;
     true
 }
 
@@ -1214,6 +1236,15 @@ fn fit_mail<T>(
 
 fn locator_placeholder(locator: &Locator) -> String {
     format!("{WITHHELD_PLACEHOLDER} {}", locator.as_str())
+}
+/// Whether `text` is posted whole. In Telegram the custodian puts an invisible character behind the
+/// `@` of a name, so that nobody is mentioned, and that counts too.
+fn fits_post(text: &str, platform: Platform) -> bool {
+    let added = match platform {
+        Platform::Telegram => text.matches('@').count(),
+        _ => 0,
+    };
+    text.len() + added <= platform_text_limit(platform)
 }
 const fn platform_text_limit(platform: Platform) -> usize {
     match platform {

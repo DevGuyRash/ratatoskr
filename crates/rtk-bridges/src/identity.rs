@@ -513,7 +513,9 @@ pub fn start_offer(link: Option<&LinkedAccount>, has_enrolled_device: bool) -> S
     }
 }
 /// Creation and all MLS membership locks remain in the SDK. The returned invitation runs
-/// the counterpart's via-bridge contact consent and airlock before anyone is admitted.
+/// the counterpart's via-bridge contact consent and airlock before anyone is admitted. The caller has
+/// no record of a pair for these two that goes on: one that is there, with nobody else in it, was left
+/// by a bridge that stopped while it made it, and is used now.
 pub async fn start_bridged(
     endpoint: &rtk_sdk::Endpoint,
     account: &Account,
@@ -523,15 +525,35 @@ pub async fn start_bridged(
 ) -> Result<(rtk_types::SpaceId, Signed<rtk_sdk::Invitation>)> {
     let identity = endpoint.identity().await.map_err(mapped)?;
     let kind = account.pair_kind(&identity.certificate.statement, linked, counterpart)?;
-    let space = endpoint
-        .create_space(template, kind)
-        .await
-        .map_err(mapped)?;
+    let space = match left_empty(endpoint, &kind).await? {
+        Some(space) => space,
+        None => {
+            let made = endpoint.create_space(template, kind).await;
+            made.map_err(mapped)?
+        }
+    };
     let invitation = endpoint
         .invite_before_publishing(space, counterpart)
         .await
         .map_err(mapped)?;
     Ok((space, invitation))
+}
+/// The pair space of `kind` that this endpoint is alone in.
+async fn left_empty(
+    endpoint: &rtk_sdk::Endpoint,
+    kind: &rtk_sdk::SpaceKind,
+) -> Result<Option<rtk_types::SpaceId>> {
+    use rtk_sdk::SpaceState::{Active, PendingPublication};
+    for space in endpoint.spaces().await.map_err(mapped)? {
+        let info = endpoint.space_info(space).await.map_err(mapped)?;
+        if info.kind == *kind
+            && matches!(info.state, Active | PendingPublication)
+            && info.devices.len() == 1
+        {
+            return Ok(Some(space));
+        }
+    }
+    Ok(None)
 }
 /// Approval buttons are navigation only; a platform account cannot answer a decision.
 pub fn approve_on_platform() -> Result<()> {

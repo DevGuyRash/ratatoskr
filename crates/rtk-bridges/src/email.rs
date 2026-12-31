@@ -409,7 +409,7 @@ pub struct BoundEncryptionKey {
 #[cfg(any(feature = "openpgp", feature = "smime"))]
 enum EncryptionKey {
     #[cfg(feature = "openpgp")]
-    OpenPgp(pgp::packet::PublicSubkey),
+    OpenPgp(Box<pgp::packet::PublicSubkey>),
     #[cfg(feature = "smime")]
     Smime(Box<rtk_crypto::SmimeRecipient>),
 }
@@ -469,7 +469,7 @@ impl BoundEncryptionKey {
         }
         algorithm.map_err(crate::error::mapped)?;
         Ok(Self {
-            key: EncryptionKey::OpenPgp(sub.key),
+            key: EncryptionKey::OpenPgp(Box::new(sub.key)),
             principal,
             valid_until,
         })
@@ -625,6 +625,10 @@ impl MailThread {
         fields
     }
 }
+
+/// What somebody is told whose address stands on a mail that asks something of the bridge, which
+/// proves nothing yet. The words are fixed: whoever wrote the mail chooses none of them.
+pub const PROVE: &str = "Somebody asked this bridge for something in your name. If it was you, answer this mail and write your request as its first line, such as `talk name@org`. Otherwise do nothing.";
 
 /// What a mirrored mail says of its place: the title of its thread, and the mails before it.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -854,6 +858,8 @@ pub struct ReceivedMail {
     /// The bridge's own mails this one answers. Anybody can write any: they only say in which of the
     /// threads the bridge mailed it is shown.
     pub(crate) answers: Vec<String>,
+    /// A program sent it, such as an absence notice (RFC 3834): it asks nothing of the bridge.
+    pub(crate) automatic: bool,
 }
 impl ReceivedMail {
     pub fn parse(mime: &[u8]) -> Result<Self> {
@@ -907,6 +913,10 @@ impl ReceivedMail {
                         .collect::<Vec<_>>()
                 })
                 .collect(),
+            automatic: parsed
+                .headers
+                .get_first_value("Auto-Submitted")
+                .is_some_and(|value| !value.trim().eq_ignore_ascii_case("no")),
         };
         let subject = parsed
             .headers

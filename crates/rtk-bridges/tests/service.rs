@@ -17,7 +17,7 @@ use rtk_bridges::{
     inbound::{Inbound, InboundSource},
     outbound::operation_descriptors,
     registration::Registration,
-    service::Service,
+    service::{Served, Service},
 };
 use rtk_types::Outcome;
 use std::sync::{
@@ -63,7 +63,7 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
         bridge: s.bridge.clone(),
         source: Connection(platform.clone()),
         files: NoFiles,
-        spaces: vec![s.space],
+        spaces: vec![s.served()],
         pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
     };
     // The bridge answers the invitation it finds at the broker.
@@ -200,7 +200,7 @@ async fn a_bridge_says_once_why_it_does_not_answer_an_invitation() {
             .await
             .unwrap();
         for _ in 0..3 {
-            let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+            let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
             assert!(served.answered.is_empty());
             assert_eq!(lines(), said);
         }
@@ -209,7 +209,7 @@ async fn a_bridge_says_once_why_it_does_not_answer_an_invitation() {
     attach::invite(&s.alice.endpoint, &s.a, None, &s.attacher)
         .await
         .unwrap();
-    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
     assert_eq!(served.answered, [s.id]);
     assert_eq!(lines(), 2);
 }
@@ -381,7 +381,7 @@ async fn a_bridge_joins_the_spaces_its_operator_named_and_no_others() {
     };
     assert!(named(Vec::new()).round().await.handoffs.is_empty());
     assert!(admitted().await.is_empty(), "nothing was answered");
-    let answered = named(vec![s.space]).round().await;
+    let answered = named(vec![s.served()]).round().await;
     assert_eq!(answered.handoffs[0].1.as_ref().unwrap().answered, [s.id]);
     assert_eq!(admitted().await, [s.id]);
     // The operator takes the space out and starts the bridge again: the Welcome is left unread.
@@ -392,8 +392,36 @@ async fn a_bridge_joins_the_spaces_its_operator_named_and_no_others() {
     let left: rtk_broker::wire::BridgeHandoffs = s.m.request(&read, sdk::WAIT).await.unwrap();
     let welcome: rtk_sdk::Welcome = rtk_codec::from_slice(&left.welcomes[0].1).unwrap();
     assert!(bridge.accept_welcome(welcome).await.is_err());
-    let joined = named(vec![s.space]).round().await;
+    let joined = named(vec![s.served()]).round().await;
     assert!(joined.handoffs[0].1.as_ref().unwrap().joined);
+}
+
+/// The operator names who made each space. Under the same ID a space that somebody else made is
+/// refused before anything of its invitation is answered, and a Welcome to it is left unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_joins_only_the_space_of_the_creator_its_operator_named() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let bridge = &s.member.endpoint;
+    let another = Served {
+        creator: s.bob.principal,
+        ..s.served()
+    };
+    let none = rtk_bridges::bridge::Handoffs::default();
+    assert_eq!(s.bridge.serve_handoffs(&another).await.unwrap(), none);
+    let (endpoint, store) = (&s.alice.endpoint, &s.attacher_store);
+    let admitted = async || {
+        let offers = attach::admit_offers(endpoint, &s.a, None, store, s.space);
+        offers.await.unwrap()
+    };
+    assert!(admitted().await.is_empty(), "nothing was answered");
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
+    assert_eq!(served.answered, [s.id]);
+    assert_eq!(admitted().await, [s.id]);
+    // The operator corrects the name between the answer and the Welcome.
+    assert!(!s.bridge.serve_handoffs(&another).await.unwrap().joined);
+    assert!(bridge.space_info(s.space).await.is_err());
+    assert!(s.bridge.serve_handoffs(&s.served()).await.unwrap().joined);
 }
 
 /// Whoever wrote a rule for the bridge stands above the list of spaces: a `deny` refuses, and an
@@ -408,7 +436,7 @@ async fn a_rule_for_the_bridge_stands_above_the_spaces_its_operator_named() {
         rules(&s, decision).await;
         let mut asked = std::collections::BTreeSet::new();
         for _ in 0..3 {
-            let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+            let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
             assert!(served.answered.is_empty(), "{decision:?}");
             let waiting = bridge.airlock().await.unwrap();
             asked.extend(waiting.into_iter().map(|held| held.proposal));
@@ -419,12 +447,12 @@ async fn a_rule_for_the_bridge_stands_above_the_spaces_its_operator_named() {
         }
         assert_eq!(asked.len(), 1, "one question, not one for each round");
         sdk::accept_from_airlock(&s.member, s.space).await;
-        let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+        let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
         assert_eq!(served.answered, [s.id]);
         let (endpoint, store) = (&s.alice.endpoint, &s.attacher_store);
         let admitted = attach::admit_offers(endpoint, &s.a, None, store, s.space).await;
         assert_eq!(admitted.unwrap(), [s.id]);
-        assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+        assert!(s.bridge.serve_handoffs(&s.served()).await.unwrap().joined);
     }
 }
 
@@ -450,7 +478,13 @@ async fn a_space_without_an_invitation_is_no_fault_of_the_round() {
         bridge: s.bridge.clone(),
         source: Connection(Arc::new(Platform_::default())),
         files: NoFiles,
-        spaces: vec![elsewhere, s.space],
+        spaces: vec![
+            Served {
+                id: elsewhere,
+                ..s.served()
+            },
+            s.served(),
+        ],
         pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
     };
     let round = service.round().await;
@@ -464,6 +498,11 @@ async fn a_space_without_an_invitation_is_no_fault_of_the_round() {
     assert_eq!(live.len(), 2);
     assert!(live.iter().any(|item| item.space == elsewhere));
     assert!(live.iter().any(|item| item.space == s.space));
+    // It goes on listing nothing for longer than any search takes: that invitation is no more.
+    clock.advance(rtk_types::DurationMs::from_mins(2));
+    let _ = service.round().await;
+    let live = bridge.airlock().await.unwrap();
+    assert!(live.iter().all(|item| item.space == s.space), "{live:?}");
     let last = live.iter().map(|item| item.until).max().unwrap();
     clock.advance(last.saturating_since(bridge.now()));
     assert!(bridge.airlock().await.unwrap().is_empty());
@@ -478,7 +517,7 @@ async fn a_late_invitation_is_still_waiting() {
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
     rules(&s, rtk_proto::ConsentDecision::Ask).await;
     let endpoint = &s.member.endpoint;
-    s.bridge.serve_handoffs(s.space).await.unwrap();
+    s.bridge.serve_handoffs(&s.served()).await.unwrap();
     let before = endpoint.airlock().await.unwrap();
     assert_eq!(before.len(), 1);
 
@@ -506,7 +545,7 @@ async fn a_late_invitation_is_still_waiting() {
             let late = s.m.request::<_, BridgeHandoffs>(&read, sdk::WAIT).await;
             assert_eq!(late.err().unwrap().outcome(), absent);
             assert_eq!(
-                s.bridge.serve_handoffs(s.space).await.unwrap(),
+                s.bridge.serve_handoffs(&s.served()).await.unwrap(),
                 rtk_bridges::bridge::Handoffs::default()
             );
             endpoint.airlock().await.unwrap()
@@ -569,13 +608,13 @@ async fn a_detached_attachment_holds_up_no_other() {
     assert_eq!(listed().await, 2);
     detached(&others[0]).await;
     assert_eq!(listed().await, 1, "nobody is asked for what has ended");
-    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
     assert_eq!(served.answered, [s.id]);
     let admitted = attach::admit_offers(alice, &s.a, None, &s.attacher_store, s.space).await;
     assert_eq!(admitted.unwrap(), [s.id]);
     invited(&others[1]).await;
     detached(&others[1]).await;
-    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
     assert!(served.joined && served.answered.is_empty(), "{served:?}");
 }
 
@@ -620,7 +659,7 @@ async fn letting_a_bridge_in_is_finished_after_a_stop() {
     let _serial = SERIAL.lock().await;
     for stop in ["bridge.attach.added", "bridge.attach.welcomed"] {
         let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
-        s.bridge.serve_handoffs(s.space).await.unwrap();
+        s.bridge.serve_handoffs(&s.served()).await.unwrap();
         rtk_env::failpoints::set(stop, rtk_env::failpoints::Action::Error);
         let stopped = drive(&s, &s.attacher).await;
         rtk_env::failpoints::remove(stop);
@@ -631,7 +670,7 @@ async fn letting_a_bridge_in_is_finished_after_a_stop() {
         assert!(drive(&s, &s.attacher).await.unwrap(), "{stop}");
         assert_eq!(epoch().await, before, "nobody is added twice");
         assert!(!attach::found_inside(&s.attacher).await.unwrap());
-        assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+        assert!(s.bridge.serve_handoffs(&s.served()).await.unwrap().joined);
     }
 }
 
@@ -645,11 +684,11 @@ async fn a_bridge_can_be_invited_again_after_it_answered() {
     let first = left_at_broker(&s).await.invitations;
     invite().await.unwrap();
     assert!(left_at_broker(&s).await.invitations == first);
-    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
     assert_eq!(served.answered, [s.id]);
     invite().await.unwrap();
     assert!(drive(&s, &s.attacher).await.unwrap());
-    assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+    assert!(s.bridge.serve_handoffs(&s.served()).await.unwrap().joined);
 }
 
 /// A bridge that was just detached is attached again before it is out. It leaves first, and is let in
@@ -667,21 +706,48 @@ async fn a_bridge_attached_again_while_it_leaves_comes_back() {
     assert!(!drive(&s, &again).await.unwrap(), "it has to leave");
     assert!(has_bridge(&s, &s.alice).await);
     // It answers nothing while it is still inside.
-    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
     assert!(served.answered.is_empty(), "{served:?}");
     assert!(s.bridge.leave_where_ended(s.space).await.unwrap());
     until(&s.member.endpoint, || async {
-        let _ = s.bridge.serve_handoffs(s.space).await;
+        let _ = s.bridge.serve_handoffs(&s.served()).await;
         drive(&s, &again).await.unwrap().then_some(())
     })
     .await;
     assert!(!attach::found_inside(&again).await.unwrap());
     until(&s.member.endpoint, || async {
-        let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+        let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
         served.joined.then_some(())
     })
     .await;
     assert!(has_bridge(&s, &s.member).await);
+}
+
+/// The bridge was let in and taken out while its service was off, and then let in for another
+/// attachment. Both Welcomes wait for it, and it joins by the last one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_that_was_off_joins_by_the_last_welcome() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let alice = &s.alice.endpoint;
+    let again = another(&s, 40).await;
+    assert!(!drive(&s, &again).await.unwrap(), "it has to answer first");
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
+    assert_eq!(served.answered.len(), 2, "{served:?}");
+    assert!(drive(&s, &s.attacher).await.unwrap());
+    attach::detach(alice, &s.a, &s.attacher).await.unwrap();
+    let removal = alice.remove_device(s.space, s.member.device).await.unwrap();
+    s.a.wait_accepted(removal, sdk::WAIT).await.unwrap();
+    assert!(drive(&s, &again).await.unwrap());
+    assert_eq!(left_at_broker(&s).await.welcomes.len(), 2);
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
+    assert!(served.joined, "{served:?}");
+    let epoch = alice.space_info(s.space).await.unwrap().epoch;
+    until(&s.member.endpoint, || async {
+        let info = s.member.endpoint.space_info(s.space).await.unwrap();
+        (info.state == rtk_sdk::SpaceState::Active && info.epoch >= epoch).then_some(())
+    })
+    .await;
 }
 
 /// A bridge that is in the space already for another attachment is not let in a second time. It goes when
@@ -715,6 +781,52 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     }
 }
 
+/// What a bridge proposed for an attachment that ended is asked no more, though another attachment
+/// of the same bridge stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_ends_with_the_attachment_it_was_made_for() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    let (alice, bob) = (&s.alice.endpoint, &s.bob.endpoint);
+    let dir = tempfile::tempdir().unwrap();
+    let store = rtk_bridges::store::BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("principal.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    );
+    let waiting = async || {
+        let bridge = s.member.principal;
+        rtk_bridges::principal::operation_proposals(bob, &store, s.space, bridge)
+            .await
+            .unwrap()
+            .len()
+    };
+    let command = s.slack_command("U-1", "/deploy", "1.0").await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    until(bob, || async { (waiting().await == 1).then_some(()) }).await;
+    let second = another(&s, 40).await;
+    assert!(drive(&s, &second).await.unwrap());
+    attach::publish(alice, &s.a, &second).await.unwrap();
+    let stand = async || bob.bridge_attachments(s.space).await.unwrap();
+    until(bob, || async { (stand().await.len() == 2).then_some(()) }).await;
+    assert_eq!(waiting().await, 1, "the first attachment still stands");
+    attach::detach(alice, &s.a, &s.attacher).await.unwrap();
+    let ended = alice.announce_detached(s.space, s.id).await.unwrap();
+    s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
+    until(bob, || async {
+        let left = stand().await;
+        left.iter()
+            .all(|row| row.attachment.registration != s.id)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(stand().await.len(), 1);
+    assert_eq!(waiting().await, 0);
+}
+
 /// A bridge whose service stays away for a day finds no Welcome any more. Whoever attached it is told,
 /// and nobody is told so of a bridge that came.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -723,10 +835,10 @@ async fn a_bridge_that_was_let_in_and_never_came_is_known() {
     for comes in [false, true] {
         let clock = world::OffsetClock::default();
         let s = Scenario::invited(Arc::new(clock.clone())).await;
-        s.bridge.serve_handoffs(s.space).await.unwrap();
+        s.bridge.serve_handoffs(&s.served()).await.unwrap();
         assert!(drive(&s, &s.attacher).await.unwrap());
         if comes {
-            assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+            assert!(s.bridge.serve_handoffs(&s.served()).await.unwrap().joined);
         }
         s.settled().await;
         if comes {
@@ -771,7 +883,7 @@ async fn what_cannot_be_served_now_holds_up_no_other_attachment() {
         drop(sent);
     };
     submit(&s.a, Some(vec![1]), None).await;
-    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
     assert_eq!(served.answered, [s.id]);
     submit(&s.m, None, Some(vec![1])).await;
     assert!(drive(&s, &s.attacher).await.unwrap());
@@ -789,7 +901,7 @@ async fn nobody_is_let_in_for_an_attachment_whose_approver_left() {
     let (alice, a) = (&s.alice.endpoint, &s.a);
     attach::invite(alice, a, None, &void).await.unwrap();
     assert!(void.config().id < s.id);
-    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
     assert_eq!(served.answered.len(), 2);
     let removal = alice.remove_device(s.space, s.carol.device).await;
     a.wait_accepted(removal.unwrap(), sdk::WAIT).await.unwrap();
@@ -814,7 +926,7 @@ async fn a_bridges_operator_is_asked_once_for_each_attachment() {
         others.push(other);
     }
     let round = async || {
-        s.bridge.serve_handoffs(s.space).await.unwrap();
+        s.bridge.serve_handoffs(&s.served()).await.unwrap();
         let asked = bridge.airlock().await.unwrap().into_iter();
         asked
             .map(|item| (item.proposal, item.until))
@@ -850,11 +962,11 @@ async fn a_bridges_operator_is_asked_once_for_each_attachment() {
     round().await;
     let offered = bridge.accept_from_airlock(s.space, yes).await.unwrap();
     assert!(matches!(offered, rtk_sdk::JoinDecision::Offer(_)));
-    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    let served = s.bridge.serve_handoffs(&s.served()).await.unwrap();
     assert_eq!(served.answered.len(), 1);
     let admitted = attach::admit_offers(alice, &s.a, None, &s.attacher_store, s.space).await;
     assert_eq!(admitted.unwrap(), served.answered);
-    assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+    assert!(s.bridge.serve_handoffs(&s.served()).await.unwrap().joined);
     // It is in, so the last question is about nothing.
     assert!(round().await.is_empty());
 }
@@ -938,7 +1050,7 @@ async fn a_bridge_leaves_the_space_when_its_attachment_ended() {
             bridge: s.bridge.clone(),
             source: Connection(Default::default()),
             files: NoFiles,
-            spaces: vec![s.space],
+            spaces: vec![s.served()],
             pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
         };
         service.round().await;
@@ -1016,14 +1128,14 @@ async fn activity_before_the_attacher_resumes_counts_as_joining() {
     let _serial = SERIAL.lock().await;
     let clock = world::OffsetClock::default();
     let s = Scenario::invited(Arc::new(clock.clone())).await;
-    s.bridge.serve_handoffs(s.space).await.unwrap();
+    s.bridge.serve_handoffs(&s.served()).await.unwrap();
     let stop = "bridge.attach.welcomed";
     rtk_env::failpoints::set(stop, rtk_env::failpoints::Action::Error);
     let stopped = drive(&s, &s.attacher).await;
     rtk_env::failpoints::remove(stop);
     assert!(stopped.is_err() && !s.attacher.admitted().await.unwrap());
 
-    assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+    assert!(s.bridge.serve_handoffs(&s.served()).await.unwrap().joined);
     s.says(&s.member, &s.m, "here").await;
     s.a.read_through(s.space, sdk::WAIT).await.unwrap();
     let alice = &s.alice.endpoint;

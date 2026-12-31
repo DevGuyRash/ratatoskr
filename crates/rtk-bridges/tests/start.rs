@@ -91,7 +91,7 @@ impl Journey {
             bridge: s.bridge.clone(),
             source: Connection(events.clone()),
             files: NoFiles,
-            spaces: vec![s.space],
+            spaces: vec![s.served()],
             pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
         }
     }
@@ -378,6 +378,64 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     assert_eq!(joined.count(), 2);
 }
 
+/// Somebody who has only the platform hears what is new there (PRD §17.6 "See updates"): a summary
+/// for the channel goes into the channel, one for a private conversation only to its user, and it
+/// counts in fixed words. Who shares no conversation with the bridge is told so.
+#[test]
+fn a_platform_user_chooses_a_summary_of_what_is_new() {
+    world::on_large_stack(|| async {
+        use rtk_bridges::updates::{HOURLY, NO_CONVERSATION, OFF, USAGE};
+        let _serial = SERIAL.lock().await;
+        let clock = OffsetClock::default();
+        let s =
+            Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+        let j = Journey::on(s).await;
+        let s = &j.s;
+        j.talks("U-dan", BOB_HANDLE).await;
+        j.joined(&s.bob).await;
+        j.told_in_all("U-dan", 2).await;
+        // One event is one request, so each has words of its own.
+        let ask = async |user: &str, text: &str, channel: &str| {
+            let event = s.slack_command_in(user, "/updates", text, channel).await;
+            j.events.0.lock().unwrap().push(event);
+            j.service.round().await;
+            j.told(user).pop().unwrap()
+        };
+        assert_eq!(ask("U-eve", "hourly", "elsewhere").await, NO_CONVERSATION);
+        assert_eq!(ask("U-eve", "sometimes", "channel").await, USAGE);
+        // Any reader of the channel chooses for the channel.
+        assert_eq!(ask("U-eve", "hourly", "channel").await, HOURLY);
+        let news = |to: &str| {
+            let told = j.told(to).into_iter();
+            told.filter(|text| text.starts_with("New here:"))
+                .collect::<Vec<_>>()
+        };
+        s.says(&s.bob, &s.b, "swordfish").await;
+        s.says(&s.bob, &s.b, "swordfish again").await;
+        j.service.round().await;
+        assert_eq!(news("channel"), [""; 0], "the hour is not over");
+        s.pass_time(&clock, DurationMs::from_mins(61)).await;
+        until(&s.member.endpoint, || async {
+            j.service.round().await;
+            (!news("channel").is_empty()).then_some(())
+        })
+        .await;
+        assert_eq!(news("channel"), ["New here: 2–5 new messages."]);
+        // Nothing of the channel reached a private conversation, and an empty hour is not told of.
+        assert!(news("U-dan").is_empty() && news("U-eve").is_empty());
+        s.pass_time(&clock, DurationMs::from_mins(61)).await;
+        j.service.round().await;
+        assert_eq!(news("channel").len(), 1);
+        assert_eq!(ask("U-eve", "off", "channel").await, OFF);
+        s.says(&s.bob, &s.b, "a third").await;
+        s.pass_time(&clock, DurationMs::from_mins(61)).await;
+        j.service.round().await;
+        assert_eq!(news("channel").len(), 1);
+        // From anywhere else the choice is for the conversations its author started.
+        assert_eq!(ask("U-dan", "hourly", "elsewhere").await, HOURLY);
+    });
+}
+
 #[test]
 fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing() {
     world::on_large_stack(
@@ -614,6 +672,71 @@ async fn slow_broker_world() {
 
 /// A conversation that is over says nothing about the next one with the same person: Dan reads that
 /// Bob is not in yet, and then that he is.
+/// The broker refuses the admission for good. The consent it was begun with is used up: the bridge
+/// does not try it again, says that nobody is reached, and invites anew once it is asked.
+#[test]
+fn a_refused_admission_ends_the_consent_it_was_begun_with() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        j.talks("U-dan", BOB_HANDLE).await;
+        until(&j.s.bob.endpoint, || async {
+            j.counterpart(&j.s.bob).await.offered.pop()
+        })
+        .await;
+        j.read_by_the_bridge().await;
+        let pair = *j.invited_pairs().await.values().next().unwrap();
+        let point = "bridge.pair.begun";
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+        let round = j.service.round().await;
+        rtk_env::failpoints::remove(point);
+        let report = round.attachments[0].dialogue.as_ref().unwrap();
+        assert_eq!(report.waiting, [Outcome::JournalUnavailable]);
+        let bridge = &j.s.member.endpoint;
+        bridge
+            .refuse_commit(pair, Outcome::PolicyInputStale)
+            .await
+            .unwrap();
+        let round = j.service.round().await;
+        let report = round.attachments[0].dialogue.as_ref().unwrap();
+        assert_eq!(report.refused, [Outcome::NotAdmitted]);
+        for _ in 0..2 {
+            let round = j.service.round().await;
+            let report = round.attachments[0].dialogue.as_ref().unwrap();
+            assert!(report.waiting.is_empty() && report.refused.is_empty());
+        }
+        let bob = j.s.bob.principal;
+        let inside = bridge.space_info(pair).await.unwrap();
+        assert!(!inside.members.contains(&bob));
+        assert_eq!(
+            j.told("U-dan").last().unwrap(),
+            rtk_bridges::start::UNREACHABLE
+        );
+        j.talks("U-dan", &format!("{BOB_HANDLE} ")).await;
+        assert_eq!(j.joined(&j.s.bob).await, pair);
+    });
+}
+
+/// The bridge stops after it made a pair's space and before it kept which one that is. The next try
+/// uses that space, and no empty one is left.
+#[test]
+fn a_pair_cut_off_while_it_was_made_leaves_no_empty_space() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        let bridge = &j.s.member.endpoint;
+        let before = bridge.spaces().await.unwrap().len();
+        let point = "bridge.pair.created";
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+        j.talks("U-dan", BOB_HANDLE).await;
+        rtk_env::failpoints::remove(point);
+        assert_eq!(bridge.spaces().await.unwrap().len(), before + 1);
+        j.talks("U-dan", &format!("{BOB_HANDLE} ")).await;
+        j.joined(&j.s.bob).await;
+        assert_eq!(bridge.spaces().await.unwrap().len(), before + 1);
+    });
+}
+
 #[test]
 fn asking_after_a_conversation_is_over_starts_another_and_says_so() {
     world::on_large_stack(another_conversation_world);

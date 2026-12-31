@@ -2706,6 +2706,13 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
         assert!(text.contains("text survives invalid attachment metadata"));
         assert!(text.contains(WITHHELD_PLACEHOLDER));
         assert!(files.is_empty());
+        if platform == Platform::Telegram {
+            // Each name gains one character on the way, and Telegram takes 4,096.
+            let whole = |text: String| delivery(text, vec![], false).carries_content();
+            assert!(whole("@ann ".repeat(682)));
+            assert!(!whole("@ann ".repeat(683)));
+            assert!(whole("anna ".repeat(819)));
+        }
         if platform == Platform::Sms {
             let files_only = delivery("x".repeat(1531), vec![3], false);
             assert!(files_only.carries_content());

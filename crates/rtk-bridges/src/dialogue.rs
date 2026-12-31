@@ -487,9 +487,10 @@ impl<T: PlatformTransport> Bridge<T> {
     }
 
     /// Admit the counterpart of `pair` by the consent kept for it, through the SDK's ordinary
-    /// admission, and hand them the Welcome. An admission under way is finished, not begun again.
-    /// Whoever is no longer in the space where they find the Welcome gets it once they are back, and
-    /// the platform user is told meanwhile that they cannot be reached.
+    /// admission, and hand them the Welcome. An admission under way is finished, not begun again, and
+    /// one that the broker refused uses the consent up: another needs another invitation (PRD §6.11).
+    /// Whoever's device is no longer in the space where it finds the Welcome gets it once that device
+    /// is back, and the platform user is told meanwhile that they cannot be reached.
     async fn take_consent(&self, via: &Registration, pair: RegistrationId) -> Result<()> {
         // They declined since.
         let Some(offer) = self.consent(pair).await? else {
@@ -497,6 +498,7 @@ impl<T: PlatformTransport> Bridge<T> {
         };
         let (endpoint, client) = (&self.endpoint, &self.client);
         let invitation = offer.invitation.clone();
+        let agreed = offer.certificate.statement.device;
         let done = async || {
             let forgotten = endpoint.forget_native_admission(&invitation).await;
             forgotten.map_err(mapped)
@@ -505,7 +507,11 @@ impl<T: PlatformTransport> Bridge<T> {
         if self.is("pair-admitted", pair).await? {
             return done().await;
         }
-        let admission = match self.under_way(pair).await? {
+        let begun = endpoint.native_admission(&invitation).await;
+        let admission = match begun.map_err(mapped)? {
+            Some(admission) if crate::attach::has_failed(endpoint, admission).await? => {
+                return Err(Outcome::NotAdmitted.into());
+            }
             Some(admission) => admission,
             None => {
                 if !self.is_good(via, pair, &offer).await? {
@@ -515,15 +521,16 @@ impl<T: PlatformTransport> Bridge<T> {
                     .await?
             }
         };
+        rtk_env::failpoint!("bridge.pair.begun").map_err(|_| Error(Outcome::JournalUnavailable))?;
         let welcome = match crate::attach::finish_admission(endpoint, client, admission).await {
             Ok(welcome) => welcome,
-            Err(error) if crate::attach::has_failed(endpoint, admission).await? => {
-                return Err(error);
+            Err(_) if crate::attach::has_failed(endpoint, admission).await? => {
+                return Err(Outcome::NotAdmitted.into());
             }
             // Nobody knows yet whether they are in.
             Err(_) => return Err(Outcome::DurablyQueued.into()),
         };
-        if !self.reaches(via, invitation.statement.invitee).await? {
+        if !self.reaches(via, agreed).await? {
             self.pair_unreachable(pair).await?;
             return Err(Outcome::TargetUnavailable.into());
         }
@@ -544,15 +551,46 @@ impl<T: PlatformTransport> Bridge<T> {
         done().await
     }
 
-    /// Whether `person` is in the space that `via` serves, where the bridge can speak to them.
-    async fn reaches(&self, via: &Registration, person: PrincipalId) -> Result<bool> {
+    /// Whether `device` is in the space that `via` serves. The Welcome of the device that agreed is
+    /// left there, and another device of the same person cannot use it.
+    async fn reaches(&self, via: &Registration, device: rtk_types::DeviceId) -> Result<bool> {
         let here = self.endpoint.space_info(via.config().space).await;
-        Ok(here.map_err(mapped)?.members.contains(&person))
+        Ok(here.map_err(mapped)?.devices.contains(&device))
+    }
+
+    /// Take the device that was admitted into `pair` out of it again if it left the space `via` before
+    /// it had its Welcome, so that its person can be invited on the device they use now.
+    async fn drop_stranded(&self, via: &Registration, pair: RegistrationId) -> Result<()> {
+        let Some(offer) = self.consent(pair).await? else {
+            return Ok(());
+        };
+        let (space, device) = (
+            offer.invitation.statement.space,
+            offer.certificate.statement.device,
+        );
+        if self.is("pair-admitted", pair).await?
+            || self.under_way(pair).await?.is_none()
+            || self.reaches(via, device).await?
+        {
+            return Ok(());
+        }
+        let endpoint = &self.endpoint;
+        let inside = endpoint.space_info(space).await.map_err(mapped)?;
+        if inside.devices.contains(&device) {
+            let removal = endpoint.queue_native_removal(space, device).await;
+            let removal = removal.map_err(mapped)?;
+            let removed = endpoint.commit_native_change(&self.client, removal).await;
+            removed.map_err(mapped)?;
+        }
+        // The consent goes last: until then this is done again.
+        let forgotten = endpoint.forget_native_admission(&offer.invitation).await;
+        forgotten.map_err(mapped)?;
+        self.store.delete(key("pair-consent", &pair)?).await
     }
 
     /// Whether the counterpart of `pair` can be admitted by `offer`: the invitation is open, they did
-    /// not decline since, and they are still in the space that `via` serves, where they find their
-    /// Welcome. The admission itself refuses a consent that has run out.
+    /// not decline since, and the device that agreed is still in the space that `via` serves, where it
+    /// finds its Welcome. The admission itself refuses a consent that has run out.
     async fn is_good(
         &self,
         via: &Registration,
@@ -562,7 +600,7 @@ impl<T: PlatformTransport> Bridge<T> {
         Ok(self.is_open(&offer.invitation).await?
             && !self.is("pair-declined", pair).await?
             && self
-                .reaches(via, offer.invitation.statement.invitee)
+                .reaches(via, offer.certificate.statement.device)
                 .await?)
     }
 
@@ -879,8 +917,15 @@ impl<T: PlatformTransport> Bridge<T> {
             }
             None => {
                 let text = text.ok_or(Error(Outcome::JournalUnavailable))?;
-                let delivery = Delivery::direct(registration, about, user, &text, now)?
+                #[cfg_attr(not(feature = "email"), allow(unused_mut))]
+                let mut delivery = Delivery::direct(registration, about, user, &text, now)?
                     .carried_in(self.carrier);
+                // Whoever answers this mail from the address it went to can read what goes there.
+                #[cfg(feature = "email")]
+                if config.platform == crate::Platform::Email {
+                    let said = key("mail-said", &delivery.answerable())?;
+                    self.store.put(said, user.to_ascii_lowercase()).await?;
+                }
                 let request = fresh_request();
                 self.store.put(flight_key.clone(), Some(request)).await?;
                 delivery
@@ -1062,7 +1107,10 @@ impl<T: PlatformTransport> Bridge<T> {
             });
         }
         let (space, id) = match self.pair_of(&account, counterpart).await? {
-            Some((space, id)) if self.is_inside(space).await => (space, id),
+            Some((space, id)) if self.is_inside(space).await => {
+                self.drop_stranded(attachment, id).await?;
+                (space, id)
+            }
             _ => {
                 let linked = link.map(|link| link.principal);
                 let (space, invitation) = crate::identity::start_bridged(
@@ -1073,6 +1121,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     template,
                 )
                 .await?;
+                crate::bridge::boundary("bridge.pair.created")?;
                 let id = RegistrationId::from_bytes({
                     let mut bytes = [0u8; 16];
                     rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);

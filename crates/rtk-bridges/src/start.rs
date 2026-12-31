@@ -50,6 +50,9 @@ pub const ASKED_TOO_OFTEN: &str = "You have asked for people too often. Try agai
 const MAX_ASKED: usize = 20;
 const ASKING: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 
+#[cfg(feature = "email")]
+const DAY: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
+
 /// Requests kept at once for one attachment; more wait on the platform's own retry.
 const PENDING: usize = 64;
 
@@ -58,6 +61,25 @@ struct Start {
     event: String,
     account: Account,
     text: String,
+    #[serde(default)]
+    ask: Ask,
+}
+/// What a platform user asks of the bridge itself.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Ask {
+    /// To talk to somebody.
+    #[default]
+    Talk,
+    /// To be told what is new in these conversations (PRD §17.6 "See updates").
+    Updates(Vec<rtk_types::RegistrationId>),
+    /// Something by a mail that only claims to be from them.
+    #[cfg(feature = "email")]
+    Unproven,
+}
+/// Whether the command `name` asks something of the bridge itself, and is no operation of the space.
+pub(crate) fn asks_the_bridge(name: &str) -> bool {
+    [START, crate::updates::UPDATES].contains(&name)
 }
 
 /// What a pass over the start requests of one attachment did.
@@ -81,6 +103,7 @@ impl<T> Bridge<T> {
         event: &str,
         account: Account,
         text: String,
+        ask: Ask,
     ) -> Result<()> {
         let config = registration.config();
         if account.platform != config.platform || account.workspace != config.namespace {
@@ -92,6 +115,7 @@ impl<T> Bridge<T> {
             event: event.to_owned(),
             account,
             text,
+            ask,
         };
         self.store
             .transaction(move |tx| {
@@ -163,6 +187,24 @@ impl<T: PlatformTransport> Bridge<T> {
         let tell = |text: &'static str| {
             self.deliver_direct(registration, about, user, Some(text.to_owned()))
         };
+        match &start.ask {
+            Ask::Talk => {}
+            Ask::Updates(conversations) => {
+                let said = self.choose_updates(conversations, &start.text).await?;
+                tell(said.unwrap_or_else(|usage| usage)).await?;
+                return said.map(drop).map_err(|_| Error(Outcome::Malformed));
+            }
+            #[cfg(feature = "email")]
+            Ask::Unproven => {
+                // Once a day at most, so that nobody can have the bridge flood a mailbox by writing
+                // in its name.
+                let day = self.clock.now().as_millis() / DAY.as_millis();
+                let about = crate::dialogue::statement_about(config.space, &("prove", user, day))?;
+                self.deliver_direct(registration, about, user, Some(crate::email::PROVE.into()))
+                    .await?;
+                return Err(Outcome::NotAdmitted.into());
+            }
+        }
         let mut words = start.text.split_whitespace();
         let target = words.next();
         let keep = match (words.next(), words.next()) {

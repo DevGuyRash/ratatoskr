@@ -382,7 +382,16 @@ impl<T: PlatformTransport> Bridge<T> {
         if let Some(flight) = pending {
             match self.resume(registration, flight, &mut report).await {
                 Ok(true) => {}
-                Ok(false) => return Ok(report),
+                Ok(false) => {
+                    if matches!(report.deferred, Some(Outcome::OutcomeUnknown { .. }))
+                        && !flight.deletion
+                        && self.burned(flight.message).await
+                    {
+                        self.tell_copy(registration, flight.message, CopyState::Unconfirmed)
+                            .await?;
+                    }
+                    return Ok(report);
+                }
                 Err(error) => {
                     report.deferred = Some(error.0);
                     return Ok(report);
@@ -474,7 +483,7 @@ impl<T: PlatformTransport> Bridge<T> {
 
     /// Only content from other members crosses: never what this bridge
     /// sealed itself (the loop guard on the space side, PRD §11.5), and never protocol rows.
-    fn bridged(&self, row: &MessageFacts, me: PrincipalId) -> bool {
+    pub(crate) fn bridged(&self, row: &MessageFacts, me: PrincipalId) -> bool {
         !row.commit
             && row.author != me
             && matches!(
@@ -524,6 +533,13 @@ impl<T: PlatformTransport> Bridge<T> {
                 now,
             )
             .await?;
+        if delivery.carries_content() {
+            // Kept from before the first upload: a burn has to say what no answer named.
+            let sent = (now, delivery.files().len() as u64);
+            self.store
+                .put(attempt_key(config.id, row.message)?, sent)
+                .await?;
+        }
         let outcome = self.run(registration, &delivery, request).await;
         self.settle(
             registration,
@@ -804,6 +820,9 @@ impl<T: PlatformTransport> Bridge<T> {
                     .await
             }
             Ok(EffectOutcome::FailedDefinite { response, .. }) => {
+                if !flight.deletion {
+                    self.not_posted(id, message).await?;
+                }
                 self.set_flight(id, None).await?;
                 let outcome = std::str::from_utf8(&response.body)
                     .ok()
@@ -859,6 +878,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 })
                 .await?;
                 crate::bridge::boundary("bridge.mirror.erased_unsent")?;
+                self.store.delete(attempt_key(id, flight.message)?).await?;
             }
             self.set_flight(id, None).await?;
             return Ok(None);
@@ -980,10 +1000,17 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<Option<String>> {
         let config = registration.config();
         let store = &registration.store;
-        let Some((_, posted_at)) = store.post_for(config.id, message).await? else {
-            return Ok(None);
+        let (state, posted_at, files) = match store.post_for(config.id, message).await? {
+            Some((_, at)) => (state, at, store.post_files(config.id, message).await?),
+            None => match store
+                .get::<(Timestamp, u64)>(attempt_key(config.id, message)?)
+                .await?
+            {
+                Some((at, files)) => (CopyState::Unconfirmed, at, Some(files)),
+                None => return Ok(None),
+            },
         };
-        let files = CopyFiles::of(config.platform, store.post_files(config.id, message).await?);
+        let files = CopyFiles::of(config.platform, files);
         let said = key("copy-told", &(config.id, message))?;
         if store.get::<CopyState>(said.clone()).await? != Some(state) {
             let dialogue = crate::dialogue::Dialogue::CopyBurned {
@@ -1015,11 +1042,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let id = registration.config().id;
         let now = self.clock.now();
         for posted in self.watched(id).await? {
-            let burned = matches!(
-                self.endpoint.message_facts(posted.message).await,
-                Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
-            );
-            if !burned {
+            if !self.burned(posted.message).await {
                 continue;
             }
             self.burn_carried(&posted).await?;
@@ -1031,8 +1054,10 @@ impl<T: PlatformTransport> Bridge<T> {
             }
             let delivery = match Delivery::burn_delete(registration, posted.message, now).await {
                 Ok(delivery) => delivery.carried_in(self.carrier),
-                // Posted as a placeholder or never recorded by the platform: nothing to delete.
+                // Posted as a placeholder, or no answer names it: nothing to delete.
                 Err(Error(Outcome::NotFound)) => {
+                    self.tell_copy(registration, posted.message, CopyState::Unconfirmed)
+                        .await?;
                     self.retire(id, posted.message).await?;
                     continue;
                 }
@@ -1081,6 +1106,21 @@ impl<T: PlatformTransport> Bridge<T> {
             }
         }
         Ok(())
+    }
+
+    async fn burned(&self, message: MessageRef) -> bool {
+        matches!(
+            self.endpoint.message_facts(message).await,
+            Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
+        )
+    }
+    /// The platform refused this post. Files are uploaded before it, so one of them may be there.
+    async fn not_posted(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
+        let attempt = attempt_key(id, message)?;
+        match self.store.get::<(Timestamp, u64)>(attempt.clone()).await? {
+            Some((_, 0)) => self.store.delete(attempt).await,
+            _ => Ok(()),
+        }
     }
 
     async fn cursor(&self, id: RegistrationId) -> Result<Seq> {
@@ -1173,6 +1213,7 @@ impl<T: PlatformTransport> Bridge<T> {
     }
     /// The deletion obligation of this post is met: it leaves the burn watch.
     async fn retire(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
+        self.store.delete(attempt_key(id, message)?).await?;
         let key = watch_key(id, message);
         self.store
             .transaction(move |tx| {
@@ -1182,6 +1223,11 @@ impl<T: PlatformTransport> Bridge<T> {
             })
             .await
     }
+}
+
+/// When a post was sent and with how many files, while its message can still burn.
+fn attempt_key(id: RegistrationId, message: MessageRef) -> Result<Vec<u8>> {
+    key("mirror-attempt", &(id, message))
 }
 
 pub(crate) fn fresh_request() -> RequestId {

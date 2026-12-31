@@ -162,7 +162,7 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
         let start = message
             .operation
             .as_ref()
-            .is_some_and(|operation| operation.name == crate::start::START);
+            .is_some_and(|operation| crate::start::asks_the_bridge(&operation.name));
         if !start
             && !serving
                 .iter()

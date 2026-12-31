@@ -196,6 +196,156 @@ impl world::Scenario {
     }
 }
 
+struct Shared(Arc<Mailbox>);
+impl Gate for Shared {
+    async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
+        self.0.call(call).await
+    }
+}
+/// The bridge's view of `mailbox` through its custodian.
+fn reading(s: &Scenario, mailbox: &Arc<Mailbox>) -> CustodianInbound<Authorizer, Shared> {
+    let transport = Arc::new(CustodianPlatform::with_gate(
+        Shared(mailbox.clone()),
+        rtk_net::Origin::parse("imaps://mail.example.test").unwrap(),
+        Profile {
+            platform: "email".into(),
+            account: "bridge@example.test".into(),
+            gateway: "".into(),
+            gateway_pin: [0; 32],
+        },
+        Authorizer(SigningKey::generate(
+            &mut SeededRng::from_u64(8),
+            KeyClass::Session,
+        )),
+    ));
+    CustodianInbound {
+        transport,
+        credential: SecretHandleId::from_bytes([8; 16]),
+        store: s.store.clone(),
+        clock: Arc::new(rtk_env::SystemClock),
+    }
+}
+
+/// Somebody who has only a mailbox starts a conversation by mail (PRD §17.6 "Start talking"). The
+/// address on a mail proves nothing, so the bridge first writes to it, once a day at most, and goes
+/// on when that mail is answered from there. What is then answered goes into that conversation, and
+/// not into the space whose attachment reads the mailbox.
+#[test]
+fn a_conversation_starts_by_mail_once_its_author_answered_from_their_address() {
+    world::on_large_stack(started_by_mail);
+}
+async fn started_by_mail() {
+    use mailparse::MailHeaderMap;
+    use rtk_bridges::{principal, service::Service, start, store::BridgeStore};
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::on(Arc::new(rtk_env::SystemClock), Platform::Email).await;
+    s.adopted().await;
+    s.bridge_reads_the_log().await;
+    let mailbox = Arc::new(Mailbox {
+        mails: Mutex::default(),
+        reads: Mutex::default(),
+        renumbered: Default::default(),
+        behind: Default::default(),
+    });
+    let service = Service {
+        bridge: s.bridge.clone(),
+        source: reading(&s, &mailbox),
+        files: NoFiles,
+        spaces: vec![s.served()],
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let kept = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("member.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    );
+    let counterpart = async || {
+        let bob = &s.bob.endpoint;
+        principal::serve_pairs(bob, &s.b, &kept, s.space, s.member.principal)
+            .await
+            .unwrap()
+    };
+    let arrives = |mime: String| {
+        let mut mails = mailbox.mails.lock().unwrap();
+        let uid = u32::try_from(mails.len()).unwrap() + 1;
+        mails.push((uid, mime));
+    };
+    let dan = "dan@example.test";
+    // What the bridge has written to Dan: the text, and what an answer to it names.
+    let told = || {
+        let mails = s.mails().into_iter().zip(s.raw_mails());
+        mails
+            .filter(|((_, to, _), _)| to == dan)
+            .map(|((_, _, text), mime)| {
+                let parsed = mailparse::parse_mail(&mime).unwrap();
+                let id = parsed.headers.get_first_value("Message-ID").unwrap();
+                (text.trim_end().to_owned(), id)
+            })
+            .collect::<Vec<_>>()
+    };
+    let asks = |id: &str| {
+        let request = format!("rtk talk {}", world::BOB_HANDLE);
+        mail(dan, id, "please").replacen("Subject: hello", &format!("Subject: {request}"), 1)
+    };
+    let answers = |id: &str, to: &str, text: &str| {
+        let subject = format!("In-Reply-To: {to}\r\nSubject:");
+        mail(dan, id, text).replacen("Subject:", &subject, 1)
+    };
+    // Whoever writes in Dan's name has one mail a day sent to him, and nobody is invited.
+    arrives(asks("one@mail.example.test"));
+    arrives(asks("two@mail.example.test"));
+    for _ in 0..3 {
+        service.round().await;
+    }
+    let first = told();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].0, rtk_bridges::email::PROVE);
+    assert!(counterpart().await.offered.is_empty());
+    // An absence notice answers by itself, and asks nothing.
+    let request = format!("talk {}\r\n\r\n> as it was asked", world::BOB_HANDLE);
+    let notice = answers("three@mail.example.test", &first[0].1, &request);
+    arrives(notice.replacen("Subject:", "Auto-Submitted: auto-replied\r\nSubject:", 1));
+    service.round().await;
+    assert_eq!(told().len(), 1);
+    // Dan answers, and the bridge says what it makes before Bob is asked.
+    arrives(answers("four@mail.example.test", &first[0].1, &request));
+    let opening = world::until(&s.member.endpoint, || async {
+        service.round().await;
+        told().get(1).cloned()
+    })
+    .await;
+    assert!(
+        opening
+            .0
+            .contains("The bridge operator and Email read everything here.")
+            && opening.0.ends_with(start::NOT_IN_YET),
+        "{opening:?}"
+    );
+    let pair = world::until(&s.bob.endpoint, || async {
+        service.round().await;
+        counterpart().await.joined.pop()
+    })
+    .await;
+    let joined = world::until(&s.member.endpoint, || async {
+        service.round().await;
+        told().get(2).cloned()
+    })
+    .await;
+    // The answer to that mail is said to Bob, and to nobody in the space the mailbox is read for.
+    arrives(answers("five@mail.example.test", &joined.1, "hello Bob"));
+    service.round().await;
+    let bob = &s.bob.endpoint;
+    let said = world::until(bob, || async {
+        let heard = bob.history(pair).await.unwrap().into_iter();
+        heard
+            .map(|row| row.kind)
+            .find(|kind| *kind == rtk_types::Kind::External)
+    })
+    .await;
+    assert_eq!(said, rtk_types::Kind::External);
+    assert!(s.bridged_messages().await.is_empty());
+}
+
 fn mail(from: &str, message_id: &str, text: &str) -> String {
     format!(
         "From: {from}\r\nTo: bridge@example.test\r\nSubject: hello\r\nMessage-ID: <{message_id}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}"
@@ -277,32 +427,7 @@ async fn scenario() {
         renumbered: Default::default(),
         behind: Default::default(),
     });
-    struct Shared(Arc<Mailbox>);
-    impl Gate for Shared {
-        async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
-            self.0.call(call).await
-        }
-    }
-    let transport = Arc::new(CustodianPlatform::with_gate(
-        Shared(mailbox.clone()),
-        rtk_net::Origin::parse("imaps://mail.example.test").unwrap(),
-        Profile {
-            platform: "email".into(),
-            account: "bridge@example.test".into(),
-            gateway: "".into(),
-            gateway_pin: [0; 32],
-        },
-        Authorizer(SigningKey::generate(
-            &mut SeededRng::from_u64(8),
-            KeyClass::Session,
-        )),
-    ));
-    let source = CustodianInbound {
-        transport,
-        credential: SecretHandleId::from_bytes([8; 16]),
-        store: s.store.clone(),
-        clock: Arc::new(rtk_env::SystemClock),
-    };
+    let source = reading(&s, &mailbox);
     let report = s
         .bridge
         .inbound_pass(&registration, &source, &NoFiles, &*s.m)
@@ -585,16 +710,6 @@ async fn relay_sealed_mail_goes_to_a_bound_smime_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_mail_is_the_words_of_the_member_whose_live_binding_names_its_key() {
     Box::pin(signed_mail()).await;
-}
-
-/// A mailbox the test adds mail to while the bridge reads it.
-#[cfg(all(feature = "openpgp", feature = "smime"))]
-struct Shared(Arc<Mailbox>);
-#[cfg(all(feature = "openpgp", feature = "smime"))]
-impl Gate for Shared {
-    async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
-        self.0.call(call).await
-    }
 }
 
 /// `entity` in a `multipart/signed` mail that claims to be from another address than any other mail.
