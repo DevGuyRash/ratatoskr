@@ -48,6 +48,7 @@ pub fn child_environment() -> impl Iterator<Item = (&'static str, OsString)> {
             .map(|root| ("SystemRoot", root))
             .into_iter()
             .chain([("TMP", std::env::temp_dir().into_os_string())])
+            .chain(std::env::var_os(rtk_ipc::door::DOOR).map(|path| (rtk_ipc::door::DOOR, path)))
     }
     #[cfg(not(windows))]
     std::iter::empty()

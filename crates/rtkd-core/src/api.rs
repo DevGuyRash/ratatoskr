@@ -33,7 +33,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 pub mod mcp;
@@ -1722,7 +1722,7 @@ pub struct LocalApi<E> {
     socket: PathBuf,
     #[cfg(unix)]
     socket_inode: (u64, u64),
-    loopback: Option<(TcpListener, Arc<LoopbackHttpGuard>)>,
+    loopback: Option<(rtk_ipc::Listening, Arc<LoopbackHttpGuard>)>,
     loopback_label: &'static str,
     doors: Option<tokio::sync::mpsc::Receiver<Door>>,
     shared: Arc<Shared<E>>,
@@ -1772,7 +1772,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         let loopback_label = decision.label();
         let tcp = match decision {
             LoopbackDecision::Enabled(guard) => {
-                Some((TcpListener::bind(loopback.address).await?, Arc::new(guard)))
+                Some((rtk_ipc::listen(loopback.address).await?, Arc::new(guard)))
             }
             LoopbackDecision::Disabled => None,
         };
@@ -1802,10 +1802,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         })
     }
     pub fn loopback_addr(&self) -> Result<Option<SocketAddr>> {
-        self.loopback
-            .as_ref()
-            .map(|(listener, _)| listener.local_addr().map_err(Error::from))
-            .transpose()
+        Ok(self.loopback.as_ref().map(|(listener, _)| listener.address))
     }
     pub fn loopback_label(&self) -> &'static str {
         self.loopback_label
@@ -1843,7 +1840,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 },
-                accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
+                accepted = async { match &self.loopback { Some((listener, guard)) => listener.socket.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((socket, guard)) => { tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, Connection::new(self.shared.clone(), Some(guard))))); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1898,7 +1895,7 @@ async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
                 namespace_init,
             } => {
                 let (Ok(address), Ok(listener)) =
-                    (listener.local_addr(), TcpListener::from_std(listener))
+                    (listener.local_addr(), tokio::net::TcpListener::from_std(listener))
                 else {
                     return;
                 };

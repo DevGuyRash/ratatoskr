@@ -49,29 +49,77 @@ async fn pass(mut pipe: LocalStream, mut socket: TcpStream) {
     }
 }
 
-/// Listen on `address`, and say by which address it is reached.
-pub(super) async fn listen(address: SocketAddr) -> io::Result<(TcpListener, SocketAddr)> {
-    let door = match std::env::var_os(DOOR) {
-        Some(door) if address.ip().is_loopback() && rtk_crypto::private_fs::in_container() => {
-            PathBuf::from(door)
-        }
-        _ => {
-            let listener = TcpListener::bind(address).await?;
-            let address = listener.local_addr()?;
-            return Ok((listener, address));
-        }
+fn path() -> io::Result<PathBuf> {
+    std::env::var_os(DOOR).map(PathBuf::from).ok_or_else(unavailable)
+}
+
+async fn checked(path: &std::path::Path) -> io::Result<LocalStream> {
+    let pipe = connect_stream(path).await.map_err(io_error)?;
+    if super::peer_credentials(&pipe).map_err(io_error)?.uid != super::current_user_id() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(pipe)
+}
+
+/// rtk-net calls this only after its usual validation and address pinning.
+/// Keep the TCP interface used by TLS and STARTTLS inside the container.
+pub async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
+    connect_at(&path()?, address).await
+}
+
+async fn connect_at(path: &std::path::Path, address: SocketAddr) -> io::Result<TcpStream> {
+    let mut pipe = checked(path).await?;
+    say(&mut pipe, &format!("connect {address}")).await?;
+    if hear(&mut pipe).await? != "connected" {
+        return Err(unavailable());
+    }
+    let here = if address.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+    } else {
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))
     };
-    let mut asked = connect_stream(&door).await.map_err(io_error)?;
+    let listener = TcpListener::bind(here).await?;
+    let socket = TcpStream::connect(listener.local_addr()?).await?;
+    let (relay, peer) = listener.accept().await?;
+    if socket.local_addr()? != peer {
+        return Err(unavailable());
+    }
+    tokio::spawn(pass(pipe, relay));
+    Ok(socket)
+}
+
+pub(super) struct Registration(tokio::task::JoinHandle<()>);
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Listen on the service manager side until the caller drops the registration.
+pub(super) async fn listen(address: SocketAddr) -> io::Result<super::Listening> {
+    let door = path()?;
+    let mut asked = checked(&door).await?;
     say(&mut asked, &format!("listen {address}")).await?;
-    let reached = hear(&mut asked).await?.parse().map_err(|_| unavailable())?;
-    // Within one process a container's loopback works.
+    let answer = hear(&mut asked).await?;
+    if answer == "busy" {
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
+    let reached: SocketAddr = answer.parse().map_err(|_| unavailable())?;
+    if reached.ip() != address.ip() || (address.port() != 0 && reached != address) {
+        return Err(unavailable());
+    }
     let inside = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let here = inside.local_addr()?;
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         while let Ok(number) = hear(&mut asked).await {
+            while connections.try_join_next().is_some() {}
+            if connections.len() >= CONNECTIONS {
+                continue;
+            }
             let door = door.clone();
-            tokio::spawn(async move {
-                let Ok(mut pipe) = connect_stream(&door).await else {
+            connections.spawn(async move {
+                let Ok(mut pipe) = checked(&door).await else {
                     return;
                 };
                 if say(&mut pipe, &format!("take {number}")).await.is_ok()
@@ -84,10 +132,10 @@ pub(super) async fn listen(address: SocketAddr) -> io::Result<(TcpListener, Sock
         rtk_crypto::log::note!(
             Warn,
             rtk_crypto::log::Step::Ipc,
-            "the process that listens on this computer's own addresses for this one ended"
+            "the service supervisor stopped forwarding local connections"
         );
     });
-    Ok((inside, reached))
+    Ok(super::Listening { socket: inside, address: reached, _registration: Some(Registration(task)) })
 }
 
 type Waiting = Arc<Mutex<HashMap<u64, TcpStream>>>;
@@ -112,14 +160,26 @@ pub async fn serve(door: PeerListener) {
             else {
                 return;
             };
-            if let Some(number) = order.strip_prefix("take ") {
+            if let Some(address) = order.strip_prefix("connect ") {
+                let Ok(address) = address.parse::<SocketAddr>() else { return };
+                if !address.ip().is_loopback() {
+                    rtk_crypto::log::note!(Refused, rtk_crypto::log::Step::Ipc, "service pipe accepts only loopback destinations");
+                    return;
+                }
+                let Ok(_room) = room.try_acquire() else { return };
+                if let Ok(Ok(socket)) = tokio::time::timeout(super::HANDSHAKE_TIMEOUT, TcpStream::connect(address)).await
+                    && say(&mut stream, "connected").await.is_ok()
+                {
+                    pass(stream, socket).await;
+                }
+            } else if let Some(number) = order.strip_prefix("take ") {
                 let socket = number.parse().ok().and_then(|number: u64| {
                     waiting
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove(&number)
                 });
-                if let (Some(socket), Ok(_room)) = (socket, room.acquire().await) {
+                if let (Some(socket), Ok(_room)) = (socket, room.try_acquire()) {
                     pass(stream, socket).await;
                 }
             } else if let Some(address) = order.strip_prefix("listen ")
@@ -148,7 +208,13 @@ async fn attend(
     if !address.ip().is_loopback() {
         return Err(unavailable());
     }
-    let listener = TcpListener::bind(address).await?;
+    let listener = match TcpListener::bind(address).await {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            say(&mut stream, "busy").await?;
+            return Err(error);
+        }
+        result => result?,
+    };
     say(&mut stream, &listener.local_addr()?.to_string()).await?;
     let mut mine = std::collections::VecDeque::new();
     let mut byte = [0; 1];
@@ -220,6 +286,17 @@ mod tests {
         taken.write_all(b"yes").await.unwrap();
         caller.read_exact(&mut heard).await.unwrap();
         assert_eq!(&heard, b"yes");
+        drop((caller, taken, asked));
+        let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut local = connect_at(&path, target.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = target.accept().await.unwrap();
+        local.write_all(b"out").await.unwrap();
+        peer.read_exact(&mut heard).await.unwrap();
+        assert_eq!(&heard, b"out");
+        peer.write_all(b"ack").await.unwrap();
+        local.read_exact(&mut heard).await.unwrap();
+        assert_eq!(&heard, b"ack");
+        assert!(connect_at(&path, "192.0.2.1:443".parse().unwrap()).await.is_err());
         serving.abort();
     }
 }

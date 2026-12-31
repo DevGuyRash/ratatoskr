@@ -2069,19 +2069,17 @@ fn link_limits() -> rtk_net::Limits {
 /// Bind the peer listener (before any broker task starts).
 pub(crate) async fn bind(
     federation: &Federation,
-) -> BrokerResult<(tokio::net::TcpListener, SocketAddr)> {
-    let listener = tokio::net::TcpListener::bind(federation.listen)
+) -> BrokerResult<(rtk_ipc::Listening, SocketAddr)> {
+    let listener = rtk_ipc::listen(federation.listen)
         .await
         .map_err(|e| BrokerError::Config(format!("cannot listen for peers: {e}")))?;
-    let local = listener
-        .local_addr()
-        .map_err(|e| BrokerError::Config(e.to_string()))?;
+    let local = listener.address;
     Ok((listener, local))
 }
 
 /// Link the members of the own cluster for their agreement alone, before this broker serves.
 /// [`start`] opens the links for everything else.
-pub(crate) fn link_members<P, J>(shared: &Arc<Shared<P, J>>, listener: tokio::net::TcpListener)
+pub(crate) fn link_members<P, J>(shared: &Arc<Shared<P, J>>, listener: rtk_ipc::Listening)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2111,7 +2109,7 @@ fn dial_higher<P, J>(
 }
 
 /// Serve the peer listener and start the dialers. No `listener`: [`link_members`] has it.
-pub(crate) fn start<P, J>(shared: &Arc<Shared<P, J>>, listener: Option<tokio::net::TcpListener>)
+pub(crate) fn start<P, J>(shared: &Arc<Shared<P, J>>, listener: Option<rtk_ipc::Listening>)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2162,7 +2160,7 @@ where
 /// work and keeps it for its life; past the bound a connection is closed at once.
 const INBOUND_PER_PEER: usize = 4;
 
-async fn accept<P, J>(shared: Arc<Shared<P, J>>, listener: tokio::net::TcpListener)
+async fn accept<P, J>(shared: Arc<Shared<P, J>>, listener: rtk_ipc::Listening)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2174,7 +2172,7 @@ where
     let permits = Arc::new(Semaphore::new(INBOUND_PER_PEER * peers.max(1)));
     loop {
         let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
+            accepted = listener.socket.accept() => accepted,
             () = shared.cancel.cancelled() => return,
         };
         let Ok((tcp, _)) = accepted else { continue };

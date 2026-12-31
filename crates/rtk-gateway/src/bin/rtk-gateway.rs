@@ -29,6 +29,8 @@ CONFIG is a JSON file of paths and names. Credentials are private files, never U
 configuration values. Nothing is served before the operator's declaration is recorded.";
 
 fn main() {
+    #[cfg(windows)]
+    rtk_sdk::services::net::install_loopback_connector(|address| Box::pin(rtk_sdk::services::ipc::door::connect(address)));
     use rtk_sdk::services::crypto::log::{Program, init};
     let role = if std::env::args_os().nth(1).is_some_and(|s| s == "custodian") {
         Program::Custodian

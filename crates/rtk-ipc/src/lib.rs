@@ -46,8 +46,8 @@ use tokio::net::UnixListener as Listener;
 pub use tokio::net::UnixStream as LocalStream;
 #[cfg(windows)]
 pub use windows::{
-    ADMINISTRATORS, LocalStream, account_id, account_named, account_sid, connect_stream,
-    contained, container_sid, current_account, peer_credentials,
+    ADMINISTRATORS, LocalStream, account_id, account_named, account_sid, connect_stream, contained,
+    container_sid, current_account, peer_credentials,
 };
 #[cfg(windows)]
 use windows::{Listener, accept as accept_transport};
@@ -63,21 +63,27 @@ pub use {
 #[cfg(windows)]
 pub use {IpcListener as NamedPipeListener, connect_local as connect_named_pipe};
 
-/// Listen on `address`, and say by which address callers reach it. An installed service on Windows
-/// is in a container that nothing on the same computer can call, and there the process that
-/// started it listens in its place ([`door`]).
-#[cfg(any(unix, windows))]
-pub async fn listen(
-    address: std::net::SocketAddr,
-) -> std::io::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+/// Keep this value alive while serving. On Windows it owns the supervisor's
+/// loopback registration, including the externally visible port.
+pub struct Listening {
+    pub socket: tokio::net::TcpListener,
+    pub address: std::net::SocketAddr,
     #[cfg(windows)]
-    return door::listen(address).await;
-    #[cfg(not(windows))]
-    {
-        let listener = tokio::net::TcpListener::bind(address).await?;
-        let address = listener.local_addr()?;
-        Ok((listener, address))
+    _registration: Option<door::Registration>,
+}
+
+pub async fn listen(address: std::net::SocketAddr) -> std::io::Result<Listening> {
+    #[cfg(windows)]
+    if address.ip().is_loopback() && rtk_crypto::private_fs::in_container() {
+        return door::listen(address).await;
     }
+    let socket = tokio::net::TcpListener::bind(address).await?;
+    Ok(Listening {
+        address: socket.local_addr()?,
+        socket,
+        #[cfg(windows)]
+        _registration: None,
+    })
 }
 
 /// The Unix effective UID, or zero on Windows, where `account_id` numbers the other accounts.

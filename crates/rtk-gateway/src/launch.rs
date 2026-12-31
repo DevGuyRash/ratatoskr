@@ -358,12 +358,10 @@ async fn run_owned(
             examine(&auth, &config, record).await?;
         }
     }
-    let listener = tokio::net::TcpListener::bind(config.listen)
+    let listener = rtk_sdk::services::ipc::listen(config.listen)
         .await
         .map_err(|_| Error::new(Outcome::Failed, "gateway listener unavailable"))?;
-    let address = listener
-        .local_addr()
-        .map_err(|_| Error::from(Outcome::Failed))?;
+    let address = listener.address;
     let operator = control::bind(&config.state).await?;
     let separate = if let Some(remote) = config.custodian.clone() {
         Some(
@@ -436,7 +434,7 @@ struct Service<'a> {
     auth: AuthStore,
     declaration: crate::Declaration,
     observer: rtk_sdk::KtSource,
-    listener: tokio::net::TcpListener,
+    listener: rtk_sdk::services::ipc::Listening,
     address: SocketAddr,
     operator: rtk_sdk::services::ipc::PeerListener,
     server_tls: net::tls::ServerTls,
@@ -509,7 +507,7 @@ async fn serve(
     tasks.spawn(
         gateway
             .clone()
-            .serve_tls(service.listener, service.server_tls, shutdown.clone()),
+            .serve_tls(service.listener.socket, service.server_tls, shutdown.clone()),
     );
     let served = async {
         if let Some(parent) = parent.as_mut() {

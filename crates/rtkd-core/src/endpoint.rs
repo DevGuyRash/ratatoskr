@@ -2056,21 +2056,15 @@ impl EndpointRuntime {
             .ok()
             .and_then(|text| text.trim().parse::<u16>().ok())
             .filter(|port| *port != 0);
-        let listener = match previous.and_then(|port| {
-            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok()
-        }) {
-            Some(listener) => listener,
-            None => {
-                if let Some(port) = previous {
-                    tracing::warn!(
-                        port,
-                        "the broker port is taken: URLs that name it stop resolving"
-                    );
-                }
-                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
+        let bind = |port| rtk_ipc::listen((std::net::Ipv4Addr::LOCALHOST, port).into());
+        let listener = match bind(previous.unwrap_or_default()).await {
+            Err(_) if previous.is_some() => {
+                rtk_env::log::note!(Warn, rtk_env::log::Step::Broker, "previous broker port unavailable, existing URLs may stop resolving");
+                bind(0).await?
             }
+            result => result?,
         };
-        let port = listener.local_addr()?.port();
+        let port = listener.address.port();
         std::fs::write(&saved, port.to_string())?;
         rtk_sdk::local_broker::prepare(&directory, self.anchor(&identity), port)
             .map_err(|error| assembly(error, "embedded broker provisioning"))?;

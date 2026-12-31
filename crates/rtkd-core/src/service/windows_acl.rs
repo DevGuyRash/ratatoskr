@@ -140,7 +140,9 @@ pub(super) fn hand_to(file: &mut File, reader: &str) -> Result<()> {
     let own = rtk_ipc::current_account()?;
     apply(
         file,
-        &format!("D:P(A;;{FILE_ALL_ACCESS:#x};;;{own})(A;;{FILE_GENERIC_READ:#x};;;{reader})(A;;FA;;;{CONTAINERS})"),
+        &format!(
+            "D:P(A;;{FILE_ALL_ACCESS:#x};;;{own})(A;;{FILE_GENERIC_READ:#x};;;{reader})(A;;FA;;;{CONTAINERS})"
+        ),
     )
 }
 
@@ -173,10 +175,11 @@ fn others(file: &File) -> Result<Vec<(String, u32)>> {
 
 /// Refuse an object that anybody but the administrators, or `writer`, can change.
 fn check(file: &File, writer: Option<&str>) -> Result<()> {
-    if others(file)?
-        .iter()
-        .any(|(account, mask)| mask & !READ != 0 && Some(account.as_str()) != writer && !(writer.is_some() && account == CONTAINERS))
-    {
+    if others(file)?.iter().any(|(account, mask)| {
+        mask & !READ != 0
+            && Some(account.as_str()) != writer
+            && !(writer.is_some() && account == CONTAINERS)
+    }) {
         return Err(denied());
     }
     Ok(())

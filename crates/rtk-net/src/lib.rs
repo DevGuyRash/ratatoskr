@@ -63,6 +63,8 @@ pub use dns::{Dns, SystemDns};
 pub use error::{Error, ErrorKind};
 pub use http_client::{HttpRequest, HttpResponse, USER_AGENT};
 pub use tokio_tungstenite::tungstenite::Message as WebSocketMessage;
+#[cfg(windows)]
+pub use transport::install_loopback_connector;
 pub use transport::{Connection, Limits, Network, SendProgress};
 pub use websocket::{WEBSOCKET_READ_BUFFER_BYTES, WebSocket};
 
