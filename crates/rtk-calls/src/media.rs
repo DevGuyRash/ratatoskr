@@ -18,13 +18,17 @@ use std::{
 };
 use str0m::{
     Candidate, Event, Input, Output, Rtc, RtcConfig,
+    bwe::{Bitrate, BweKind},
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
-    media::{Direction, Frequency, MediaData, MediaKind, MediaTime, Mid},
+    media::{Direction, MediaKind, Mid},
     net::{Protocol, Receive},
-    rtp::{Extension, ExtensionMap},
+    rtp::{Extension, ExtensionMap, ExtensionValues, RtpWrite},
 };
 
-pub const MAX_SDP_BYTES: usize = 64 * 1024;
+use crate::video::{Budget, Coded, Quality};
+
+// At maximum capacity a visible call has 64 audio and 64 video sections.
+pub const MAX_SDP_BYTES: usize = 120 * 1024;
 const MAX_DATAGRAM_BYTES: usize = 2048;
 /// A forwarder silent for this long is gone, or out of reach: it misses several ICE checks.
 const FORWARDER_SILENCE: Duration = Duration::from_secs(10);
@@ -68,17 +72,10 @@ pub struct ReceivedFrame {
 pub struct EndpointOutput {
     pub datagrams: Vec<Datagram>,
     pub media: Vec<ReceivedFrame>,
+    pub video: Vec<Coded>,
     /// The endpoint's own clocked transmission, for its declared local recorder.
     pub captured: Vec<ReceivedAudio>,
     pub rejected_frames: u64,
-}
-
-fn slot_size(mode: SpeakingMode, hidden_video: bool, bytes: usize) -> bool {
-    match mode {
-        SpeakingMode::Hidden if hidden_video => bytes == crate::video::ENCRYPTED,
-        SpeakingMode::Hidden => bytes == ENCRYPTED_FRAME_BYTES,
-        SpeakingMode::Visible => matches!(bytes, ENCRYPTED_FRAME_BYTES | crate::video::ENCRYPTED),
-    }
 }
 
 fn rtc_config(lite: bool, mode: SpeakingMode) -> RtcConfig {
@@ -91,8 +88,11 @@ fn rtc_config(lite: bool, mode: SpeakingMode) -> RtcConfig {
         .set_ice_lite(lite)
         .clear_codecs()
         .enable_opus(true, false)
+        .enable_vp8(mode == SpeakingMode::Visible)
+        // Frame depacketizers must never interpret SFrame as a video bitstream.
+        .set_rtp_mode(true)
         .set_extension_map(extensions)
-        .set_stats_interval(None)
+        .set_stats_interval((mode == SpeakingMode::Visible).then_some(Duration::from_secs(1)))
 }
 
 // Every mutation is immediately drained to Timeout before the next mutation.
@@ -100,13 +100,29 @@ struct Session {
     rtc: Rtc,
     timeout: Instant,
     connected: bool,
+    audio: Tracks,
+    video: Tracks,
+    sequences: BTreeMap<Mid, u64>,
+    lite: bool,
+}
+#[derive(Default)]
+struct Tracks {
     uplink: Option<Mid>,
     downlinks: Vec<Mid>,
+}
+struct Packet {
+    mid: Mid,
+    video: bool,
+    time: u64,
+    marker: bool,
+    data: std::sync::Arc<[u8]>,
+    now: Instant,
 }
 #[derive(Default)]
 struct Batch {
     packets: Vec<Datagram>,
-    media: Vec<MediaData>,
+    media: Vec<Packet>,
+    ceiling: Option<Quality>,
 }
 impl Session {
     fn new(
@@ -120,8 +136,10 @@ impl Session {
             rtc,
             timeout: now,
             connected: false,
-            uplink: None,
-            downlinks: Vec::new(),
+            audio: Tracks::default(),
+            video: Tracks::default(),
+            sequences: BTreeMap::new(),
+            lite,
         };
         let mut batch = session.drain()?;
         let candidate = Candidate::host(local, "udp").map_err(|_| Error::Malformed)?;
@@ -145,18 +163,95 @@ impl Session {
                     }),
                     Output::Event(Event::Connected) => self.connected = true,
                     Output::Event(Event::Closed) => return Err(Error::Transport),
-                    Output::Event(Event::MediaAdded(media)) => match media.direction {
-                        Direction::RecvOnly => {
-                            self.uplink = Some(media.mid);
+                    Output::Event(Event::MediaAdded(media)) => {
+                        let tracks = if media.kind == MediaKind::Video {
+                            &mut self.video
+                        } else {
+                            &mut self.audio
+                        };
+                        match media.direction {
+                            Direction::RecvOnly => tracks.uplink = Some(media.mid),
+                            Direction::SendOnly => tracks.downlinks.push(media.mid),
+                            _ => return Err(Error::Nonconforming),
                         }
-                        Direction::SendOnly => self.downlinks.push(media.mid),
-                        _ => return Err(Error::Nonconforming),
-                    },
-                    Output::Event(Event::MediaData(data)) => out.media.push(data),
+                    }
+                    Output::Event(Event::RtpPacket(data)) => {
+                        let Some(mid) = self
+                            .rtc
+                            .direct_api()
+                            .stream_rx(&data.header.ssrc)
+                            .map(|s| s.mid())
+                        else {
+                            continue;
+                        };
+                        let Some(m) = self.rtc.media(mid) else {
+                            continue;
+                        };
+                        out.media.push(Packet {
+                            mid,
+                            video: m.kind() == MediaKind::Video,
+                            time: data.time.numer(),
+                            marker: data.header.marker,
+                            data: data.payload,
+                            now: data.timestamp,
+                        });
+                    }
+                    // str0m retains the last RTT after a sender stops. Only
+                    // act on a fresh interval of acknowledged packets.
+                    Output::Event(Event::MediaEgressStats(stats)) if stats.loss.is_some() => {
+                        let limit = Quality::feedback(
+                            stats.loss.unwrap_or_default(),
+                            stats.rtt.unwrap_or_default(),
+                        );
+                        out.limit(limit);
+                    }
+                    Output::Event(Event::EgressBitrateEstimate(BweKind::Remb {
+                        estimate, ..
+                    })) if !self.lite => {
+                        out.limit(Quality::from_bps(estimate.as_u64()));
+                    }
                     _ => {}
                 }
             }
             Err(Error::Transport)
+        })
+    }
+    // Sequence numbers belong to the outgoing hop, including when a new
+    // participant occupies a previously used slot. No incoming extensions pass through.
+    fn send(&mut self, mid: Mid, packet: &Packet, voice: bool) -> Result<Batch, Error> {
+        guarded(|| {
+            let m = self.rtc.media(mid).ok_or(Error::Transport)?;
+            let pt = self
+                .rtc
+                .codec_config()
+                .params()
+                .iter()
+                .find(|p| p.spec().codec.kind() == m.kind() && m.remote_pts().contains(&p.pt()))
+                .ok_or(Error::Nonconforming)?
+                .pt();
+            let seq = self.sequences.entry(mid).or_default();
+            *seq = seq.checked_add(1).ok_or(Error::CounterExhausted)?;
+            let mut write = RtpWrite::new(
+                pt,
+                (*seq).into(),
+                packet.time as u32,
+                packet.now,
+                packet.data.clone(),
+            )
+            .marker(packet.marker);
+            if voice {
+                write = write.ext_vals(ExtensionValues {
+                    audio_level: Some(-20),
+                    voice_activity: Some(true),
+                    ..Default::default()
+                });
+            }
+            self.rtc
+                .direct_api()
+                .stream_tx_by_mid(mid, None)
+                .ok_or(Error::Transport)?
+                .write_rtp(write);
+            self.drain()
         })
     }
     fn input(&mut self, input: Input<'_>) -> Result<Batch, Error> {
@@ -165,9 +260,15 @@ impl Session {
     }
 }
 impl Batch {
+    fn limit(&mut self, ceiling: Quality) {
+        self.ceiling = Some(self.ceiling.unwrap_or(Quality::High).min(ceiling));
+    }
     fn append(&mut self, other: Self) {
         self.packets.extend(other.packets);
         self.media.extend(other.media);
+        if let Some(q) = other.ceiling {
+            self.limit(q);
+        }
     }
 }
 fn guarded<T>(operation: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
@@ -183,8 +284,8 @@ pub struct Endpoint {
     local: SocketAddr,
     forwarder: SocketAddr,
     send_mid: Mid,
+    send_video: Option<Mid>,
     mode: SpeakingMode,
-    hidden_video: bool,
     next_frame: Option<Instant>,
     media_ticks: u64,
     last_now: Instant,
@@ -202,12 +303,6 @@ pub struct Endpoint {
     muted: bool,
 }
 impl Endpoint {
-    /// B4 conformance harness only. Production never negotiates this from a peer.
-    #[cfg(feature = "test-support")]
-    pub fn measure_hidden_video(&mut self) {
-        self.hidden_video = true;
-    }
-
     pub fn new(
         keys: EpochKeys,
         cap: usize,
@@ -227,15 +322,22 @@ impl Endpoint {
         }
         let crypto = MediaCrypto::new(keys)?;
         let (mut session, mut batch) = Session::new(now, local, false, mode)?;
-        let (send_mid, offer, pending) = guarded(|| {
+        let (send_mid, send_video, offer, pending) = guarded(|| {
             let mut change = session.rtc.sdp_api();
             let send_mid =
                 change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
             for _ in 1..cap {
                 change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
             }
+            let send_video = (mode == SpeakingMode::Visible).then(|| {
+                let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+                for _ in 1..cap {
+                    change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+                }
+                mid
+            });
             let (offer, pending) = change.apply().ok_or(Error::Transport)?;
-            Ok((send_mid, offer, pending))
+            Ok((send_mid, send_video, offer, pending))
         })?;
         batch.append(session.drain()?);
         // These format parameters declare the fixed encoder profile. The actual
@@ -248,7 +350,7 @@ impl Endpoint {
             local,
             forwarder,
             send_mid,
-            hidden_video: crate::video::HIDDEN_VIDEO_STREAM_BPS.is_some(),
+            send_video,
             mode,
             next_frame: None,
             media_ticks: 0,
@@ -313,25 +415,53 @@ impl Endpoint {
     }
     pub(crate) fn mute_sources(&mut self, muted: BTreeSet<DeviceId>) {
         self.decoders.retain(|id, _| !muted.contains(id));
-        self.video.discard(&muted);
+        // Partial ciphertext has no trusted sender until authentication.
+        self.video.discard_partial();
         self.muted_sources = muted;
     }
 
-    pub fn queue_video(&mut self, pixels: Vec<u8>) -> Result<(), Error> {
-        if self.is_closed() {
-            return Err(Error::Inactive);
-        }
-        self.video.queue(
-            pixels,
-            self.mode == SpeakingMode::Visible || self.hidden_video,
-            self.muted,
-        )
+    pub(crate) fn muted(&self) -> bool {
+        self.muted
     }
-    pub fn read_video(&mut self) -> Result<Vec<crate::video::Picture>, Error> {
-        if self.mode == SpeakingMode::Hidden && !self.hidden_video {
+    pub fn video_enabled(&self) -> bool {
+        self.send_video.is_some() && !self.is_closed()
+    }
+    /// Rate-control evidence using real receiver reports through the forwarder.
+    #[cfg(feature = "test-support")]
+    pub fn video_target_bps(&self) -> u64 {
+        self.video.quality().bps()
+    }
+    pub(crate) fn video_quality(&self) -> Quality {
+        self.video.quality()
+    }
+    pub(crate) fn stop_video(&mut self) {
+        self.video.stop();
+    }
+    pub(crate) fn video_ready(&self) -> bool {
+        self.video_enabled()
+            && self.established()
+            && !self.muted
+            && !self.video.busy()
+            && self.video.quality() != Quality::Paused
+    }
+
+    /// One complete encoder output, never raw camera pixels. The driver
+    /// owns the codec workers, lifecycle and rate control.
+    pub fn queue_video(&mut self, encoded: &[u8]) -> Result<(), Error> {
+        if !self.video_enabled() {
             return Err(Error::VideoUnavailable);
         }
-        Ok(self.video.read())
+        if self.muted {
+            return Ok(());
+        }
+        if !self.video_ready() {
+            return Err(Error::Full);
+        }
+        self.video.queue(
+            self.crypto.as_mut().ok_or(Error::Inactive)?,
+            self.media_ticks.wrapping_mul(1800),
+            encoded,
+        )
     }
 
     /// Enqueue a 20 ms capture frame. Backpressure is `overloaded`, never unbounded.
@@ -352,7 +482,7 @@ impl Endpoint {
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         if muted {
-            self.video.mute();
+            self.stop_video();
             self.audio.clear();
         }
     }
@@ -477,48 +607,53 @@ impl Endpoint {
                 timestamp,
                 pcm: pcm.clone(),
             });
-            if self.mode == SpeakingMode::Hidden || !pcm.is_silent() || self.video.sending() {
-                let mut encoded = self.encoder.encode(&pcm)?;
-                self.video.append(&mut encoded, timestamp);
-                if self.mode == SpeakingMode::Hidden && self.hidden_video {
-                    // Padding is encrypted too. Never change packet size or cadence for
-                    // camera availability, missed pictures, speech, silence or mute.
-                    encoded.resize(crate::video::COMBINED, 0xff);
-                }
+            if self.mode == SpeakingMode::Hidden || !pcm.is_silent() {
+                let encoded = self.encoder.encode(&pcm)?;
                 let data = self
                     .crypto
                     .as_mut()
                     .ok_or(Error::Inactive)?
-                    .encrypt_slot(&encoded)?;
-                let session = self.session.as_mut().ok_or(Error::Inactive)?;
-                guarded(|| {
-                    let writer = session.rtc.writer(self.send_mid).ok_or(Error::Transport)?;
-                    let pt = writer.payload_params().next().ok_or(Error::Transport)?.pt();
-                    let writer = if self.mode == SpeakingMode::Visible {
-                        writer
-                            .audio_level(if pcm.is_silent() { -127 } else { -20 }, !pcm.is_silent())
-                    } else {
-                        writer
+                    .encrypt(&encoded)?;
+                let packet = Packet {
+                    mid: self.send_mid,
+                    time: timestamp,
+                    now,
+                    video: false,
+                    marker: false,
+                    data: data.into(),
+                };
+                let batch = self.session.as_mut().ok_or(Error::Inactive)?.send(
+                    self.send_mid,
+                    &packet,
+                    self.mode == SpeakingMode::Visible,
+                )?;
+                out.append(self.output(batch, now)?);
+            }
+            if let Some(mid) = self.send_video {
+                self.video.feedback(now, Quality::High);
+                for (time, marker, data) in self.video.pieces() {
+                    let packet = Packet {
+                        mid,
+                        time: u64::from(time),
+                        now,
+                        video: true,
+                        marker,
+                        data: data.into(),
                     };
-                    writer
-                        .write(
-                            pt,
-                            now,
-                            MediaTime::new(
-                                self.media_ticks
-                                    .checked_mul(960)
-                                    .ok_or(Error::CounterExhausted)?,
-                                Frequency::FORTY_EIGHT_KHZ,
-                            ),
-                            data,
-                        )
-                        .map_err(|_| Error::Transport)
-                })?;
-                let batch = session.drain()?;
-                let extra = self.output(batch, now)?;
-                out.datagrams.extend(extra.datagrams);
-                out.media.extend(extra.media);
-                out.rejected_frames += extra.rejected_frames;
+                    let result = self
+                        .session
+                        .as_mut()
+                        .ok_or(Error::Inactive)?
+                        .send(mid, &packet, false);
+                    match result {
+                        Ok(batch) => out.append(self.output(batch, now)?),
+                        Err(_) => {
+                            self.stop_video();
+                            out.rejected_frames += 1;
+                            break;
+                        }
+                    }
+                }
             }
         }
         Ok(out)
@@ -545,16 +680,33 @@ impl Endpoint {
             datagrams: batch.packets,
             ..Default::default()
         };
+        if let Some(q) = batch.ceiling {
+            self.video.feedback(now, q);
+        }
         for media in batch.media {
-            if !slot_size(self.mode, self.hidden_video, media.data.len()) {
-                out.rejected_frames += 1;
+            if media.video {
+                if self.send_video.is_some() {
+                    match self.video.receive(
+                        self.crypto.as_mut().ok_or(Error::Inactive)?,
+                        media.mid,
+                        media.time as u32,
+                        &media.data,
+                        now,
+                    ) {
+                        Ok(Some(frame)) if !self.muted_sources.contains(&frame.sender) => {
+                            out.video.push(frame)
+                        }
+                        Ok(_) => {}
+                        Err(_) => out.rejected_frames += 1,
+                    }
+                }
                 continue;
             }
             match self
                 .crypto
                 .as_mut()
                 .ok_or(Error::Inactive)?
-                .decrypt_slot(&media.data)
+                .decrypt(&media.data)
             {
                 Ok((sender, plaintext)) => {
                     // Trust the local sequenced mute even when the sender is behind.
@@ -596,14 +748,13 @@ impl Endpoint {
                     let (decoder, received) =
                         self.decoders.get_mut(&sender).ok_or(Error::Inactive)?;
                     *received = now;
-                    self.video.receive(sender, &plaintext, self.receive_cap);
-                    let decoded = decoder.decode(&plaintext[..crate::keys::FRAME_BYTES]);
+                    let decoded = decoder.decode(&plaintext);
                     match decoded {
                         Ok(pcm) => out.media.push(ReceivedFrame {
                             sender,
                             audio: ReceivedAudio {
                                 sender,
-                                timestamp: media.time.numer(),
+                                timestamp: media.time,
                                 pcm,
                             },
                         }),
@@ -620,7 +771,17 @@ impl Endpoint {
     }
 }
 
+impl EndpointOutput {
+    fn append(&mut self, other: Self) {
+        self.datagrams.extend(other.datagrams);
+        self.media.extend(other.media);
+        self.video.extend(other.video);
+        self.rejected_frames += other.rejected_frames;
+    }
+}
+
 struct Leg {
+    video_budget: Budget,
     session: Session,
     slot: usize,
     /// The send-counter reservation this leg was negotiated for.
@@ -636,7 +797,6 @@ pub struct Forwarder {
     revision: u64,
     local: SocketAddr,
     mode: SpeakingMode,
-    hidden_video: bool,
     cap: usize,
     legs: BTreeMap<DeviceId, Leg>,
     last_now: Instant,
@@ -649,12 +809,6 @@ pub struct ForwarderOutput {
     pub disconnected: Vec<DeviceId>,
 }
 impl Forwarder {
-    /// B4 conformance harness only. Production never negotiates this from a peer.
-    #[cfg(feature = "test-support")]
-    pub fn measure_hidden_video(&mut self) {
-        self.hidden_video = true;
-    }
-
     pub fn new(
         call: impl Into<RelayedCall>,
         local: SocketAddr,
@@ -674,7 +828,6 @@ impl Forwarder {
             call: call.id,
             revision: call.revision,
             local,
-            hidden_video: crate::video::HIDDEN_VIDEO_STREAM_BPS.is_some(),
             mode: call.mode,
             cap: call.cap,
             legs: BTreeMap::new(),
@@ -737,6 +890,7 @@ impl Forwarder {
         self.legs.insert(
             device,
             Leg {
+                video_budget: Budget::new(now),
                 session,
                 slot,
                 stream,
@@ -848,18 +1002,44 @@ impl Forwarder {
         };
         let source = self.legs.get(&from).ok_or(Error::Inactive)?;
         if source.session.connected
-            && (source.session.uplink.is_none() || source.session.downlinks.len() != self.cap - 1)
+            && (source.session.audio.uplink.is_none()
+                || source.session.audio.downlinks.len() != self.cap - 1)
         {
             self.leave(from);
             out.disconnected.push(from);
             return Ok(out);
         }
-        let slot = source.slot;
-        let uplink = source.session.uplink;
+        // Pass downstream congestion back up via hop RTCP. A slow receiver
+        // limits visible video, never the voice stream or hidden mode.
+        if let Some(q) = batch.ceiling.filter(|q| *q < Quality::High) {
+            for (id, leg) in &mut self.legs {
+                if *id == from {
+                    continue;
+                }
+                if let Some(mid) = leg.session.video.uplink
+                    && let Some(rx) = leg.session.rtc.direct_api().stream_rx_by_mid(mid, None)
+                {
+                    rx.request_remb(Bitrate::bps(q.bps()));
+                    if let Ok(extra) = leg.session.drain() {
+                        out.datagrams.extend(extra.packets);
+                    }
+                }
+            }
+        }
         for data in batch.media {
-            if Some(data.mid) != uplink
-                || !slot_size(self.mode, self.hidden_video, data.data.len())
-                || (self.mode == SpeakingMode::Hidden && data.audio_start_of_talk_spurt)
+            let source = self.legs.get_mut(&from).ok_or(Error::Inactive)?;
+            let slot = source.slot;
+            if data.video {
+                if self.mode != SpeakingMode::Visible
+                    || Some(data.mid) != source.session.video.uplink
+                    || !crate::video::valid_piece(&data.data)
+                    || !source.video_budget.admit(self.last_now, data.data.len())
+                {
+                    continue;
+                }
+            } else if Some(data.mid) != source.session.audio.uplink
+                || data.data.len() != ENCRYPTED_FRAME_BYTES
+                || (self.mode == SpeakingMode::Hidden && data.marker)
             {
                 self.leave(from);
                 out.disconnected.push(from);
@@ -871,17 +1051,17 @@ impl Forwarder {
                     continue;
                 }
                 let index = if slot > leg.slot { slot - 1 } else { slot };
-                let sent = guarded(|| {
-                    let mid = *leg.session.downlinks.get(index).ok_or(Error::Transport)?;
-                    let writer = leg.session.rtc.writer(mid).ok_or(Error::Transport)?;
-                    let pt = writer.match_params(data.params).ok_or(Error::Transport)?;
-                    writer
-                        .write(pt, data.network_time, data.time, data.data.clone())
-                        .map_err(|_| Error::Transport)
-                })
-                .and_then(|()| leg.session.drain());
-                match sent {
+                let tracks = if data.video {
+                    &leg.session.video
+                } else {
+                    &leg.session.audio
+                };
+                let Some(&mid) = tracks.downlinks.get(index) else {
+                    continue;
+                };
+                match leg.session.send(mid, &data, false) {
                     Ok(batch) => out.datagrams.extend(batch.packets),
+                    Err(_) if data.video => {}
                     Err(_) => out.disconnected.push(*id),
                 }
             }
@@ -919,9 +1099,13 @@ impl ForwarderOutput {
 }
 
 fn mark_cbr(sdp: &str) -> String {
+    let mut audio = false;
     sdp.lines()
         .map(|line| {
-            if line.starts_with("a=fmtp:") {
+            if line.starts_with("m=") {
+                audio = line.starts_with("m=audio ");
+            }
+            if audio && line.starts_with("a=fmtp:") {
                 format!("{line};cbr=1;usedtx=0\r\n")
             } else {
                 format!("{line}\r\n")
@@ -950,32 +1134,45 @@ fn check_offer_profile(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<Send
     if sdp.len() > MAX_SDP_BYTES || !(2..=MAX_PARTICIPANTS).contains(&cap) {
         return Err(Error::Malformed);
     }
-    let mut media = 0;
-    let mut send = 0;
-    let mut recv = 0;
+    let mut media = [0; 2];
+    let mut send = [0; 2];
+    let mut recv = [0; 2];
+    let mut kind = 0;
+    let mut vp8 = 0;
     let mut cbr = 0;
     let mut profile = SendProfile {
         constant_bitrate: true,
         dtx: false,
         voice_metadata: false,
+        video: false,
     };
     for line in sdp.lines() {
         if line.starts_with("m=") {
-            if line.starts_with("m=video ") {
-                return Err(Error::VideoUnavailable);
-            }
-            if !line.starts_with("m=audio ") {
+            kind = if line.starts_with("m=video ") {
+                if mode == SpeakingMode::Hidden {
+                    return Err(Error::VideoUnavailable);
+                }
+                1
+            } else if line.starts_with("m=audio ") {
+                0
+            } else {
                 return Err(Error::Malformed);
-            }
-            media += 1;
+            };
+            media[kind] += 1;
         }
         if line == "a=sendonly" {
-            send += 1;
+            send[kind] += 1;
         }
         if line == "a=recvonly" {
-            recv += 1;
+            recv[kind] += 1;
         }
-        if line.starts_with("a=fmtp:") {
+        if kind == 1
+            && line.starts_with("a=rtpmap:")
+            && line.to_ascii_lowercase().ends_with(" vp8/90000")
+        {
+            vp8 += 1;
+        }
+        if kind == 0 && line.starts_with("a=fmtp:") {
             let parameters = line.split_once(' ').map_or("", |(_, v)| v);
             let parameters: Vec<_> = parameters.split(';').map(str::trim).collect();
             if parameters.contains(&"cbr=1") && parameters.contains(&"usedtx=0") {
@@ -993,7 +1190,14 @@ fn check_offer_profile(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<Send
             profile.voice_metadata = true;
         }
     }
-    if media != cap || send != 1 || recv != cap - 1 {
+    // Audio-only clients (including telephone bridges) may still join visible calls.
+    let video = usize::from(media[1] != 0);
+    profile.video = video != 0;
+    if media != [cap, video * cap]
+        || send != [1, video]
+        || recv != [cap - 1, video * (cap - 1)]
+        || vp8 != video * cap
+    {
         return Err(Error::Nonconforming);
     }
     profile.constant_bitrate &= cbr == cap;

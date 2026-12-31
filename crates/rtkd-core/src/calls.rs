@@ -545,7 +545,7 @@ impl Worker {
             downlink_bps,
             // The cap survives an explicit speaking-mode change. Reserve for the
             // largest constant profile with a B4 record from the start.
-            stream_bps: rtk_calls::video::HIDDEN_VIDEO_STREAM_BPS.unwrap_or(CALL_STREAM_BPS),
+            stream_bps: CALL_STREAM_BPS,
         })
     }
     fn bind_ip(&self) -> Result<IpAddr> {
@@ -624,7 +624,7 @@ impl Worker {
             Act::Voice(announcement, frames, told) => {
                 rtk_env::failpoint!("calls.voice").map_err(domain)?;
                 let state = self.session(announcement).await?;
-                let (media, voice) = self.media(announcement).await?;
+                let (media, voice) = self.media(announcement, false).await?;
                 // Without a connection nothing is heard, and what waits for one is stale by then.
                 if !media.connected {
                     return Err(unreachable());
@@ -743,7 +743,7 @@ impl Worker {
                 let frames: Vec<_> = frames
                     .map(|samples| PcmFrame::new(samples.to_vec()).map_err(domain))
                     .collect::<Result<_>>()?;
-                let (media, voice) = self.media(input.announcement).await?;
+                let (media, voice) = self.media(input.announcement, false).await?;
                 if voice == dto::CallVoice::Sending {
                     for frame in frames {
                         let audio = Command::Audio(frame);
@@ -753,29 +753,12 @@ impl Worker {
                 done(op, dto::CallAudioQueued { voice })
             }
             Request::CallVideoWrite(input) => {
-                if input.pixels.len() != rtk_calls::video::PIXELS {
-                    return Err(Error::malformed("RGB332 picture"));
-                }
-                let state = self
-                    .endpoint()
-                    .call_session(input.announcement)
-                    .await
-                    .map_err(domain)?;
-                if state.call.mode() == SpeakingMode::Hidden
-                    && rtk_calls::video::HIDDEN_VIDEO_STREAM_BPS.is_none()
-                {
-                    rtk_env::log::note!(
-                        Refused,
-                        rtk_env::log::Step::Media,
-                        "hidden video lacks traffic evidence",
-                        hidden = true
-                    );
-                    return Err(Error::refused(
-                        Outcome::CapabilityAbsent,
-                        "video requires visible speaking mode",
+                if !input.pixels.is_empty() && input.pixels.len() != rtk_calls::video::I420_BYTES {
+                    return Err(Error::malformed(
+                        "expected a 640 by 360 I420 picture or an empty camera stop",
                     ));
                 }
-                let (media, voice) = self.media(input.announcement).await?;
+                let (media, voice) = self.media(input.announcement, true).await?;
                 if voice == dto::CallVoice::Sending {
                     media
                         .component
@@ -786,7 +769,7 @@ impl Worker {
                 done(op, dto::CallAudioQueued { voice })
             }
             Request::CallVideoRead(input) => {
-                let (media, _) = self.media(input.announcement).await?;
+                let (media, _) = self.media(input.announcement, true).await?;
                 let Response::Video(frames) = media
                     .component
                     .control(Control::ReadVideo)
@@ -822,7 +805,7 @@ impl Worker {
     }
 
     async fn playback(&mut self, op: OperationId, announcement: MessageRef) -> Result<Turn> {
-        let (media, _) = self.media(announcement).await?;
+        let (media, _) = self.media(announcement, false).await?;
         let Response::Audio(frames) = media
             .component
             .control(Control::ReadAudio)
@@ -1380,10 +1363,7 @@ impl Worker {
                 .forwarded_by
                 .as_ref()
                 .map(|log| log.operator().to_string()),
-            forwarder_logging: state
-                .forwarded_by
-                .as_ref()
-                .map(|log| log.description().to_owned()),
+            forwarder_logging: state.forwarded_by.as_ref().map(|log| log.description()),
             participants: state.call.participants().keys().copied().collect(),
             muted: state.muted.iter().copied().collect(),
             recorders: state.recordings.keys().copied().collect(),
@@ -1415,9 +1395,13 @@ impl Worker {
         }
     }
 
-    /// The live media of a call this device is in, for audio, and whether it is heard now. Media
+    /// The live media of a call this device is in and whether it is heard now. Media
     /// that may no longer be in the call stops here, not at the next pass.
-    async fn media(&mut self, announcement: MessageRef) -> Result<(&mut Media, dto::CallVoice)> {
+    async fn media(
+        &mut self,
+        announcement: MessageRef,
+        video: bool,
+    ) -> Result<(&mut Media, dto::CallVoice)> {
         let absent = || Error::refused(Outcome::TargetUnavailable, "media is not joined");
         let standing = self
             .endpoint()
@@ -1425,6 +1409,18 @@ impl Worker {
             .await
             .map_err(domain)?;
         let state = self.session(announcement).await?;
+        if video && state.call.mode() == SpeakingMode::Hidden {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Media,
+                "hidden video lacks traffic evidence",
+                hidden = true
+            );
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "hidden video lacks B4 traffic and bandwidth evidence",
+            ));
+        }
         let live = self.calls.get_mut(&announcement.space).ok_or_else(absent)?;
         match &standing {
             CallStanding::Out(_) if live.media.as_ref().is_some_and(|m| m.joining.is_some()) => {

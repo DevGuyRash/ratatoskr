@@ -211,7 +211,11 @@ impl MediaCrypto {
         if bytes.len() != ENCRYPTED_FRAME_BYTES {
             return Err(Error::DecryptFailed);
         }
-        self.decrypt_slot(bytes)
+        let (sender, plaintext) = self.decrypt_slot(bytes)?;
+        if plaintext.len() != FRAME_BYTES {
+            return Err(Error::DecryptFailed);
+        }
+        Ok((sender, plaintext))
     }
     pub(crate) fn decrypt_slot(
         &mut self,
@@ -234,9 +238,6 @@ impl MediaCrypto {
         frame
             .validated_decrypt_into(key, &mut *plaintext, &mut self.replay)
             .map_err(|_| Error::DecryptFailed)?;
-        if plaintext.len() != FRAME_BYTES && plaintext.len() != crate::video::COMBINED {
-            return Err(Error::DecryptFailed);
-        }
         Ok((sender, plaintext))
     }
 }

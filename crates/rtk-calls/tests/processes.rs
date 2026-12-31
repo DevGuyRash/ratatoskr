@@ -1101,3 +1101,184 @@ async fn a_silent_forwarder_is_not_a_connection() {
     }
     forwarder.stop().await;
 }
+
+/// Real camera API, libvpx encoder and VP8 decoder. The sender keeps moving
+/// while the receiver joins, discards a muted sender, then receives new keys.
+#[tokio::test(flavor = "current_thread")]
+async fn late_join_and_rotation_restore_moving_video_and_mute_erases_playback() {
+    use zeroize::Zeroizing;
+    let mut fixture = CallFixture::with_mode(SpeakingMode::Visible);
+    let sender = fixture.devices[0].certificate.device;
+    let (mut forwarder, address) = start_forwarder(&fixture, 910, "").await;
+    let mut a = connect_media(&mut fixture, &mut forwarder, address, 0, 911).await;
+    let picture = |light: bool| {
+        let mut data = vec![128; 345_600];
+        for row in data[..640 * 360].chunks_exact_mut(640) {
+            row[..320].fill(if light { 200 } else { 40 });
+            row[320..].fill(if light { 40 } else { 200 });
+        }
+        Command::Video(Zeroizing::new(data))
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !a.stats().await.connected {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..10 {
+        assert!(matches!(a.request(picture(false)).await, Response::Ack));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let mut b = connect_media(&mut fixture, &mut forwarder, address, 1, 912).await;
+    for epoch in 0..2 {
+        if epoch == 1 {
+            fixture.rotate();
+            for (i, media) in [&mut a, &mut b].into_iter().enumerate() {
+                assert!(matches!(
+                    media.request(Command::InstallEpoch(fixture.keys(i))).await,
+                    Response::Ack
+                ));
+            }
+        }
+        let mut last = None;
+        for light in [true, false, true] {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    assert!(matches!(a.request(picture(light)).await, Response::Ack));
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let Response::Video(frames) = b.control(Control::ReadVideo).await else {
+                        panic!("video read")
+                    };
+                    for f in frames {
+                        assert_eq!(f.sender, sender);
+                        assert_eq!(f.pixels.len(), 345_600);
+                        assert!(last.is_none_or(|t| f.timestamp > t));
+                        last = Some(f.timestamp);
+                        if f.pixels[90].abs_diff(if light { 200 } else { 40 }) < 10
+                            && f.pixels[500].abs_diff(if light { 40 } else { 200 }) < 10
+                        {
+                            return;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("camera change reaches late participant");
+        }
+        assert!(matches!(
+            b.control(Control::MuteSources([sender].into())).await,
+            Response::Ack
+        ));
+        for _ in 0..5 {
+            assert!(matches!(a.request(picture(false)).await, Response::Ack));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(matches!(b.control(Control::ReadVideo).await,Response::Video(f) if f.is_empty()));
+        assert!(matches!(
+            a.request(Command::Video(Zeroizing::new(Vec::new()))).await,
+            Response::Ack
+        ));
+        assert!(matches!(
+            b.control(Control::MuteSources(Default::default())).await,
+            Response::Ack
+        ));
+    }
+    assert!(matches!(
+        a.control(Control::SetVoice(Voice::Speaking)).await,
+        Response::Ack
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        matches!(b.control(Control::ReadAudio).await,Response::Audio(f) if f.iter().any(|v|v.sender==sender))
+    );
+    assert!(matches!(b.control(Control::ReadVideo).await,Response::Video(f) if f.is_empty()));
+    a.stop().await;
+    b.stop().await;
+    forwarder.stop().await;
+}
+
+/// An authenticated member can send a frame with a plausible VP8 header
+/// and no decodable payload. Exercise that case through the real UDP path.
+#[tokio::test(flavor = "current_thread")]
+async fn broken_video_from_a_member_does_not_stop_its_voice() {
+    use rtk_calls::media::Endpoint;
+    use std::time::Instant;
+    let mut fixture = CallFixture::with_mode(SpeakingMode::Visible);
+    let (mut forwarder, address) = start_forwarder(&fixture, 930, "").await;
+    let mut listener = connect_media(&mut fixture, &mut forwarder, address, 1, 931).await;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sender = fixture.devices[0].certificate.device;
+    let (mut endpoint, offer, initial) = Endpoint::new(
+        fixture.keys(0),
+        3,
+        SpeakingMode::Visible,
+        socket.local_addr().unwrap(),
+        address,
+        Instant::now(),
+    )
+    .unwrap();
+    let Response::Answer(answer) = forwarder
+        .control(Control::Join {
+            call: (&fixture.call).into(),
+            device: sender,
+            offer,
+        })
+        .await
+    else {
+        panic!("answer")
+    };
+    let mut packets = initial.datagrams;
+    packets.extend(
+        endpoint
+            .accept_answer(&answer, Instant::now())
+            .unwrap()
+            .datagrams,
+    );
+    let mut input = [0; 2048];
+    let mut sent = 0;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while sent < 40 {
+            let now = Instant::now();
+            let output = endpoint.tick(now, Voice::Speaking).unwrap();
+            if !output.captured.is_empty() && listener.stats().await.connected {
+                // 640x360 and a legal start code, missing both partitions.
+                if sent == 0 || sent == 30 {
+                    endpoint
+                        .queue_video(&[16, 0, 0, 157, 1, 42, 128, 2, 104, 1])
+                        .unwrap();
+                }
+                sent += 1;
+            }
+            packets.extend(output.datagrams);
+            for packet in packets.drain(..) {
+                socket
+                    .send_to(&packet.contents, packet.destination)
+                    .await
+                    .unwrap();
+            }
+            if let Ok(Ok((size, source))) =
+                tokio::time::timeout(Duration::from_millis(3), socket.recv_from(&mut input)).await
+            {
+                packets.extend(
+                    endpoint
+                        .receive(Instant::now(), source, &input[..size])
+                        .unwrap()
+                        .datagrams,
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(listener.stats().await.connected);
+    assert!(
+        matches!(listener.control(Control::ReadVideo).await,Response::Video(frames) if frames.is_empty())
+    );
+    assert!(
+        matches!(listener.control(Control::ReadAudio).await,Response::Audio(frames)
+        if frames.iter().filter(|frame|frame.sender==sender).count()>25)
+    );
+    listener.stop().await;
+    forwarder.stop().await;
+}

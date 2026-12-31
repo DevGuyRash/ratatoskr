@@ -80,7 +80,7 @@ impl Command {
                 bytes.extend_from_slice(&keys.encode_handoff()?);
             }
             Self::Video(pixels) => {
-                if pixels.len() != crate::video::PIXELS {
+                if !pixels.is_empty() && pixels.len() != crate::video::I420_BYTES {
                     return Err(Error::Malformed);
                 }
                 bytes.push(3);
@@ -107,7 +107,7 @@ impl Command {
                 rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?,
             )),
             Some((1, bytes)) => Ok(Self::InstallEpoch(EpochKeys::decode_handoff(bytes)?)),
-            Some((3, bytes)) if bytes.len() == crate::video::PIXELS => {
+            Some((3, bytes)) if bytes.is_empty() || bytes.len() == crate::video::I420_BYTES => {
                 Ok(Self::Video(Zeroizing::new(bytes.to_vec())))
             }
             Some((2, bytes)) => Ok(Self::Audio(
@@ -151,10 +151,10 @@ impl Response {
         match self {
             Self::Audio(frames) => frames.len() <= MAX_PLAYBACK_FRAMES,
             Self::Video(frames) => {
-                frames.len() < crate::machine::MAX_PARTICIPANTS
+                frames.len() <= crate::video::MAX_BATCH
                     && frames
                         .iter()
-                        .all(|frame| frame.pixels.len() == crate::video::PIXELS)
+                        .all(|frame| frame.pixels.len() == crate::video::I420_BYTES)
             }
             _ => true,
         }

@@ -53,6 +53,8 @@ const SECRET_BYTES: usize = 32;
 const MAX_FILE_BYTES: u64 = 16 * 1024;
 
 const MAX_CALLS: usize = 64;
+const OBSERVATION: &str =
+    "In visible mode the forwarder sees speaking activity and video stream sizes and times.";
 const STATEMENT: &str = "logging.rce";
 const DOMAIN: StatementClass = StatementClass::new("ratatoskr.forwarder-logging", KeyClass::Broker);
 
@@ -80,6 +82,7 @@ impl Logging {
                     self.address,
                     self.certificate,
                     self.keeps_packet_metadata,
+                    OBSERVATION,
                 ),
                 &self.signature,
             )
@@ -88,12 +91,13 @@ impl Logging {
     pub fn operator(&self) -> &OperatingParty {
         &self.operator
     }
-    pub fn description(&self) -> &'static str {
-        if self.keeps_packet_metadata {
-            "signed operator statement (advisory): keeps packet metadata"
+    pub fn description(&self) -> String {
+        let retention = if self.keeps_packet_metadata {
+            "keeps packet metadata"
         } else {
-            "signed operator statement (advisory): keeps no packet metadata"
-        }
+            "keeps no packet metadata"
+        };
+        format!("Signed operator statement (advisory) — {retention}. {OBSERVATION}")
     }
 }
 
@@ -220,7 +224,13 @@ pub fn init(directory: &Path, settings: &Settings) -> Result<(), Error> {
         signature: signing
             .sign(
                 DOMAIN,
-                &(&settings.operator, settings.address, digest, false),
+                &(
+                    &settings.operator,
+                    settings.address,
+                    digest,
+                    false,
+                    OBSERVATION,
+                ),
             )
             .map_err(|_| Error::Transport)?,
     };
