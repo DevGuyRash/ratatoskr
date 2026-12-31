@@ -847,6 +847,9 @@ pub(crate) fn apply_sequenced(
     {
         return Ok(Some(void(error)?));
     }
+    if matches!(&body.payload, Payload::Secret(_)) {
+        crate::custody_evidence::wanted(ctx, record.space)?;
+    }
     match &body.payload {
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;

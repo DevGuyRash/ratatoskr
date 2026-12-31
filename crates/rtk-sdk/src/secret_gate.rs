@@ -320,6 +320,8 @@ impl std::fmt::Debug for SpendPrefixItem {
     }
 }
 
+/// How long a custodian's question waits for grants that are being signed (§7.11 step 3).
+const GRANTS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The native authority feed's durable cursors, one per journal scope, applied through. Each
 /// broker that sequences spaces of this endpoint has its own ([`cursors_of`]).
 const FEED_CURSORS: &str = "native-authority-feed-cursors";
@@ -532,6 +534,28 @@ impl crate::BrokerClient {
         {
             tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "grants not published anew");
         }
+        // A publisher that has yet to sign what just changed does so within moments, and what it
+        // signed may still be on its way here. Ask the same question again until then.
+        let until = tokio::time::Instant::now() + GRANTS_WAIT;
+        let mut changes = self.endpoint.changes();
+        loop {
+            changes.borrow_and_update();
+            let (page, known) = self.custodian_page(query.clone()).await?;
+            if known || tokio::time::Instant::now() >= until {
+                return Ok(page);
+            }
+            tokio::select! {
+                _ = changes.changed() => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            }
+        }
+    }
+
+    /// One answer to the custodian's question, and whether this device could show all it names.
+    async fn custodian_page(
+        &self,
+        query: rtk_proto::endpoint_feeds::FeedQuery,
+    ) -> Result<(CustodianPage, bool)> {
         let (space, at, frame) = self
             .endpoint
             .run(move |ctx| {
@@ -576,7 +600,7 @@ impl crate::BrokerClient {
             }
         })?;
         let snapshot = reply.body.clone();
-        let openings = self
+        let shown = self
             .endpoint
             .run(move |ctx| {
                 if route(ctx, space)? != at || !feed_spaces(ctx, at.as_ref())?.contains(&space) {
@@ -585,11 +609,13 @@ impl crate::BrokerClient {
                 crate::custody_evidence::openings(ctx, space, &snapshot)
             })
             .await?;
-        Ok(CustodianPage {
+        let known = shown.is_ok();
+        let page = CustodianPage {
             snapshot: reply.body,
-            openings,
+            openings: shown.ok().flatten(),
             admission,
-        })
+        };
+        Ok((page, known))
     }
 }
 

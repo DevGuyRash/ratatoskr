@@ -543,6 +543,7 @@ impl BrokerClient {
             tokio::select! {
                 () = driver => {}
                 () = reader.refresh_quotes() => {}
+                () = reader.keep_grants() => {}
             }
             drop(reader);
             drop(status_tx);

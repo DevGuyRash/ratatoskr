@@ -784,7 +784,7 @@ pub(crate) fn receipt_of(
         return Ok(None);
     }
     let mut machine = EffectMachine::new(log.effect, request, classify_operation(None)?)?;
-    let epoch = attempt_round(ctx, space, request, &mut machine, None)?;
+    let epoch = attempt_round(ctx, space, request, &mut machine, Some(attempt))?;
     Ok(Some(JournaledAttempt {
         event: AttemptEvent::new(record, log.disclosure, log.approvals)?,
         position: position.0,
