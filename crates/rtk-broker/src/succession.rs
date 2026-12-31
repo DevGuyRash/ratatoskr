@@ -738,7 +738,11 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     if state.policy_generation != policy.generation
         || state.epoch != roster.epoch
         || roster.members.is_empty()
-        || !roster.members.values().any(|e| e.joined_at == Seq(0))
+        || (!roster.members.values().any(|e| e.joined_at == Seq(0))
+            && !roster
+                .departed
+                .values()
+                .any(|left| left.entry.joined_at == Seq(0)))
     {
         return Err(fenced());
     }
@@ -884,36 +888,20 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         // The primary rechecks the unchanged tip again under the transfer lock.
         require_intact_tip(Seq(count), decision.statement.anchor.seq)?;
     }
-    // Departures are read limits, not admissions. A group may lose ordinary
-    // members, but a voter must not have had another device that could have
-    // voted separately. The roster caches only recent departures. Check
-    // admissions in the whole log as well, including evicted stays. The
-    // founding device must still be present (source).
-    let voters = if source.roster.departed.is_empty() {
-        None
-    } else {
-        let group = source
-            .policy
-            .succession
-            .as_ref()
-            .and_then(|plan| plan.group.as_ref())
-            .ok_or_else(fenced)?;
-        if source
-            .roster
-            .departed
-            .values()
-            .any(|left| group.principals.contains(&left.entry.principal))
+    // A departed voting device may have cast a competing vote. A group
+    // removal alone cannot retire that vote. Require the original home's
+    // durable device removal, including for older evicted departures.
+    let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
+    let (eligible, _) = plan.quorum(&source.policy.lock)?.required()?;
+    let mut former = BTreeSet::new();
+    for left in source.roster.departed.values() {
+        let cert = &left.entry.certificate.statement;
+        if eligible.contains(&cert.principal)
+            && source.roster.member(cert.principal, cert.device).is_none()
         {
-            return Err(fenced());
+            former.insert((cert.principal, cert.device));
         }
-        let devices = source
-            .devices
-            .iter()
-            .filter(|(_, (principal, _))| group.principals.contains(principal))
-            .map(|(device, (principal, key))| (*principal, (*device, *key)))
-            .collect::<BTreeMap<_, _>>();
-        Some(std::sync::Arc::new(devices))
-    };
+    }
     let mut pages = BTreeMap::new();
     let joins = source
         .roster
@@ -959,40 +947,59 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         if row.generation > auth.generation {
             return Err(HistoryGap::Unverified { position: n }.into());
         }
-        let voters = voters.clone();
-        append(
-            n,
-            compute
-                .submit(move || -> BrokerResult<_> {
-                    let record = LogRecord::decode(&row.ciphertext)?;
-                    let epoch = match &record {
-                        LogRecord::Message(m) => m.epoch,
-                        LogRecord::Commit(c) => {
-                            if let Some(voters) = voters {
-                                for cert in &c.adds {
-                                    let cert = &cert.statement;
-                                    if voters.get(&cert.principal).is_some_and(|&device| {
-                                        device != (cert.device, cert.device_key)
-                                    }) {
-                                        return Err(fenced());
-                                    }
-                                }
-                            }
-                            c.epoch
-                        }
-                        LogRecord::Notice(n) => n.epoch,
-                    };
-                    item(
-                        space,
-                        seq,
-                        row.generation,
-                        record.digest()?,
-                        record.accepted_at(),
-                        epoch,
-                    )
-                })?
-                .await??,
-        )?;
+        let (hash, added) = compute
+            .submit(move || -> BrokerResult<_> {
+                let record = LogRecord::decode(&row.ciphertext)?;
+                let epoch = match &record {
+                    LogRecord::Message(m) => m.epoch,
+                    LogRecord::Commit(c) => c.epoch,
+                    LogRecord::Notice(n) => n.epoch,
+                };
+                let hash = item(
+                    space,
+                    seq,
+                    row.generation,
+                    record.digest()?,
+                    record.accepted_at(),
+                    epoch,
+                )?;
+                let added = match record {
+                    LogRecord::Commit(c) => c.adds,
+                    _ => Vec::new(),
+                };
+                Ok((hash, added))
+            })?
+            .await??;
+        for added in added {
+            let cert = added.statement;
+            if eligible.contains(&cert.principal)
+                && source.roster.member(cert.principal, cert.device).is_none()
+            {
+                former.insert((cert.principal, cert.device));
+            }
+        }
+        append(n, hash)?;
+    }
+    for (person, device) in former {
+        let scope = Scope::Principal(person);
+        let mut read = primary
+            .begin_apply(JournalKind::Authority, scope, None)
+            .await?;
+        if !agrees(read.head(), authority.head(scope).await?)
+            || read
+                .get(crate::journal::removed_device_key(device))
+                .await?
+                .is_none()
+        {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Broker,
+                "the former voting device lacks an authoritative retirement",
+                space = space,
+                principal = person
+            );
+            return Err(fenced());
+        }
     }
     if erased.is_some_and(|others| !others.is_empty()) {
         return Err(fenced());
