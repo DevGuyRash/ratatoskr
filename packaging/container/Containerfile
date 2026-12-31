@@ -18,7 +18,7 @@ RUN test -e /etc/ssl/certs/ca-certificates.crt \
 
 FROM docker.io/library/debian:trixie-slim AS installer
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends systemd-standalone-sysusers systemd-standalone-tmpfiles
+    && apt-get install --yes --no-install-recommends systemd
 COPY --from=base / /image/
 COPY . /release/
 RUN chmod 0755 /release/rtkd /release/rtk \
