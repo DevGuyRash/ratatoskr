@@ -298,7 +298,7 @@ pub(crate) fn with_waiting(
     facts: &PrincipalFacts,
     journal: &[rtk_identity::JournaledIdentity],
     through: u64,
-) -> Result<Option<rtk_identity::DeviceSet>> {
+) -> Result<Option<(PrincipalFacts, rtk_identity::DeviceSet)>> {
     let mut shown: Option<(PrincipalFacts, rtk_identity::DeviceSet)> = None;
     for entry in journal.iter().filter(|entry| entry.position > through) {
         let rtk_identity::IdentityEvent::Record(IdentityRecord::Recovery {
@@ -327,7 +327,7 @@ pub(crate) fn with_waiting(
             shown = Some((tried, set));
         }
     }
-    Ok(shown.map(|(_, set)| set))
+    Ok(shown)
 }
 
 /// This principal's facts and its recovery code in force, where this device may agree to a change of

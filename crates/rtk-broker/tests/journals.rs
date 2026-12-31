@@ -3848,6 +3848,8 @@ async fn recorded_codes(env: Env) {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryBinding};
     use rtk_proto::Signed;
     let broker = env.start(Start::default()).await;
+    let trace = std::sync::Arc::new(rtk_env::MemorySink::new());
+    assert!(broker.running.trace_decisions(trace.clone()));
     let founder = env.org.identity();
     let principal = founder.principal;
     let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
@@ -3985,6 +3987,22 @@ async fn recorded_codes(env: Env) {
     let (_, at) = journaled(&env, &mut session, record).await;
     assert_ne!(objects(&env, broker.addr, &child, &last, at).await, 200);
     assert_eq!(objects(&env, broker.addr, &founder, &last, at).await, 200);
+    // §15.4. Either store gave the server the same journal that decides it again.
+    let limits = rtk_codec::Limits {
+        max_size: rtk_proto::MAX_FRAME_LEN,
+        max_depth: 48,
+        max_seq_len: 65_536,
+    };
+    let mut decided = std::collections::BTreeSet::new();
+    for record in trace.take() {
+        if record.machine == rtk_broker::identity_trace::MACHINE {
+            let again = rtk_broker::identity_trace::replay(&record.input, limits, record.at);
+            assert_eq!(again.unwrap(), record.decision);
+            decided.insert(record.decision);
+        }
+    }
+    // Before the first recovery, after it and after the second.
+    assert!(decided.len() >= 3, "{}", decided.len());
 }
 
 /// §4.6. A device listed by the authority before this journal has a key

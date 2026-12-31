@@ -606,6 +606,15 @@ impl PrincipalFacts {
         // (§18.6).
         let org = self.credential.statement.org;
         let root = crate::trust::root_behind(tx, trust, org, &self.authority);
+        self.device_set_behind(now, root)
+    }
+
+    /// The device set by the root behind the key that signed the credential.
+    pub(crate) fn device_set_behind(
+        &self,
+        now: Timestamp,
+        root: Result<OrgRoot>,
+    ) -> Result<DeviceSet> {
         self.rebuild_device_set(now, root, None)
     }
 

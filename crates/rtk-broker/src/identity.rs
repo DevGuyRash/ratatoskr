@@ -34,6 +34,8 @@
 //! older publication, or one built before the latest journaled change, cannot roll a device,
 //! binding or controller set back.
 
+pub(crate) mod trace;
+
 use rtk_identity::history::{Awaits, CodeHistory, Predecessor, Waiting};
 use std::sync::Arc;
 
@@ -1010,7 +1012,8 @@ where
         let entries = rtk_identity::recertified(&entries, principal, |cert, time| {
             root.vouched(cert, time).is_ok()
         });
-        let mut checked = recorded(first, credential, root, &entries, now)
+        let sink = shared.trace.get().map(Arc::as_ref);
+        let mut checked = trace::traced(sink, first, credential, root, &entries, now)
             .map_err(|error| BrokerError::refused(error.outcome()))?;
         for (position, at, event, record, present) in journaled {
             if let Some(announcement) = checked

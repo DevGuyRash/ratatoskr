@@ -136,6 +136,7 @@ mod consent_review;
 mod contacts;
 mod contradiction;
 mod contradiction_notice;
+pub mod controller_trace;
 mod coordination;
 mod credential_renewal;
 mod custodian_kt;

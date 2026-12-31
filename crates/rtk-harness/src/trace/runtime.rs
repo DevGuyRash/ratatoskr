@@ -102,9 +102,19 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
                 &result.as_ref().map_err(rtk_types::HasOutcome::outcome),
             )?);
         }
+        rtk_sdk::controller_trace::MACHINE => {
+            return rtk_sdk::controller_trace::replay(bytes, LIMITS, at)
+                .map_err(|_| Error::Malformed);
+        }
+        rtk_broker::identity_trace::MACHINE => {
+            return Ok(rtk_broker::identity_trace::replay(bytes, LIMITS, at)?);
+        }
         rtk_custodian::spend_register::MACHINE => {
             return rtk_custodian::spend_register::replay(bytes, LIMITS)
                 .map_err(|_| Error::Malformed);
+        }
+        rtk_secrets::trace::MACHINE => {
+            return Ok(rtk_secrets::trace::replay(bytes, LIMITS, at)?);
         }
         "runtime.burn" => {
             use rtk_retention::policy::{Envelope, TriggerFacts};

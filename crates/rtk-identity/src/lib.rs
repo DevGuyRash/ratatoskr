@@ -102,9 +102,10 @@ pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_c
 pub use journal::{
     AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
     IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
-    RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
-    RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
-    StatementState, replay_custody, replay_identity, replay_observed_identity, replay_recoveries,
+    RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecordedIdentity,
+    RecoveryAnnouncement, RecoveryContest, RecoveryRecord, RecoveryState, RevocationState,
+    SpentCode, StatementRecord, StatementState, replay_custody, replay_identity,
+    replay_observed_identity, replay_recoveries,
 };
 pub use markings::*;
 pub use objections::{ContestedDevices, JournalIndex, Objections};
