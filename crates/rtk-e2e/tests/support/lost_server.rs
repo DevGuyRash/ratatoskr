@@ -731,16 +731,12 @@ fn a_partner_recognizes_the_server_resumed_from_an_older_backup() {
     let tables = store.tables();
     let journals = ["--journals", text(&tables), "--backup-retention-days", "21"];
     let mut old = Server::set_up_with(
-        Machine::with_id("a").for_partners(),
+        Machine::with_id("a"),
         rtk_testkit::free_port(),
         "example.org",
         &journals,
     );
-    let mut peer = Server::set_up_for(
-        Machine::new().for_partners(),
-        rtk_testkit::free_port(),
-        "example.net",
-    );
+    let mut peer = Server::set_up_for(Machine::new(), rtk_testkit::free_port(), "example.net");
     let _watching = [watched(&mut old), watched(&mut peer)];
     let [running, other] = peer_operators(&old, &peer);
     let (visitor, visitor_daemon, id) = partner_member(&old);
@@ -768,7 +764,7 @@ fn a_partner_recognizes_the_server_resumed_from_an_older_backup() {
     let fingerprint = old.fingerprint.clone();
     drop(old);
 
-    let mut machine = Machine::with_id("b").for_partners();
+    let mut machine = Machine::with_id("b");
     let directory = machine.disk.path().join("server");
     machine.state = directory.join("operator");
     let from = ["--from", text(&backup), "--witnessed", text(&heads)];
@@ -803,16 +799,12 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
     store.readable_by(0o600);
     let tables = store.tables();
     let mut owner = Server::set_up_with(
-        Machine::new().for_partners(),
+        Machine::new(),
         rtk_testkit::free_port(),
         "example.org",
         &["--journals", text(&tables), "--backup-retention-days", "21"],
     );
-    let mut holder = Server::set_up_for(
-        Machine::new().for_partners(),
-        rtk_testkit::free_port(),
-        "example.net",
-    );
+    let mut holder = Server::set_up_for(Machine::new(), rtk_testkit::free_port(), "example.net");
     let _watching = [watched(&mut owner), watched(&mut holder)];
     let [running, holding] = peer_operators(&owner, &holder);
     let (writer, writing, _) = owner.enroll_agent();
@@ -891,7 +883,7 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
     );
     running.lose();
     store.fake.objects.lock().unwrap().clear();
-    let mut machine = Machine::new().for_partners();
+    let mut machine = Machine::new();
     let directory = machine.disk.path().join("server");
     machine.state = directory.join("operator");
     succeeds(

@@ -753,7 +753,7 @@ fn an_introduction_that_waited_opens_once_its_controller_approved() {
 
 #[cfg(target_os = "linux")]
 fn move_server(old: Server) -> Server {
-    let machine = Machine::with_id("b");
+    let mut machine = Machine::with_id("b");
     let carried = machine.disk.path().join("carried");
     let directory = machine.disk.path().join("server");
     let keep = |machine: &Machine, step: &str, paths: [(&str, &Path); 2], last: &[&str]| {
