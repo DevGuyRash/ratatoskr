@@ -96,17 +96,26 @@ async fn signed_by_an_extension(
     space: rtk_types::SpaceId,
     handle: SecretHandleId,
 ) -> String {
+    let args = json!({"parameters": {
+        "iss": "https://issuer.example", "aud": "api.example", "kid": "k1",
+        "sub": "extension", "scope": "read", "lifetime_s": 60,
+    }});
+    let (_, output) = extension_use(laptop, space, handle, "bound:jwt:sign_jwt", args).await;
+    output["token"].as_str().unwrap().to_owned()
+}
+
+async fn extension_use(
+    laptop: &mut Daemon,
+    space: rtk_types::SpaceId,
+    handle: SecretHandleId,
+    use_name: &str,
+    arguments: Value,
+) -> (rtk_types::RequestId, Value) {
     use rtk_wasm::{Capability, OperationDescriptor, SecretRequest, Side};
-    let use_name = "bound:jwt:sign_jwt";
     let ask = rtk_codec::to_vec(&SecretRequest {
         handle,
         use_name: use_name.into(),
-        parameters: json!({"parameters": {
-            "iss": "https://issuer.example", "aud": "api.example", "kid": "k1",
-            "sub": "extension", "scope": "read", "lifetime_s": 60,
-        }})
-        .to_string()
-        .into_bytes(),
+        parameters: arguments.to_string().into_bytes(),
         response_limit: 4096,
     })
     .unwrap();
@@ -214,6 +223,19 @@ async fn signed_by_an_extension(
             .unwrap();
     }
     laptop.restart().await;
+    // The test provisions pins without a daemon.toml route. Reattach after installing the module.
+    let remote: rtk_sdk::provision::RemoteBrokerProvision = rtk_codec::from_slice(
+        &std::fs::read(laptop.state.path().join("remote-broker.rce")).unwrap(),
+    )
+    .unwrap();
+    completed(
+        laptop
+            .call::<ops::Up>(&UpRequest {
+                broker: Some(remote.endpoint),
+                display_name: None,
+            })
+            .await,
+    );
     reports(laptop, CustodianClass::Sc1).await;
 
     let own = laptop.public_bootstrap().identity.certificate.statement;
@@ -312,7 +334,7 @@ async fn signed_by_an_extension(
     };
     assert!(result.completion.is_some(), "the request has its result");
     let output: Value = serde_json::from_slice(&result.output[0].bytes).unwrap();
-    output["token"].as_str().unwrap().to_owned()
+    (request, output)
 }
 
 /// A custodian the laptop's own machine runs works, and is no separation: SC-3, with the reason.
@@ -530,6 +552,12 @@ async fn local_entry_at_the_remote_custodian() {
     let directory = rtk_testkit::private_tempdir().unwrap();
     let (home, port, answer, owner) =
         tokio::task::block_in_place(|| remote::placed(&rtkd, directory.path(), state));
+    // The remote custodian alone may connect to the fixture's credential destination.
+    std::fs::copy(
+        state.join("custodian-network.rce"),
+        home.join("custodian-network.rce"),
+    )
+    .unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = home.clone();
     let serving = tokio::spawn(async move {
@@ -692,6 +720,7 @@ async fn local_entry_at_the_remote_custodian() {
         )
         .unwrap();
     secret::scan_endpoint(&scanner, desk.daemon.process.as_ref().unwrap().child.id());
+    external_use_by_extension(&mut desk, &home, &cli, &unrelated).await;
     desk.stop().await;
     assert!(
         scanner
@@ -701,6 +730,73 @@ async fn local_entry_at_the_remote_custodian() {
     );
     stop.send(()).unwrap();
     serving.await.unwrap().unwrap();
+}
+
+/// §16.1, §10.3. A credential-bearing call is the invocation's own effect. A second
+/// secret.use request would leave the extension without the signed attempt for this use.
+async fn external_use_by_extension(
+    desk: &mut secret::Fixture,
+    home: &std::path::Path,
+    cli: &std::path::Path,
+    credential: &Canary,
+) {
+    let metadata = desk.metadata(credential.value().len(), |_| {});
+    let prepared = rtk(
+        &desk.daemon,
+        &[
+            "secret",
+            "put",
+            "--at-custodian",
+            "--metadata",
+            &metadata.to_string(),
+        ],
+    )
+    .await;
+    assert_eq!(prepared["status"], "completed", "{prepared}");
+    let entry = prepared["result"]["entry"].as_str().unwrap();
+    let file = home.join("credential");
+    support::private(&file, credential.value());
+    let typed = std::process::Command::new(cli)
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(home)
+        .args(["secret", "put", "--entry", entry, "--value-file"])
+        .arg(file)
+        .output()
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&typed.stdout).unwrap();
+    assert_eq!(reply["reply"]["outcome"], "imported, pending-activation");
+    let proposal = serde_json::from_value(prepared["result"]["proposal"].clone()).unwrap();
+    let view = completed(
+        desk.daemon
+            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    );
+    let proposal = view.proposal.decode().unwrap();
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+    let confirmation = desk.confirm(&proposal).await;
+    completed(desk.daemon.call::<ops::Confirm>(&confirmation).await);
+    let space = desk.up.solo.space;
+    let id = policy.handle.to_string();
+    let id = id.strip_prefix("secret:").unwrap();
+    let args = json!({"request": {
+        "method": "GET", "path": "/resource",
+        "headers": {"authorization": format!("Bearer {id}")},
+    }});
+    let (request, output) =
+        extension_use(&mut desk.daemon, space, policy.handle, "contained-0", args).await;
+    assert_eq!(output["status"], 200);
+    assert_eq!(desk.api.authorized(), 1);
+    let (runtime, client) = desk.offline().await;
+    let runner = rtk_sdk::EffectRunner::new(runtime.endpoint().clone());
+    let attempts = runner.attempt_records(space, request).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].statement.request_id, request);
+    assert_eq!(
+        attempts[0].statement.claim_generation,
+        rtk_types::Generation(1)
+    );
+    client.stop().await.unwrap();
 }
 
 /// PRD §17.5, §17.6: the operator of a custodian on another machine names one bridge there. The
