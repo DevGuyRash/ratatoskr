@@ -133,7 +133,7 @@ For a cluster, stop every node. On the first one run `rtkd server rotate-node-ke
 
 The connection file now carries the signed changes in order. The member's own custodian reads them on restart. For an installed service, compare the new connection fingerprint independently, then give the installer `--broker SERVICE=connection.toml`. For a separate custodian run `rtkd remote-custodian trust --state-dir DIR --connection connection.toml --fingerprint FINGERPRINT` on its own machine. Restart the affected services. A custodian checks the signatures before moving existing deliveries to the current signer. It keeps the journal positions and spent allowances and waits for a fresh page from the new signer.
 
-Give each partner organization the new connection file as well. Its administrator signs a new partner list from it with `rtkd org-root partners`, and shared conversations go on, because the file carries the signed changes. A new key without them counts as another server. The partner's own server also needs a new peer entry for the key.
+Give each partner organization the new connection file as well. Its administrator signs a new partner list from it with `rtkd org-root partners`. The members and custodians there then accept the new key, because the file carries the signed changes. A new key without them counts as another server. The partner's own server also needs a new peer entry for the key.
 
 Organization root changes use the separate threshold procedure. The daemon includes the signed rotations with evidence for a device. A separated custodian starts with its own root pin, checks each new step and retains the latest verified root. For a replacement after compromise, compare and install the new pin independently.
 
