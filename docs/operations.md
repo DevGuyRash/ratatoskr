@@ -1066,6 +1066,10 @@ The token stays in custody and works like any other secret. `secret use` on the 
 
 If the answer is lost, the daemon fetches the sealed token from the custodian by itself. If the custodian doesn't know the outcome either, a token may exist that nobody holds. It expires by itself within 28 hours. Settle the request as `abandoned` with `rtk reconcile` and put a new secret.
 
+## A token that works only with its key
+
+When the custodian redeems an authorization code, it offers the issuer a key of its own (DPoP, RFC 9449). An issuer that supports this binds the token to that key. The key stays in custody with the token, and each use proves it, so the token alone is of no use to whoever finds it. There is nothing to set up. The key is offered if every use of the secret sends the token as `Authorization: Bearer`: a bound use whose adapter does so, or a contained use in the `authorization` header. A policy with any other use gets an ordinary token, because that use could not show a proof.
+
 ## When an exchange ends without an answer
 
 An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows. After installation the daemon acknowledges the sealed answer so custody can discard its recovery copy. The attempt and its spent key remain on record. Losing that acknowledgement cannot redeem the code again.

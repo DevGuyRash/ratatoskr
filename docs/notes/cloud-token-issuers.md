@@ -18,3 +18,9 @@ Sources: <https://docs.cloud.google.com/sdk/gcloud/reference/auth/revoke>, <http
 Read on 30 December 2026, for the `bridge-platform` adapter. A GitHub App's installation token expires after one hour. Whoever holds it can end it with `DELETE /installation/token`, which answers 204. The REST page names no way to list them. A Teams connector token is a Microsoft Entra client-credentials token, so the table above applies: nobody can list or end it.
 
 Sources: <https://docs.github.com/en/rest/apps/installations>, <https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app>.
+
+## Tokens bound to a key
+
+Read on 30 December 2026, for `exchange`. RFC 9449 lets a client send a proof by a key of its own with the code. An issuer that supports this answers `token_type: DPoP`, and the token works only with a fresh proof by that key; any other answer means that the token is not bound. An issuer may first demand a nonce with status 400, a destination with 401; both name it in `DPoP-Nonce`, and the client sends the request again. A proof names the method and the address without query and fragment. The custodian offers a key whenever every use of the new secret can carry a proof, and does not ask the issuer's metadata first, because an issuer without support ignores the header.
+
+Source: <https://www.rfc-editor.org/rfc/rfc9449.html>, sections 4.2, 5, 7.1, 8 and 9.

@@ -2,6 +2,8 @@
 //! policies, cells, passports and HTTPS fakes on loopback behind rtk-testkit's test CA.
 #![allow(dead_code)]
 
+pub mod dpop;
+
 use rtk_crypto::rand_core::{OsRng, RngCore};
 use rtk_crypto::{
     ComputePool, KeyClass, KeyStore, MemoryKeyStore, SigningKey, VerifyingKey, X25519Public,

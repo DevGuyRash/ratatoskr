@@ -5995,6 +5995,67 @@ async fn existing_subjectless_scope_counts_after_restart() {
     );
 }
 
+/// §7.11 "Sender-constrained credentials": where the issuer binds its token to a key, the
+/// custodian holds that key too, and every use of the token proves it, also after a restart.
+/// The issuer and the API here each demand a nonce of their own, and take no proof twice.
+#[tokio::test]
+async fn a_token_the_issuer_binds_is_used_only_with_its_key() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let token = format!("bound_{}", data_encoding::HEXLOWER.encode(&random16()));
+    let now = env.now().as_millis() / 1000;
+    let fake = Fake::start(
+        &ca,
+        dpop::server(token.clone(), now, || {
+            Reply::Json(
+                200,
+                json!({"id":"o1","status":"paid","total_cents":1,"request_id":"r1"}),
+            )
+        }),
+    )
+    .await;
+    let creator = Creator::new(1);
+    let open = async || {
+        let mut config = env.config();
+        config.reviewed_adapters.insert(reviewed("acme-http"));
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let home = open().await;
+    let p = exchange_scoped_token(&env, &home, &creator, &fake, false).await;
+    let get = async |home: &Custodian| {
+        let cell = Cell::register(home, env.now()).await;
+        home.use_secret(cell.call(
+            &creator,
+            &p,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await
+    };
+    let output = done(&get(&home).await);
+    drop(home);
+    env.closed().await;
+    let home = open().await;
+    assert_eq!(done(&get(&home).await), output);
+    // Each of the three requests was sent once without the nonce and once with it.
+    let sent: Vec<_> = fake.seen().into_iter().map(|seen| seen.path).collect();
+    assert_eq!(
+        sent,
+        [
+            "/token",
+            "/token",
+            "/v1/orders/o1",
+            "/v1/orders/o1",
+            "/v1/orders/o1",
+            "/v1/orders/o1"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn signed_destination_floor_covers_a_minting_scope() {
     let env = Env::new();

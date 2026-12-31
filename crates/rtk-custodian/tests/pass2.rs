@@ -6935,6 +6935,122 @@ async fn contained_redirects_preserve_response_and_post_send_uncertainty() {
     }
 }
 
+/// A bound token's proof goes with an agent's own request too (§7.11, RFC 9449 §7.1). A policy
+/// with a use that cannot carry a proof asks the issuer for an ordinary token.
+#[tokio::test]
+async fn a_contained_use_proves_the_key_its_token_is_bound_to() {
+    use rtk_custodian::protocol::{ExchangeSpec, IngestAnswer};
+    use rtk_custodian::sidecar::{HttpOutput, HttpUse};
+    use rtk_secrets::policy::{ContainedForm, UseForm};
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let creator = Creator::new(1);
+    let token = format!("bound_{}", data_encoding::HEXLOWER.encode(&random16()));
+    let fake = Fake::start(
+        &ca,
+        dpop::server(token.clone(), env.now().as_millis() / 1000, || {
+            Reply::Json(200, json!({"items": 2}))
+        }),
+    )
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let key = custodian.identity().custodian_key;
+    let exchange = async |form: UseForm| {
+        let mut clause = bound(
+            "none",
+            "none",
+            "none",
+            fake.destination(),
+            MraClass::Mra4,
+            EffectClass::E3,
+        );
+        clause.name = "http".into();
+        clause.form = form;
+        content_rule(&mut clause);
+        let mut p = policy(
+            &creator,
+            key,
+            SecretKind::Token,
+            vec![clause.clone()],
+            Some(5),
+            env.now(),
+        );
+        p.acknowledgments.reveal_equivalent = true;
+        let answer = custodian
+            .exchange(
+                &creator.context(),
+                creator.request(&p, rtk_proto::IngestOrigin::Exchange, key, 0, env.now()),
+                ExchangeSpec {
+                    token_url: format!("{}/token", fake.origin),
+                    client_id: "client".into(),
+                    code: "one-use-code".into(),
+                    redirect_uri: "https://localhost/callback".into(),
+                    code_verifier: None,
+                    twin: None,
+                    attempt_id: AttemptId::from_bytes(random16()),
+                    ext_key: ExtKey(random32()),
+                    settlement_url: None,
+                },
+            )
+            .await;
+        (p, clause, answer)
+    };
+    let form = UseForm::Contained {
+        form: ContainedForm::FormFill,
+        position: "access_token".into(),
+        method: Some("POST".into()),
+        path_prefix: Some("/api/".into()),
+    };
+    let (_, _, refused) = exchange(form).await;
+    assert!(matches!(refused, IngestAnswer::Refused(_)));
+    let asked = fake.seen().pop().unwrap();
+    assert!(asked.headers.iter().all(|(name, _)| name != "dpop"));
+
+    let (p, clause, answer) = exchange(UseForm::Contained {
+        form: ContainedForm::HttpHeader,
+        position: "authorization".into(),
+        method: Some("GET".into()),
+        path_prefix: Some("/api/".into()),
+    })
+    .await;
+    custodian
+        .accept(
+            sealed(answer),
+            creator.facts(rtk_proto::IngestOrigin::Exchange),
+        )
+        .await
+        .unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let placeholder = "placeholder-for-bound-token";
+    let content = HttpUse {
+        origin: fake.origin.clone(),
+        method: "GET".into(),
+        path: "/api/items?page=2".into(),
+        headers: vec![("authorization".into(), format!("Bearer {placeholder}"))],
+        body: vec![],
+        placeholder: placeholder.into(),
+    }
+    .encode()
+    .unwrap();
+    let mut call = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &content_params(&content, &[]),
+        effect(),
+        Some(&content),
+        env.now(),
+    );
+    call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
+    let answer = custodian.use_secret(call).await;
+    no_value(&answer, token.as_bytes());
+    let output: HttpOutput = rtk_codec::from_slice(&done(&answer)).unwrap();
+    assert_eq!(output.status, 200);
+    assert_eq!(output.body, br#"{"items":2}"#);
+}
+
 /// Dropping a caller cannot strand an admitted use or its durable release/commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_use_finishes_its_commit_and_replays_without_reexecution() {

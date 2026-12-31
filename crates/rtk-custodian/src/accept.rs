@@ -429,10 +429,7 @@ impl Custodian {
                 .cloned()
                 .collect();
             if fresh && !unlisted.is_empty() {
-                let copy = crate::value::SecretValue::new(zeroize::Zeroizing::new(
-                    value.expose().to_vec(),
-                ));
-                self.accepted_inventory(policy.handle, unlisted, std::sync::Arc::new(copy))
+                self.accepted_inventory(policy.handle, unlisted, std::sync::Arc::new(value.copy()))
                     .await
             } else {
                 std::collections::BTreeMap::new()

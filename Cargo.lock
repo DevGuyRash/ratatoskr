@@ -6590,6 +6590,7 @@ dependencies = [
  "age",
  "assert_matches",
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "data-encoding",
  "deadpool-postgres",

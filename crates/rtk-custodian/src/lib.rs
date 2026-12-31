@@ -78,6 +78,7 @@ pub mod conformance;
 mod custodian;
 mod delivery;
 mod designations;
+mod dpop;
 pub use designations::Designations;
 mod entropy;
 mod envelope;

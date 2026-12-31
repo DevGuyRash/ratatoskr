@@ -483,8 +483,10 @@ impl Custodian {
         });
         let mut status = None;
         let mut sent = false;
+        let mut nonce = None;
         let result = async {
-            for hop in 0..=MAX_REDIRECTS {
+            let mut hop = 0;
+            loop {
                 let (mut headers, mut body) = substitute(plan, value)?;
                 if method == Method::GET && plan.request.method != "GET" {
                     body.clear();
@@ -494,6 +496,14 @@ impl Custodian {
                 if target.origin().as_str() != origin {
                     return Err(Error::denied("redirect left the pin"));
                 }
+                crate::dpop::bind(
+                    &mut headers,
+                    value,
+                    &method,
+                    target.url(),
+                    nonce.as_ref(),
+                    self.now(),
+                )?;
                 // Apply the creator's method/path constraints to every redirected request too.
                 let request = crate::adapter::HttpPlan {
                     method: method.clone(),
@@ -512,6 +522,15 @@ impl Custodian {
                 sent = true;
                 received.keep_reply(&response.headers, &response.body);
                 status = Some(response.status.as_u16());
+                // The destination refused a bound token's proof only for want of its nonce.
+                if value.proof_key().is_some()
+                    && nonce.is_none()
+                    && let Some(asked) =
+                        crate::dpop::asked_nonce(response.status, &response.headers)
+                {
+                    nonce = Some(asked);
+                    continue;
+                }
                 let status = response.status.as_u16();
                 if (300..400).contains(&status)
                     && let Some(location) = response
@@ -548,6 +567,7 @@ impl Custodian {
                             if hop == MAX_REDIRECTS {
                                 return Err(Error::unknown("redirect limit"));
                             }
+                            hop += 1;
                             method = next_method;
                             current = next
                                 .as_str()
@@ -568,7 +588,6 @@ impl Custodian {
                     &response,
                 );
             }
-            Err(Error::unknown("redirect limit"))
         }
         .await;
         let result = result.map_err(|error| {

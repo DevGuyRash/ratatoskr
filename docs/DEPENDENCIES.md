@@ -503,6 +503,14 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 - **Attack surface:** privileged position — wraps untrusted TLS streams; unsafe/native — none in its own source; reachable code — thin adapter; publishers — 35 crates beneath it; maintenance — active; ownership — rustls project.
 - **Features:** `default-features = false`; `aws_lc_rs`. `rtk-net` runs connect plus handshake under one deadline.
 
+### `aws-lc-rs`
+
+- **Version · license:** 1.18.1 · `ISC AND (Apache-2.0 OR ISC)` (existing lockfile version, beneath `rustls`).
+- **Why:** the custodian generates a P-256 key and signs the DPoP proofs (RFC 9449) of a token that its issuer binds to a key, with the implementation TLS already uses.
+- **Alternatives considered:** `rustls`'s signer (its ECDSA signatures are ASN.1, which a JWS does not take); the `p256` crate (a second implementation for one signature).
+- **Attack surface:** privileged position — holds a token's private key while it signs; unsafe/native — aws-lc (C and assembly), which every TLS connection already runs (INV-1); reachable code — key generation, PKCS#8 parsing of the custodian's own keys and one signature; maintenance — maintained; ownership — Amazon Web Services.
+- **Features:** `default-features = false`; `aws-lc-sys`.
+
 ### `rustls-webpki`
 
 - **Version · license:** 0.103.16 · `ISC` (existing lockfile version, beneath `rustls`).

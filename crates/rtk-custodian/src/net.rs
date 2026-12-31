@@ -221,6 +221,7 @@ impl Custodian {
     /// `received` notes whether the request may have taken effect: it did not if it never left or
     /// was answered with a refusal ([`rtk_delivery::definite_refusal`]). The reply, headers and
     /// all, is kept there as it arrives (§7.11 Tier L).
+    /// A destination that asks a bound token's proof for a nonce gets the request once more.
     pub(crate) async fn send_http(
         &self,
         manifest: &AdapterManifest,
@@ -229,6 +230,28 @@ impl Custodian {
         value: &SecretValue,
         received: &crate::usepath::Received,
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        let (status, body, nonce) = self
+            .send_proven(manifest, destination, plan, value, None, received)
+            .await?;
+        if nonce.is_none() || !plan.credential || value.proof_key().is_none() {
+            return Ok((status, body));
+        }
+        let (status, body, _) = self
+            .send_proven(manifest, destination, plan, value, nonce.as_ref(), received)
+            .await?;
+        Ok((status, body))
+    }
+
+    /// One request of [`Self::send_http`], and the nonce its answer asks for.
+    async fn send_proven(
+        &self,
+        manifest: &AdapterManifest,
+        destination: &Destination,
+        plan: &HttpPlan,
+        value: &SecretValue,
+        nonce: Option<&::http::HeaderValue>,
+        received: &crate::usepath::Received,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>, Option<::http::HeaderValue>)> {
         let Destination::Origin {
             origin,
             identity_pin,
@@ -259,6 +282,14 @@ impl Custodian {
         }
         if plan.credential {
             place(&mut request, manifest.placement, value)?;
+            crate::dpop::bind(
+                &mut request.headers,
+                value,
+                &plan.method,
+                request.destination.url(),
+                nonce,
+                self.now(),
+            )?;
         }
         let webhook = manifest.id == "webhook-v1";
         let limits = Limits {
@@ -323,7 +354,8 @@ impl Custodian {
                 if plan.credential && coded(&response.headers, &response.body) {
                     return Err(Error::failed(CODED));
                 }
-                Ok((response.status.as_u16(), response.body))
+                let nonce = crate::dpop::asked_nonce(response.status, &response.headers);
+                Ok((response.status.as_u16(), response.body, nonce))
             }
             Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
                 received.untaken(earlier);

@@ -14,6 +14,10 @@ use rtk_secrets::policy::{RelayCertificate, UsePolicy};
 use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, SecretKind, SpaceId};
 use serde::{Deserialize, Serialize};
 
+/// As V3, with the key the token is bound to (its length in two bytes, then PKCS#8) before the
+/// value. A custodian that does not know this form cannot open it, so it never sends the token
+/// without its proof.
+const ENVELOPE_INFO_V4: &[u8] = b"ratatoskr.secret.envelope/v4";
 const ENVELOPE_INFO_V3: &[u8] = b"ratatoskr.secret.envelope/v3";
 const ENVELOPE_INFO: &[u8] = b"ratatoskr.secret.envelope/v1";
 const ENVELOPE_INFO_V2: &[u8] = b"ratatoskr.secret.envelope/v2";
@@ -151,16 +155,30 @@ fn seal_scoped(
     // Carry the source's conservative H inside the authenticated envelope. Receipt
     // or relay can lower it, never replace a creator's lower declaration with a
     // higher estimate. This buffer, including its value bytes, is always zeroizing.
-    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(20 + value.expose().len()));
+    let proof_key = value.proof_key().map(crate::dpop::ProofKey::expose);
+    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(
+        22 + proof_key.map_or(0, <[u8]>::len) + value.expose().len(),
+    ));
     // The space selects the revocation journal. Authenticate it before
     // accepting any assertion by the carrier about which feed to follow.
     let info = if let Some(space) = space {
         plain.extend_from_slice(space.as_bytes());
-        ENVELOPE_INFO_V3
+        if proof_key.is_some() {
+            ENVELOPE_INFO_V4
+        } else {
+            ENVELOPE_INFO_V3
+        }
+    } else if proof_key.is_some() {
+        return Err(Error::failed("a bound token is sealed for its space"));
     } else {
         ENVELOPE_INFO_V2
     };
     plain.extend_from_slice(&value.entropy().unwrap_or(0).to_be_bytes());
+    if let Some(key) = proof_key {
+        let length = u16::try_from(key.len()).map_err(|_| Error::failed("proof key length"))?;
+        plain.extend_from_slice(&length.to_be_bytes());
+        plain.extend_from_slice(key);
+    }
     plain.extend_from_slice(value.expose());
     Ok(SecretEnvelope {
         device: recipient.device,
@@ -213,12 +231,12 @@ pub(crate) fn open_scoped(
         ));
     }
     let aad = binding(policy, envelope.custodian_key, envelope.device)?;
-    for info in [ENVELOPE_INFO_V3, ENVELOPE_INFO_V2] {
+    for info in [ENVELOPE_INFO_V3, ENVELOPE_INFO_V4, ENVELOPE_INFO_V2] {
         let Ok(plain) = rtk_crypto::hpke_open(recipient.hpke(), info, &aad, &envelope.envelope)
         else {
             continue;
         };
-        let (space, plain) = if info == ENVELOPE_INFO_V3 {
+        let (space, plain) = if info != ENVELOPE_INFO_V2 {
             let (id, rest) = plain
                 .split_first_chunk::<16>()
                 .ok_or_else(|| Error::from(Outcome::DecryptFailed))?;
@@ -229,10 +247,23 @@ pub(crate) fn open_scoped(
         let (entropy, value) = plain
             .split_first_chunk::<4>()
             .ok_or_else(|| Error::new(Outcome::DecryptFailed, "invalid envelope metadata"))?;
+        let (proof_key, value) = if info == ENVELOPE_INFO_V4 {
+            let (key, value) = value
+                .split_first_chunk::<2>()
+                .and_then(|(length, rest)| {
+                    rest.split_at_checked(usize::from(u16::from_be_bytes(*length)))
+                })
+                .ok_or_else(|| Error::new(Outcome::DecryptFailed, "invalid envelope metadata"))?;
+            let key = zeroize::Zeroizing::new(key.to_vec());
+            (Some(crate::dpop::ProofKey::from_pkcs8(key)), value)
+        } else {
+            (None, value)
+        };
         return Ok((
             space,
             SecretValue::new(zeroize::Zeroizing::new(value.to_vec()))
-                .with_entropy(u32::from_be_bytes(*entropy)),
+                .with_entropy(u32::from_be_bytes(*entropy))
+                .with_proof_key(proof_key),
         ));
     }
     // Historical envelopes remain readable; without source evidence a new

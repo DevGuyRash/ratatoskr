@@ -18,6 +18,7 @@ use crate::protocol::{
 };
 use crate::state::PendingImport;
 use crate::value::SecretValue;
+use rtk_env::log::{Step, note};
 use rtk_proto::{
     CeremonyConfirmation, CustodianRecipient, IngestOrigin, IngestRequest, SecretPayload, Signed,
 };
@@ -95,12 +96,9 @@ pub fn version_id(handle: SecretHandleId, generation: rtk_types::Generation) -> 
     VersionId(id)
 }
 
-/// A redeemed credential, its lifetime in seconds and its scope, as the issuer states them.
-type Issued = (
-    Zeroizing<Vec<u8>>,
-    Option<u64>,
-    Option<crate::state::IssuerScope>,
-);
+/// A redeemed credential with the key it is bound to, if the issuer binds one, its lifetime in
+/// seconds and its scope, as the issuer states them.
+type Issued = (SecretValue, Option<u64>, Option<crate::state::IssuerScope>);
 
 /// The staging binding a pending import's value is sealed under, to this custodian only.
 pub(crate) fn staging(policy: &rtk_secrets::policy::UsePolicy) -> rtk_secrets::policy::UsePolicy {
@@ -457,7 +455,7 @@ impl Custodian {
         let issued = self
             .redeem_code(
                 &spec,
-                &policy.evidence,
+                &policy,
                 spec.ext_key,
                 spec.code.expose(),
                 spec.code_verifier.as_ref().map(SecretText::expose),
@@ -523,7 +521,7 @@ impl Custodian {
                     twin.request.clone(),
                     self.redeem_code(
                         spec,
-                        &PolicyBundle::decode(&twin.request.policy)?.policy.evidence,
+                        &PolicyBundle::decode(&twin.request.policy)?.policy,
                         crate::settle::companion_key(spec.ext_key)?,
                         twin.code.expose(),
                         twin.code_verifier.as_ref().map(SecretText::expose),
@@ -533,7 +531,7 @@ impl Custodian {
             }
             None => None,
         };
-        let entropy = crate::entropy::estimate_kind(&value, request.kind);
+        let entropy = crate::entropy::estimate_kind(value.expose(), request.kind);
         let exposure =
             vec!["the issuer and the custodian, and nothing on the agent's side".to_owned()];
         if let Some((_, (other, _, scope))) = &twin {
@@ -546,7 +544,9 @@ impl Custodian {
                 Ok(())
             })
             .await?;
-            if self.inner.keys.fingerprint(&value) == self.inner.keys.fingerprint(other) {
+            if self.inner.keys.fingerprint(value.expose())
+                == self.inner.keys.fingerprint(other.expose())
+            {
                 return Err(Outcome::TwinNotDistinct.into());
             }
             if !issuer_scope.as_ref().is_some_and(|s| {
@@ -561,7 +561,7 @@ impl Custodian {
                 creator.principal,
                 request,
                 targets.clone(),
-                SecretValue::new(value),
+                value,
                 Some(entropy),
                 true,
                 issuer_expires,
@@ -583,14 +583,14 @@ impl Custodian {
                         .policy
                         .generation,
                 );
-                let entropy = crate::entropy::estimate_kind(&twin_value, twin_request.kind);
+                let entropy = crate::entropy::estimate_kind(twin_value.expose(), twin_request.kind);
                 match self
                     .create_from(
                         creator,
                         creator.principal,
                         twin_request,
                         targets,
-                        SecretValue::new(twin_value),
+                        twin_value,
                         Some(entropy),
                         true,
                         twin_expiry.and_then(|s| {
@@ -672,11 +672,12 @@ impl Custodian {
         Ok(answer)
     }
 
-    /// One OAuth 2.0 authorization-code redemption (RFC 6749 §4.1.3) through rtk-net.
+    /// One OAuth 2.0 authorization-code redemption (RFC 6749 §4.1.3) through rtk-net, with a
+    /// proof key for the issuer to bind the token to (RFC 9449 §5) if every use can show one.
     async fn redeem_code(
         &self,
         spec: &ExchangeSpec,
-        evidence: &rtk_secrets::custody::CapabilityEvidence,
+        policy: &rtk_secrets::policy::UsePolicy,
         key: rtk_proto::ExtKey,
         code: &str,
         verifier: Option<&str>,
@@ -695,36 +696,64 @@ impl Custodian {
         if let Some(v) = verifier {
             form.push_str(&format!("&code_verifier={}", form_encode(v)));
         }
-        let mut request = rtk_net::HttpRequest::new(
-            http::Method::POST,
-            destination,
-            Zeroizing::new(form.into_bytes()),
-        );
-        request.headers.insert(
+        let form = Zeroizing::new(form.into_bytes());
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
-        request.headers.insert(
+        headers.insert(
             http::header::ACCEPT,
             http::HeaderValue::from_static("application/json"),
         );
         if spec.settlement_url.is_some() {
-            request.headers.insert(
+            headers.insert(
                 "idempotency-key",
                 http::HeaderValue::from_str(&crate::settle::external(&key))
                     .map_err(|_| Error::malformed("external key"))?,
             );
         }
-        let progress = rtk_net::SendProgress::default();
-        let response = match network
-            .send(request, rtk_net::Limits::default(), progress.clone())
-            .await
-        {
-            Ok(r) => r,
-            Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
-                return Err(Error::new(e.outcome(), crate::net::NOT_SENT));
+        let proof_key = crate::dpop::carried_by(policy, |adapter| {
+            let adapter = self.inner.adapters.get(adapter)?;
+            Some(adapter.manifest().placement)
+        })
+        .then(crate::dpop::ProofKey::generate)
+        .transpose()?;
+        let mut nonce = None;
+        let response = loop {
+            let mut request =
+                rtk_net::HttpRequest::new(http::Method::POST, destination.clone(), form.clone());
+            request.headers = headers.clone();
+            if let Some(key) = &proof_key {
+                crate::dpop::offer(
+                    &mut request.headers,
+                    key,
+                    &request.method,
+                    destination.url(),
+                    nonce.as_ref(),
+                    self.now(),
+                )?;
             }
-            Err(_) => return Err(Error::unknown("the issuer may have issued a credential")),
+            let progress = rtk_net::SendProgress::default();
+            let response = match network
+                .send(request, rtk_net::Limits::default(), progress.clone())
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
+                    return Err(Error::new(e.outcome(), crate::net::NOT_SENT));
+                }
+                Err(_) => return Err(Error::unknown("the issuer may have issued a credential")),
+            };
+            // An issuer that wants its nonce in the proof has not looked at the code (RFC 9449 §8).
+            if proof_key.is_some()
+                && nonce.is_none()
+                && let Some(asked) = crate::dpop::asked_nonce(response.status, &response.headers)
+            {
+                nonce = Some(asked);
+                continue;
+            }
+            break response;
         };
         if !response.status.is_success() {
             // Any other answer, such as a 500, does not say that nothing was issued (§17.3).
@@ -741,9 +770,11 @@ impl Custodian {
             .map_err(|_| Error::unknown("the issuer's credential cannot be read"))?;
         // A subject is needed for twin comparison, never for the custody floor.
         if token.scope.as_ref().is_some_and(|scope| {
-            self.inner
-                .designations
-                .unsigned_minting_scope(&issuer, scope.as_str(), evidence)
+            self.inner.designations.unsigned_minting_scope(
+                &issuer,
+                scope.as_str(),
+                &policy.evidence,
+            )
         }) {
             return Err(Error::unknown(
                 "issuer reported minting authority outside the signed floor",
@@ -756,8 +787,24 @@ impl Custodian {
                 token.subject.as_ref().map(|s| s.as_str()),
             )
         });
+        let bound = token
+            .token_type
+            .as_ref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("DPoP"));
+        if bound && proof_key.is_none() {
+            return Err(Error::unknown(
+                "the issuer bound its credential to a key nobody offered",
+            ));
+        }
+        note!(
+            Info,
+            Step::Custodian,
+            "an issuer redeemed an authorization code",
+            sender_constrained = bound
+        );
         Ok((
-            Zeroizing::new(token.value.as_bytes().to_vec()),
+            SecretValue::new(Zeroizing::new(token.value.as_bytes().to_vec()))
+                .with_proof_key(proof_key.filter(|_| bound)),
             token.expires_in,
             scope,
         ))
