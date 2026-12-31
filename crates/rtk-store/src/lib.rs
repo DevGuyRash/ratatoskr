@@ -774,5 +774,5 @@ pub(crate) fn i64_u64(value: i64, field: &'static str) -> StoreResult<u64> {
 mod apply;
 pub use apply::{
     ApplyFuture, ApplyTxn, JournalApplier, JournalKind, commit_authority_event,
-    commit_evidence_event, commit_journal_first, device_key_id, replay_journal,
+    commit_evidence_event, commit_journal_first, device_key_id, replay_journal, replay_page,
 };

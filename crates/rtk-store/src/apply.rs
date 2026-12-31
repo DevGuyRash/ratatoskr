@@ -231,6 +231,9 @@ pub trait JournalApplier: PrimaryStore {
     }
 }
 
+/// How many journal entries one page of a replay has.
+const PAGE: usize = 128;
+
 /// Replays a bounded page at a time, checking the primary's recorded predecessor hash and the
 /// actual journal head. The transaction is rolled back if any suffix is missing or corrupt.
 pub(crate) async fn apply_to_head<T, J, F>(
@@ -260,7 +263,7 @@ where
         let entries = match &mut staged {
             Some(suffix) => suffix.next().await?,
             None => {
-                tx.journal_io(journal.read_from(head.scope, start.position + 1, 128))
+                tx.journal_io(journal.read_from(head.scope, start.position + 1, PAGE))
                     .await??
             }
         };
@@ -309,6 +312,41 @@ where
     let head = tx.journal_io(journal.head(scope)).await??;
     apply_to_head(&mut tx, journal, head, apply).await?;
     tx.commit().await
+}
+
+/// Replay the next page of `scope` and commit it: whether the primary has reached the journal's
+/// head. Somebody whose time is short keeps what each page brought. The primary was behind before
+/// and only is less so now; [`replay_journal`] is for whoever must not see a part.
+pub async fn replay_page<P, J, F>(
+    primary: &P,
+    journal: &J,
+    kind: JournalKind,
+    scope: Scope,
+    apply: &F,
+) -> StoreResult<bool>
+where
+    P: JournalApplier,
+    J: JournalStore,
+    F: for<'a> Fn(&'a mut P::ApplyTxn, &'a JournalEntry) -> ApplyFuture<'a> + Sync,
+{
+    let mut tx = primary.begin_apply(kind, scope, None).await?;
+    tx.release_writer().await?;
+    let head = tx.journal_io(journal.head(scope)).await??;
+    let end = tx.head().position.saturating_add(PAGE as u64);
+    let last = end >= head.position;
+    let through = if last {
+        head
+    } else {
+        tx.journal_io(journal.read_from(scope, end, 1))
+            .await??
+            .first()
+            .filter(|entry| entry.position() == end)
+            .ok_or_else(|| StoreError::Invalid("journal suffix missing".into()))?
+            .head()
+    };
+    apply_to_head(&mut tx, journal, through, apply).await?;
+    tx.commit().await?;
+    Ok(last)
 }
 
 /// Validate recorded primary state (read-only) under the fence, append durably, then apply the domain

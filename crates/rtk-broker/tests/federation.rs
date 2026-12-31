@@ -50,6 +50,7 @@ on_both! {
     the_dialer_retries_when_the_peer_withholds_hello => dial_hello_deadline;
     a_peer_upgrade_timeout_releases_its_socket_and_admission => peer_upgrade_deadline;
     a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
+    the_end_of_a_replaced_link_ends_no_question_on_the_new_one => question_after_replacement;
     a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
     a_member_homed_at_a_peer_reads_a_principals_journal_at_the_spaces_sequencer => member_journal_reads;
@@ -3905,6 +3906,60 @@ async fn unanswered_question(env: Env) {
         "the asker stopped waiting with the link, after {waited:?}"
     );
     a.stop().await;
+}
+
+/// A peer that links again replaces its old link. The old one ends later, and a question that was
+/// asked over the new one meanwhile is still answered.
+async fn question_after_replacement(env: Env) {
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let org = Org::new(false);
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [org.id].into(),
+        kt: peer_kt([org.id]),
+        handle_domains: ["f.example".to_owned()].into(),
+    };
+    let options = Start {
+        trust: Some(vec![env.org.anchor.clone(), org.anchor.clone()]),
+        ..Start::default()
+    };
+    let broker = site.start(&env, vec![pin], options).await;
+    let old = FakePeer::connect(&site, &ca, &cert, key.clone(), None).await;
+    wait_peered(&broker, old.id).await;
+    let mut new = FakePeer::connect(&site, &ca, &cert, key, None).await;
+    wait_peered(&broker, new.id).await;
+    let https = Https::new(broker.addr, &env.ca);
+    let asked = tokio::spawn(async move {
+        let name = rtk_kt::LookupIdentifier::Handle("eve@f.example".into());
+        let body = rtk_codec::to_vec(&name).unwrap();
+        https.request("POST", "/v1/kt/lookup", body, &[]).await
+    });
+    let id = loop {
+        match new
+            .recv(WAIT)
+            .await
+            .expect("the new link gets the question")
+        {
+            PeerMessage::Lookup { id, .. } => break id,
+            _ => continue,
+        }
+    };
+    drop(old);
+    // Long enough for the broker to see that socket close.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!asked.is_finished(), "the question outlives the old link");
+    new.send(&PeerMessage::Found { id, response: None }).await;
+    // An answer was taken: a link that ends gives 503 instead.
+    let reply = tokio::time::timeout(WAIT, asked).await.unwrap().unwrap();
+    assert_eq!(reply.status, 404);
+    drop(new);
+    broker.stop().await;
 }
 
 /// No revocation is lost on a link that stays up (§18.6): with the link backed up by a peer that

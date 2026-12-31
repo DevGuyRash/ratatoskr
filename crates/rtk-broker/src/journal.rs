@@ -920,16 +920,24 @@ where
     }
 
     /// Called only by the gate owner. Apply every authority entry past the
-    /// primary's applied position (§19). Failure or cancellation leaves it blocked.
+    /// primary's applied position (§19). Failure or cancellation leaves it blocked, and the next
+    /// owner goes on behind the last page that this one applied.
     async fn replay_authority(&self, scope: Scope) -> BrokerResult<()> {
-        let replayed = replay_journal(
-            &self.primary,
-            &self.authority,
-            JournalKind::Authority,
-            scope,
-            &apply_authority::<P::ApplyTxn>,
-        )
-        .await;
+        let replayed = loop {
+            let page = rtk_store::replay_page(
+                &self.primary,
+                &self.authority,
+                JournalKind::Authority,
+                scope,
+                &apply_authority::<P::ApplyTxn>,
+            )
+            .await;
+            match page {
+                Ok(false) => {}
+                Ok(true) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
         if replayed.is_ok() {
             self.repairs().complete(scope);
             Ok(())
@@ -1987,7 +1995,8 @@ where
     }
     use futures::StreamExt;
     use std::time::Duration;
-    // Keep a slow scope from occupying the only worker. Bound concurrency too:
+    // A slow scope gives its worker up after its time and keeps what it applied until then, so it
+    // gets there in the end and the others get their turn meanwhile. Bound concurrency too:
     // replay must leave primary connections available for ordinary traffic.
     let next = if page.len() == PAGE {
         page.last().map(|row| row.0)
