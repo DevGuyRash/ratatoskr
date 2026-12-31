@@ -734,7 +734,7 @@ enum Command {
     #[cfg(all(any(unix, windows), feature = "broker"))]
     Server {
         #[command(subcommand)]
-        step: server::Step,
+        step: Box<server::Step>,
     },
     /// Render and explicitly confirm a decision, or a reveal, on an independently enrolled device.
     #[cfg(any(unix, windows))]
@@ -1375,7 +1375,7 @@ fn execute(cli: Cli) -> Result<()> {
     rtk_crypto::log::init(program, state);
     match cli.command {
         #[cfg(all(any(unix, windows), feature = "broker"))]
-        Command::Server { step } => runtime()?.block_on(server::run(step)),
+        Command::Server { step } => runtime()?.block_on(server::run(*step)),
         #[cfg(any(unix, windows))]
         Command::AgentKeeper => rtkd_core::agent::keeper::run(),
         #[cfg(any(
