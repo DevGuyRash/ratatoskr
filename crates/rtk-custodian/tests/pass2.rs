@@ -233,6 +233,56 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
     );
     done(&gate.call(retry).await);
     assert_eq!(fake.seen().len(), 1);
+    // §7.11 ORP (b): what changes who may do what is signed only on a person's word about exactly
+    // that request, whatever an SDK adds to one attempt of it.
+    let mut open = request.clone();
+    open.method = "PUT".into();
+    open.path = "/examplebucket?policy".into();
+    open.headers
+        .insert("amz-sdk-request".into(), "attempt=1".into());
+    open.body = b"{}".to_vec();
+    let mut again = open.clone();
+    again
+        .headers
+        .insert("amz-sdk-request".into(), "attempt=2".into());
+    let mut wider = open.clone();
+    wider.body = b"{\"Statement\":[]}".to_vec();
+    let asked = |request: &rtk_custodian::adapter::aws::Request| {
+        let change = rtk_custodian::adapter::aws::change(request)
+            .unwrap()
+            .expect("a policy says who may do what");
+        assert_eq!(change.operation, "PutBucketPolicy");
+        change.digest().unwrap()
+    };
+    assert_eq!(asked(&open), asked(&again));
+    let mut acl = request.clone();
+    acl.method = "PUT".into();
+    acl.headers.insert("x-amz-acl".into(), "public-read".into());
+    assert!(
+        rtk_custodian::adapter::aws::change(&acl).unwrap().is_some(),
+        "an upload that everybody may read"
+    );
+    assert_eq!(rtk_custodian::adapter::aws::change(&request).unwrap(), None);
+    let body = rtk_codec::to_vec(&open).unwrap();
+    let args = content_params(
+        &body,
+        &[("region", text("us-east-1")), ("service", text("s3"))],
+    );
+    for confirmed in [None, Some(asked(&wider))] {
+        let mut call = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &args,
+            effect(),
+            Some(&body),
+            env.now(),
+        );
+        call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
+        call.facts.confirmed = confirmed;
+        assert_eq!(refusal(&gate.call(call).await), Outcome::CeremonyRequired);
+    }
+    assert_eq!(fake.seen().len(), 1, "nothing was sent");
     let mut token = request.clone();
     token.path = "/examplebucket?session".into();
     assert!(rtk_custodian::adapter::aws::operation(&token).is_err());

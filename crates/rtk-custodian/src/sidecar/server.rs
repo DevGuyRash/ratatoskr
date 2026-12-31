@@ -44,6 +44,9 @@ pub struct PendingUse {
     pub content_digest: Option<[u8; 32]>,
     /// Journal binding across runs. Only the designated credential slot is run-specific.
     pub approval_digest: Option<[u8; 32]>,
+    /// Set where a person has to confirm this very request: the one part of a request that leaves
+    /// custody, because somebody has to read it.
+    pub change: Option<crate::protocol::AuthorityChange>,
     /// A typed use's parameters, as the confined tool asked (§7.11 `secret.use{handle, use,
     /// parameters}`); `None` for an intercepted request, whose parameters are the gate's.
     pub parameters: Option<crate::adapter::ParamMap>,
@@ -1079,7 +1082,20 @@ async fn request_use(
         session.require_unpriced().await?;
     }
     let content_digest = rtk_crypto::sha256(&content);
-    let approval_digest = if resigned {
+    let change = if resigned {
+        authority_change(&content)?
+    } else {
+        None
+    };
+    // A Tier L value is compared with no request, so nothing of one may be shown.
+    if change.is_some() && session.tier_l {
+        return Err(Error::denied(
+            "a change of who may do what with a guessable value",
+        ));
+    }
+    let approval_digest = if let Some(change) = &change {
+        change.digest()?
+    } else if resigned {
         content_digest
     } else {
         let slot = if credential_required {
@@ -1106,6 +1122,7 @@ async fn request_use(
             content: Some(content.clone()),
             content_digest: Some(content_digest),
             approval_digest: Some(approval_digest),
+            change,
             parameters: None,
             credential_required,
             authorize,
@@ -1358,6 +1375,7 @@ async fn typed_use(
             content: content.clone(),
             content_digest,
             approval_digest: content_digest,
+            change: None,
             parameters: Some(parameters),
             credential_required: true,
             authorize,
@@ -1474,6 +1492,14 @@ fn adapter_request(request: &HttpUse) -> Result<Vec<u8>> {
         headers,
         body: request.body.clone(),
     })?)
+}
+#[cfg(feature = "adapter-aws")]
+fn authority_change(content: &[u8]) -> Result<Option<crate::protocol::AuthorityChange>> {
+    crate::adapter::aws::change(&rtk_codec::from_slice(content)?)
+}
+#[cfg(not(feature = "adapter-aws"))]
+fn authority_change(_: &[u8]) -> Result<Option<crate::protocol::AuthorityChange>> {
+    Ok(None)
 }
 #[cfg(not(feature = "adapter-aws"))]
 fn adapter_request(_: &HttpUse) -> Result<Vec<u8>> {

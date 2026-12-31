@@ -2936,6 +2936,7 @@ async fn a_replaced_value_refused_for_the_propagation_bound_is_probe_evidenced()
                 creator: principal,
                 client_id,
                 propagation: Some(bound),
+                tell: None,
             },
         )
         .await
@@ -3030,6 +3031,99 @@ async fn af5_without_an_acceptance_inventory_reports_everything_listed() {
     world.custodian.monitor_authority().await.unwrap();
     assert_eq!(detections(&world.custodian, policy.handle).await, vec![2]);
     assert!(possibly_live(&world.custodian, policy.handle).await);
+}
+
+/// §7.11 R-IND′: the issuer tells the creator's custodian that a replaced value is revoked, and every
+/// custodian that held a copy shows it on that custodian's signed word, and on nobody else's.
+#[tokio::test]
+async fn the_issuers_confirmation_reaches_a_custodian_that_held_a_copy() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let world = World::start(true).await;
+    let (first, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    let mut second = first.clone();
+    second.generation = Generation(2);
+    let value = bearer();
+    import(
+        &world.custodian,
+        &world.creator,
+        &second,
+        &value,
+        world.env.now(),
+    )
+    .await;
+    let makers = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::Device,
+    );
+    let another_key = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::Device,
+    );
+    let said = |handle, by| rtk_custodian::UseLedgerEntry {
+        receipt: None,
+        readers: Default::default(),
+        scope: Some(rtk_custodian::LedgerScope {
+            space: rtk_types::SpaceId::from_bytes(random16()),
+            principal: by,
+            generation: first.generation,
+            grantee: None,
+            grant_digest: None,
+        }),
+        seq: 0,
+        handle,
+        use_class: None,
+        event: rtk_custodian::LedgerEvent::IssuerConfirmed,
+        use_name: String::new(),
+        destination: String::new(),
+        stamp: None,
+        at: world.env.now(),
+        outcome: None,
+        reveal_equivalent: false,
+        echo_detected: false,
+        attempt: None,
+        on_behalf_of: None,
+    };
+    let tell = async |entry: rtk_custodian::UseLedgerEntry, key| {
+        let entry = Box::new(rtk_proto::Signed::sign(entry, &makers).unwrap());
+        rtk_custodian::serve::answer_gate(
+            &world.custodian,
+            GateCall::IssuerConfirmed { entry, key },
+        )
+        .await
+    };
+    let shown = async || {
+        let held = world.custodian.explain(first.handle).await.unwrap();
+        let labels = held.handle.labels();
+        labels
+            .iter()
+            .any(|label| label == rtk_secrets::labels::ISSUER_CONFIRMED)
+    };
+    let key = makers.verifying_key();
+    let another = rtk_types::SecretHandleId::from_bytes(random16());
+    let creator = world.creator.principal;
+    for (entry, key, refusal) in [
+        (
+            said(first.handle, creator),
+            another_key.verifying_key(),
+            Outcome::SignatureInvalid,
+        ),
+        (said(first.handle, principal(7)), key, Outcome::NotFound),
+        (said(another, creator), key, Outcome::NotFound),
+    ] {
+        let answer = tell(entry, key).await;
+        assert!(
+            matches!(&answer, GateAnswer::Refused(outcome) if *outcome == refusal),
+            "{answer:?}"
+        );
+        assert!(!shown().await);
+    }
+    for _ in 0..2 {
+        let answer = tell(said(first.handle, creator), key).await;
+        assert!(matches!(answer, GateAnswer::Done), "{answer:?}");
+        assert!(shown().await);
+    }
 }
 
 /// SEC-7.11-ORP-AF with SEC-7.11-ROTATE: a rotation launders no authority. A newer generation
@@ -3795,11 +3889,25 @@ async fn an_exchange_nobody_knows_the_end_of_is_closed_at_its_issuer() {
         custodian.attempt_report(principal, refused).await.unwrap(),
         AttemptReport::Refused(Outcome::PolicyDenied)
     );
+    // A token whose issuer names no expiry is taken from its creator's own exchange, and whoever is
+    // shown it reads how long it lives (§7.11 AF5).
+    let lasts = |answer: &IngestAnswer| match answer {
+        IngestAnswer::Sealed { payload, .. } => payload
+            .handle
+            .labels()
+            .iter()
+            .any(|label| label == rtk_custodian::lifecycle::LIVES_UNTIL_REVOKED),
+        refused => panic!("{refused:?}"),
+    };
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    *token.lock().unwrap() = (200, json!({"access_token": value}));
+    assert!(lasts(&exchange(ExtKey(random32()), None).await));
     let issued = ExtKey(random32());
     let value = data_encoding::HEXLOWER.encode(&random32());
     *token.lock().unwrap() = (200, json!({"access_token": value, "expires_in": 3600}));
     let answer = exchange(issued, Some(close_url.clone())).await;
     assert!(matches!(answer, IngestAnswer::Sealed { .. }), "{answer:?}");
+    assert!(!lasts(&answer));
     let redeemed = calls("/token");
     let IngestAnswer::Sealed { payload, .. } = &answer else {
         unreachable!()

@@ -243,6 +243,7 @@ impl Custodian {
         handle: rtk_types::SecretHandleId,
         generation: rtk_types::Generation,
         client_id: Option<&str>,
+        tell: Option<Box<(rtk_types::SpaceId, rtk_secrets::policy::UsePolicy)>>,
     ) -> Result<()> {
         use rtk_secrets::registry::DeathEvidence;
         let version = crate::ingest::version_id(handle, generation);
@@ -281,9 +282,89 @@ impl Custodian {
             })
             .await?;
         match self.close_exchange(principal, key, &url, client_id).await? {
-            ExchangeEnd::Revoked => Ok(()),
-            _ => Err(Error::from(Outcome::TargetUnavailable)),
+            ExchangeEnd::Revoked => {}
+            _ => return Err(Error::from(Outcome::TargetUnavailable)),
         }
+        let Some((space, policy)) = tell
+            .map(|tell| *tell)
+            .filter(|(_, policy)| policy.handle == handle && policy.creator == principal)
+        else {
+            return Ok(());
+        };
+        let entry = crate::UseLedgerEntry {
+            receipt: None,
+            readers: crate::state::ledger_readers(&policy),
+            scope: Some(crate::LedgerScope {
+                space,
+                principal,
+                generation,
+                grantee: None,
+                grant_digest: None,
+            }),
+            seq: 0,
+            handle,
+            use_class: None,
+            event: crate::LedgerEvent::IssuerConfirmed,
+            use_name: String::new(),
+            destination: String::new(),
+            stamp: None,
+            at: self.now(),
+            outcome: None,
+            reveal_equivalent: false,
+            echo_detected: false,
+            attempt: None,
+            on_behalf_of: None,
+        };
+        self.transact(|txn, durable| {
+            let told = durable.state.ledger.values().any(|signed| {
+                let held = &signed.statement;
+                held.event == entry.event
+                    && held.handle == entry.handle
+                    && held.scope == entry.scope
+                    && held.readers == entry.readers
+            });
+            if !told {
+                let signed = txn.record(&self.inner.keys, entry.clone())?;
+                txn.put_unposted(signed.statement.seq, principal);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// The issuer confirmed to the creator's custodian that a value held here is revoked. The
+    /// endpoint read that custodian's key from KT; its creator alone can say so.
+    pub(crate) async fn issuer_confirmed(
+        &self,
+        entry: &rtk_proto::Signed<crate::UseLedgerEntry>,
+        key: &rtk_crypto::VerifyingKey,
+    ) -> Result<()> {
+        let said = entry
+            .verify(key)
+            .map_err(|_| Error::new(Outcome::SignatureInvalid, "issuer confirmation"))?;
+        let scope = said
+            .scope
+            .filter(|_| said.event == crate::LedgerEvent::IssuerConfirmed)
+            .ok_or_else(|| Error::malformed("issuer confirmation"))?;
+        let version = crate::ingest::version_id(said.handle, scope.generation);
+        self.transact(|txn, _| {
+            let registry = txn.registry_mut();
+            if !registry
+                .version(version)
+                .is_some_and(|held| held.slot == said.handle && held.principal == scope.principal)
+            {
+                return Err(Outcome::NotFound.into());
+            }
+            registry.record_death(
+                version,
+                rtk_secrets::registry::DeathEvidence::IssuerConfirmed {
+                    authenticated: true,
+                },
+                self.now(),
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Have the issuer close `ext_key` at `settlement_url` (docs/operations.md, "When an exchange

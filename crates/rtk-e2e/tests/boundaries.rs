@@ -1674,6 +1674,8 @@ async fn adapter_mount(backend: common::Backend) {
     let (handle, proposal) = fixture
         .import_value(&value, |metadata| {
             metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["budget"]["uses"] = 4.into();
+            metadata["policy"]["budget"]["slices"][0]["size"] = 4.into();
             metadata["policy"]["bound_uses"] = serde_json::json!([{
                 "adapter": "aws-sigv4",
                 "operation": "request",
@@ -1776,7 +1778,61 @@ async fn adapter_mount(backend: common::Backend) {
     );
     assert_eq!(fixture.api.authorized() + fixture.api.refused(), 2);
     secret::scan_endpoint(&scanner, endpoint_pid);
+    let space = fixture.up.solo.space;
+    fixture.grant_own_rights(space, &["approval:sign"]).await;
+    changes_authority_once(&fixture, &mount, &origin).await;
     fixture.stop().await;
+}
+
+/// §7.11 ORP (b): a bucket policy says who may do what, so each request that sets one waits for a
+/// person, who reads it on another device first.
+#[cfg(target_os = "linux")]
+async fn changes_authority_once(fixture: &secret::Fixture, mount: &str, origin: &str) {
+    let space = fixture.up.solo.space;
+    let tool = "curl --fail --silent --show-error -X PUT -H 'Content-Type: application/json' -d '{\"Statement\":\"everybody reads\"}' \"$1/examplebucket?policy=\"";
+    let arguments = [
+        "run", "--secret", mount, "--", "/usr/bin/sh", "-c", tool, "tool", origin,
+    ];
+    let page = rtk_api::dto::PageRequest {
+        space: Some(space),
+        cursor: None,
+        limit: 16,
+    };
+    let person = async {
+        let until = std::time::Instant::now() + support::WAIT;
+        let ask = loop {
+            let asks = completed(fixture.daemon.call::<ops::ApprovalList>(&page).await).items;
+            if let [ask] = &asks[..] {
+                break ask.message;
+            }
+            assert!(std::time::Instant::now() < until, "the person is asked");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert_eq!(fixture.api.authorized(), 2, "nothing is sent before a yes");
+        let ask = rtk_api::dto::MessageRequest { message: ask };
+        let proposed = completed(fixture.daemon.call::<ops::ApprovalPropose>(&ask).await);
+        let (shown, answer) = fixture.decide(&proposed.proposal.decode().unwrap()).await;
+        for told in [
+            "Operation: PutBucketPolicy",
+            "Request: PUT /examplebucket?policy=",
+            "everybody reads",
+            origin,
+        ] {
+            assert!(shown.contains(told), "{told} in {shown}");
+        }
+        fixture.daemon.call::<ops::Confirm>(&answer).await
+    };
+    let (response, answer) = tokio::join!(fixture.daemon.cli(&arguments, None), person);
+    assert_eq!(
+        response.1["reply"]["result"]["exit"], 0,
+        "{} after {answer:?}",
+        response.1
+    );
+    assert_eq!(fixture.api.authorized(), 3, "the confirmed request ran once");
+    // The same request again is another one: that yes is spent, and nobody says yes to this.
+    let response = fixture.daemon.cli(&arguments, None).await.1;
+    assert_eq!(response["reply"]["outcome"], "timed-out", "{response}");
+    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 3);
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4877,7 +4933,13 @@ impl Token {
             "env:PIN",
         ]);
         let on = ["--token-label", "card", "--login"];
-        tool(&[&on[..], &["--init-pin", "--so-pin", "env:PIN", "--pin", "env:PIN"]].concat());
+        tool(
+            &[
+                &on[..],
+                &["--init-pin", "--so-pin", "env:PIN", "--pin", "env:PIN"],
+            ]
+            .concat(),
+        );
         tool(
             &[
                 &on[..],
@@ -4903,9 +4965,8 @@ impl Token {
             public_key: ssh_key::PublicKey::from(ssh_key::public::KeyData::Ecdsa(point))
                 .to_openssh()
                 .unwrap(),
-            digest: data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(
-                &std::fs::read(Self::MODULE).unwrap(),
-            )),
+            digest: data_encoding::HEXLOWER
+                .encode(&rtk_crypto::sha256(&std::fs::read(Self::MODULE).unwrap())),
         })
     }
 }
@@ -4919,7 +4980,10 @@ impl Token {
 async fn a_held_pin_lets_a_card_sign() {
     let mut random = [0; 8];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
-    let digits: String = random.iter().map(|byte| char::from(b'0' + byte % 10)).collect();
+    let digits: String = random
+        .iter()
+        .map(|byte| char::from(b'0' + byte % 10))
+        .collect();
     let mut other = digits.clone().into_bytes();
     other[0] = b'0' + (other[0] - b'0' + 1) % 10;
     let canary = Canary::generate(&mut rand_core::OsRng);
@@ -6644,7 +6708,9 @@ async fn replacement_evidence_survives_restart() {
     }
     let labels = read(&fixture).await;
     assert!(
-        labels.contains("unevidenced live values 1") && !labels.contains("claimed revoked"),
+        labels.contains("unevidenced live values 1")
+            && labels.contains("revoked, confirmed by its issuer")
+            && !labels.contains("claimed revoked"),
         "{labels}"
     );
     fixture.stop().await;

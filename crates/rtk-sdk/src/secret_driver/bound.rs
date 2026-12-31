@@ -93,6 +93,7 @@ pub fn signed_call(
             revoked: [state.revoked, revoked].concat(),
             revocation_as_of: state.revocation_as_of,
             grant,
+            confirmed: None,
         },
         content: content.map(Into::into),
         register: None,

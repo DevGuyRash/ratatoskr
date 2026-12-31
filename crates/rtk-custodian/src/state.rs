@@ -536,6 +536,9 @@ pub enum LedgerEvent {
     Rotation,
     /// Revocation.
     Revocation,
+    /// The issuer itself confirmed that the value of this generation is revoked there. The creator's
+    /// custodian says so, and so does every custodian that held a copy, once it was told.
+    IssuerConfirmed,
     /// Burn: the envelope was deleted.
     Burn,
     /// The value or one of its common encodings was in a confined tool's output and was

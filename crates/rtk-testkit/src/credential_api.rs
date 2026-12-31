@@ -78,6 +78,7 @@ impl CredentialApi {
             .route("/resource/named", get(named))
             .route("/resource/reflect", get(reflect))
             .route("/examplebucket/{key}", get(s3_object))
+            .route("/examplebucket", put(s3_object))
             .route("/v1/orders", post(create_order))
             .route("/v1/orders/{order}", get(get_order))
             .route("/v1/enabled", put(set_enabled))

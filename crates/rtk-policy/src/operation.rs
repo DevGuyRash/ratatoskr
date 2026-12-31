@@ -378,6 +378,15 @@ const CORE_SPECS: &[CoreSpec] = &[
         approval: true,
         ceremony: true,
     },
+    // §7.11 ORP (b): one request, made with a secret, that changes who may do what.
+    CoreSpec {
+        op: "secret:change-approval",
+        rights: &["secret:use"],
+        class: OpClass::Act,
+        effect: EffectClass::E3,
+        approval: true,
+        ceremony: true,
+    },
     CoreSpec {
         op: "declassify",
         rights: &["declassify"],

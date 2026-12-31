@@ -686,6 +686,7 @@ pub fn gate_facts(now: Timestamp) -> GateFacts {
         revoked: vec![],
         revocation_as_of: now,
         grant: None,
+        confirmed: None,
     }
 }
 

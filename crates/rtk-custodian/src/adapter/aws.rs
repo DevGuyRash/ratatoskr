@@ -1,13 +1,15 @@
 //! AWS SigV4 re-signing (DEC-E1-AWS-TAXONOMY). Routing comes from the pinned published
 //! S3 service model in `adapters/aws-s3-model.json`. Unsupported protocols, ambiguous routes
-//! and credential-issuing operations are refused before opening a connection. Other modeled
-//! requests are MRA-4 and always need an E3 journal record. No signing result is returned.
+//! and credential-issuing operations are refused before opening a connection. A request that
+//! changes who may do what ([`change`]) is signed only after a person confirmed that very request.
+//! Other modeled requests are MRA-4 and always need an E3 journal record. No signing result is returned.
 //!
 //! The imported value is three newline-separated fields: access-key ID, secret-access key,
 //! and optional session token. These fields are parsed only here, never in configuration or
 //! the endpoint. The tool submits [`Request`] with a content digest bound into its passport.
 use super::schema::{AdapterManifest, aws_sigv4, fixed_error, outside};
 use super::{BoundAdapter, Finish, HttpPlan, Plan, PlanInput, Projection, StepResult};
+use crate::protocol::AuthorityChange;
 use crate::value::SecretValue;
 use crate::{Error, Result};
 use http::{HeaderName, HeaderValue, Method};
@@ -38,6 +40,7 @@ pub struct AwsPlan {
     service: String,
     at: Timestamp,
     origin: String,
+    pub(crate) change: Option<AuthorityChange>,
 }
 
 #[derive(Deserialize)]
@@ -63,7 +66,7 @@ fn model() -> Result<&'static Model> {
 }
 
 /// Map one request to the published model, without relying on the caller's operation name.
-/// Credential-issuing and permission-minting routes have no issuance protocol in this build.
+/// Credential-issuing routes have no issuance protocol in this build.
 pub fn operation(request: &Request) -> Result<String> {
     if request.path.len() > 8192 || request.headers.len() > 64 || request.body.len() > 524288 {
         return Err(outside());
@@ -145,19 +148,49 @@ pub fn operation(request: &Request) -> Result<String> {
     if candidates.get(1).is_some_and(|(other, _)| other == score) {
         return Err(outside());
     }
-    if model.credential_issuing.contains(*name)
-        || (name.starts_with("Put") || name.starts_with("Delete"))
-            && (name.contains("Policy") || name.contains("Acl") || name.contains("PublicAccess"))
-        || request
-            .headers
-            .keys()
-            .any(|name| name.starts_with("x-amz-grant-") || name == "x-amz-acl")
-    {
+    if model.credential_issuing.contains(*name) {
         return Err(Error::denied(
-            "AWS authority operation has no issuance-bound protocol",
+            "AWS credential operation has no issuance-bound protocol",
         ));
     }
     Ok((*name).clone())
+}
+
+/// What an SDK adds to each attempt of one request. It decides nothing about the request.
+const PER_ATTEMPT: [&str; 3] = [
+    "amz-sdk-invocation-id",
+    "amz-sdk-request",
+    "x-amzn-trace-id",
+];
+
+/// What a person has to confirm before `request` is signed, if it changes who may do what.
+pub fn change(request: &Request) -> Result<Option<AuthorityChange>> {
+    let operation = operation(request)?;
+    let changes = (operation.starts_with("Put") || operation.starts_with("Delete"))
+        && ["Policy", "Acl", "PublicAccess", "OwnershipControls", "Abac"]
+            .iter()
+            .any(|what| operation.contains(what))
+        || request
+            .headers
+            .keys()
+            .any(|name| name.starts_with("x-amz-grant-") || name == "x-amz-acl");
+    if !changes {
+        return Ok(None);
+    }
+    let unreadable = || Error::denied("a change of who may do what that nobody can be shown");
+    let mut headers = request.headers.clone();
+    headers.retain(|name, _| !PER_ATTEMPT.contains(&name.as_str()));
+    let change = AuthorityChange {
+        operation,
+        method: request.method.clone(),
+        path: request.path.clone(),
+        headers,
+        body: String::from_utf8(request.body.clone()).map_err(|_| unreadable())?,
+    };
+    if rtk_codec::to_vec(&change)?.len() > AuthorityChange::MAX {
+        return Err(unreadable());
+    }
+    Ok(Some(change))
 }
 
 fn path_matches(template: &str, path: &str) -> bool {
@@ -233,7 +266,7 @@ impl BoundAdapter for Adapter {
             },
         )
         .map_err(|_| outside())?;
-        operation(&request)?;
+        let change = change(&request)?;
         let Destination::Origin { origin, .. } = &input.clause.destination else {
             return Err(outside());
         };
@@ -278,6 +311,7 @@ impl BoundAdapter for Adapter {
             service: p.service.as_str().to_owned(),
             at: input.now,
             origin: origin.clone(),
+            change,
         }))
     }
     fn finish(&self, input: &PlanInput<'_>, result: StepResult<'_>) -> Result<Finish> {

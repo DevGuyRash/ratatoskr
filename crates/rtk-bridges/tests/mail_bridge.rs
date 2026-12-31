@@ -148,6 +148,7 @@ impl BoundUseAuthorizer for Authorizer {
                 revoked: vec![],
                 revocation_as_of: Timestamp::from_millis(1000),
                 grant: None,
+                confirmed: None,
             },
             content: Some(request.encode().unwrap().into()),
             register: None,

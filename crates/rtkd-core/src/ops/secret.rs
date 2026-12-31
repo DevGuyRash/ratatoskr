@@ -138,6 +138,7 @@ pub(super) async fn dispatch(
                     propagation: input
                         .propagation_seconds
                         .map(rtk_types::DurationMs::from_secs),
+                    tell: Some(Box::new((record.space, record.policy.clone()))),
                 })
                 .await?
             {
@@ -1288,11 +1289,14 @@ async fn plan_record(
             )
         })?;
         policy.acknowledgments.recovery = Some(
-            recovery_shown(custodian, policy.handle, previous.policy.generation, principal)
-                .await?
-                .ok_or_else(|| {
-                    Error::refused(Outcome::NotFound, "replacement recovery disclosure")
-                })?,
+            recovery_shown(
+                custodian,
+                policy.handle,
+                previous.policy.generation,
+                principal,
+            )
+            .await?
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "replacement recovery disclosure"))?,
         );
     }
     if *carry {
@@ -2760,10 +2764,12 @@ pub fn render_activation(
             }
         }
     }
-    let companion = created.as_ref().and_then(|created| match &created.creation {
-        creation::Creation::Exchange(target) => target.companion.as_deref(),
-        _ => None,
-    });
+    let companion = created
+        .as_ref()
+        .and_then(|created| match &created.creation {
+            creation::Creation::Exchange(target) => target.companion.as_deref(),
+            _ => None,
+        });
     for replacing in std::iter::once(&policy).chain(companion) {
         if !replacing.acknowledgments.accept_unevidenced_recovery {
             continue;
@@ -4017,6 +4023,7 @@ async fn confirm_reveal(
                 .concat(),
                 revocation_as_of: state.revocation_as_of,
                 grant: None,
+                confirmed: None,
             },
             grants: granted,
             confirmation: confirmation.clone(),

@@ -401,6 +401,7 @@ pub(crate) mod implementation {
                     revoked: [state.revoked, self.revoked.clone()].concat(),
                     revocation_as_of: state.revocation_as_of,
                     grant: self.record.grant(&clause.name).cloned(),
+                    confirmed: None,
                 },
                 // The content stays with the custodian's session, which adds it in custody.
                 content: None,
@@ -509,6 +510,10 @@ pub(crate) mod implementation {
         parameters: Option<BTreeMap<String, Parameter>>,
         /// The journaled request's arguments: the approval digest, and a typed use's parameters.
         arguments: Vec<u8>,
+        /// The request changes who may do what: a person has to confirm it, and only then is
+        /// `confirmed` set.
+        change: Option<rtk_custodian::protocol::AuthorityChange>,
+        confirmed: Mutex<Option<[u8; 32]>>,
         target: String,
         client: &'a rtk_sdk::BrokerClient,
         /// The proxy's pending request has its one decision: a permit or a refusal.
@@ -640,7 +645,13 @@ pub(crate) mod implementation {
                 )
                 .await
             {
-                Ok(call) => call,
+                Ok(mut call) => {
+                    call.facts.confirmed = *self
+                        .confirmed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    call
+                }
                 Err(error) => return (self.not_sent(error).await, None, false),
             };
             // A sequenced use wins its slot before the tool's pending request gets its one
@@ -807,6 +818,8 @@ pub(crate) mod implementation {
             content_digest: request.content_digest,
             parameters: request.parameters,
             arguments: arguments.clone(),
+            change: request.change,
+            confirmed: Mutex::new(None),
             target: request.origin,
             client,
             decided: AtomicBool::new(false),
@@ -973,7 +986,8 @@ pub(crate) mod implementation {
         system: &ProxyEffect<'_>,
     ) -> Result<Option<Arc<rtk_sdk::Steps>>> {
         let space = binding.record.space;
-        if binding.provider_use(&system.use_name)?.is_some()
+        if system.change.is_some()
+            || binding.provider_use(&system.use_name)?.is_some()
             || rtk_sdk::secret_driver::bound::asks_approval(&binding.endpoint, space)
                 .await
                 .map_err(domain)?
@@ -1077,6 +1091,60 @@ pub(crate) mod implementation {
         Ok(deadline)
     }
 
+    /// Wait until a person confirmed the change `system` makes, if it makes one.
+    async fn confirm_change(
+        binding: &Binding,
+        system: &ProxyEffect<'_>,
+        client: &rtk_sdk::BrokerClient,
+        id: RequestId,
+        deadline: rtk_types::Timestamp,
+    ) -> Result<()> {
+        let Some(change) = &system.change else {
+            return Ok(());
+        };
+        let policy = &binding.record.policy;
+        let ask = rtk_sdk::SecretChangeAsk {
+            handle: policy.handle,
+            generation: policy.generation,
+            creator: policy.creator,
+            requester: binding.principal,
+            on_behalf_of: binding.behalf.as_ref().map(|live| live.delegate.principal),
+            origin: system.target.clone(),
+            change: change.clone(),
+            request: id,
+            expires: deadline,
+        };
+        loop {
+            if let Some(live) = &binding.behalf {
+                live.require_active()?;
+            }
+            if binding.endpoint.now() >= deadline {
+                return Err(Error::refused(
+                    Outcome::TimedOut,
+                    "nobody confirmed the change in time",
+                ));
+            }
+            match binding
+                .endpoint
+                .secret_change_approval(client, binding.record.space, ask.clone(), WAIT)
+                .await
+                .map_err(|error| {
+                    Error::refused(
+                        error.outcome(),
+                        "this request changes who may do what, and a person has to confirm it",
+                    )
+                })? {
+                rtk_sdk::SecretApproval::Approved(_) => break,
+                rtk_sdk::SecretApproval::Asked => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+        }
+        *system
+            .confirmed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(change.digest().map_err(domain)?);
+        Ok(())
+    }
+
     async fn perform_request(
         binding: &Binding,
         system: &ProxyEffect<'_>,
@@ -1130,7 +1198,7 @@ pub(crate) mod implementation {
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            Ok(())
+            confirm_change(binding, system, client, id, deadline).await
         };
         tokio::time::timeout(WAIT, approval).await.map_err(|_| {
             binding.approvals.defer(key, id, deadline);

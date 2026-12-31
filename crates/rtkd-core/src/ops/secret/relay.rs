@@ -613,6 +613,7 @@ pub(super) async fn relay(
             .concat(),
             revocation_as_of: state.revocation_as_of,
             grant: None,
+            confirmed: None,
         },
         consent: true,
         role_membership_verified: matches!(permitted, RelayTarget::Role { .. }),

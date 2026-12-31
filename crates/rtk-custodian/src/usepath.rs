@@ -878,6 +878,16 @@ impl Custodian {
                     });
                     prepared.plan = Some(Plan::Platform(plan));
                 }
+                // Each such request runs on a person's word about it, and on no other.
+                #[cfg(feature = "adapter-aws")]
+                Ok(Plan::Aws(plan))
+                    if match &plan.change {
+                        Some(change) => facts.confirmed != Some(change.digest()?),
+                        None => false,
+                    } =>
+                {
+                    prepared.plan_error = Some(Outcome::CeremonyRequired.into());
+                }
                 Ok(plan) => prepared.plan = Some(plan),
                 Err(error) => prepared.plan_error = Some(error),
             }

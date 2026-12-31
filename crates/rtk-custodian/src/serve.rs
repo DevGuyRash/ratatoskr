@@ -472,6 +472,7 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             creator,
             client_id: None,
             propagation: Some(bound),
+            tell: _,
         } => custodian
             .probe_replaced(
                 creator,
@@ -491,8 +492,13 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             creator,
             client_id,
             propagation: None,
+            tell,
         } => custodian
-            .retire_replaced(creator, handle, generation, client_id.as_deref())
+            .retire_replaced(creator, handle, generation, client_id.as_deref(), tell)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::IssuerConfirmed { entry, key } => custodian
+            .issuer_confirmed(&entry, &key)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Recovery {

@@ -857,6 +857,41 @@ impl Fixture {
         .await
         .unwrap()
     }
+    /// The person decides `proposal`, which asks for something else than a secret, on their phone:
+    /// what it showed them, and their answer.
+    pub async fn decide(&self, proposal: &rtk_proto::Proposal) -> (String, ConfirmRequest) {
+        let mut command = self.phone.command(
+            &self.binary,
+            &[
+                "secret-confirm",
+                "--state-dir",
+                self.phone.state.to_str().unwrap(),
+            ],
+        );
+        let proposal = rtk_codec::to_vec(proposal).unwrap();
+        tokio::task::spawn_blocking(move || {
+            use std::io::BufRead as _;
+            let mut device = command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = device.stdin.take().unwrap();
+            input
+                .write_all(&(proposal.len() as u32).to_be_bytes())
+                .unwrap();
+            input.write_all(&proposal).unwrap();
+            let mut lines = std::io::BufReader::new(device.stdout.take().unwrap()).lines();
+            let shown: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            writeln!(input, "CONFIRM {}", shown["code"].as_str().unwrap()).unwrap();
+            let answer = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert!(device.wait().unwrap().success());
+            (shown["rendered"].as_str().unwrap().to_owned(), answer)
+        })
+        .await
+        .unwrap()
+    }
     /// The grants the confirming device's controller signs for the uses of `proposal`.
     pub fn grants(
         &self,

@@ -171,6 +171,12 @@ impl LineageRegistry {
     pub fn version(&self, id: VersionId) -> Option<&VersionRecord> {
         self.versions.get(&id)
     }
+    /// Whether the issuer confirmed that a value `slot` had before is revoked.
+    pub fn issuer_confirmed(&self, slot: SecretHandleId) -> bool {
+        self.versions
+            .values()
+            .any(|v| v.slot == slot && v.death == Death::IssuerConfirmed)
+    }
     /// Receipt registers the actual value before a delivered envelope is usable.
     pub fn receipt_command(
         &self,

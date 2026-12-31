@@ -470,6 +470,8 @@ pub(crate) enum Word {
     /// It was asked whether it holds this generation, and handed it where it did not.
     Holds(Generation),
     Retired(Generation),
+    /// The issuer confirmed that this generation's value is revoked.
+    Confirmed(Generation),
     Lapsed(Generation),
     Closed {
         burned: bool,
@@ -864,6 +866,33 @@ async fn drop_received(
     Ok(())
 }
 
+/// Pass on what the creator's custodian said of values that this one replaced.
+async fn confirm_ends(
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    gift: rtk_sdk::SecretGift,
+    told: &mut Told,
+) -> Result<()> {
+    let said = endpoint
+        .endpoint()
+        .issuer_confirmed(gift)
+        .await
+        .map_err(domain)?;
+    for (entry, key) in said {
+        let Some(scope) = entry.statement.scope else {
+            continue;
+        };
+        let word = (gift.handle, Word::Confirmed(scope.generation));
+        if told.contains(&word) {
+            continue;
+        }
+        let entry = Box::new(entry);
+        tell(custodian, GateCall::IssuerConfirmed { entry, key }).await?;
+        told.insert(word);
+    }
+    Ok(())
+}
+
 async fn settle_received(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
@@ -897,6 +926,7 @@ async fn settle_received(
         }
         // A custodian restored from before it took this one in gets it again.
         SecretStanding::Stands { .. } => {
+            confirm_ends(endpoint, custodian, received.gift, told).await?;
             let Some(payload) = received.payload.as_ref().filter(|_| received.accepted) else {
                 return Ok(());
             };

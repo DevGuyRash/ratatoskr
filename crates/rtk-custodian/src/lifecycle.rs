@@ -23,6 +23,10 @@ use serde::{Deserialize, Serialize};
 /// The rotate-at-source advice, in the PRD's words.
 pub const ROTATE_AT_SOURCE: &str = "rotate the credential at its source";
 
+/// What every place that shows an exchanged token says where its issuer named no expiry.
+pub const LIVES_UNTIL_REVOKED: &str =
+    "its issuer named no expiry: it lives until it is revoked there, whatever this policy's end";
+
 /// What `rtk explain secret` shows. It never contains the value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Explanation {
@@ -407,6 +411,11 @@ impl Custodian {
         {
             labels.push(crate::scrub::comparison_bound_label());
         }
+        if state.registry.version(version).is_some_and(|issued| {
+            issued.origin == rtk_proto::IngestOrigin::Exchange && issued.issuer_expires.is_none()
+        }) {
+            labels.push(LIVES_UNTIL_REVOKED.to_owned());
+        }
         labels.push(crate::scrub::SCRUBBING_IS_ADVISORY.to_owned());
         labels
     }
@@ -527,6 +536,9 @@ impl Custodian {
                 });
             }
             labels.extend(crate::ingest::creation_labels(record.origin, record.importer));
+            if state.registry.issuer_confirmed(record.bundle.policy.handle) {
+                labels.push(rtk_secrets::labels::ISSUER_CONFIRMED.to_owned());
+            }
             if let OperatorGuarantee::Unavailable(_) = operator {
                 labels.push("T-ROOT: one operator-run V; rollback resistance and Q_L against the operator are not enforced".to_owned());
             }

@@ -157,6 +157,7 @@ pub struct HandleEvidence<'a> {
 pub const AUTHORITY_POSSIBLY_LIVE: &str = "authority possibly live.";
 pub const PROBE_EVIDENCED: &str = "probe-evidenced, not issuer-confirmed";
 pub const CLAIMED_REVOKED: &str = "claimed revoked";
+pub const ISSUER_CONFIRMED: &str = "replaced value: revoked, confirmed by its issuer";
 type Adapters<'a, 'b> =
     Option<&'a std::collections::BTreeMap<String, crate::machine::AdapterAdmission<'b>>>;
 

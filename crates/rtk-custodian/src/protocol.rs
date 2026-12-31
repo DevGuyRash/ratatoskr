@@ -383,6 +383,28 @@ pub struct GateFacts {
     pub revocation_as_of: Timestamp,
     /// A controller grant for pass-through or a high-value write, with its evidence.
     pub grant: Option<GrantFacts>,
+    /// The [`AuthorityChange::digest`] that a person confirmed for this one request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<[u8; 32]>,
+}
+
+/// A request that changes who may do what at its destination (§7.11 ORP b): everything in it that
+/// decides what it does. A person confirms exactly this, once for each request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityChange {
+    /// The operation's name in the service's published model.
+    pub operation: String,
+    pub method: String,
+    pub path: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub body: String,
+}
+impl AuthorityChange {
+    /// More than a person can read is not put before one.
+    pub const MAX: usize = 32 * 1024;
+    pub fn digest(&self) -> Result<[u8; 32], rtk_proto::ProtoError> {
+        rtk_proto::tagged_digest("ratatoskr.secret.authority-change/1", self)
+    }
 }
 
 /// A controller grant and the identity facts that authenticate its signer.
@@ -663,6 +685,15 @@ pub enum GateCall {
         /// Try the old value at every destination it had until all of them have refused it for
         /// this long, the time the issuer says a revocation takes to spread.
         propagation: Option<rtk_types::DurationMs>,
+        /// The space the secret lives in and its policy now: whoever reads its ledger is told what
+        /// the issuer confirmed.
+        tell: Option<Box<(SpaceId, UsePolicy)>>,
+    },
+    /// What the creator's custodian, whose statement key this is, signed of the issuer's word about
+    /// a generation that was held here ([`crate::LedgerEvent::IssuerConfirmed`]).
+    IssuerConfirmed {
+        entry: Box<Signed<UseLedgerEntry>>,
+        key: VerifyingKey,
     },
     Recovery {
         handle: rtk_types::SecretHandleId,
