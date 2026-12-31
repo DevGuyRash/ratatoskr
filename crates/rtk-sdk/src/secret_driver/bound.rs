@@ -351,7 +351,8 @@ pub fn refusal(response: &crate::ExternalResponse) -> rtk_types::Outcome {
         .unwrap_or(rtk_types::Outcome::Failed)
 }
 
-/// Every adapter destination has the at-most-once contract (§10.2).
+/// An adapter alone declares no key that its destination keeps and no lookup, so its uses are at
+/// most once (§10.2).
 pub fn declaration() -> crate::ExternalDeclaration {
     crate::ExternalDeclaration {
         durable_external_keys: false,

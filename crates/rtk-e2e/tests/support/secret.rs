@@ -57,9 +57,25 @@ impl Fixture {
     #[allow(dead_code)] // Only the programs about a second computer need it.
     pub async fn of_person(backend: Backend, canary: &Canary) -> Self {
         let canaries = [std::slice::from_ref(canary)];
+        let env = Self::env(backend).await;
         let mut fleet =
-            Self::fleet_of(&EnrollAs::Person, backend, &canaries, None, &[], None).await;
+            Self::fleet_of(&EnrollAs::Person, env, &canaries, None, &[], None, None).await;
         fleet.pop().unwrap()
+    }
+    async fn env(backend: Backend) -> Env {
+        Env::new(backend).await.expect("PostgreSQL is required")
+    }
+    /// The computers of several people on one broker, which `configure` finishes the configuration
+    /// of. It also serves `env.org`, whose identities a test plays itself.
+    #[allow(dead_code)] // Only the canonical scenario needs it.
+    pub async fn people(
+        env: Env,
+        canaries: &[&[Canary]],
+        features: &[&'static str],
+        configure: &(dyn Fn(&std::path::Path) + Sync),
+    ) -> Vec<Self> {
+        let who = EnrollAs::Person;
+        Self::fleet_of(&who, env, canaries, None, features, None, Some(configure)).await
     }
     /// A fixture whose daemon runs with failpoints until its first restart.
     pub async fn with_failpoints(
@@ -104,10 +120,11 @@ impl Fixture {
     ) -> Vec<Self> {
         Self::fleet_of(
             &EnrollAs::Agent,
-            backend,
+            Self::env(backend).await,
             canaries,
             failpoints,
             features,
+            None,
             None,
         )
         .await
@@ -116,11 +133,12 @@ impl Fixture {
     pub async fn with_verifiers(state: tempfile::TempDir, canary: &Canary) -> Self {
         Self::fleet_of(
             &EnrollAs::Agent,
-            Backend::Sqlite,
+            Self::env(Backend::Sqlite).await,
             &[std::slice::from_ref(canary)],
             None,
             &[],
             Some(state),
+            None,
         )
         .await
         .pop()
@@ -128,14 +146,19 @@ impl Fixture {
     }
     async fn fleet_of(
         who: &EnrollAs,
-        backend: Backend,
+        env: Env,
         canaries: &[&[Canary]],
         failpoints: Option<&str>,
         features: &[&'static str],
         mut first: Option<tempfile::TempDir>,
+        configure: Option<&(dyn Fn(&std::path::Path) + Sync)>,
     ) -> Vec<Self> {
-        let env = Env::new(backend).await.expect("PostgreSQL is required");
-        let broker_state = env.path("secret-broker");
+        let backend = env.backend;
+        let broker_state = env.path(if configure.is_some() {
+            "provisioned-broker"
+        } else {
+            "secret-broker"
+        });
         std::fs::create_dir_all(&broker_state).unwrap();
         let mut endpoints = Vec::new();
         let mut anchors = Vec::new();
@@ -179,13 +202,14 @@ impl Fixture {
         let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
             .unwrap()
             .verifying_key();
-        let config = write_config_for(
-            &env,
-            &broker_state,
-            &Stores::main(&env),
-            &anchors.iter().collect::<Vec<_>>(),
-            "",
-        );
+        let mut served: Vec<_> = anchors.iter().collect();
+        if configure.is_some() {
+            served.push(&env.org.anchor);
+        }
+        let config = write_config_for(&env, &broker_state, &Stores::main(&env), &served, "");
+        if let Some(configure) = configure {
+            configure(&config);
+        }
         // As `rtkd server` writes it. Without it nobody dates the log that is pinned below, and no
         // device counts as being in it.
         let text = std::fs::read_to_string(&config).unwrap();

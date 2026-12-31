@@ -1827,6 +1827,16 @@ impl Extensions {
         answer
     }
 
+    /// What that system shows of the effect whose key `permit` carries, for the runner that is
+    /// deciding whether to make the call again. Nothing is resumed here.
+    pub(crate) async fn shown_by_key(
+        &self,
+        operation: &rtk_wasm::OperationDescriptor,
+        permit: &rtk_sdk::EffectPermit,
+    ) -> Looked {
+        looked_up(self, operation, permit).await
+    }
+
     /// The caller already holds the original request lock. Never enter
     /// continuation or issue a new permit under an appointment.
     pub(crate) async fn original_receipt(

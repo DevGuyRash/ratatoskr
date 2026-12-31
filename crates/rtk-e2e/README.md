@@ -82,17 +82,25 @@ Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 
 
 | PRD lines | Native observation or gap |
 |---|---|
-| 4029, 4031 | All ten exchange work and withdraw a device right. E2 uses a keyed extension. Bound-use custody remains open. |
+| 4029, 4031 | All ten exchange work and withdraw a device right. E2 uses a keyed extension. The credentialed E2 is in `canonical`, below. |
 | 4032–4036 | PB1 through PB5 respectively. Require the named executor crash and the provider count. PB5 is after durable queueing, before waiting for acceptance. It cannot prove the first byte left the process. |
 | 4038, 4048 | All ten check access before commitment, no primary application at either crash, replay, deduplication and denial on restart and after any restore. |
-| 4040 | All ten check B's second generation for the same request. Custodian relay and slice transfer remain open. |
+| 4040 | All ten check B's second generation for the same request. The relay and the slice are in `canonical`. |
 | 4042 | PB3–5 on both stores. Copy the stopped primary after the claim, before E3 and revocation. Require later witnessed heads. PB4 rolls back the evidence objects alone. |
 | 4044–4047 | All ten compare one E1 message reference across agents and after restart. PB2 forces an E2 duplicate, the others require one keyed effect. PB1–4 cover at most once. PB5 requires counted retries. |
-| 4049 | Open in every row. No secret passes through the extension. The model's capture checks cannot establish native budget conservation or non-disclosure. |
+| 4049 | Not in these rows, where no secret passes through the extension. `canonical` holds it. The model's capture checks cannot establish native budget conservation or non-disclosure. |
 | 4050–4052 | All ten check delivery, claims, results or explicit uncertainty and CLI explanations. The attempt check excludes the argument marker. PB2, PB3 and PB5 also compare commitments across effects. This does not establish resistance to enumeration. |
 | 4054 | Both stores and the combinations above. Other §21.2 combinations remain open. |
 
 PB4 uses the live broker log and `rtk enroll --add-device`. A separate `rtkd device` process runs with its own state, keys, machine ID and boot ID in a Linux mount namespace. It joins B’s identity, never the space. The test supplies the displayed confirmation code. This exercises separate enrollment and signing on one host, without proving physical isolation or human presence. The other cases use the fixture’s static organization declarations. In all cases the two witnesses run as processes, the revoked device is a separate broker client, and the HTTPS providers and object store are loopback test servers in the test process.
+
+### The same scenario with the secret
+
+Run `cargo test --locked -p rtk-e2e --test canonical sqlite_pb3 -- --exact --nocapture` on Linux. The suffixes are those of the table, and `sqlite_pb3_forgets_keys` and `postgres_pb3_forgets_keys` for a destination that ignores keys. Two people's `rtkd` run with their custodians as proven SC-2 builds. A's custodian relays the credential and two of its four uses to B's. The same signed extension on both asks for `bound:acme-http:set_enabled`, an E2 effect, and A crashes at the named boundary. The broker crashes on either side of the revocation's append and, from PB3 on, goes on from the backup made before A's attempt. B claims the request again and finishes.
+
+A case checks that the destination acted once or that its repeat was reported, that both computers used one external key, that A's and B's slices and the uses made add up to the original four, that the value is in neither endpoint's memory nor any state, journal, log or answer, and that `rtk explain` names A's attempt and the outcome. Memory is read as W8's scan reads it, for the two endpoints and not for their custodians.
+
+Each case writes `target/canonical-<case>.json` with every step it has to show. A step it never reached stays "not run". The build proof is made by the example release desk for the binary under test, so the class shows how the parts behave when a build is proven, not that this one is. One host runs everything.
 
 CI reports the individual workspace test observations in `w5.json`. W5 stays open even if every row passes.
 

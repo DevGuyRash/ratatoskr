@@ -1,18 +1,20 @@
 //! PRD §21.3. Two installed executors, one sequencer, two witnesses and independent HTTP
 //! observations. The extension exercises keyed HTTP, not custody (see the coverage table).
 use super::*;
-use common::{Backend, Binding, Client, Env, Stores};
-use rtk_broker::wire::{AuthorityAck, RevokeSubmit};
+use common::{Backend, Env, Stores};
 use rtk_env::Clock;
-use rtk_proto::{RevocationId, RevocationTarget, Scope};
+use rtk_proto::Scope;
 use rtk_testkit::{ExternalFake, ExternalMode, ExternalRequest};
 use std::{net::SocketAddr, path::Path, time::Duration};
 use support::Process;
 
 #[path = "join.rs"]
 mod join;
+#[path = "revocation.rs"]
+mod revocation;
 #[path = "journey_storage.rs"]
 mod storage;
+use revocation::{denied, revoke};
 
 const ARGUMENT: &str = "choose-the-blue-crate";
 const MESSAGE: &str = "warehouse dispatch";
@@ -986,70 +988,6 @@ async fn settle_gap(
     })
     .await;
     gap.attempt
-}
-
-async fn denied(env: &Env, address: SocketAddr, phone: &common::Identity) {
-    assert_eq!(
-        Client::establish(address, &env.ca, phone, Binding::Exporter)
-            .await
-            .err(),
-        Some(Outcome::PolicyDenied),
-        "revoked device regained access"
-    );
-}
-
-async fn revoke(env: &Env, address: SocketAddr) -> common::Identity {
-    let owner = env.org.identity();
-    let phone = env.org.device_of(owner.principal);
-    let revoke = RevokeSubmit {
-        id: RevocationId::from_bytes(common::random16()),
-        target: RevocationTarget::Device {
-            principal: owner.principal,
-            device: phone.device,
-        },
-        compromised_since: None,
-        requested_at: common::now(),
-    };
-    for point in ["journal.before_append", "journal.after_append"] {
-        let mut broker = storage::restart(
-            env,
-            address,
-            Some(&format!("{point}=crash")),
-            false,
-            "Serving",
-        )
-        .await;
-        // The second establishment proves the first crash did not apply an uncommitted removal.
-        Client::connect(address, &env.ca, &phone)
-            .await
-            .close()
-            .await;
-        let mut client = Client::connect(address, &env.ca, &owner).await;
-        assert!(
-            client.try_call(&revoke).await.is_none(),
-            "acknowledged at {point}"
-        );
-        assert!(!broker.wait().await.success());
-        let scope =
-            common::SqlParam::Bytes(rtk_codec::to_vec(&Scope::Principal(owner.principal)).unwrap());
-        let applied=env.query_count(common::Db::Primary,
-            "SELECT count(*) FROM journal_progress WHERE kind = 'authority' AND scope = $1 AND position > 0",
-            &[scope]).await;
-        assert_eq!(applied, 0, "premature application at {point}");
-        assert!(
-            String::from_utf8_lossy(&broker.stderr())
-                .contains(&format!("rtk failpoint {point}: crash"))
-        );
-    }
-    let broker = storage::restart(env, address, None, false, "Serving").await;
-    denied(env, address, &phone).await;
-    let mut client = Client::connect(address, &env.ca, &owner).await;
-    let ack: AuthorityAck = common::open_or_refusal(&client.call(&revoke).await).unwrap();
-    assert!(ack.deduplicated);
-    assert_eq!(ack.position, 1);
-    client.close().await;
-    drop(broker);
-    phone
 }
 
 // Each device counts the generations of its own installation. Equal counts are the control.

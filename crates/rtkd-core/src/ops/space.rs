@@ -1632,7 +1632,7 @@ const DECLARATIONS: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What the members are not told of this device, what follows, and the command that tells them with
 /// everything this device knows already in it (PRD §7.5).
-fn undeclared(space: SpaceId, missing: &rtk_sdk::Undeclared) -> String {
+fn undeclared(space: rtk_types::SpaceId, missing: &rtk_sdk::Undeclared) -> String {
     if !missing.never {
         return "This device's statement of where the content of this space goes is out of date. It renews it by itself, at the latest before it next says something here. Until then the space's label says that a member's declaration is missing.".into();
     }
